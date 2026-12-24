@@ -10,29 +10,31 @@ local harness_selection = 0
 ---@field last_foreground_id? string Latest foreground, retained between turns.
 ---@field unavailable_reason? string Failure that prevents the owner from running.
 
----@alias ForgeClarificationDraft {owner_id?:string, question_set_id:string, question_id:string, option_label?:string, text:string, authored?:ForgePromptDraft}
+---@alias ForgeClarificationDraft {source_id?:string, question_set_id:string, question_id:string, option_label?:string, text:string, authored?:ForgePromptDraft}
 
----@class ForgeHarnessPresentationState
+---@class ForgeHarnessViewState
 ---@field turn_status? string Provider status text for the current turn.
 ---@field runtime_epoch? string Host session owner that produced the current view.
 ---@field publication_cursor? integer Last received publication page durably confirmed by the owner.
----@field presentation? HarnessPresentation
+---@field transcript_view? HarnessTranscriptView
 ---@field startup_attachment? table
 ---@field input_baseline? ForgeInputSnapshot
 ---@field startup_publication? {epoch: string, sequence: integer}
 ---@field attachment_request_id? string
 ---@field new_session_attempt? ForgeHarnessStartupTrace
----@field execution_ready? boolean
----@field on_execution_settled? fun(ready: boolean, failure?: string)
----@field startup_failure? string
+---@field provider_ready? boolean
+---@field on_provider_opened? fun(ready: boolean, failure?: string)
+---@field provider_open_failure? string
 ---@field unsubscribe? fun()
 ---@field switching_provider? boolean
 ---@field provider_usage_panel? ForgeProviderUsagePanel
 ---@field switch_notice? string Status text while a provider switch or reconnect replaces this view's host.
 ---@field pending_switch? table A switch of this view's panes to another session, prepared out of sight.
----@field pending_rebuild? ForgeHarnessPresentationRebuild The new host's presentation of this view's own
----  session, rendering out of sight while the previous host's presentation stays on screen.
+---@field pending_rebuild? ForgeHarnessTranscriptRebuild The new host's transcript for this view's
+---  session, rendering out of sight while the previous transcript stays on screen.
 ---@field state_sync_pending? table Identity of the one active snapshot read.
+---@field state_sync_retry? {session_id: string, attempt: integer}
+---@field state_sync_callback? (fun(result?: table, failure?: string))[]
 ---@field aborting_plan? boolean
 ---@field session table?
 ---@field access_preference? ForgeDirectoryPolicy Saved choices before provider capability limits.
@@ -73,7 +75,7 @@ local harness_selection = 0
 ---@field checks_deferred? boolean
 ---@field initial_snapshot_pending? boolean Suppresses stale session presentation until startup synchronization.
 ---@field startup_trace? ForgeHarnessStartupTrace
----@field restore_applying? { scope: "conversation"|"workspace"|"files" } Restore operation whose completion this view still owns.
+---@field restore_applying? { scope: "conversation"|"workspace"|"files" } Restore request owned by this view.
 ---@field configuration_revision? integer
 ---@field configuration_error? string
 ---@field effort_preview? ForgeEffortPreview
@@ -89,7 +91,7 @@ local harness_selection = 0
 ---@field composer_win integer?
 ---@field timeline_tab integer?
 ---@field active_plan table?
----@field active_elicitation table?
+---@field active_elicitation? ForgeActiveElicitation
 ---@field approval table[]
 ---@field approval_open boolean
 ---@field approval_instance? ForgeApprovalSession
@@ -114,7 +116,7 @@ local harness_selection = 0
 ---@field start_failure? string Reason the session could not start.
 ---@field execution_notice string?
 ---@field plan_question_open boolean?
----@field presented_question_key string?
+---@field shown_question_key string?
 ---@field prompt_recall_browse ForgePromptRecallBrowse?
 ---@field prompt_recall_writes {count: integer}?
 ---@field agent table
@@ -122,7 +124,7 @@ local harness_selection = 0
 ---@field selected_agent_exchange_id string?
 
 --- Create the editor state for a Harness session.
----@return ForgeHarnessPresentationState
+---@return ForgeHarnessViewState
 function M.new_harness_state()
   return {
     capability = {},
@@ -143,15 +145,15 @@ function M.new_harness_state()
 end
 
 --- Presentation state indexed by durable Harness session id.
----@type table<string, ForgeHarnessPresentationState>
+---@type table<string, ForgeHarnessViewState>
 M.harness_by_id = {}
 
 --- Saved transcript views indexed by tabpage.
 ---@type table<integer, ForgeSavedTranscriptView>
 M.saved_harness_by_tab = {}
 
---- Active presentation: the selected one, or the one a callback or render temporarily acts on.
----@type ForgeHarnessPresentationState
+--- Current Harness view, either the selected one, or the one a callback or render temporarily acts on.
+---@type ForgeHarnessViewState
 M.harness = M.new_harness_state()
 
 ---@class ForgeActiveHarnessSession
@@ -185,7 +187,7 @@ function M.deactivate_session(session_id)
 end
 
 ---Select the Harness view for editor actions.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.select_harness(state)
   local previous = M.harness
   M.harness = state
@@ -196,16 +198,16 @@ function M.select_harness(state)
 end
 
 ---Get the selected Harness view.
----@return ForgeHarnessPresentationState
+---@return ForgeHarnessViewState
 function M.selected_harness() return M.harness end
 
 --- Get the generation of the last intentional session selection.
 ---@return integer
 function M.harness_selection() return harness_selection end
 
---- Registers a Harness presentation state record keyed by durable session ID.
+--- Register a Harness view keyed by durable session ID.
 ---@param session_id string Unique session identifier.
----@param state ForgeHarnessPresentationState Presentation state record.
+---@param state ForgeHarnessViewState Session view.
 function M.register_harness(session_id, state)
   M.harness_by_id[session_id] = state
 end

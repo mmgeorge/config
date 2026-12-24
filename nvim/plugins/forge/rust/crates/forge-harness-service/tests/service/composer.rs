@@ -129,7 +129,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
             InputIntent::Queue,
             expanded.clone(),
             Some(authored),
-        );
+        )?;
         request.operation.control_revision = queue.control_revision;
         Ok(request)
     };
@@ -194,7 +194,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
         InputIntent::Queue,
         expanded,
         Some(entry.draft),
-    );
+    )?;
     request.operation.control_revision = queue.control_revision;
     let receipt = client.rpc(owner, request).await?;
     assert!(receipt.error.is_none(), "{receipt:?}");

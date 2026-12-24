@@ -113,19 +113,19 @@
 ([
   (function_declaration) (variable_declaration) (assignment_statement)
   (function_call) (return_statement)
-] @structure (#set! projection.root))
-((return_statement) @structure (#set! projection.return))
-((function_call) @structure (#set! projection.invocation))
-(function_declaration parameters: (_) @projection.parameters
-  (#set! projection.callable)) @structure
+] @structure (#set! overview.root))
+((return_statement) @structure (#set! overview.return))
+((function_call) @structure (#set! overview.invocation))
+(function_declaration parameters: (_) @overview.parameters
+  (#set! overview.callable)) @structure
 
-(variable_declaration (assignment_statement) @projection.assignment) @structure
-(assignment_statement) @projection.assignment @structure
-(assignment_statement (expression_list . (function_definition parameters: (_) @projection.parameters)))
+(variable_declaration (assignment_statement) @overview.assignment) @structure
+(assignment_statement) @overview.assignment @structure
+(assignment_statement (expression_list . (function_definition parameters: (_) @overview.parameters)))
   @structure
-(assignment_statement (expression_list . (table_constructor) @projection.table)) @structure
+(assignment_statement (expression_list . (table_constructor) @overview.table)) @structure
 
-(field name: (identifier) @projection.field_name) @structure
-(field value: (table_constructor) @projection.table) @structure
-(field value: (function_definition parameters: (_) @projection.parameters)
-  (#set! projection.callable)) @structure
+(field name: (identifier) @overview.field_name) @structure
+(field value: (table_constructor) @overview.table) @structure
+(field value: (function_definition parameters: (_) @overview.parameters)
+  (#set! overview.callable)) @structure

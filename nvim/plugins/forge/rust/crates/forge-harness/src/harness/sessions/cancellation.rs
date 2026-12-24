@@ -1,15 +1,15 @@
-//! Normalize caller cancellation intent and observe the exchange owner's committed result.
+//! Decode cancellation requests and await the session's result.
 
 use super::*;
 use crate::session::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
-    CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, InputControl,
+    CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError,
     StopForeground,
 };
 
 /// Acknowledge the committed Stop outcome.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
@@ -27,7 +27,7 @@ pub(super) async fn apply(
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
     if request.method == "session.active.turn.interrupt" {
-        return interrupt_for_steering(controller, request.id, id, messages).await;
+        return interrupt_for_steering(handle, request.id, id, messages).await;
     }
     #[derive(Deserialize)]
     struct Stop {
@@ -68,7 +68,7 @@ pub(super) async fn apply(
         }
         let IdleObservation { last_foreground_id } =
             IdleObservation::deserialize(&request.params).context("invalid last_foreground_id")?;
-        StopForeground::ObservedIdle {
+        StopForeground::Idle {
             runtime_epoch,
             last_foreground_id,
             foreground_with_terminals: exact,
@@ -85,20 +85,20 @@ pub(super) async fn apply(
         foreground: foreground.clone(),
         steering: Vec::new(),
     };
-    if let Some((stopped, input)) = controller.input.stop_provisional(id.as_str(), &stop, || {
-        foreground.admits(None, &controller.observer, &controller.checks)
+    if let Some((stopped, input)) = handle.services.observer.input.stop_provisional(id.as_str(), &stop, || {
+        foreground.admits(None, &handle.services.observer)
     })? {
         let outcome = CommandOutcome::Cancelled(if stopped {
             CancellationOutcome::Stopped
         } else {
             CancellationOutcome::NoWork
         });
-        // A provisional Stop owns no durable command row. The queue revision and
-        // receipt identity still fence later input in this owner.
+        // Provisional Stop leaves no command row. The queue revision and receipt ID
+        // still prevent a retry from cancelling later input.
         if stopped {
-            controller.publications.publish(
+            handle.services.publications.publish(
                 SessionEvent::new(
-                    controller.observer.session_id().to_owned(),
+                    handle.services.observer.session_id().to_owned(),
                     forge_protocol::contract::SessionEventName::InputChanged,
                     crate::session::input::InputUpdate {
                         operation_id: Some(id.as_str().to_owned()),
@@ -109,7 +109,6 @@ pub(super) async fn apply(
                         ..Default::default()
                     },
                 )?,
-                Some(messages),
             )?;
         }
         messages
@@ -120,10 +119,10 @@ pub(super) async fn apply(
             .await?;
         return Ok(());
     }
-    let result = execute_stop(controller, id, input, foreground, messages).await;
+    let result = execute_stop(handle, id, input, foreground, messages).await;
     let response = match result {
         Ok(result) => {
-            let input = controller.input.snapshot()?;
+            let input = handle.services.observer.input.snapshot()?;
             Response::success(
                 request.id,
                 cancel_receipt(
@@ -148,19 +147,16 @@ fn cancel_receipt(
     revision: u64,
     input: crate::session::input::InputSnapshot,
 ) -> crate::protocol::input::CancelReceipt {
-    use crate::protocol::input::{CancelReceipt, RestoredDraft, RestoredDraftId};
+    use crate::protocol::input::{CancelReceipt, InputRevision, PromptDraft};
     let (restored_drafts, restored_draft_ids) = input
         .restored_stop_drafts(operation_id)
         .map(|draft| {
             (
-                RestoredDraft {
+                PromptDraft {
                     text: draft.text.clone(),
                     attachments: draft.attachments.clone(),
                 },
-                RestoredDraftId {
-                    id: draft.id.clone(),
-                    revision: draft.revision,
-                },
+                InputRevision::from(draft),
             )
         })
         .unzip();
@@ -181,21 +177,21 @@ fn cancel_receipt(
 
 /// Capture the foreground before validating the saved card so Stop cannot select a successor.
 pub(super) fn thread_foreground(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     change_input: Option<&str>,
 ) -> Result<Option<uuid::Uuid>> {
-    let foreground = controller
-        .observer
+    let foreground = handle
+        .services.observer
         .activity
         .read()
         .map_err(|_| crate::HarnessError::Poisoned("session activity lock poisoned"))?
         .foreground_id;
     if let (Some(_), Some(input)) = (foreground, change_input) {
-        let presentation = controller
-            .presentation
+        let timeline = handle
+            .services.observer.timeline
             .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        if !presentation.unfinished_exchange().is_some_and(|exchange| {
+            .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
+        if !timeline.unfinished_exchange().is_some_and(|exchange| {
             exchange.input_message_id.as_deref() == Some(input)
                 && exchange.state() == crate::session::ExchangeState::Running
         }) {
@@ -207,12 +203,12 @@ pub(super) fn thread_foreground(
 
 /// Stop the captured work while retaining the accepted input in the archived session.
 pub(super) async fn stop_thread(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     foreground: uuid::Uuid,
     messages: &MessageSender,
 ) -> Result<()> {
     execute_stop(
-        controller,
+        handle,
         CommandId::new(uuid::Uuid::new_v4().to_string())?,
         CancelledInputPolicy::Retain,
         StopForeground::Exact(foreground),
@@ -222,16 +218,16 @@ pub(super) async fn stop_thread(
     Ok(())
 }
 
-/// Commit a standard Stop through the exchange owner, including its foreground check.
+/// Send Stop to the session and await cancellation of the turn and its foreground check.
 async fn execute_stop(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     id: CommandId,
     input: CancelledInputPolicy,
     foreground: StopForeground,
     messages: &MessageSender,
 ) -> std::result::Result<CommandResult, ExecuteCommandError> {
-    controller
-        .executor
+    handle
+        .sender
         .execute_identified(
             CommandRequest {
                 id,
@@ -240,37 +236,35 @@ async fn execute_stop(
                     foreground,
                     steering: Vec::new(),
                 }),
-                input_control: InputControl::default(),
             },
             messages.clone(),
         )
         .await
 }
 
-/// Interrupt the root invocation active when the owner handles pending user steering.
+/// Interrupt the root invocation when the session handles pending user steering.
 async fn interrupt_for_steering(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request_id: u64,
     id: CommandId,
     messages: &MessageSender,
 ) -> Result<()> {
-    let command = if let Some(previous) = controller.executor.retained_command(&id)? {
+    let command = if let Some(previous) = handle.sender.retained_command(&id)? {
         ensure!(
             matches!(&previous.request.command, Command::CancelExchange(cancel) if !cancel.steering.is_empty()),
             "command identity was reused for a different intent"
         );
         Some(previous.request)
     } else {
-        capture_steering_interrupt(controller)?.map(|cancel| CommandRequest {
+        capture_steering_interrupt(handle)?.map(|cancel| Arc::new(CommandRequest {
             id,
             command: Command::CancelExchange(cancel),
-            input_control: InputControl::default(),
-        })
+        }))
     };
     use crate::protocol::input::InterruptReceipt;
     let response = if let Some(command) = command {
-        match controller
-            .executor
+        match handle
+            .sender
             .execute_identified(command, messages.clone())
             .await
         {
@@ -296,24 +290,24 @@ async fn interrupt_for_steering(
 
 /// Select admitted or queued user steers and steers awaiting an echo for the root foreground.
 pub(super) fn capture_steering_interrupt(
-    controller: &SessionControl,
+    handle: &SessionHandle,
 ) -> Result<Option<CancelExchangeRequest>> {
-    let target = controller
+    let target = handle
         .parent_input
         .capture()
         .filter(crate::session::provider::SteeringTarget::is_open);
     let Some(exchange_id) = target.as_ref().and_then(|target| target.exchange()) else {
         return Ok(None);
     };
-    let admitted = controller.executor.admitted_prompts()?;
-    let queue = controller.input.snapshot()?;
+    let admitted = handle.sender.admitted_prompts()?;
+    let queue = handle.services.observer.input.snapshot()?;
     let steering = {
-        let presentation = controller.presentation.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("session presentation lock poisoned")
+        let timeline = handle.services.observer.timeline.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("session timeline lock poisoned")
         })?;
         crate::session::input::interrupt_candidates(
             Some(exchange_id),
-            presentation.live_exchange(exchange_id.as_str()),
+            timeline.live_exchange(exchange_id.as_str()).map(AsRef::as_ref),
             &queue,
             &admitted,
         )?

@@ -110,23 +110,23 @@ pub fn inspect_exchange(session_id: &str, exchange_id: &str) -> TestPromptStep {
 /// Steer the origin's active invocation or leave delivery to its default queue.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OriginDelivery {
+pub enum OriginMessageMode {
     Steer,
     Queue,
 }
 
-pub fn origin_message(message: &str, delivery: OriginDelivery) -> TestPromptStep {
+pub fn origin_message(message: &str, mode: OriginMessageMode) -> TestPromptStep {
     #[derive(Serialize)]
     struct Message<'a> {
         message: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        delivery: Option<OriginDelivery>,
+        #[serde(rename = "delivery", skip_serializing_if = "Option::is_none")]
+        mode: Option<OriginMessageMode>,
     }
-    let delivery = match delivery {
-        OriginDelivery::Queue => None,
-        OriginDelivery::Steer => Some(OriginDelivery::Steer),
+    let mode = match mode {
+        OriginMessageMode::Queue => None,
+        OriginMessageMode::Steer => Some(OriginMessageMode::Steer),
     };
-    tool("origin_message", Message { message, delivery })
+    tool("origin_message", Message { message, mode })
 }
 
 pub fn run_check(name: impl Into<String>) -> TestPromptStep {

@@ -1,10 +1,10 @@
-//! Check that retained code survives compact projection across edits and page boundaries.
+//! Check that retained code remains visible in compact diffs across edits and page boundaries.
 
 use super::{Row, compare, engine, expanded_frame, one_row, rows};
 use forge_diff::test_support::fixture;
 
-/// Collect the complete compact projection with both ordinary and single-row pages.
-async fn projected(case: &str) -> Vec<Row> {
+/// Collect the complete compact diff with both ordinary and single-row pages.
+async fn compact_rows(case: &str) -> Vec<Row> {
     let input = fixture(case);
     let comparison = compare(&engine(Default::default()), &input.before, &input.after, input.language).await;
     let actual = rows(&expanded_frame(&mut comparison.combined(), one_row()), 0);
@@ -30,7 +30,7 @@ fn paired(rows: &[Row], old: usize, new: usize) -> &Row {
 
 #[tokio::test]
 async fn ambiguous_helpers() {
-    let rows = projected("rust/ambiguous_helpers").await;
+    let rows = compact_rows("rust/ambiguous_helpers").await;
     let result = paired(&rows, 3, 2);
     assert_eq!(result.removed, [(4, "rounded".into())]);
     assert_eq!(result.added, [(4, "cents".into())]);
@@ -44,7 +44,7 @@ async fn ambiguous_helpers() {
 
 #[tokio::test]
 async fn iterator_move() {
-    let rows = projected("rust/iterator_move").await;
+    let rows = compact_rows("rust/iterator_move").await;
     for (old, new) in [(11, 21), (13, 23), (14, 24), (16, 26), (18, 11), (23, 16)] {
         let retained = paired(&rows, old, new);
         assert!(retained.removed.is_empty() && retained.added.is_empty(), "{retained:?}");
@@ -64,7 +64,7 @@ async fn iterator_move() {
 
 #[tokio::test]
 async fn pipeline_wrap() {
-    let rows = projected("nushell/pipeline_wrap").await;
+    let rows = compact_rows("nushell/pipeline_wrap").await;
     paired(&rows, 1, 1);
     paired(&rows, 3, 6);
     let pipeline: Vec<_> = rows.iter().filter(|row| {
@@ -83,7 +83,7 @@ async fn pipeline_wrap() {
 
 #[tokio::test]
 async fn badge() {
-    let rows = projected("tsx/badge").await;
+    let rows = compact_rows("tsx/badge").await;
     let header = rows.iter().find(|row| row.new == Some(4)).unwrap();
     assert_eq!(header.old, Some(4));
     assert!(header.added.iter().any(|(_, text)| text.contains("Badge")));

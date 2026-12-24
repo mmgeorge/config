@@ -58,7 +58,7 @@ impl PlanFileStore {
     /// Recreate a review only from the session's committed report, never the live checkout.
     pub(crate) fn capture_report(
         &self,
-        store: &crate::history::SqliteStore,
+        store: &crate::history::HistoryStore,
         session: &str,
         id: &str,
     ) -> Result<PlanReviewSource> {
@@ -79,7 +79,7 @@ impl PlanFileStore {
             .join(&checksum);
         std::fs::create_dir_all(&directory)?;
         let path = directory.join("working.md");
-        // Annotation saves verify the source digest against this read-only projection.
+        // Annotation saves verify the source digest against this read-only report.
         super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
         super::write_text_atomically(&path, &rendered.markdown)?;
         Ok(PlanReviewSource::Report(ReviewSourceData {

@@ -35,7 +35,7 @@ Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $missing -Compress
 
 /// Separates a command that analysis rejects from a discovery process that could not answer.
 #[derive(Clone, Debug)]
-pub enum ResolutionFailure {
+pub enum ResolutionError {
     /// The command itself is malformed, unsupported, or names unresolved commands.
     Analysis(CommandAnalysisFailure),
     /// The discovery interpreter could not be launched or did not produce a usable answer, so
@@ -48,7 +48,7 @@ pub enum ResolutionFailure {
     },
 }
 
-impl PartialEq for ResolutionFailure {
+impl PartialEq for ResolutionError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Analysis(left), Self::Analysis(right)) => left == right,
@@ -61,9 +61,9 @@ impl PartialEq for ResolutionFailure {
     }
 }
 
-impl Eq for ResolutionFailure {}
+impl Eq for ResolutionError {}
 
-impl std::fmt::Display for ResolutionFailure {
+impl std::fmt::Display for ResolutionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Analysis(failure) => write!(formatter, "command analysis failed: {failure:?}"),
@@ -72,7 +72,7 @@ impl std::fmt::Display for ResolutionFailure {
     }
 }
 
-impl std::error::Error for ResolutionFailure {
+impl std::error::Error for ResolutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Analysis(_) => None,
@@ -83,8 +83,8 @@ impl std::error::Error for ResolutionFailure {
     }
 }
 
-fn unavailable(message: impl Into<String>) -> ResolutionFailure {
-    ResolutionFailure::DiscoveryUnavailable {
+fn unavailable(message: impl Into<String>) -> ResolutionError {
+    ResolutionError::DiscoveryUnavailable {
         message: message.into(),
         source: None,
     }
@@ -93,14 +93,14 @@ fn unavailable(message: impl Into<String>) -> ResolutionFailure {
 fn unavailable_with_source(
     message: impl Into<String>,
     source: impl std::error::Error + Send + Sync + 'static,
-) -> ResolutionFailure {
-    ResolutionFailure::DiscoveryUnavailable {
+) -> ResolutionError {
+    ResolutionError::DiscoveryUnavailable {
         message: message.into(),
         source: Some(Arc::new(source)),
     }
 }
 
-impl From<CommandAnalysisFailure> for ResolutionFailure {
+impl From<CommandAnalysisFailure> for ResolutionError {
     fn from(failure: CommandAnalysisFailure) -> Self {
         Self::Analysis(failure)
     }
@@ -115,7 +115,7 @@ pub async fn validate_command_resolution(
     command: &str,
     shell: CommandShell,
     working_directory: &Path,
-) -> Result<(), ResolutionFailure> {
+) -> Result<(), ResolutionError> {
     let names = discovery_names(command, shell)?;
     if names.is_empty() {
         return Ok(());
@@ -165,7 +165,7 @@ pub async fn validate_command_resolution(
     if !output.0.success() {
         return Err(unavailable_with_source(
             "PowerShell command discovery exited unsuccessfully",
-            DiscoveryExitFailure(output.0),
+            DiscoveryExitError(output.0),
         ));
     }
     resolution_result(&output.1)
@@ -175,7 +175,7 @@ pub async fn validate_command_resolution(
 fn discovery_names(
     command: &str,
     shell: CommandShell,
-) -> Result<BTreeSet<String>, ResolutionFailure> {
+) -> Result<BTreeSet<String>, ResolutionError> {
     let normalized = normalize_command_in(command, shell);
     if let Some(failure) = normalized.failure {
         return Err(failure.into());
@@ -200,7 +200,7 @@ fn discovery_names(
 }
 
 /// An empty JSON list means every invocation resolved.
-fn resolution_result(output: &[u8]) -> Result<(), ResolutionFailure> {
+fn resolution_result(output: &[u8]) -> Result<(), ResolutionError> {
     let missing: Vec<String> = serde_json::from_slice(output).map_err(|error| {
         unavailable_with_source("PowerShell command discovery returned invalid data", error)
     })?;
@@ -211,15 +211,15 @@ fn resolution_result(output: &[u8]) -> Result<(), ResolutionFailure> {
 }
 
 #[derive(Debug)]
-struct DiscoveryExitFailure(std::process::ExitStatus);
+struct DiscoveryExitError(std::process::ExitStatus);
 
-impl std::fmt::Display for DiscoveryExitFailure {
+impl std::fmt::Display for DiscoveryExitError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "PowerShell exited with status {}", self.0)
     }
 }
 
-impl std::error::Error for DiscoveryExitFailure {}
+impl std::error::Error for DiscoveryExitError {}
 
 /// Find the discovery interpreter on the host PATH without searching the working directory.
 fn powershell_executable() -> Option<PathBuf> {
@@ -240,7 +240,7 @@ fn powershell_executable() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod resolution_error_tests {
-    use super::{ResolutionFailure, unavailable_with_source};
+    use super::{ResolutionError, unavailable_with_source};
     use std::error::Error as _;
 
     /// Keep process details available to Rust callers while showing only the safe discovery reason.
@@ -252,7 +252,7 @@ mod resolution_error_tests {
         );
         assert!(matches!(
             &failure,
-            ResolutionFailure::DiscoveryUnavailable { .. }
+            ResolutionError::DiscoveryUnavailable { .. }
         ));
         assert_eq!(
             failure.to_string(),
@@ -273,7 +273,7 @@ mod tests {
     use super::*;
 
     /// Answer discovery with the relevant executable, alias and module exports.
-    fn resolve(command: &str) -> Result<(), ResolutionFailure> {
+    fn resolve(command: &str) -> Result<(), ResolutionError> {
         let names = discovery_names(command, CommandShell::PowerShell)?;
         let missing: Vec<_> = names
             .into_iter()

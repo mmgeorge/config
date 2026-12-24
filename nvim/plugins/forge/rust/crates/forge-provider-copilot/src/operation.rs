@@ -1,4 +1,4 @@
-//! Keep host operation identity and native dispatch evidence inside the Copilot adapter.
+//! Keep the caller's identity and deadline across native operations.
 
 use forge_provider_api::{OperationContext, OperationId, ProviderError, ProviderOperation};
 use std::{
@@ -9,32 +9,31 @@ use std::{
     },
 };
 
-tokio::task_local! { static CURRENT: Admission; }
+tokio::task_local! { static CURRENT: Arc<NativeOperation>; }
 
 type RevocationAction = Arc<dyn Fn() + Send + Sync>;
 
-/// Retain the actual caller context and its independently observed native handoff boundary.
-#[derive(Clone)]
-pub(super) struct Admission {
+/// Retain the caller's context and whether its native mutation has started.
+pub(super) struct NativeOperation {
     pub context: OperationContext,
-    pub operation: ProviderOperation,
-    dispatched: Arc<AtomicBool>,
-    fence: Arc<std::sync::Mutex<Option<RevocationAction>>>,
+    operation: ProviderOperation,
+    mutation_started: AtomicBool,
+    fence: std::sync::Mutex<Option<RevocationAction>>,
 }
 
-impl Admission {
-    /// Create a preparation boundary before any native mutation is possible.
+impl NativeOperation {
+    /// Record a caller's context before its first native mutation.
     pub(super) fn new(context: OperationContext, operation: ProviderOperation) -> Self {
         Self {
             context,
             operation,
-            dispatched: Arc::new(AtomicBool::new(false)),
-            fence: Arc::new(std::sync::Mutex::new(None)),
+            mutation_started: AtomicBool::new(false),
+            fence: std::sync::Mutex::new(None),
         }
     }
-    /// Get whether this exact operation crossed its adapter-owned mutation boundary.
-    pub(super) fn dispatched(&self) -> bool {
-        self.dispatched.load(Ordering::Acquire)
+    /// Report whether this operation reached a native mutation.
+    pub(super) fn mutation_started(&self) -> bool {
+        self.mutation_started.load(Ordering::Acquire)
     }
     /// Revoke the exact native authority synchronously before asynchronous cleanup can race admission.
     pub(super) fn revoke(&self) {
@@ -48,44 +47,51 @@ impl Admission {
         }
     }
     /// Poll owned work under its immutable operation context without inheriting an observer lifetime.
-    pub(super) async fn scope<T>(self, work: impl Future<Output = T>) -> T {
+    pub(super) async fn scope<T>(self: Arc<Self>, work: impl Future<Output = T>) -> T {
         CURRENT.scope(self, work).await
+    }
+
+    fn start_mutation(&self) -> Result<(), ProviderError> {
+        self.context.check_admission(self.operation)?;
+        self.mutation_started.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
-/// Copy the current boundary only into native preparation or initial input dispatch workers.
-pub(super) fn current() -> Option<Admission> {
-    CURRENT.try_with(Clone::clone).ok()
+/// Copy the current context into a worker that starts a native session or sends input.
+pub(super) fn current() -> Option<Arc<NativeOperation>> {
+    CURRENT.try_with(Arc::clone).ok()
 }
 
-/// Check the original deadline again after preparation locks and discovery waits.
+/// Check the caller's deadline and cancellation after locks and discovery requests.
 pub(super) fn check() -> Result<(), ProviderError> {
     CURRENT
         .try_with(|admission| admission.context.check_admission(admission.operation))
         .unwrap_or(Ok(()))
 }
 
-/// Admit a native mutation immediately before handing its request to the SDK.
-pub(super) fn dispatch() -> Result<(), ProviderError> {
+/// Report whether the current caller has reached a native mutation, if it has a context.
+pub(super) fn mutation_started() -> Option<bool> {
+    CURRENT.try_with(|operation| operation.mutation_started()).ok()
+}
+
+/// Record the native mutation immediately before changing the binding or writing to the SDK.
+pub(super) fn start_mutation() -> Result<(), ProviderError> {
     CURRENT
-        .try_with(|admission| {
-            admission.context.check_admission(admission.operation)?;
-            admission.dispatched.store(true, Ordering::Release);
-            Ok(())
-        })
+        .try_with(|operation| operation.start_mutation())
         .unwrap_or(Ok(()))
 }
 
-/// Check a native mutation only when it belongs to this public operation, preserving admitted cleanup.
-pub(super) fn dispatch_for(operation: ProviderOperation) -> Result<(), ProviderError> {
-    if CURRENT
-        .try_with(|admission| admission.operation == operation)
-        .unwrap_or(false)
-    {
-        dispatch()
-    } else {
-        Ok(())
-    }
+/// Check the deadline only for the caller's own mutation so cleanup can still run.
+pub(super) fn start_mutation_for(operation: ProviderOperation) -> Result<(), ProviderError> {
+    CURRENT
+        .try_with(|admission| {
+            if admission.operation == operation {
+                return admission.start_mutation();
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
 }
 
 /// Install a weak, exact-owner revocation barrier before the first native mutation.
@@ -103,38 +109,39 @@ pub(super) fn id() -> Result<OperationId, ProviderError> {
     CURRENT
         .try_with(|admission| admission.context.id().clone())
         .map_err(|_| {
-            forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderOperationError::new(
                 ProviderOperation::Inspect,
-                forge_provider_api::ProviderFailureKind::OperationConflict,
+                forge_provider_api::ProviderErrorKind::OperationConflict,
             )
             .into()
         })
 }
 
-/// Preserve preparation context across the adapter's independently retained startup worker.
-pub(super) async fn scope<T>(admission: Option<Admission>, work: impl Future<Output = T>) -> T {
+/// Pass the original operation context into a retained native worker.
+pub(super) async fn scope<T>(
+    admission: Option<Arc<NativeOperation>>,
+    work: impl Future<Output = T>,
+) -> T {
     match admission {
         Some(admission) => admission.scope(work).await,
         None => work.await,
     }
 }
 
-/// Bound an individual native wait by its caller's original deadline while retaining its owner.
-/// Cleanup without a caller deadline keeps waiting until its retained native work completes.
+/// Wait for native work within the original caller's deadline, if it supplied one.
 pub(super) async fn wait<T>(work: impl Future<Output = T>) -> Result<T, ProviderError> {
-    let Some(admission) = current() else {
-        return Ok(work.await);
-    };
-    let Some(deadline) = admission.context.deadline() else {
+    let Ok((operation, Some(deadline))) = CURRENT
+        .try_with(|native| (native.operation, native.context.deadline()))
+    else {
         return Ok(work.await);
     };
     tokio::time::timeout_at(deadline, work)
         .await
         .map_err(|error| {
             forge_provider_api::ProviderError::from(
-                forge_provider_api::ProviderFailure::new(
-                    admission.operation,
-                    forge_provider_api::ProviderFailureKind::Timeout,
+                forge_provider_api::ProviderOperationError::new(
+                    operation,
+                    forge_provider_api::ProviderErrorKind::Timeout,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Observation,

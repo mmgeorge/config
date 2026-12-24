@@ -16,7 +16,7 @@ pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
 pub use api::{ReviewReceipt, UploadedImage};
 
-/// Repository collections available for GitHub field completion.
+/// Repository collections available for GitHub field suggestions.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChoiceField {
@@ -53,7 +53,7 @@ pub struct IssueDetailRequest {
     pub number: u64,
 }
 
-/// GitHub node identities observed together for an issue or pull request conversation.
+/// GitHub node identities returned together for an issue or pull request conversation.
 #[derive(Debug, Serialize)]
 pub struct ConversationHead {
     /// Node ID of the issue or pull request.
@@ -89,7 +89,7 @@ pub enum RemoteFailureKind {
 
 /// Preserves remote diagnostics without interpreting a failed read as an empty page.
 #[derive(Clone, Deserialize, Serialize)]
-pub struct RemoteFailure {
+pub struct RemoteError {
     pub kind: RemoteFailureKind,
     pub message: String,
     /// Retain local validation and transport errors without serializing private details.
@@ -97,17 +97,17 @@ pub struct RemoteFailure {
     pub source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
-impl RemoteFailure {
+impl RemoteError {
     fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         self.source = Some(std::sync::Arc::new(source));
         self
     }
 }
 
-impl std::fmt::Debug for RemoteFailure {
+impl std::fmt::Debug for RemoteError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("RemoteFailure")
+            .debug_struct("RemoteError")
             .field("kind", &self.kind)
             .field("message", &self.message)
             .finish_non_exhaustive()
@@ -120,13 +120,13 @@ pub struct RemoteActor {
     pub node_id: String,
 }
 
-impl std::fmt::Display for RemoteFailure {
+impl std::fmt::Display for RemoteError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{:?}: {}", self.kind, self.message)
     }
 }
 
-impl std::error::Error for RemoteFailure {
+impl std::error::Error for RemoteError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source
             .as_deref()
@@ -142,10 +142,10 @@ pub trait GithubRemote: Send + Sync {
         _repository: GithubRepositoryId,
         _number: u64,
         _node_id: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteFailure>> + Send + '_>>
+    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteError>> + Send + '_>>
     {
         Box::pin(async {
-            Err(RemoteFailure {
+            Err(RemoteError {
                 source: None,
                 kind: RemoteFailureKind::InvalidResponse,
                 message: "remote does not provide header metadata".into(),
@@ -159,9 +159,9 @@ pub trait GithubRemote: Send + Sync {
         _repository: GithubRepositoryId,
         _number: u64,
         edit: crate::header::HeaderEdit,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
         Box::pin(async move {
-            edit.validate().map_err(|error| RemoteFailure {
+            edit.validate().map_err(|error| RemoteError {
                 source: None,
                 kind: RemoteFailureKind::InvalidResponse,
                 message: error.to_string(),
@@ -173,9 +173,9 @@ pub trait GithubRemote: Send + Sync {
     fn read_actor(
         &self,
         _repository: GithubRepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Result<RemoteActor, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteActor, RemoteError>> + Send + '_>> {
         Box::pin(async {
-            Err(RemoteFailure {
+            Err(RemoteError {
                 source: None,
                 kind: RemoteFailureKind::Unauthorized,
                 message: "remote does not provide authenticated actor identity".into(),
@@ -188,7 +188,7 @@ pub trait GithubRemote: Send + Sync {
         &self,
         target: PullRequestTarget,
         include_text: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>>;
 
     /// Performs exactly one write attempt and distinguishes proven rejection from uncertainty.
     fn mutate_pull_request(
@@ -201,15 +201,15 @@ pub trait GithubRemote: Send + Sync {
     fn read_repository_users(
         &self,
         repository: GithubRepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Result<RepositoryUsers, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<RepositoryUsers, RemoteError>> + Send + '_>>;
 
     fn read_issues(
         &self,
         request: IssuePageRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteError>> + Send + '_>>;
 
     fn read_issue_detail(
         &self,
         request: IssueDetailRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>>;
 }

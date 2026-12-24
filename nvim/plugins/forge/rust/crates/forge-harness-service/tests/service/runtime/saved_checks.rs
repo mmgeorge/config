@@ -8,10 +8,10 @@ use forge_checks::{
 };
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    history::SqliteStore,
-    session::HarnessSession,
+    history::HistoryStore,
+    session::SessionInfo,
     session::checks::{CheckRun, CheckState, CommandCheck},
-    session::updates::TimelineOwner,
+    session::timeline::TimelinePlacement,
 };
 use forge_provider_api::session::PromptRequest;
 use forge_test::provider::query_tool;
@@ -42,7 +42,7 @@ fn command(id: &str, state: CheckState) -> CommandCheck {
 fn running_checks(session: &str, ordinal: usize) -> CheckRun {
     CheckRun {
         id: session.into(),
-        owner: Box::new(TimelineOwner::Exchange {
+        placement: Box::new(TimelinePlacement::Exchange {
             session_id: session.into(),
             exchange_id: ordinal.to_string(),
             node_count: 0,
@@ -112,12 +112,12 @@ fn lint_results() -> Result<AdapterResult> {
 }
 
 /// Save check results through the history writer, without executing a check command.
-fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result<()> {
+fn save_results(data: &Path, source: SessionInfo, elsewhere: &Path) -> Result<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "seed independent session owners for saved check history"
     )]
-    let mut store = SqliteStore::open(data)?;
+    let mut store = HistoryStore::open(data)?;
     let mut runs = Vec::new();
     for (id, ordinal) in [
         ("same", 1),

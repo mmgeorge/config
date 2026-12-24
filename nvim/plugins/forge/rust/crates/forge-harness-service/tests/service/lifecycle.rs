@@ -160,7 +160,7 @@ async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
 
 /// Distinguish loaded sessions from saved history without treating a preview as activation.
 #[tokio::test]
-async fn session_list_reports_live_ownership() -> Result<()> {
+async fn session_list_reports_which_sessions_are_active() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let options = initialize(&fixture)?;
@@ -182,7 +182,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         assert!(entry(&entries, &source)?.active);
         let target = entry(&entries, &saved.id)?;
         assert!(!target.active);
-        assert!(!target.listed.has_conversation);
+        assert!(!target.listed.has_content);
         assert!(!target.listed.pinned && !target.listed.archived);
     }
     let pinned = client
@@ -216,7 +216,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     assert!(entry(&entries, &source)?.active);
     let target = entry(&entries, &saved.id)?;
     assert!(target.active && target.listed.pinned && target.listed.archived);
-    assert!(!target.listed.has_conversation);
+    assert!(!target.listed.has_content);
     host.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let restarted = service();

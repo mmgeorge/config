@@ -292,10 +292,10 @@ mod test {
     }
 
     fn fixture_settings(root: &Path, workspace: &Path) -> Result<SettingsStore> {
-        use crate::history::{SqliteStore, test};
+        use crate::history::{HistoryStore, test};
 
         let session = test::session("fixture", &workspace.to_string_lossy());
-        SqliteStore::open(root)?.save_session(&session)?;
+        HistoryStore::open(root)?.save_session(&session)?;
         SettingsStore::open(root)
     }
 

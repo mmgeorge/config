@@ -7,11 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use forge_plan::{
-    PlanExecutionRecord,
+    ExecutionRevision, PlanExecutionLifecycleRecord, PlanExecutionRecord, PlanExecutionState,
+    SemanticProgress,
     implementation_report::ImplementationReportRef,
-    verification::{
-        ExecutionRevision, PlanExecutionLifecycleRecord, PlanExecutionState, SemanticProgress,
-    },
 };
 
 #[derive(Deserialize, Serialize)]
@@ -30,8 +28,10 @@ struct ExecutionPayload {
     approval_comments: Vec<String>,
     pending_revision_reason: Option<String>,
     resume_after_review: bool,
-    observed_source: BTreeMap<String, String>,
-    observed_document_version: u64,
+    #[serde(rename = "observed_source")]
+    scanned_sources: BTreeMap<String, String>,
+    #[serde(rename = "observed_document_version")]
+    scanned_draft_version: u64,
 }
 
 /// Persist one execution with the plan ownership validated by its prepared writer.
@@ -55,8 +55,8 @@ fn write(connection: &Connection, record: &PlanExecutionRecord) -> Result<()> {
         approval_comments: record.approval_comments.clone(),
         pending_revision_reason: record.pending_revision_reason.clone(),
         resume_after_review: record.resume_after_review,
-        observed_source: record.observed_source.clone(),
-        observed_document_version: record.observed_document_version,
+        scanned_sources: record.scanned_sources.clone(),
+        scanned_draft_version: record.scanned_draft_version,
     };
     let changed = connection.execute(
         "INSERT INTO plan_execution (
@@ -77,7 +77,7 @@ fn write(connection: &Connection, record: &PlanExecutionRecord) -> Result<()> {
             record.created_at_ms,
             record.completed_at_ms,
             record.baseline_checkpoint,
-            record.observed_checkpoint,
+            record.workspace_checkpoint,
             forge_protocol::codec::to_string(&payload)?,
         ],
     )?;
@@ -148,7 +148,7 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<PlanExecutionRecord> {
         created_at_ms: row.get("created_at_ms")?,
         completed_at_ms: row.get("completed_at_ms")?,
         baseline_checkpoint: row.get("baseline_checkpoint_id")?,
-        observed_checkpoint: row.get("observed_checkpoint_id")?,
+        workspace_checkpoint: row.get("observed_checkpoint_id")?,
         original_revision: payload.original_revision,
         revision: payload.revision,
         generation: payload.generation,
@@ -163,8 +163,8 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<PlanExecutionRecord> {
         approval_comments: payload.approval_comments,
         pending_revision_reason: payload.pending_revision_reason,
         resume_after_review: payload.resume_after_review,
-        observed_source: payload.observed_source,
-        observed_document_version: payload.observed_document_version,
+        scanned_sources: payload.scanned_sources,
+        scanned_draft_version: payload.scanned_draft_version,
     })
 }
 
@@ -184,7 +184,7 @@ pub fn commit(
     record: &PlanExecutionRecord,
     previous: Option<&PlanExecutionRecord>,
 ) -> Result<()> {
-    use crate::notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice};
+    use crate::notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite, StatusNotice};
     use forge_plan::PlanExecutionLifecycleEvent;
 
     if let Some(previous) = previous {
@@ -210,13 +210,13 @@ pub fn commit(
             .as_ref()
             .map(|anchor| anchor.exchange_id.as_str())
             .or(event.after_exchange_id.as_deref());
-        let owner = match exchange {
-            Some(exchange_id) => NoticeOwner::Exchange {
+        let location = match exchange {
+            Some(exchange_id) => NoticeLocation::Exchange {
                 session_id: &record.session_id,
                 exchange_id: crate::identity::row_id(exchange_id)?,
                 turn_id: None,
             },
-            None => NoticeOwner::Session(&record.session_id),
+            None => NoticeLocation::Session(&record.session_id),
         };
         let status = match event.event {
             PlanExecutionLifecycleEvent::Completed { .. } => StatusNotice::TaskCompleted,
@@ -227,7 +227,7 @@ pub fn commit(
         notice::insert_row(
             connection,
             NoticeRowWrite {
-                owner,
+                location,
                 item_id: Some(&item_id),
                 detail_json: None,
                 display_at_ms: event.occurred_at_ms,

@@ -8,7 +8,7 @@ use forge_provider_api::{ModelCallId, ThreadId, TurnAddress, TurnUsageReport, Us
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
-/// The report's observed time and its stable admission order for equal timestamps.
+/// The report's timestamp and its stable admission order for equal timestamps.
 pub(super) type ReportPosition = (i64, usize);
 pub(super) type UsageChanges = Vec<(TurnAddress, Option<TokenUsage>)>;
 
@@ -135,7 +135,7 @@ impl Call {
     fn new(report: &TurnUsageReport, slot: usize) -> Self {
         let measured = has_token_measurement(report);
         Self {
-            position: (*report.observed_at_ms(), slot),
+            position: (*report.reported_at_ms(), slot),
             report: report.clone(),
             first_usage: report.usage().is_some(),
             first_cumulative: report.cumulative().is_some(),
@@ -147,7 +147,7 @@ impl Call {
 
     fn merge(&mut self, report: &TurnUsageReport, slot: usize) -> Result<(), UsageReportError> {
         merge_call_report(&mut self.report, report)?;
-        let position = (*report.observed_at_ms(), slot);
+        let position = (*report.reported_at_ms(), slot);
         if position <= self.position {
             self.position = position;
             self.first_usage = report.usage().is_some();
@@ -457,7 +457,7 @@ impl AccountingChange {
 }
 
 /// Derived accounting indexes. Publication reads cached totals and durable history stores the
-/// accepted reports and completions from which this index is restored.
+/// accepted reports and final durations from which this index is restored.
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingIndex {
     calls: HashMap<CallKey, Call>,
@@ -610,14 +610,14 @@ impl AccountingIndex {
     pub fn commit(
         &mut self,
         change: AccountingChange,
-        completion: Option<&TurnDuration>,
+        final_duration: Option<&TurnDuration>,
     ) -> UsageChanges {
         let mut affected = HashMap::new();
         for turn in change
             .calls
             .keys()
             .map(|call| &call.turn)
-            .chain(completion.map(|timing| &timing.address))
+            .chain(final_duration.map(|timing| &timing.address))
         {
             affected.entry(turn.clone()).or_insert_with(|| {
                 self.turns
@@ -648,7 +648,7 @@ impl AccountingIndex {
                 self.calls.insert(key, call);
             }
         }
-        if let Some(timing) = completion {
+        if let Some(timing) = final_duration {
             self.turns
                 .entry(timing.address.clone())
                 .or_default()
@@ -678,7 +678,7 @@ impl AccountingIndex {
     pub(super) fn amended_measurements(
         &self,
         change: &AccountingChange,
-        completion: Option<&TurnDuration>,
+        final_duration: Option<&TurnDuration>,
     ) -> UsageMeasurements {
         let mut amended = HashMap::new();
         for (key, next) in &change.calls {
@@ -692,11 +692,11 @@ impl AccountingIndex {
                 turn.update(next, true);
             }
         }
-        if let Some(completion) = completion {
+        if let Some(final_duration) = final_duration {
             amended
-                .entry(&completion.address)
-                .or_insert_with(|| AmendedTurn::new(self.turns.get(&completion.address)))
-                .completed = Some(completion.reported_duration_ms);
+                .entry(&final_duration.address)
+                .or_insert_with(|| AmendedTurn::new(self.turns.get(&final_duration.address)))
+                .completed = Some(final_duration.reported_duration_ms);
         }
 
         let mut tokens = self.tokens.clone();
@@ -757,7 +757,7 @@ impl AccountingIndex {
         }
     }
 
-    pub fn completion(&self, address: &TurnAddress) -> Option<Option<u64>> {
+    pub fn settled_turn_duration(&self, address: &TurnAddress) -> Option<Option<u64>> {
         self.turns.get(address)?.completed
     }
 

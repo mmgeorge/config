@@ -2,7 +2,7 @@ local M = {}
 local method = "experimental/serverStatus"
 local states = setmetatable({}, { __mode = "k" })
 local installed
-local observed = setmetatable({}, { __mode = "k" })
+local wrapped_handlers = setmetatable({}, { __mode = "k" })
 
 ---Record authoritative Rust workspace readiness without replacing user handlers.
 local function record(failure, result, context)
@@ -27,16 +27,16 @@ function M.observe(owner)
   M.setup()
   owner.handlers = owner.handlers or {}
   local previous = owner.handlers[method]
-  if not previous or previous == installed or previous == observed[owner] then return end
+  if not previous or previous == installed or previous == wrapped_handlers[owner] then return end
   local wrapped = function(failure, result, context, config)
     record(failure, result, context)
     return previous(failure, result, context, config)
   end
-  observed[owner] = wrapped
+  wrapped_handlers[owner] = wrapped
   owner.handlers[method] = wrapped
 end
 
----Distinguish unobserved/loading Rust workspaces from an explicitly ready workspace.
+---Check whether rust-analyzer has reported that the workspace is ready.
 ---@return boolean ready
 ---@return string? failure
 ---@return string? warning

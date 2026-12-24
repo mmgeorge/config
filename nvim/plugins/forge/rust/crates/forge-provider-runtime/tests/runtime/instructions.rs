@@ -1,9 +1,9 @@
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{
-    AdapterActivity, ItemCompletion, ItemEvent, ItemId, ToolDescriptor, ToolOutcome, TurnAddress,
+    AdapterActivity, FinishedItem, ItemEvent, ItemId, ToolDescriptor, ToolOutcome, TurnAddress,
     TurnMetadataEvent,
 };
-use forge_provider_api::{InspectableArguments, InvocationScope, ToolCompletion};
+use forge_provider_api::{InspectableArguments, InvocationScope, ToolSnapshot};
 use forge_provider_runtime::instructions::InstructionTracker;
 
 fn address(turn: &str) -> TurnAddress {
@@ -13,7 +13,7 @@ fn address(turn: &str) -> TurnAddress {
     );
     TurnAddress {
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope,
     }
 }
@@ -28,7 +28,7 @@ fn read_activity(
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
         item_id: ItemId::new(name).unwrap(),
-        event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+        event: ItemEvent::Completed(FinishedItem::ToolCall(ToolSnapshot {
             outcome,
             descriptor: Some(ToolDescriptor {
                 name: "read".into(),

@@ -8,7 +8,7 @@ use forge_buffer::{
 };
 use forge_diff::{RawHunkId, cache::AnalysisHandle};
 use forge_diff_view::{
-    source_projection::{SourceDiffElement, SourceDiffProjection},
+    source_diff::{SourceDiffElement, SourceDiffView},
     view::{DiffPresentation, DiffViewAction, DiffViewOptions, DiffViewRequest},
 };
 use forge_syntax::{
@@ -18,9 +18,9 @@ use forge_syntax::{
 };
 
 use crate::{
-    BodyDelivery, BodyState, StatusInput, StatusService, StatusUpdate,
+    FileBodyUpdate, BodyState, StatusInput, StatusService, StatusUpdate,
     document::{BlockSource, DisplayGroupTarget, FileTarget, HunkTarget, StatusDocument},
-    mutation::{SelectionVersion, remember},
+    selection::{SelectionVersion, remember},
 };
 
 fn question_fingerprint(bytes: [u8; 32]) -> String {
@@ -39,7 +39,7 @@ struct SourcePageInput {
     analysis: AnalysisHandle,
     old: Option<HighlightedSource>,
     new: Option<HighlightedSource>,
-    projection: Option<SourceDiffProjection>,
+    source_view: Option<SourceDiffView>,
     body: BufferDocument,
     raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group_target: HashMap<Vec<RawHunkId>, DisplayGroupTarget>,
@@ -50,9 +50,9 @@ struct SourcePage {
     target: TargetId,
     generation: u64,
     base: Option<DocumentRevision>,
-    projection: SourceDiffProjection,
+    source_view: SourceDiffView,
     body: BufferDocument,
-    delivery: BodyDelivery,
+    update: FileBodyUpdate,
     hunk: HashMap<TargetId, HunkTarget>,
     raw_target: Arc<HashMap<RawHunkId, TargetId>>,
     group: HashMap<usize, DisplayGroupTarget>,
@@ -63,9 +63,9 @@ struct SourcePage {
     append: bool,
 }
 
-struct DiffOwner {
+struct DocumentDiffRequest {
     id: DocumentId,
-    owner: Arc<tokio::sync::Mutex<StatusDocument>>,
+    document: Arc<tokio::sync::Mutex<StatusDocument>>,
     request: DiffViewRequest,
 }
 
@@ -100,8 +100,8 @@ impl StatusService {
             }
         }
         let repository = parent.lock().await.repository.identity.worktree.clone();
-        for (_, owner) in &selected {
-            let related = owner.lock().await;
+        for (_, document_handle) in &selected {
+            let related = document_handle.lock().await;
             ensure!(
                 related.repository.identity.worktree == repository,
                 "linked diff belongs to another worktree"
@@ -113,7 +113,7 @@ impl StatusService {
         }
         let request = {
             let mut document = parent.lock().await;
-            crate::service::resolve_position(&document, &input)?;
+            crate::selection::resolve_position(&document, &input)?;
             let view = &mut document.diff_view;
             let request = match input.action.as_str() {
                 "toggle_tree_sitter_diff" => {
@@ -134,9 +134,9 @@ impl StatusService {
             document.input.insert(input.view.clone(), input.sequence);
             request
         };
-        let mut owner = vec![DiffOwner {
+        let mut requests = vec![DocumentDiffRequest {
             id: input.document.clone(),
-            owner: parent,
+            document: parent,
             request,
         }];
         for (id, related) in selected {
@@ -156,31 +156,31 @@ impl StatusService {
                 }
             };
             match result {
-                Ok(request) => owner.push(DiffOwner {
+                Ok(request) => requests.push(DocumentDiffRequest {
                     id,
-                    owner: related,
+                    document: related,
                     request,
                 }),
                 Err(error) => {
-                    for entry in owner {
-                        entry.owner.lock().await.diff_view.fail(entry.request);
+                    for entry in requests {
+                        entry.document.lock().await.diff_view.fail(entry.request);
                     }
                     return Err(error);
                 }
             }
         }
-        owner.sort_by(|left, right| left.id.0.cmp(&right.id.0));
+        requests.sort_by(|left, right| left.id.0.cmp(&right.id.0));
         let service = self.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let started = Instant::now();
             let result = async {
                 loop {
-                    let mut revision = Vec::with_capacity(owner.len());
-                    let mut prepared = Vec::with_capacity(owner.len());
-                    for entry in &owner {
+                    let mut revision = Vec::with_capacity(requests.len());
+                    let mut prepared = Vec::with_capacity(requests.len());
+                    for entry in &requests {
                         let (current, work) = {
-                            let document = entry.owner.lock().await;
+                            let document = entry.document.lock().await;
                             document._admission.check()?;
                             if document.diff_view.requested() != entry.request {
                                 return Ok(Vec::new());
@@ -188,7 +188,7 @@ impl StatusService {
                             let work = document
                                 .file
                                 .iter()
-                                .filter(|(_, file)| file.projection.analysis().is_some())
+                                .filter(|(_, file)| file.source_state.analysis().is_some())
                                 .map(|(target, file)| {
                                     SourcePageInput::capture(&document, target.clone(), file)
                                 })
@@ -210,13 +210,13 @@ impl StatusService {
                         }
                         prepared.push(source);
                     }
-                    let mut document = Vec::with_capacity(owner.len());
-                    for entry in &owner {
-                        document.push(entry.owner.lock().await);
+                    let mut document = Vec::with_capacity(requests.len());
+                    for entry in &requests {
+                        document.push(entry.document.lock().await);
                     }
                     for (index, current) in document.iter().enumerate() {
                         current._admission.check()?;
-                        if current.diff_view.requested() != owner[index].request {
+                        if current.diff_view.requested() != requests[index].request {
                             return Ok(Vec::new());
                         }
                     }
@@ -242,7 +242,7 @@ impl StatusService {
                             .map(|source| source.adopt(current))
                             .collect();
                         assert!(
-                            current.diff_view.commit(owner[index].request),
+                            current.diff_view.commit(requests[index].request),
                             "validated diff request"
                         );
                         // Body adoption leaves the inventory and its semantic file rows intact.
@@ -270,8 +270,8 @@ impl StatusService {
             }
             .await;
             if result.is_err() {
-                for entry in &owner {
-                    entry.owner.lock().await.diff_view.fail(entry.request);
+                for entry in &requests {
+                    entry.document.lock().await.diff_view.fail(entry.request);
                 }
             }
             let _ = sender.send(result);
@@ -280,7 +280,7 @@ impl StatusService {
     }
 
     /// Expand a control in the addressed body without resolving a Git action.
-    pub async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<BodyDelivery> {
+    pub async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<FileBodyUpdate> {
         let crate::StatusLocation::Body {
             file,
             block,
@@ -290,12 +290,12 @@ impl StatusService {
         else {
             crate::error::bail!("expected a source gap in a file body");
         };
-        let owner = self.get(&input.document)?;
+        let document_handle = self.get(&input.document)?;
         let work = {
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             ensure!(
                 input.action == "expand_gap"
-                    && crate::service::resolve_position(&document, &input)?.is_none(),
+                    && crate::selection::resolve_position(&document, &input)?.is_none(),
                 "expected a source gap without a Git target"
             );
             let target = crate::protocol::file_target(*file);
@@ -317,14 +317,14 @@ impl StatusService {
                 "source gap changed"
             );
             let work = SourcePageInput::capture(&document, target, file)?;
-            ensure!(work.projection.is_some(), "source gap projection expired");
+            ensure!(work.source_view.is_some(), "source diff for this gap expired");
             document.input.insert(input.view, input.sequence);
             work
         };
         let prepared = self
             .prepare_source_view(&input.document, work, SourceViewChange::Gap(gap))
             .await?;
-        let mut document = owner.lock().await;
+        let mut document = document_handle.lock().await;
         document._admission.check()?;
         ensure!(
             document.revision == input.revision && prepared.current(&document),
@@ -334,7 +334,7 @@ impl StatusService {
     }
 
     /// Resolve expansion from the captured native declaration target.
-    pub async fn source_section(&self, input: StatusInput) -> Result<BodyDelivery> {
+    pub async fn source_section(&self, input: StatusInput) -> Result<FileBodyUpdate> {
         if matches!(
             input.action.as_str(),
             "toggle_extraction" | "toggle_replacement"
@@ -342,10 +342,10 @@ impl StatusService {
             let crate::StatusLocation::Body { file, block, .. } = &input.location else {
                 crate::error::bail!("expected a source row in a file body");
             };
-            let owner = self.get(&input.document)?;
+            let document_handle = self.get(&input.document)?;
             let (work, change) = {
-                let mut document = owner.lock().await;
-                crate::service::resolve_position(&document, &input)?
+                let mut document = document_handle.lock().await;
+                crate::selection::resolve_position(&document, &input)?
                     .context("source row target is missing")?;
                 let target = crate::protocol::file_target(*file);
                 let file = document
@@ -384,7 +384,7 @@ impl StatusService {
             let prepared = self
                 .prepare_source_view(&input.document, work, change)
                 .await?;
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             document._admission.check()?;
             ensure!(
                 document.revision == input.revision && prepared.current(&document),
@@ -397,10 +397,10 @@ impl StatusService {
             "source_collapse" => false,
             _ => crate::error::bail!("unknown source section action"),
         };
-        let owner = self.get(&input.document)?;
+        let document_handle = self.get(&input.document)?;
         let (target, identity) = {
-            let mut document = owner.lock().await;
-            let target = crate::service::resolve_position(&document, &input)?
+            let mut document = document_handle.lock().await;
+            let target = crate::selection::resolve_position(&document, &input)?
                 .context("source section target is missing")?;
             let target = document
                 .hunk
@@ -428,7 +428,7 @@ impl StatusService {
         target: &TargetId,
         file: &mut FileTarget,
         rows: usize,
-    ) -> Result<BodyDelivery> {
+    ) -> Result<FileBodyUpdate> {
         ensure!(
             file.body.is_none(),
             "source restoration requires a reset body"
@@ -452,10 +452,10 @@ impl StatusService {
         document_id: &DocumentId,
         target: &TargetId,
         change: SourceViewChange,
-    ) -> Result<BodyDelivery> {
-        let owner = self.get(document_id)?;
+    ) -> Result<FileBodyUpdate> {
+        let document_handle = self.get(document_id)?;
         let (revision, options, work) = {
-            let document = owner.lock().await;
+            let document = document_handle.lock().await;
             let file = document
                 .file
                 .get(target)
@@ -467,14 +467,14 @@ impl StatusService {
             )
         };
         if work
-            .projection
+            .source_view
             .as_ref()
-            .is_none_or(|projection| projection.options() != options)
+            .is_none_or(|source_view| source_view.options() != options)
         {
             let prepared = self
                 .prepare_source_view(document_id, work, SourceViewChange::Options(options))
                 .await?;
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             ensure!(
                 document.revision == revision && prepared.current(&document),
                 "source demand was superseded"
@@ -482,7 +482,7 @@ impl StatusService {
             return Ok(prepared.adopt(&mut document));
         }
         let prepared = self.prepare_source_view(document_id, work, change).await?;
-        let mut document = owner.lock().await;
+        let mut document = document_handle.lock().await;
         document._admission.check()?;
         ensure!(
             document.revision == revision && prepared.current(&document),
@@ -523,17 +523,17 @@ impl StatusService {
 impl SourcePageInput {
     fn capture(document: &StatusDocument, target: TargetId, file: &FileTarget) -> Result<Self> {
         let analysis = file
-            .projection
+            .source_state
             .analysis()
             .cloned()
             .context("source analysis is not acquired")?;
-        let projection = file
+        let source_view = file
             .source_view
             .as_ref()
-            .filter(|projection| {
-                projection.analysis().source().old().identity()
+            .filter(|source_view| {
+                source_view.analysis().source().old().identity()
                     == analysis.source().old().identity()
-                    && projection.analysis().source().new_side().identity()
+                    && source_view.analysis().source().new_side().identity()
                         == analysis.source().new_side().identity()
             })
             .cloned();
@@ -559,7 +559,7 @@ impl SourcePageInput {
             analysis,
             old: file.old_syntax.clone(),
             new: file.new_syntax.clone(),
-            projection,
+            source_view,
             body: match &file.body {
                 Some(body) => body.clone(),
                 None => BufferDocument::new(
@@ -574,9 +574,9 @@ impl SourcePageInput {
         let limits = forge_diff_view::view::page_limits();
 
         let mut start = 0;
-        let (mut projection, restored_rows) = match (self.projection, change) {
+        let (mut source_view, restored_rows) = match (self.source_view, change) {
             (None, SourceViewChange::Options(options)) => {
-                let mut projection = SourceDiffProjection::for_options(
+                let mut source_view = SourceDiffView::for_options(
                     self.analysis,
                     self.old,
                     self.new,
@@ -584,13 +584,13 @@ impl SourcePageInput {
                     options,
                     true,
                 )?;
-                if !projection.materialized() {
-                    projection.demand(limits)?;
+                if !source_view.materialized() {
+                    source_view.demand(limits)?;
                 }
-                (projection, 0)
+                (source_view, 0)
             }
             (None, SourceViewChange::Restore { options, rows }) => {
-                let mut projection = SourceDiffProjection::for_options(
+                let mut source_view = SourceDiffView::for_options(
                     self.analysis,
                     self.old,
                     self.new,
@@ -598,15 +598,15 @@ impl SourcePageInput {
                     options,
                     true,
                 )?;
-                if !projection.materialized() {
-                    projection.demand(limits)?;
+                if !source_view.materialized() {
+                    source_view.demand(limits)?;
                 }
-                (projection, rows)
+                (source_view, rows)
             }
             (existing, change) => {
-                let mut projection = existing
+                let mut source_view = existing
                     .unwrap_or_else(|| {
-                        SourceDiffProjection::new(
+                        SourceDiffView::new(
                             self.analysis,
                             self.old,
                             self.new,
@@ -617,43 +617,43 @@ impl SourcePageInput {
                 let restored_rows = match &change {
                     SourceViewChange::Restore { rows, .. } => *rows,
                     SourceViewChange::Options(options)
-                        if options.tree_sitter_diff != projection.options().tree_sitter_diff
+                        if options.tree_sitter_diff != source_view.options().tree_sitter_diff
                             || options.hide_rename_references
-                                != projection.options().hide_rename_references =>
+                                != source_view.options().hide_rename_references =>
                     {
-                        projection.retained_source_rows()
+                        source_view.retained_source_rows()
                     }
                     _ => 0,
                 };
                 match change {
                     SourceViewChange::Options(options)
                     | SourceViewChange::Restore { options, .. } => {
-                        projection = projection.into_reconfigured(options)?;
-                        if !projection.materialized() {
-                            projection.demand(limits)?;
+                        source_view = source_view.into_reconfigured(options)?;
+                        if !source_view.materialized() {
+                            source_view.demand(limits)?;
                         }
                     }
                     SourceViewChange::Demand => {
-                        let page = projection.prepare(limits)?;
+                        let page = source_view.prepare(limits)?;
                         if self.body.block_count() > 0 {
                             start = page.start;
                         }
                     }
                     SourceViewChange::Declaration { identity, expanded } => {
-                        projection.declaration(&identity, expanded, limits)?
+                        source_view.declaration(&identity, expanded, limits)?
                     }
-                    SourceViewChange::Gap(gap) => projection.expand_gap(&gap)?,
-                    SourceViewChange::Extraction(line) => projection.toggle_extraction(line)?,
-                    SourceViewChange::Replacement(line) => projection.toggle_replacement(line)?,
+                    SourceViewChange::Gap(gap) => source_view.expand_gap(&gap)?,
+                    SourceViewChange::Extraction(line) => source_view.toggle_extraction(line)?,
+                    SourceViewChange::Replacement(line) => source_view.toggle_replacement(line)?,
                 }
-                (projection, restored_rows)
+                (source_view, restored_rows)
             }
         };
-        while projection.options().presentation == DiffPresentation::Full
-            && projection.retained_source_rows() < restored_rows
-            && projection.more()
+        while source_view.options().presentation == DiffPresentation::Full
+            && source_view.retained_source_rows() < restored_rows
+            && source_view.more()
         {
-            projection.demand(limits)?;
+            source_view.demand(limits)?;
         }
         let file = self
             .target
@@ -663,8 +663,8 @@ impl SourcePageInput {
             .parse::<u64>()?;
         let mut hunk = HashMap::new();
         let mut raw_target = self.raw_target;
-        let mut projected_group = HashMap::new();
-        let analysis = projection.analysis();
+        let mut visible_groups = HashMap::new();
+        let analysis = source_view.analysis();
         let mut fingerprints = HashMap::new();
         let mut occurrences = HashMap::new();
         for hunk in analysis.hunks() {
@@ -683,7 +683,7 @@ impl SourcePageInput {
         } else {
             self.group_target.len()
         };
-        let (overlap, mut blocks) = projection.render_from(&prefix, start, |element, block| {
+        let (overlap, mut blocks) = source_view.render_from(&prefix, start, |element, block| {
             let group_heading = matches!(&element, SourceDiffElement::Hunk(_));
             let raw_identity = match &element {
                 SourceDiffElement::Row(row) => row.raw_id,
@@ -709,22 +709,22 @@ impl SourcePageInput {
                         Some(format!("{fingerprint}:{side}:{offset}"));
                 }
             }
-            let owner = block
+            let scope = block
                 .metadata
                 .content_node
                 .as_ref()
-                .and_then(|owner| declaration.get(owner))
+                .and_then(|node| declaration.get(node))
                 .cloned();
             let mut removals = Vec::new();
             let (raw, scope, coordinate) = match element {
                 SourceDiffElement::Hunk(display) => {
                     if start > 0
-                        && projected_group.is_empty()
+                        && visible_groups.is_empty()
                         && self.group_target.contains_key(&display.raw_ids)
                     {
                         group_index = group_index.saturating_sub(1);
                     }
-                    if owner.is_none() {
+                    if scope.is_none() {
                         block.id = match self.group_target.get(&display.raw_ids) {
                             Some(previous) => previous.header.clone(),
                             // A preserved group can move to another ordinal. Namespace new
@@ -751,7 +751,7 @@ impl SourcePageInput {
                             byte_column: 0,
                         }
                     };
-                    (group.clone(), owner, Some(coordinate))
+                    (group.clone(), scope, Some(coordinate))
                 }
                 SourceDiffElement::Row(row) => {
                     if row.is_gap() {
@@ -769,7 +769,7 @@ impl SourcePageInput {
                             .iter()
                             .any(|c| c.capture == "ForgeInlineRemovedText")
                     }) {
-                        let comparison = projection.presented_comparison(row);
+                        let comparison = source_view.presented_comparison(row);
                         for part in comparison.inline.iter().flatten() {
                             if let Some(line) = part.old_line.or(comparison.counterpart) {
                                 removals.push((
@@ -784,21 +784,21 @@ impl SourcePageInput {
                         }
                     }
                     let mut contributions = row.raw_id.map_or_else(|| group.clone(), |id| vec![id]);
-                    if let Some(target) = projection.source_edits(row) {
+                    if let Some(target) = source_view.source_edits(row) {
                         contributions.extend(target.displaced);
                         changed_row.insert(block.id.clone(), target);
                         if let Some(heading) = &group_action {
                             row_group.insert(block.id.clone(), TargetId::clone(heading));
                         }
                     }
-                    (contributions, owner, coordinate)
+                    (contributions, scope, coordinate)
                 }
                 SourceDiffElement::Declaration(signature) => {
-                    if let Some(owner) = &block.metadata.content_node {
-                        declaration.insert(owner.clone(), signature.identity.clone());
+                    if let Some(node) = &block.metadata.content_node {
+                        declaration.insert(node.clone(), signature.identity.clone());
                     }
                     (
-                        projection.declaration_hunks(&signature.identity)?,
+                        source_view.declaration_hunks(&signature.identity)?,
                         Some(signature.identity.clone()),
                         Some(signature.origin),
                     )
@@ -831,7 +831,7 @@ impl SourcePageInput {
                 };
                 if group_heading {
                     group_action = Some(target.clone());
-                    projected_group.insert(
+                    visible_groups.insert(
                         group_index,
                         DisplayGroupTarget {
                             header: block.id.clone(),
@@ -885,7 +885,7 @@ impl SourcePageInput {
                 question_fingerprint(digest.finalize().into())
             ));
         }
-        if self.hunks_closed && projection.options().presentation == DiffPresentation::Full {
+        if self.hunks_closed && source_view.options().presentation == DiffPresentation::Full {
             for block in &mut blocks {
                 for fold in &mut block.metadata.fold {
                     fold.closed = true;
@@ -925,8 +925,8 @@ impl SourcePageInput {
             body.splice(0..count, blocks)?
         };
         let first = self.base.is_none() || self.base == Some(DocumentRevision(0));
-        let more = projection.more();
-        let delivery = BodyDelivery {
+        let more = source_view.more();
+        let update = FileBodyUpdate {
             file_record: None,
             document,
             file,
@@ -945,12 +945,12 @@ impl SourcePageInput {
             target: self.target,
             generation: self.generation,
             base: self.base,
-            projection,
+            source_view,
             body,
-            delivery,
+            update,
             hunk,
             raw_target,
-            group: projected_group,
+            group: visible_groups,
             source,
             changed_row,
             retained: retained.saturating_sub(overlap * BLOCK_OVERHEAD) + row_group.len() * 128,
@@ -965,29 +965,29 @@ impl SourcePage {
         document.file.get(&self.target).is_some_and(|file| {
             file.generation == self.generation
                 && file.body.as_ref().map(BufferDocument::revision) == self.base
-                && file.projection.analysis().is_some_and(|analysis| {
+                && file.source_state.analysis().is_some_and(|analysis| {
                     analysis.source().old().identity()
-                        == self.projection.analysis().source().old().identity()
+                        == self.source_view.analysis().source().old().identity()
                         && analysis.source().new_side().identity()
-                            == self.projection.analysis().source().new_side().identity()
+                            == self.source_view.analysis().source().new_side().identity()
                 })
         })
     }
 
-    fn adopt(self, document: &mut StatusDocument) -> BodyDelivery {
+    fn adopt(self, document: &mut StatusDocument) -> FileBodyUpdate {
         let target = self.target.clone();
         let mut file = document
             .file
             .remove(&target)
             .expect("validated source file");
-        let delivery = self.adopt_file(document, &mut file);
+        let update = self.adopt_file(document, &mut file);
         document.file.insert(target, file);
-        delivery
+        update
     }
 
-    fn adopt_file(mut self, document: &mut StatusDocument, file: &mut FileTarget) -> BodyDelivery {
+    fn adopt_file(mut self, document: &mut StatusDocument, file: &mut FileTarget) -> FileBodyUpdate {
         file.body = Some(self.body);
-        file.source_view = Some(self.projection);
+        file.source_view = Some(self.source_view);
         file.hunk = self.raw_target;
         if self.append {
             file.retained_bytes += self.retained;
@@ -1005,8 +1005,8 @@ impl SourcePage {
             file.row_group = Arc::new(self.row_group);
             file.group = self.group;
         }
-        if let crate::document::SourceProjection::Loaded { complete, .. } = &mut file.projection {
-            *complete = !self.delivery.more;
+        if let crate::document::SourceLoadState::Loaded { complete, .. } = &mut file.source_state {
+            *complete = !self.update.more;
         }
         if !self.append {
             for id in file.published_targets.drain(..) {
@@ -1026,9 +1026,9 @@ impl SourcePage {
                 .cloned(),
         );
         document.hunk.extend(self.hunk);
-        if self.delivery.snapshot.is_some() && file.source_statistics.is_some() {
-            self.delivery.file_record = Some(file.semantic());
+        if self.update.snapshot.is_some() && file.source_statistics.is_some() {
+            self.update.file_record = Some(file.semantic());
         }
-        self.delivery
+        self.update
     }
 }

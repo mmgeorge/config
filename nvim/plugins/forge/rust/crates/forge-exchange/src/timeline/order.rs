@@ -1,4 +1,4 @@
-//! Stable display positions shared by saved rows and live projections.
+//! Stable display positions shared by saved rows and live rows.
 
 /// Compare timeline groups, then timestamps, row families, and numeric database IDs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

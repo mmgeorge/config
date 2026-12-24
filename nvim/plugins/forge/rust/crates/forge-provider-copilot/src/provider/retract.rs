@@ -3,7 +3,7 @@
 use super::{CopilotProvider, RetainedRetraction};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    InputRetractOutcome, InputRetractRequest, ProviderError, ProviderFailureKind, ProviderOperation,
+    InputRetractOutcome, InputRetractRequest, ProviderError, ProviderErrorKind, ProviderOperation,
 };
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ impl CopilotProvider {
         let operation = crate::operation::current().ok_or_else(|| {
             failure(
                 ProviderOperation::Inspect,
-                ProviderFailureKind::OperationConflict,
+                ProviderErrorKind::OperationConflict,
             )
         })?;
         let context = operation.context.clone();
@@ -91,13 +91,13 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         state
@@ -127,7 +127,7 @@ impl CopilotProvider {
             .map_err(|error| {
                 failure(
                     ProviderOperation::InputRetract,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
                 .with_source(error)
             })?;
@@ -152,7 +152,7 @@ impl CopilotProvider {
             .insert(request.submission_id.clone(), operation_id.clone());
         state.unsafe_history.store(true, Ordering::Release);
         state.callbacks.revoke();
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         match session.rewind(target).await {
             Ok(()) => {
                 let outcome = InputRetractOutcome::Retracted {
@@ -169,7 +169,7 @@ impl CopilotProvider {
                 Ok(outcome)
             }
             Err(error) => {
-                if !operation.dispatched() {
+                if !operation.mutation_started() {
                     state
                         .retracted_inputs
                         .lock()

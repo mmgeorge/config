@@ -20,14 +20,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::Shutdown);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -35,7 +30,7 @@ impl MockProvider {
 
     async fn shutdown_native(&self, operation: MockOperation) -> Result<(), ProviderError> {
         let _shutdown = self.shutdown_lock.lock().await;
-        operation.dispatch(ProviderOperation::Shutdown)?;
+        operation.start(ProviderOperation::Shutdown)?;
         self.operations.identities.close_admission();
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
@@ -62,12 +57,6 @@ impl MockProvider {
         {
             failures.push(error);
         }
-        match failures.split_first() {
-            None => Ok(()),
-            Some((first, rest)) => Err(ProviderError::Combined {
-                primary: Box::new(first.clone()),
-                secondary: rest.to_vec(),
-            }),
-        }
+        super::operation::finish_shutdown(failures)
     }
 }

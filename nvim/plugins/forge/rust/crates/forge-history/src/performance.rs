@@ -110,7 +110,7 @@ pub fn model_performance(
     ])?;
     let mut by_group = BTreeMap::<ModelGroup, [TurnSamples; 4]>::new();
     let normal_reason =
-        serde_json::to_string(&forge_provider_api::turn::TurnCompletionReason::Normal)?;
+        serde_json::to_string(&forge_provider_api::turn::TurnEndReason::Normal)?;
     while let Some(row) = rows.next()? {
         let group = ModelGroup {
             provider: row.get(0)?,
@@ -316,7 +316,7 @@ mod tests {
         connection.execute(
             "UPDATE turn SET completion_reason = ?1",
             [serde_json::to_string(
-                &forge_provider_api::turn::TurnCompletionReason::Normal,
+                &forge_provider_api::turn::TurnEndReason::Normal,
             )?],
         )?;
         connection.execute_batch(

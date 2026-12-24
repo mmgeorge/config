@@ -47,7 +47,7 @@ impl TerminalPublisher {
         let snapshot = match source {
             TerminalSource::Main => forge_provider_api::terminal::TerminalInventory::opening(),
             TerminalSource::Helper => {
-                forge_provider_api::terminal::TerminalInventory::observed(Vec::new())
+                forge_provider_api::terminal::TerminalInventory::complete(Vec::new())
             }
         };
         let lease = match slot {
@@ -75,9 +75,9 @@ impl TerminalPublisher {
     }
 
     /// Notify the owning binding when one of its terminal readers loses authority.
-    pub(super) fn fail(&self, fault: forge_provider_api::ExecutionFault) {
+    pub(super) fn fail(&self, fault: forge_provider_api::ExecutionError) {
         self.sink
-            .fail(forge_provider_api::events::EventDeliveryError::Execution(
+            .fail(forge_provider_api::events::EventSendError::Execution(
                 fault,
             ));
     }
@@ -154,7 +154,7 @@ struct PublishedInventories {
 impl PublishedInventories {
     /// Combine both source components in stable main-then-helper order.
     fn snapshot(&self) -> forge_provider_api::terminal::TerminalInventory {
-        let mut snapshot = forge_provider_api::terminal::TerminalInventory::observed(Vec::new());
+        let mut snapshot = forge_provider_api::terminal::TerminalInventory::complete(Vec::new());
         for inventory in self.main.iter().chain(self.helper.iter()) {
             snapshot.complete &= inventory.snapshot.complete;
             snapshot
@@ -257,7 +257,7 @@ impl Drop for CopilotTerminalMonitor {
 impl CopilotTerminalMonitor {
     /// Subscribe before the first query so terminal transitions cannot be lost at attachment.
     pub fn new(
-        session: &std::sync::Arc<super::handle::CopilotSession>,
+        session: &std::sync::Arc<super::thread::CopilotThread>,
         publication: TerminalPublication,
     ) -> Self {
         let event = stream::SessionEventStream::new(
@@ -265,7 +265,7 @@ impl CopilotTerminalMonitor {
             |event| event.event_type == "session.background_tasks_changed",
             publication.owner.to_string(),
         );
-        Self::from_stream(event, Arc::downgrade(&session.inner), publication)
+        Self::from_stream(event, Arc::downgrade(&session.sdk_session), publication)
     }
 
     /// Retain the reader inside the cooperative monitor until explicit collection joins both.
@@ -311,7 +311,7 @@ impl CopilotTerminalMonitor {
                         )
                         .map_err(|error| {
                             ProviderError::from(
-                                forge_provider_api::ProviderFailure::terminal_inventory(
+                                forge_provider_api::ProviderOperationError::terminal_inventory(
                                     forge_provider_api::ProviderOperation::TerminalList,
                                     error,
                                 ),
@@ -323,7 +323,7 @@ impl CopilotTerminalMonitor {
                         error.into_provider().unwrap_or_else(|_| {
                             native_failure(
                                 forge_provider_api::ProviderOperation::TerminalList,
-                                forge_provider_api::ProviderFailureKind::Runtime,
+                                forge_provider_api::ProviderErrorKind::Runtime,
                             )
                         })
                     });
@@ -347,9 +347,9 @@ impl CopilotTerminalMonitor {
                     }
                     if result.is_err() {
                         previous = None;
-                        let failure = forge_provider_api::ProviderFailure::new(
+                        let failure = forge_provider_api::ProviderOperationError::new(
                             forge_provider_api::ProviderOperation::TerminalList,
-                            forge_provider_api::ProviderFailureKind::Runtime,
+                            forge_provider_api::ProviderErrorKind::Runtime,
                         )
                         .at_phase(
                             forge_provider_api::ProviderPhase::Observation,
@@ -379,7 +379,7 @@ impl CopilotTerminalMonitor {
                         Err(_) => {
                             let _ = send.send(Some(Err(native_failure(
                                 forge_provider_api::ProviderOperation::TerminalList,
-                                forge_provider_api::ProviderFailureKind::Transport,
+                                forge_provider_api::ProviderErrorKind::Transport,
                             ))));
                             return;
                         }
@@ -390,7 +390,7 @@ impl CopilotTerminalMonitor {
             event.close().await.map_err(|_| {
                 native_failure(
                     forge_provider_api::ProviderOperation::ThreadClose,
-                    forge_provider_api::ProviderFailureKind::Runtime,
+                    forge_provider_api::ProviderErrorKind::Runtime,
                 )
             })
         });
@@ -405,8 +405,8 @@ impl CopilotTerminalMonitor {
 
 impl CopilotTerminalMonitor {
     /// Check whether this monitor still observes the requested native session.
-    pub fn observes(&self, session: &Arc<super::handle::CopilotSession>) -> bool {
-        let session = &session.inner;
+    pub fn observes(&self, session: &Arc<super::thread::CopilotThread>) -> bool {
+        let session = &session.sdk_session;
         self.task.as_ref().is_some_and(|task| !task.is_finished())
             && self.session.ptr_eq(&Arc::downgrade(session))
     }
@@ -434,7 +434,7 @@ impl CopilotTerminalMonitor {
         let result = task.await.map_err(|_| {
             native_failure(
                 forge_provider_api::ProviderOperation::ThreadClose,
-                forge_provider_api::ProviderFailureKind::Runtime,
+                forge_provider_api::ProviderErrorKind::Runtime,
             )
         });
         self.task.take();
@@ -444,9 +444,9 @@ impl CopilotTerminalMonitor {
 
 fn native_failure(
     operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderFailureKind,
+    kind: forge_provider_api::ProviderErrorKind,
 ) -> forge_provider_api::ProviderError {
-    forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
+    forge_provider_api::ProviderError::from(forge_provider_api::ProviderOperationError::new(
         operation, kind,
     ))
 }

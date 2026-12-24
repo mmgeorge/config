@@ -1,6 +1,6 @@
 //! Retain resume and plan-review caller intent independently of mutable task authority.
 
-use super::{PlanSelection, TaskCommandFailure, TaskSelection};
+use super::{PlanSelection, TaskCommandError, TaskSelection};
 use crate::session::tasks::{
     Task,
     command::{PlanReviewRequest, ResumeRequest},
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Resume the selected task with explicit user-supplied continuation text.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredResume", into = "StoredResume")]
+#[serde(try_from = "StoredResume")]
 pub(crate) struct TaskResumeRequest {
     target: TaskSelection,
     message: Option<String>,
@@ -21,9 +21,9 @@ impl TaskResumeRequest {
     pub(crate) fn capture(
         task: &Task,
         request: &ResumeRequest,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         if request.lifecycle.is_some() || !request.metadata.is_empty() {
-            return Err(TaskCommandFailure::InvalidPlanSelection);
+            return Err(TaskCommandError::InvalidPlanSelection);
         }
         Self::try_from(StoredResume {
             target: TaskSelection::capture(task),
@@ -54,7 +54,7 @@ impl TaskResumeRequest {
 }
 
 impl TryFrom<StoredResume> for TaskResumeRequest {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Reject blank explicit instructions on transport and checkpoint recovery.
     fn try_from(stored: StoredResume) -> Result<Self, Self::Error> {
         let StoredResume {
@@ -67,7 +67,7 @@ impl TryFrom<StoredResume> for TaskResumeRequest {
             .chain(continuation.iter())
             .any(|text| text.trim().is_empty())
         {
-            return Err(TaskCommandFailure::InvalidObjective);
+            return Err(TaskCommandError::InvalidObjective);
         }
         Ok(Self {
             target,
@@ -77,23 +77,7 @@ impl TryFrom<StoredResume> for TaskResumeRequest {
     }
 }
 
-impl From<TaskResumeRequest> for StoredResume {
-    /// Preserve both caller text fields and their original captured target.
-    fn from(request: TaskResumeRequest) -> Self {
-        let TaskResumeRequest {
-            target,
-            message,
-            continuation,
-        } = request;
-        Self {
-            target,
-            message,
-            continuation,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredResume {
     target: TaskSelection,
@@ -115,13 +99,13 @@ impl PlanChangeRequest {
         plan: &crate::session::planning::PlanRecord,
         current: Option<&Task>,
         request: &PlanReviewRequest,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         let commented = request
             .comment
             .as_deref()
             .is_some_and(|comment| !comment.trim().is_empty());
         if !commented && request.annotations.is_empty() && plan.manual_changes.is_empty() {
-            return Err(TaskCommandFailure::EmptyRevisionRequest);
+            return Err(TaskCommandError::EmptyRevisionRequest);
         }
         Ok(Self(PlanReviewSelection::capture(plan, current, request)?))
     }
@@ -141,7 +125,7 @@ impl PlanCancellation {
         plan: &crate::session::planning::PlanRecord,
         current: Option<&Task>,
         request: &PlanReviewRequest,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         Ok(Self(PlanReviewSelection::capture(plan, current, request)?))
     }
     /// Get the selected plan and immutable original feedback.
@@ -152,7 +136,7 @@ impl PlanCancellation {
 
 /// Share source guards and feedback validation between explicit revision and rejection commands.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredReviewSelection", into = "StoredReviewSelection")]
+#[serde(try_from = "StoredReviewSelection")]
 pub(crate) struct PlanReviewSelection {
     source: PlanSelection,
     prior: Option<TaskSelection>,
@@ -165,9 +149,9 @@ impl PlanReviewSelection {
         plan: &crate::session::planning::PlanRecord,
         current: Option<&Task>,
         request: &PlanReviewRequest,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         if !request.metadata.is_empty() || !request.attachments.is_empty() {
-            return Err(TaskCommandFailure::InvalidPlanSelection);
+            return Err(TaskCommandError::InvalidPlanSelection);
         }
         Self::try_from(StoredReviewSelection {
             source: PlanSelection::capture(plan)?,
@@ -190,13 +174,9 @@ impl PlanReviewSelection {
     pub(crate) fn prior(&self) -> Option<&TaskSelection> {
         self.prior.as_ref()
     }
-    /// Require the captured replacement or preservation target before any effects.
-    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandFailure> {
-        match &self.prior {
-            Some(target) => target.validate(current),
-            None if current.is_none() => Ok(()),
-            None => Err(TaskCommandFailure::Changed),
-        }
+    /// Require the same task selection before applying the review decision.
+    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
+        TaskSelection::validate_prior(self.prior.as_ref(), current)
     }
     /// Get original caller feedback for immutable retry normalization.
     pub(crate) fn request(&self) -> PlanReviewRequest {
@@ -242,7 +222,7 @@ impl PlanReviewSelection {
 }
 
 impl TryFrom<StoredReviewSelection> for PlanReviewSelection {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Validate explicit identity, digest, and annotation ranges during admission and recovery.
     fn try_from(stored: StoredReviewSelection) -> Result<Self, Self::Error> {
         let StoredReviewSelection {
@@ -264,12 +244,12 @@ impl TryFrom<StoredReviewSelection> for PlanReviewSelection {
                 .as_ref()
                 .is_some_and(|digest| digest.trim().is_empty())
         {
-            return Err(TaskCommandFailure::InvalidPlanSelection);
+            return Err(TaskCommandError::InvalidPlanSelection);
         }
         if let Some(digest) = &request.digest
             && source.review_digest() != Some(digest.as_str())
         {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         Ok(Self {
             source,
@@ -279,23 +259,7 @@ impl TryFrom<StoredReviewSelection> for PlanReviewSelection {
     }
 }
 
-impl From<PlanReviewSelection> for StoredReviewSelection {
-    /// Preserve the original review intent and captured task independently.
-    fn from(selection: PlanReviewSelection) -> Self {
-        let PlanReviewSelection {
-            source,
-            prior,
-            request,
-        } = selection;
-        Self {
-            source,
-            prior,
-            request,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredReviewSelection {
     source: PlanSelection,

@@ -327,7 +327,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                             && let Some(workers) = ticket.workers()
                         {
                             return adapter
-                                .run_scheduled(
+                                .run_archived(
                                     &context.adapter,
                                     &selection,
                                     Some(&request.select),

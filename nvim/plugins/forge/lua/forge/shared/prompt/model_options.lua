@@ -218,7 +218,7 @@ function M.context_label(model, id)
   end
   if type(token_count) ~= "number" or token_count <= 0 then
     if id then return id end
-    token_count = model.observed_context_token_limit
+    token_count = model.live_context_token_limit
   end
   if type(token_count) ~= "number" or token_count <= 0 then return nil end
   if token_count >= 1000000 then

@@ -13,9 +13,9 @@ local M = {}
 ---@field workspace string
 ---@field initial_prompt string
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param prompt ForgePromptDraft
----@param take fun(state:ForgeHarnessPresentationState):fun()
+---@param take fun(state:ForgeHarnessViewState):fun()
 function M.start(state, prompt, take)
   local session = assert(state.session)
   local buffer = assert(state.composer_buf)
@@ -87,10 +87,10 @@ function M.receive(receipt)
     on_error = finish,
     on_ready = function()
       local state = require("forge.session").harness_by_id[request.session_id]
-      local presentation = state and state.presentation
-      if not presentation then finish("Harness did not open the requested session") return end
-      presentation.when_rendered(function(rendered)
-        if not rendered or state.presentation ~= presentation or not state.session
+      local transcript_view = state and state.transcript_view
+      if not transcript_view then finish("Harness did not open the requested session") return end
+      transcript_view.when_rendered(function(rendered)
+        if not rendered or state.transcript_view ~= transcript_view or not state.session
           or state.session.id ~= request.session_id or not navigation.same_workspace(state.session.workspace, request.workspace)
           or not open_view.submit_initial_prompt(state, request.prompt, finish) then
           finish("Could not submit the prompt in the requested worktree")

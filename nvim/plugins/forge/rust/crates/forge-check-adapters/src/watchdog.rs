@@ -35,20 +35,20 @@ impl CheckWatchdog {
     pub async fn expired(&self) {
         loop {
             let deadline = {
-                let observed = self
+                let current_deadline = self
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if Instant::now() >= *observed {
+                if Instant::now() >= *current_deadline {
                     return;
                 }
-                *observed
+                *current_deadline
             };
             sleep_until(deadline).await;
         }
     }
 
-    /// Signal the process owner and collect its operation before reporting a timeout.
+    /// Cancel the check and wait for process cleanup before reporting a timeout.
     pub async fn supervise<T>(
         &self,
         operation: impl Future<Output = Result<T, super::AdapterError>>,

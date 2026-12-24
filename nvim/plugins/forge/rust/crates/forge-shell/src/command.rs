@@ -160,7 +160,7 @@ impl CommandDisplay {
     }
 
     /// Maps an executable occurrence through removed launchers and decoded argument quoting.
-    pub fn project_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+    pub fn display_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
         let mut matched = self
             .byte_range_list
             .iter()

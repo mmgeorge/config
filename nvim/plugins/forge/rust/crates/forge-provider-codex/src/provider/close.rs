@@ -9,10 +9,10 @@ use super::turn::collect_retired;
 use crate::error::{combine_errors, failure};
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Deserialize;
 use std::sync::atomic::Ordering;
@@ -21,7 +21,7 @@ impl CodexProvider {
     /// Revoke all binding callback admission before collecting jobs, binding sockets and shared discovery.
     pub(super) async fn shutdown_native(&self) -> Result<(), ProviderError> {
         self.closed.store(true, Ordering::Release);
-        self.records.registry.close_admission();
+        self.records.close_admission();
         crate::operation::mark_changed();
         let _shutdown = self.shutdown_lock.lock().await;
         let mut errors = Vec::new();
@@ -37,7 +37,7 @@ impl CodexProvider {
                     "the Codex catalog worker was cancelled before collection"
                 };
                 Err(ProviderError::from_failure(
-                    ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Runtime)
+                    ProviderOperationError::new(ProviderOperation::Shutdown, ProviderErrorKind::Runtime)
                         .at_phase(
                             forge_provider_api::ProviderPhase::Close,
                             forge_provider_api::FailureDisposition::Invalidated,
@@ -86,7 +86,7 @@ impl CodexProvider {
             .context
             .id()
             .clone();
-        if let Err(error) = self.records.collect_except(&operation).await {
+        if let Err(error) = self.records.join_all_except(&operation).await {
             errors.push(error);
         }
         if let Err(error) = self.collect_fork_targets(None).await {
@@ -124,7 +124,7 @@ impl CodexProvider {
             errors.push(crate::error::shutdown_runtime_failure(
                 error,
                 ProviderOperation::Shutdown,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             ));
         } else {
             self.fork_targets
@@ -167,7 +167,7 @@ impl CodexProvider {
             {
                 errors.push(failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 ));
             }
         }
@@ -191,7 +191,7 @@ impl CodexProvider {
         if !rpc.transport_lost()
             && let Some(scope) = scope
             && let Err(error) = self.cancel_invocation(binding, &scope).await
-            && !matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::WrongInvocation && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+            && !matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::WrongInvocation && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
             && !(matches!(error.outcome(), ProviderError::Interrupted)
                 && (rpc.transport_lost() || self.runtime.report_exit().await))
         {
@@ -231,7 +231,7 @@ impl CodexProvider {
                 }
             };
         }
-        session.sink.fail(events::EventDeliveryError::Closed);
+        session.sink.fail(events::EventSendError::Closed);
         self.closed_bindings.lock().await.insert(binding.clone());
         self.bindings.lock_unpoisoned().remove(binding);
         let mut owners = self.owners.lock().await;
@@ -291,10 +291,10 @@ impl CodexProvider {
         Ok(())
     }
 
-    /// Fence and end this adapter's conversation, provisional and discovery transports.
+    /// Fence and end this adapter's thread, provisional and discovery transports.
     pub(super) async fn terminate_native(&self) -> Result<(), ProviderError> {
         self.closed.store(true, Ordering::Release);
-        self.records.registry.close_admission();
+        self.records.close_admission();
         let openings = self
             .pending
             .lock()
@@ -312,7 +312,7 @@ impl CodexProvider {
             session.closing.store(true, Ordering::Release);
             session.fenced.store(true, Ordering::Release);
             session.forced.store(true, Ordering::Release);
-            session.sink.fail(events::EventDeliveryError::Closed);
+            session.sink.fail(events::EventSendError::Closed);
         }
 
         let mut errors = Vec::new();
@@ -320,7 +320,7 @@ impl CodexProvider {
             errors.push(crate::error::shutdown_runtime_failure(
                 error,
                 ProviderOperation::Shutdown,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             ));
         }
         let process_collected = errors.is_empty();
@@ -411,7 +411,7 @@ pub(super) async fn release_native_thread_writer(
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
     let uncertain = |kind| {
-        ProviderError::from(ProviderFailure::new(operation, kind).at_phase(
+        ProviderError::from(ProviderOperationError::new(operation, kind).at_phase(
             forge_provider_api::ProviderPhase::Collection,
             forge_provider_api::FailureDisposition::Uncertain,
         ))
@@ -433,12 +433,12 @@ pub(super) async fn release_native_thread_writer(
             status: String,
         }
         let response = response
-            .map_err(|source| uncertain(ProviderFailureKind::Protocol).with_source(source))?;
+            .map_err(|source| uncertain(ProviderErrorKind::Protocol).with_source(source))?;
         if !matches!(
             response.status.as_str(),
             "unsubscribed" | "notSubscribed" | "notLoaded"
         ) {
-            return Err(uncertain(ProviderFailureKind::Protocol).with_source(
+            return Err(uncertain(ProviderErrorKind::Protocol).with_source(
                 crate::error::CodexError::ProtocolInvariant(
                     "thread unsubscribe returned an unrecognized status",
                 ),
@@ -464,7 +464,7 @@ pub(super) async fn release_native_thread_writer(
                 next_cursor: Option<String>,
             }
             let page = page
-                .map_err(|source| uncertain(ProviderFailureKind::Protocol).with_source(source))?;
+                .map_err(|source| uncertain(ProviderErrorKind::Protocol).with_source(source))?;
             if page.data.iter().any(|id| id == target.as_str()) {
                 break true;
             }
@@ -472,7 +472,7 @@ pub(super) async fn release_native_thread_writer(
                 break false;
             };
             if next.is_empty() || !seen.insert(next.to_owned()) {
-                return Err(uncertain(ProviderFailureKind::Protocol).with_source(
+                return Err(uncertain(ProviderErrorKind::Protocol).with_source(
                     crate::error::CodexError::ProtocolInvariant(
                         "loaded-thread pagination cursor was empty or repeated",
                     ),
@@ -486,7 +486,7 @@ pub(super) async fn release_native_thread_writer(
         closed
             .wait_for(|closed| *closed)
             .await
-            .map_err(|source| uncertain(ProviderFailureKind::Transport).with_source(source))?;
+            .map_err(|source| uncertain(ProviderErrorKind::Transport).with_source(source))?;
         Ok(())
     };
     match crate::operation::current() {

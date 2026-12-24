@@ -99,9 +99,9 @@ local function fits_grid(diagram, grid)
 end
 
 --- Find the Flows section's authored fences and map complete blocks into the review buffer.
-local function project(source, projection, previous)
+local function place_diagrams(source, layout, previous)
   local diagram_list, records = {}, {}
-  for _, record in ipairs(projection.source_record_list) do records[record.source_index] = record.row end
+  for _, record in ipairs(layout.source_record_list) do records[record.source_index] = record.row end
   local first, heading
   for index, row in ipairs(source) do
     if not row.block:match("^plan:metadata:flows:%d+$") then
@@ -127,8 +127,8 @@ local function project(source, projection, previous)
       diagram.first, diagram.last, diagram.anchor = nil, nil, nil
       if contiguous then
         diagram.first, diagram.last, diagram.anchor = first_row, records[index], records[first + 1]
-        diagram.anchor_column = #projection.line_list[diagram.anchor + 1]
-        diagram.last_column = #projection.line_list[diagram.last + 1]
+        diagram.anchor_column = #layout.line_list[diagram.anchor + 1]
+        diagram.last_column = #layout.line_list[diagram.last + 1]
       end
       diagram_list[id] = diagram
       first = nil
@@ -140,7 +140,7 @@ end
 --- Own the presentation and renderer jobs for one PlanReview buffer.
 ---@param buffer integer PlanReview buffer
 ---@param notice? fun(message: string) View error reporting callback
----@return { update: fun(source: table[], projection: table), open: fun(fold_id: string), close: fun() }
+---@return { update: fun(source: table[], layout: table), open: fun(fold_id: string), close: fun() }
 function M.attach(buffer, notice)
   local namespace = vim.api.nvim_create_namespace("forge.plan_review.diagrams")
   local group = vim.api.nvim_create_augroup("ForgePlanDiagrams" .. buffer, { clear = true })
@@ -437,8 +437,8 @@ function M.attach(buffer, notice)
   end, { desc = "Toggle Mermaid source in PlanReview" })
 
   return {
-    update = function(source, projection)
-      local updated = project(source, projection, diagrams)
+    update = function(source, layout)
+      local updated = place_diagrams(source, layout, diagrams)
       for id, diagram in pairs(diagrams) do if updated[id] ~= diagram then clear(diagram) end end
       diagrams, dirty = updated, true
       queue_refresh()

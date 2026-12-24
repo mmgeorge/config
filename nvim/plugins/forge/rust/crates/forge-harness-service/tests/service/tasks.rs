@@ -1,5 +1,5 @@
 use super::{
-    projection::{Transcript, text},
+    transcript::{Transcript, text},
     settled,
 };
 use forge_buffer::{
@@ -10,9 +10,10 @@ use forge_harness::error::{Context, Result};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
-use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputDelivery};
+use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputId, InputStatus};
 use forge_harness::session::tasks::TaskStatus;
 use forge_harness::session::{ExchangeOpening, ExchangeState};
+use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::{
     CompactionState, ReasoningKind, TestMessageContent,
     testing::{TestPromptStep, TestPromptTerminal},
@@ -394,7 +395,7 @@ async fn retired_delta_cannot_change_a_successor_turn() -> Result<()> {
     use forge_provider_api::{
         AdapterActivity, AgentMessageRole, AgentMessageStart, ItemEvent, ItemId, ItemStart,
         MessageClassification, MessageItemEvent,
-        turn::{TurnCompletionReason, TurnOutcome},
+        turn::{TurnEndReason, TurnOutcome},
     };
     use forge_test::provider::{activity, address, held_provider, message};
 
@@ -404,7 +405,7 @@ async fn retired_delta_cannot_change_a_successor_turn() -> Result<()> {
     let mut test = SessionFixture::builder().provider(providers).open().await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     let complete = TurnOutcome::Completed {
-        stop_reason: TurnCompletionReason::Normal,
+        stop_reason: TurnEndReason::Normal,
     };
 
     let original = test.submit("Check the river gauge").await?;
@@ -467,7 +468,7 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
             AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId,
             AgentLifecycleEvent, AgentProfile,
         },
-        turn::{TurnCompletionReason, TurnOutcome},
+        turn::{TurnEndReason, TurnOutcome},
     };
     use forge_test::provider::{activity, address, held_provider, message};
 
@@ -512,7 +513,7 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
         turn.sink.send_wait(activity(event)?).await?;
     }
     turn.finish(TurnOutcome::Completed {
-        stop_reason: TurnCompletionReason::Normal,
+        stop_reason: TurnEndReason::Normal,
     })?;
     let exchange = test.settled(&submission).await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
@@ -524,7 +525,7 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
 
 #[tokio::test]
 async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> Result<()> {
-    use forge_harness::session::agents::{ObservedAgentAvailability, ObservedAgentState};
+    use forge_harness::session::agents::{AgentAvailability, AgentState};
 
     let mut test = SessionFixture::builder().open().await?;
     test.provider()
@@ -538,7 +539,7 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
     loop {
         let state = test.client.state(&test.session).await?;
         if state
-            .observed_agents
+            .children
             .iter()
             .any(|child| !child.exchanges().is_empty())
         {
@@ -552,10 +553,10 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
         ExchangeState::Cancelled
     );
     let state = test.client.state(&test.session).await?;
-    for child in &state.observed_agents {
+    for child in &state.children {
         assert!(
-            child.availability() == ObservedAgentAvailability::Unavailable
-                || matches!(child.state(), ObservedAgentState::Finished(_))
+            child.availability() == AgentAvailability::Unavailable
+                || matches!(child.state(), AgentState::Finished(_))
         );
     }
     test.shutdown().await
@@ -687,7 +688,8 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
 
     #[derive(serde::Deserialize)]
     struct Picker {
-        observed: Vec<Destination>,
+        #[serde(rename = "observed")]
+        agents: Vec<Destination>,
     }
     #[derive(serde::Deserialize)]
     struct Destination {
@@ -748,9 +750,9 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
         .await?
         .decode_result::<Picker>()?
         .context("missing picker snapshot")?;
-    assert_eq!(snapshot.observed.len(), 1);
-    assert_eq!(snapshot.observed[0].parent_exchange, first.id);
-    assert_eq!(snapshot.observed[0].state, "completed");
+    assert_eq!(snapshot.agents.len(), 1);
+    assert_eq!(snapshot.agents[0].parent_exchange, first.id);
+    assert_eq!(snapshot.agents[0].state, "completed");
     let transcript = Transcript::open(&resumed, Default::default()).await?;
     let frame = transcript.snapshot().await?;
     let group = format!("{}:agents", first.id);
@@ -782,17 +784,17 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
     test.client
         .wait(&test.session, "after-live-thought")
         .await?;
-    // The parent can reach its barrier before the transcript publishes child completion.
+    // The parent can reach its barrier before the transcript shows the child's outcome.
     let (live, state) = loop {
         let frame = transcript.snapshot().await?;
         assert_no_private_thought(&frame);
         let visible = text(&frame);
         if visible.contains("Another progress update") && visible.contains("Agents · ✓ 1/1") {
             let state = test.client.state(&test.session).await?;
-            if state.observed_agents.iter().any(|child| {
+            if state.children.iter().any(|child| {
                 matches!(
                     child.state(),
-                    forge_harness::session::agents::ObservedAgentState::Finished(_)
+                    forge_harness::session::agents::AgentState::Finished(_)
                 ) && child
                     .exchanges()
                     .iter()
@@ -804,11 +806,11 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         tokio::task::yield_now().await;
     };
     assert!(text(&live).contains("1/1 tools"));
-    let [child] = state.observed_agents.as_slice() else {
+    let [child] = state.children.as_slice() else {
         forge_harness::error::bail!("expected one native child under the current root");
     };
     let [turn] = child.exchanges() else {
-        forge_harness::error::bail!("expected one independently observed child exchange");
+        forge_harness::error::bail!("expected one child exchange");
     };
     assert_eq!(turn.opening, ExchangeOpening::NativeAgent);
     assert_eq!(turn.state(), ExchangeState::Complete);
@@ -882,7 +884,7 @@ fn thought_steps() -> [TestPromptStep; 10] {
             text: " update".into(),
         },
         barrier("after-live-thought"),
-        TestPromptStep::MessageCompletion {
+        TestPromptStep::MessageSnapshot {
             item: "unclassified".into(),
             content: TestMessageContent::Commentary,
         },
@@ -970,8 +972,8 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
     let queue = client.rpc(Some(session), GetInput {}).await?;
     let messages = queue.messages;
     assert_eq!(messages.len(), 1, "task input leaked into the shared queue");
-    assert_eq!(messages[0].id, "follow-up");
-    assert_eq!(messages[0].delivery(), InputDelivery::Queued);
+    assert_eq!(messages[0].id.as_str(), "follow-up");
+    assert_eq!(messages[0].status(), InputStatus::Queued);
     test.shutdown().await
 }
 
@@ -983,7 +985,7 @@ async fn completed_goal_clears_the_task_after_collection() -> Result<()> {
     let (mut test, state) = collect_goal(complete, TestPromptTerminal::Completed).await?;
     assert!(state.session.active_task.is_none());
     assert_eq!(
-        test.chat("Continue after completion").await?.state(),
+        test.chat("Continue after the goal ends").await?.state(),
         ExchangeState::Complete
     );
     test.shutdown().await
@@ -1006,7 +1008,7 @@ async fn blocked_goal_reports_the_reason_after_collection() -> Result<()> {
 }
 
 #[tokio::test]
-async fn cancellation_discards_the_pending_goal_completion() -> Result<()> {
+async fn cancellation_discards_the_pending_goal_finish_request() -> Result<()> {
     let complete = GoalReport::Complete {
         summary: "Goal finished",
     };
@@ -1081,7 +1083,7 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
             ApplyInput::new(
                 "submit-compact",
                 InputAction::Compact {
-                    id: "compact".into(),
+                    id: InputId::new("compact")?,
                 },
             ),
         )
@@ -1092,13 +1094,17 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
     let queued: Vec<_> = queue
         .messages
         .iter()
-        .filter(|message| message.delivery() == InputDelivery::Queued)
+        .filter(|message| message.status() == InputStatus::Queued)
         .map(|message| message.id.as_str())
         .collect();
     assert_eq!(queued, ["compact", "last"]);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verify the saved compaction while the next turn remains held"
+    )]
+    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
     let successful_compactions = || -> Result<usize> {
-        Ok(store
-            .list_compaction(session)?
+        Ok(compaction::list(&history, session)?
             .iter()
             .filter(|entry| entry.state == CompactionState::Completed)
             .count())

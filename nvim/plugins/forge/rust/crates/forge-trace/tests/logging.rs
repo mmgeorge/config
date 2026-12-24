@@ -12,7 +12,7 @@ struct Record<T> {
 }
 
 #[derive(Deserialize)]
-struct Delivery {
+struct DeferredCheck {
     run_id: String,
     exchange_id: String,
     input_id: String,
@@ -112,7 +112,7 @@ fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
 
 /// Preserve check delivery correlation at Info while excluding diagnostic and prompt bodies.
 #[test]
-fn check_delivery_info_events_preserve_correlation_without_contents() {
+fn deferred_check_logs_keep_ids_and_omit_contents() {
     let directory = tempdir().unwrap();
     let trace = open(directory.path()).unwrap();
     trace.configure(LogLevel::Info).unwrap();
@@ -124,7 +124,7 @@ fn check_delivery_info_events_preserve_correlation_without_contents() {
             prompt = "private prompt", diagnostic = "private diagnostic");
     });
     let contents = session_log(&trace);
-    let Record { event, payload }: Record<Delivery> =
+    let Record { event, payload }: Record<DeferredCheck> =
         serde_json::from_str(contents.trim()).unwrap();
     assert_eq!(event, "check_result.deferred");
     assert_eq!(payload.run_id, "run");

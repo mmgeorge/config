@@ -111,7 +111,7 @@ async fn check(file: &str, headers: &[usize]) {
 
 #[tokio::test]
 async fn body_only_changes_survive_outline_expansion() {
-    use forge_diff_view::{source_projection::SourceDiffElement, view::DiffPresentation};
+    use forge_diff_view::{source_diff::SourceDiffElement, view::DiffPresentation};
 
     for (file, owner) in [("rust.rs", "impl Survey"), ("typescript.ts", "class Survey")] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/comparison/context").join(file);

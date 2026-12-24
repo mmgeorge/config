@@ -17,11 +17,11 @@ local perf = require("forge.infra.perf")
 ---@field existing_names string[] names already declared or imported in the symbol's scope
 ---@field preview ForgePlanRenamePreview[]
 
---- Retain the semantic preview until the commit callback calls its idempotent finish function.
+--- Retain the semantic preview until the rename submission calls its idempotent finish function.
 ---@param review table
 ---@param selection ForgePlanRenameSelection
----@param commit fun(name: string, finish: fun())
-function M.proposed(review, selection, commit)
+---@param submit_rename fun(name: string, finish: fun())
+function M.proposed(review, selection, submit_rename)
   local origin = popup_window.capture_origin()
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
   local window = review.win
@@ -95,7 +95,7 @@ function M.proposed(review, selection, commit)
       "Each highlighted span in the review changes.",
     }, function()
       if not review.owner.has_view(window) then finish() return end
-      local submitted, failure = pcall(commit, value, finish)
+      local submitted, failure = pcall(submit_rename, value, finish)
       if not submitted then finish() notifications.error(tostring(failure), "ForgePlanReview") end
     end, finish, { title = "Rename symbol", origin = origin })
   end)

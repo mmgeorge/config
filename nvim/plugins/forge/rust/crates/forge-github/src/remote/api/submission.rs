@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::{
     model::GithubRepositoryId,
-    remote::{GithubRemote, RemoteFailure, RemoteFailureKind},
+    remote::{GithubRemote, RemoteError, RemoteFailureKind},
     review_mutation::PendingReviewMember,
 };
 
@@ -65,7 +65,7 @@ impl GithubClient {
         number: u64,
         pending_review_id: Option<u64>,
         mut expected: Vec<PendingReviewExpected>,
-    ) -> Result<ReviewSubmissionContext, RemoteFailure> {
+    ) -> Result<ReviewSubmissionContext, RemoteError> {
         if number == 0 || number > i32::MAX as u64 || pending_review_id == Some(0) {
             return Err(invalid("invalid review submission capture"));
         }
@@ -86,12 +86,12 @@ impl GithubClient {
             return Err(invalid("PR head identity is unavailable"));
         }
         let pending_comment = if let Some(review) = pending_review_id {
-            let observed: Review = self
+            let current_review: Review = self
                 .submission_json_at(&repository, format!("{prefix}/reviews/{review}"))
                 .await?;
-            if observed.id != review
-                || observed.state != "PENDING"
-                || observed.user.node_id != actor.node_id
+            if current_review.id != review
+                || current_review.state != "PENDING"
+                || current_review.user.node_id != actor.node_id
             {
                 return Err(invalid("pending review identity, state, or actor changed"));
             }
@@ -103,8 +103,8 @@ impl GithubClient {
             || pending_comment
                 .iter()
                 .zip(&expected)
-                .any(|(observed, expected)| {
-                    observed.id != expected.id || observed.body != expected.body
+                .any(|(actual, expected)| {
+                    actual.id != expected.id || actual.body != expected.body
                 })
         {
             return Err(invalid(
@@ -125,7 +125,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         endpoint: String,
-    ) -> Result<Response, RemoteFailure> {
+    ) -> Result<Response, RemoteError> {
         remote_result(
             self.send(
                 ApiRequest::get(repository.hostname(), endpoint),
@@ -140,7 +140,7 @@ impl GithubClient {
         repository: &GithubRepositoryId,
         number: u64,
         review: u64,
-    ) -> Result<Vec<PendingReviewMember>, RemoteFailure> {
+    ) -> Result<Vec<PendingReviewMember>, RemoteError> {
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut page = 1u64;
@@ -183,7 +183,7 @@ impl GithubClient {
     }
 }
 
-fn decode_member(record: ReviewComment) -> Result<PendingReviewMember, RemoteFailure> {
+fn decode_member(record: ReviewComment) -> Result<PendingReviewMember, RemoteError> {
     if record.id == 0 {
         return Err(invalid("pending review comment omitted identity"));
     }
@@ -206,8 +206,8 @@ fn decode_member(record: ReviewComment) -> Result<PendingReviewMember, RemoteFai
     })
 }
 
-fn invalid(message: impl Into<String>) -> RemoteFailure {
-    RemoteFailure {
+fn invalid(message: impl Into<String>) -> RemoteError {
+    RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),

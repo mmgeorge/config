@@ -67,7 +67,7 @@ fn interrupted_format_keeps_reported_status_and_leaves_missing_files_unknown() {
 
 /// Reject duplicate, out-of-scope, late, and operation-incompatible records.
 #[test]
-fn invalid_format_records_cannot_be_hidden_by_later_completion() {
+fn invalid_format_records_cannot_be_hidden_by_later_success() {
     let clean = r#"{"event":"file","path":"src/a.rs","status":"formatted"}"#;
     let plan = r#"{"event":"plan","files":["src/a.rs"]}"#;
     for lines in [

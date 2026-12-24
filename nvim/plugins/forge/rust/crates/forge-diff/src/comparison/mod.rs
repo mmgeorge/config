@@ -41,7 +41,7 @@ pub enum CachePolicy {
     /// Publish new work for later reuse.
     #[default]
     Retain,
-    /// Reuse resident work without retaining a new result for this reader.
+    /// Reuse cached work without retaining a new result for this reader.
     Transient,
 }
 

@@ -7,7 +7,7 @@ use std::{path::PathBuf, process::Stdio, sync::Arc};
 use tokio::sync::Mutex;
 
 use super::file_change::SpillDirectory;
-use super::handle::CopilotClient;
+use super::client::CopilotClient;
 
 enum Shutdown {
     Idle,
@@ -19,7 +19,7 @@ enum Shutdown {
 enum RuntimeClient {
     Unvalidated(CopilotClient),
     Ready {
-        client: super::handle::CopilotClient,
+        client: super::client::CopilotClient,
         _validation: forge_provider_api::version::ValidatedRuntime,
     },
 }
@@ -96,14 +96,14 @@ impl CopilotRuntime {
         if self.closed.load(Ordering::Acquire) || client.is_some() {
             return Err(provider_failure(
                 forge_provider_api::error::ProviderOperation::ThreadOpen,
-                forge_provider_api::error::ProviderFailureKind::Rejected,
+                forge_provider_api::error::ProviderErrorKind::Rejected,
             ));
         }
         let transport = CopilotClient::new(
             Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, workspace).map_err(|error| {
                 super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
-                    forge_provider_api::error::ProviderFailureKind::Transport,
+                    forge_provider_api::error::ProviderErrorKind::Transport,
                     error,
                 )
             })?,
@@ -118,12 +118,12 @@ impl CopilotRuntime {
     pub async fn client(
         &self,
         workspace: &str,
-    ) -> Result<super::handle::CopilotClient, ProviderError> {
+    ) -> Result<super::client::CopilotClient, ProviderError> {
         let _initializing = self.initializing.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(provider_failure(
                 forge_provider_api::error::ProviderOperation::ThreadOpen,
-                forge_provider_api::error::ProviderFailureKind::Rejected,
+                forge_provider_api::error::ProviderErrorKind::Rejected,
             ));
         }
         let current = self.client.lock().await.clone();
@@ -172,7 +172,7 @@ impl CopilotRuntime {
         if self.closed.load(Ordering::Acquire) {
             return Err(provider_failure(
                 forge_provider_api::ProviderOperation::ThreadOpen,
-                forge_provider_api::ProviderFailureKind::Rejected,
+                forge_provider_api::ProviderErrorKind::Rejected,
             ));
         }
         let client = transport;
@@ -331,7 +331,7 @@ impl CopilotRuntime {
         });
     }
 
-    /// Report an SDK connection closing even when no conversation is active.
+    /// Report an SDK connection closing even when no thread is active.
     fn watch_transport(&self, client: &CopilotClient) {
         let disconnected = client.inner.connection_closed();
         let closing = self.cancelled.clone();
@@ -385,7 +385,7 @@ impl CopilotRuntime {
             let result = task.await.unwrap_or_else(|_| {
                 Err(std::sync::Arc::new(provider_failure(
                     forge_provider_api::error::ProviderOperation::Shutdown,
-                    forge_provider_api::error::ProviderFailureKind::Runtime,
+                    forge_provider_api::error::ProviderErrorKind::Runtime,
                 )))
             });
             *shutdown = Shutdown::Complete(result);
@@ -422,7 +422,7 @@ impl CopilotRuntime {
         crate::operation::wait(wait).await.map_err(|_| {
             provider_failure(
                 forge_provider_api::ProviderOperation::Shutdown,
-                forge_provider_api::ProviderFailureKind::Timeout,
+                forge_provider_api::ProviderErrorKind::Timeout,
             )
         })?
     }
@@ -438,7 +438,7 @@ impl CopilotRuntime {
 fn process_error() -> ProviderError {
     provider_failure(
         forge_provider_api::error::ProviderOperation::ThreadOpen,
-        forge_provider_api::error::ProviderFailureKind::Runtime,
+        forge_provider_api::error::ProviderErrorKind::Runtime,
     )
 }
 
@@ -447,9 +447,9 @@ fn start_error(error: copilot_sdk::Error) -> ProviderError {
         error.kind(),
         copilot_sdk::ErrorKind::BinaryNotFound { .. }
     ) {
-        forge_provider_api::error::ProviderFailureKind::Runtime
+        forge_provider_api::error::ProviderErrorKind::Runtime
     } else {
-        forge_provider_api::error::ProviderFailureKind::Transport
+        forge_provider_api::error::ProviderErrorKind::Transport
     };
     super::error::sdk_failure(
         forge_provider_api::error::ProviderOperation::ThreadOpen,
@@ -469,9 +469,9 @@ fn only_cancelled_requests(error: &copilot_sdk::StopErrors) -> bool {
 
 fn provider_failure(
     operation: forge_provider_api::error::ProviderOperation,
-    kind: forge_provider_api::error::ProviderFailureKind,
+    kind: forge_provider_api::error::ProviderErrorKind,
 ) -> ProviderError {
-    ProviderError::from(forge_provider_api::error::ProviderFailure::new(
+    ProviderError::from(forge_provider_api::error::ProviderOperationError::new(
         operation, kind,
     ))
 }
@@ -496,7 +496,7 @@ pub(crate) async fn validate_version(
     ))
     .await?
     .map_err(|_| {
-        requirement.probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
+        requirement.probe_failed(forge_provider_api::version::RuntimeProbeError::Unavailable)
     })?;
     #[derive(serde::Deserialize)]
     struct Status {

@@ -28,9 +28,9 @@ Paired declarations partition the comparison so identical lines in different fun
 
 Source views highlight renamed references by default. When a reader enables **Hide rename references**, the view can suppress a repeated rename if both uses resolve to paired declarations. A shorthand object property also defines a key, so a change to that token stays visible. The view keeps the original edits available for splitting and staging.
 
-`forge-diff-view` projects the same comparison into source order or a semantic hierarchy. Visibility controls which edits qualify. Presentation controls how the surviving edits appear. Context can explain an edit without bringing a filtered edit back into the result.
+`forge-diff-view` shows the same comparison in source order or a semantic hierarchy. Visibility controls which edits qualify. Presentation controls how the surviving edits appear. Context can explain an edit without bringing a filtered edit back into the result.
 
-Source and captured comparisons each page through their own cursor. The owning document checks node generation and input sequence before installing an expansion, so a completed read cannot reopen a fold after a newer close request. Review builds its viewed and unviewed sections from prepared file placements and keeps the ordering of the original listing. [Expansion state](../../rust/crates/forge-diff-view/src/view/controller.rs) · [Review sections](../../rust/crates/forge-diff-view/src/view/grouping.rs)
+Source and captured comparisons each page through their own cursor. The owning document checks node generation and input sequence before installing an expansion, so a completed read cannot reopen a fold after a newer close request. Review builds its viewed and unviewed sections from prepared file placements and keeps the ordering of the original listing. [Expansion state](../../rust/crates/forge-diff-view/src/view/expansion.rs) · [Review sections](../../rust/crates/forge-diff-view/src/view/grouping.rs)
 
 Saved comparisons use captured sources when they agree with the recorded patch. If that evidence is incomplete or inconsistent, the view preserves the patch's original rows and coordinates. This keeps historical comparisons independent of later worktree changes.
 
@@ -62,4 +62,4 @@ The editor resolves a selection through row metadata. A combined modification ca
 
 A view cursor retains the comparison and advances through it in pages. Expanding a gap reveals captured context without changing the raw edits. Splitting a row changes the visible layout without advancing the cursor. A continuation can extend the last hunk while keeping its heading and earlier rows.
 
-The document owner checks the generation and sequence before publishing prepared content. If the user changes the view while work is pending, an obsolete page cannot replace the new projection. [Buffers and rendering](buffers-and-rendering.md) covers publication in Neovim.
+The document owner checks the generation and sequence before publishing prepared content. If the user changes the view while work is pending, an obsolete page cannot replace the new view. [Buffers and rendering](buffers-and-rendering.md) covers publication in Neovim.

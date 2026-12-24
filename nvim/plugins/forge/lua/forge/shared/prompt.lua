@@ -20,7 +20,7 @@ local M = {}
 
 ---@class ForgeSessionPromptTarget: ForgePromptDestination
 ---@field kind "main"|"ask"
----@field session ForgeHarnessPresentationState
+---@field session ForgeHarnessViewState
 
 ---@class ForgeProfilePromptTarget: ForgePromptDestination
 ---@field kind "profile"
@@ -36,7 +36,7 @@ local M = {}
 ---@field workspace string
 ---@field question_id? string
 ---@field revision? integer
----@field session? ForgeHarnessPresentationState
+---@field session? ForgeHarnessViewState
 ---@field provider? string
 ---@field selection? ForgePromptModelSelection
 ---@field selection_changed? boolean
@@ -83,8 +83,8 @@ local owner_by_buffer = {}
 ---@field on_insert fun(text: string)
 
 ---@class ForgePromptControls
----@field ask_selection fun(state: ForgeHarnessPresentationState): ForgePromptModelSelection
----@field session_selection fun(state: ForgeHarnessPresentationState): ForgePromptModelSelection Read the current session model.
+---@field ask_selection fun(state: ForgeHarnessViewState): ForgePromptModelSelection
+---@field session_selection fun(state: ForgeHarnessViewState): ForgePromptModelSelection Read the current session model.
 ---@field configure_session fun(editor: ForgePrompt, selection: ForgePromptModelSelection, settled: fun(failed: boolean)) Apply a session model change.
 ---@field change_effort fun(editor: ForgePrompt, direction: integer) Step through available reasoning values.
 ---@field select_effort fun(editor: ForgePrompt) Open the reasoning effort picker.
@@ -95,8 +95,8 @@ local owner_by_buffer = {}
 ---@field open_skills fun(options: ForgePromptSkillPickerOptions) Open skills at the supplied window.
 ---@field open_models fun(options: ForgeHarnessModelPickerOptions) Open models for the supplied provider.
 ---@field step_discussion_effort fun(editor: ForgePrompt, direction: integer, models: table[], completed: fun(selection?: ForgePromptModelSelection, failure?: string)) Select the next discussion model or effort.
----@field configure_ask fun(state: ForgeHarnessPresentationState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Save Ask settings.
----@field configure_turn fun(state: ForgeHarnessPresentationState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Queue turn settings.
+---@field configure_ask fun(state: ForgeHarnessViewState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Save Ask settings.
+---@field configure_turn fun(state: ForgeHarnessViewState, selection: ForgePromptModelSelection, completed: fun(failure?: string)) Queue turn settings.
 ---@field bind_session_actions fun(editor: ForgePrompt) Add feature actions under shared command IDs.
 
 ---@type (fun(): ForgePromptControls)?
@@ -118,9 +118,9 @@ end
 
 ---@param buffer integer
 function M.prepare_buffer(buffer)
-  if vim.b[buffer].forge_atomic_completion then return end
+  if vim.b[buffer].forge_tracks_suggestions then return end
   require("forge.text").detach(buffer)
-  require("forge.shared.accepted_completion").attach(buffer)
+  require("forge.shared.accepted_suggestion").attach(buffer)
 end
 
 ---@param buffer integer
@@ -459,7 +459,7 @@ end
 
 ---Delete an accepted path as a unit, otherwise honor the register and count for native x.
 function M.delete_path_or_character()
-  if require("forge.shared.accepted_completion").delete_at_cursor() then return end
+  if require("forge.shared.accepted_suggestion").delete_at_cursor() then return end
   vim.cmd.normal({ args = { '"' .. vim.v.register .. vim.v.count1 .. "x" }, bang = true })
 end
 
@@ -578,7 +578,7 @@ end
 
 ---@param editor ForgePrompt
 ---@return boolean
-function M.dispatch_command(editor)
+function M.run_command(editor)
   if not M.current(editor) or editor.target.composer then return false end
   local parsed = require("forge.shared.prompt.slash_command").parse(vim.api.nvim_get_current_line())
   if parsed.kind ~= "command" then return false end
@@ -629,7 +629,7 @@ function M.dispatch_command(editor)
   for _, spec in ipairs(require("forge.shared.keymaps").prompt_specs) do
     if spec.prompt_slash == line and commands.action(editor.commands, spec.id) then
       clear()
-      return commands.dispatch(editor.commands, spec.id, {})
+      return commands.invoke(editor.commands, spec.id, {})
     end
   end
   return false

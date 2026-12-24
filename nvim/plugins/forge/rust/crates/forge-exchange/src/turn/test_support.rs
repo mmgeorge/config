@@ -4,11 +4,11 @@ use super::{Turn, TurnOutcome};
 use crate::Exchange;
 use crate::error::Result;
 use forge_provider_api::{
-    AgentMessageRole, AgentMessageStart, EventScope, InvocationScope, ItemCompletion, ItemEvent,
-    ItemId, ItemStart, MessageClassification, ProviderEvent, ToolCompletion, ToolItemEvent,
+    AgentMessageRole, AgentMessageStart, EventScope, InvocationScope, FinishedItem, ItemEvent,
+    ItemId, ItemStart, MessageClassification, ProviderEvent, ToolSnapshot, ToolItemEvent,
     TurnAddress, TurnEvent,
 };
-use forge_thread_identity::{ScopeOwner, ThreadOwner};
+use forge_thread_identity::{ThreadScope, ThreadIdentity};
 use serde::{Deserialize, Serialize};
 
 pub struct NativeEvent {
@@ -42,7 +42,7 @@ pub fn turn_event(address: &TurnAddress, event: TurnEvent) -> NativeEvent {
 pub fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
     let scope = InvocationScope {
         thread_id: forge_provider_api::ThreadId::from(
-            ThreadOwner::new(
+            ThreadIdentity::new(
                 exchange.session_id.clone().into(),
                 forge_provider_api::agent::AgentId::new(exchange.agent_id.clone()).unwrap(),
             )
@@ -53,8 +53,8 @@ pub fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
             .unwrap(),
     };
     TurnAddress {
-        thread_id: scope.owner().thread_id(),
-        turn_id: scope.turn_id().unwrap(),
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id.clone(),
         scope,
     }
 }
@@ -118,8 +118,8 @@ pub fn message_completed(turn: &TurnAddress, id: &str, text: &str) -> NativeEven
     item_event(
         turn,
         id,
-        ItemEvent::Completed(ItemCompletion::AgentMessage(
-            forge_provider_api::MessageCompletion {
+        ItemEvent::Completed(FinishedItem::AgentMessage(
+            forge_provider_api::MessageSnapshot {
                 text: text.to_owned().into(),
                 outcome: forge_provider_api::MessageOutcome::Completed,
             },
@@ -143,7 +143,7 @@ pub fn tool(
     Ok(())
 }
 
-/// Create typed fixture activity with a completion matching the admitted item family.
+/// Create typed fixture activity with a result matching the admitted item family.
 pub fn tool_updates(
     start: &ItemStart,
     status: forge_provider_api::ToolStatus,
@@ -172,7 +172,7 @@ pub fn tool_updates(
         ToolStatus::Succeeded => ToolOutcome::Succeeded,
         ToolStatus::Failed => ToolOutcome::Failed {
             diagnostic: forge_provider_api::ToolDiagnostic {
-                kind: forge_provider_api::ProviderFailureKind::Unknown,
+                kind: forge_provider_api::ProviderErrorKind::Unknown,
                 message: forge_provider_api::SanitizedMessage::new("Tool execution failed")
                     .unwrap(),
             },
@@ -184,21 +184,21 @@ pub fn tool_updates(
         ToolStatus::Interrupted => ToolOutcome::Interrupted,
         ToolStatus::Unknown => ToolOutcome::Unknown,
     };
-    let completion = ToolCompletion {
+    let finished = ToolSnapshot {
         outcome,
         descriptor: None,
         output: None,
         changes: Default::default(),
     };
-    let completion = match start {
-        ItemStart::CommandExecution(_) => ItemCompletion::CommandExecution(completion),
-        ItemStart::FileChange(_) => ItemCompletion::FileChange(completion),
-        ItemStart::ToolCall(_) => ItemCompletion::ToolCall(completion),
+    let finished = match start {
+        ItemStart::CommandExecution(_) => FinishedItem::CommandExecution(finished),
+        ItemStart::FileChange(_) => FinishedItem::FileChange(finished),
+        ItemStart::ToolCall(_) => FinishedItem::ToolCall(finished),
         ItemStart::UserMessage(_) | ItemStart::AgentMessage(_) | ItemStart::Reasoning(_) => {
             panic!("tool fixture requires a tool item start")
         }
     };
-    events.push(ItemEvent::Completed(completion));
+    events.push(ItemEvent::Completed(finished));
     events
 }
 
@@ -211,7 +211,7 @@ impl TestTurn {
     pub fn new(id: String, address: TurnAddress, now_ms: i64) -> Self {
         let mut exchange = Exchange::retained_root(
             address.scope.exchange_id.to_string(),
-            address.scope.owner().session_id().as_str().to_owned(),
+            address.scope.thread().session_id().as_str().to_owned(),
             1,
             "Work".into(),
             Default::default(),
@@ -219,7 +219,7 @@ impl TestTurn {
             now_ms,
         )
         .unwrap();
-        exchange.agent_id = address.scope.owner().agent_id().as_str().to_owned();
+        exchange.agent_id = address.scope.thread().agent_id().as_str().to_owned();
         exchange.turn.push(Turn::new(id, address, now_ms));
         exchange.index_turns();
         Self { exchange }

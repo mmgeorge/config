@@ -1,9 +1,8 @@
-use forge_exchange::input::{AttachmentSelection, InputConfig};
+use forge_exchange::input::{AttachmentSelection, ContentUndo, InputConfig, InputId, InputStatusUndo};
 
 use super::{InputMessage, InputSnapshot, InputUpdate};
-use forge_exchange::input::{ContentUndo, DeliveryUndo};
 
-/// Stage addressed input changes under the queue lock until the journal commits.
+/// Stage addressed input changes under the queue lock until the history write succeeds.
 pub(super) struct QueueMutation<'queue> {
     snapshot: &'queue mut InputSnapshot,
     undo: Vec<Undo>,
@@ -11,13 +10,13 @@ pub(super) struct QueueMutation<'queue> {
     suspended: bool,
     control_revision: u64,
     control_operation_id: Option<Option<String>>,
-    committed: bool,
+    saved: bool,
 }
 
 enum Undo {
-    Delivery(usize, Box<DeliveryUndo>),
+    Status(usize, Box<InputStatusUndo>),
     Content(usize, Box<ContentUndo>),
-    Insert(usize, Box<InputMessage>, Option<String>),
+    Insert(usize, Box<InputMessage>),
     Remove(usize),
 }
 
@@ -30,7 +29,7 @@ impl<'queue> QueueMutation<'queue> {
             control_operation_id: None,
             snapshot,
             undo: Vec::new(),
-            committed: false,
+            saved: false,
         }
     }
 
@@ -38,45 +37,43 @@ impl<'queue> QueueMutation<'queue> {
         self.snapshot
     }
 
-    pub(super) fn removed_submissions(&self) -> std::collections::HashMap<&str, Option<&str>> {
+    /// Iterate over the input IDs removed by this mutation.
+    pub(super) fn removed_ids(&self) -> impl Iterator<Item = &InputId> {
         self.undo
             .iter()
             .filter_map(|edit| match edit {
-                Undo::Insert(_, message, submission) => {
-                    Some((message.id.as_str(), submission.as_deref()))
-                }
+                Undo::Insert(_, message) => Some(&message.id),
                 _ => None,
             })
-            .collect()
     }
 
     pub(super) fn messages(&self) -> &[InputMessage] {
         &self.snapshot.messages
     }
 
-    /// Set authored identities after the writer has committed them.
-    pub(super) fn bind_authored(&mut self, prompts: Vec<(String, crate::history::PromptId)>) {
-        for (logical_id, prompt_id) in prompts {
+    /// Associate saved prompt IDs with the queued inputs.
+    pub(super) fn bind_prompts(&mut self, prompts: Vec<(InputId, crate::history::PromptId)>) {
+        for (id, prompt_id) in prompts {
             if let Some(message) = self
                 .snapshot
                 .messages
                 .iter_mut()
-                .find(|message| message.id == logical_id)
+                .find(|message| message.id == id)
             {
                 message.bind_prompt(prompt_id);
             }
         }
     }
 
-    /// Save the addressed delivery facts before changing them.
-    pub(super) fn delivery_mut(&mut self, index: usize) -> &mut InputMessage {
+    /// Save the input status before changing it.
+    pub(super) fn status_mut(&mut self, index: usize) -> &mut InputMessage {
         let message = &mut self.snapshot.messages[index];
         self.undo
-            .push(Undo::Delivery(index, Box::new(message.delivery_undo())));
+            .push(Undo::Status(index, Box::new(message.status_undo())));
         message
     }
 
-    /// Move the original editable fields into the undo journal.
+    /// Move the original editable fields aside for undo.
     pub(super) fn replace_content(
         &mut self,
         index: usize,
@@ -94,21 +91,12 @@ impl<'queue> QueueMutation<'queue> {
     }
 
     pub(super) fn remove(&mut self, index: usize) -> &InputMessage {
-        self.remove_with_submission(index, None)
-    }
-
-    pub(super) fn remove_with_submission(
-        &mut self,
-        index: usize,
-        submission: Option<String>,
-    ) -> &InputMessage {
         self.undo.push(Undo::Insert(
             index,
             Box::new(self.snapshot.messages.remove(index)),
-            submission,
         ));
         match self.undo.last().expect("staged removal") {
-            Undo::Insert(_, message, _) => message,
+            Undo::Insert(_, message) => message,
             _ => unreachable!("staged removal"),
         }
     }
@@ -137,25 +125,25 @@ impl<'queue> QueueMutation<'queue> {
         update.control_revision = self.snapshot.control_revision;
     }
 
-    pub(super) fn commit(mut self) {
-        self.committed = true;
+    pub(super) fn keep_changes(mut self) {
+        self.saved = true;
     }
 }
 
 impl Drop for QueueMutation<'_> {
     fn drop(&mut self) {
-        if self.committed {
+        if self.saved {
             return;
         }
         for edit in self.undo.drain(..).rev() {
             match edit {
-                Undo::Delivery(index, prior) => {
-                    self.snapshot.messages[index].restore_delivery(*prior)
+                Undo::Status(index, prior) => {
+                    self.snapshot.messages[index].restore_status(*prior)
                 }
                 Undo::Content(index, prior) => {
                     self.snapshot.messages[index].restore_content(*prior)
                 }
-                Undo::Insert(index, message, _) => self.snapshot.messages.insert(index, *message),
+                Undo::Insert(index, message) => self.snapshot.messages.insert(index, *message),
                 Undo::Remove(index) => {
                     self.snapshot.messages.remove(index);
                 }

@@ -122,7 +122,7 @@ pub(super) async fn route(
                 .await?;
             if review.unwrap_or(false)
                 && let Err(failure) = walkthrough
-                    .project_review(&input, &annotation_document, &mut change, diff, syntax)
+                    .render_review(&input, &annotation_document, &mut change, diff, syntax)
                     .await
             {
                 if let Err(cleanup) = walkthrough.close_annotation(&parent, &annotation_document) {

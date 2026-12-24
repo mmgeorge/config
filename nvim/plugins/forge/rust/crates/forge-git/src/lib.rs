@@ -1,8 +1,7 @@
 pub mod checkpoint;
-pub mod completion;
 pub mod config_location;
 pub mod content;
-pub mod coordinator;
+pub mod write_queue;
 pub mod history;
 pub mod identity;
 pub mod mutation;

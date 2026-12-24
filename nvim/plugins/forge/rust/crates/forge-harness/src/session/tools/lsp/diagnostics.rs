@@ -1,10 +1,11 @@
 use crate::session::tools::error::ToolContext;
+use crate::session::tools::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 
 /// Execute lsp_diagnostics within the current turn authority.
 pub(super) async fn execute(
-    runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
-    invocation: crate::session::tools::ControlToolInvocation,
-) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
+    runtime: &mut ControlToolRuntime,
+    invocation: ControlToolInvocation,
+) -> ToolResult<ControlToolResult> {
     let scope = runtime
         .context
         .lsp
@@ -24,8 +25,5 @@ pub(super) async fn execute(
     let message = scope
         .query_with_diagnostics(arguments, diagnostic_paths)
         .await?;
-    Ok(crate::session::tools::ControlToolResult {
-        effect: None,
-        message,
-    })
+    Ok(ControlToolResult::text(message))
 }

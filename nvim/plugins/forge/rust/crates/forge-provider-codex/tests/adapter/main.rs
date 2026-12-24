@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use async_trait::async_trait;
 use forge_provider_api::{
-    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     events::ProviderEventStream,
     input::PromptInput,
     provider::Provider,
@@ -27,7 +27,7 @@ use forge_provider_api::{
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     session::InvocationConfiguration,
     submission::InputReceipt,
-    turn_control::{HostTurnStatus, TurnControl},
+    turn_control::TurnControl,
 };
 use forge_provider_runtime::error::failure;
 use futures_util::{SinkExt, StreamExt};
@@ -45,7 +45,7 @@ struct Session {
     listener: TcpListener,
 }
 
-/// Open a conversation through the adapter's ordinary handshake and resource setup.
+/// Open a thread through the adapter's ordinary handshake and resource setup.
 async fn open_durable() -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
     open(forge_provider_api::SessionHistory::Durable { resume: None }).await
 }
@@ -340,11 +340,11 @@ async fn sibling_survives_binding_close(route: CloseRoute) {
 
     // The other socket's turn can reuse the same request-local identity.
     send(&mut sibling_socket, completed("survey", "failed")).await;
-    let mut own_completion = completed("survey", "completed");
-    own_completion.params.thread_id = "sibling-thread";
-    send(&mut sibling_socket, own_completion).await;
+    let mut sibling_result = completed("survey", "completed");
+    sibling_result.params.thread_id = "sibling-thread";
+    send(&mut sibling_socket, sibling_result).await;
     assert!(matches!(
-        completion(&mut events).await.outcome(),
+        turn_result(&mut events).await.outcome(),
         TurnOutcome::Completed { .. }
     ));
     provider.shutdown(context()).await.unwrap();
@@ -476,11 +476,11 @@ async fn finish(
     status: &str,
 ) -> forge_provider_api::TurnResult {
     send(socket, completed(turn, status)).await;
-    completion(events).await
+    turn_result(events).await
 }
 
 /// Ignore metadata until the adapter reports the turn outcome.
-async fn completion(events: &mut ProviderEventStream) -> forge_provider_api::TurnResult {
+async fn turn_result(events: &mut ProviderEventStream) -> forge_provider_api::TurnResult {
     loop {
         match events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Turn {
@@ -564,7 +564,7 @@ impl ProviderTools for FixtureAuthority {
     ) -> Result<String, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
 }
@@ -577,18 +577,8 @@ impl TurnControl for FixtureAuthority {
     ) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn status(
-        &self,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<HostTurnStatus, ProviderError> {
-        Ok(HostTurnStatus {
-            replay_safe: false,
-            cancelled: false,
-            error: None,
-        })
+    fn is_cancelled(&self, _: &forge_provider_api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -599,8 +589,8 @@ impl InputReceipt for FixtureReceipt {
     fn id(&self) -> &forge_provider_api::SubmissionId {
         &self.0
     }
-    fn attempt_id(&self) -> Result<forge_provider_api::DeliveryAttemptId, ProviderError> {
-        Ok(forge_provider_api::DeliveryAttemptId::new("attempt")?)
+    fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
+        Ok(forge_provider_api::SendAttemptId::new("attempt")?)
     }
     async fn record_sending(
         self: Arc<Self>,
@@ -630,16 +620,16 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
     let authority = Arc::new(FixtureAuthority);
     let scope =
         forge_provider_api::InvocationScope::new(session.binding.thread_id.clone(), invocation);
-    let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
+    let (send, _) = forge_provider_api::submission::SendReporter::channel(
         session.binding.id.clone(),
         scope.clone(),
         forge_provider_api::SubmissionId::try_from("submission").unwrap(),
-        forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+        forge_provider_api::SendAttemptId::new("attempt").unwrap(),
     );
     PromptRequest {
-        dispatch,
+        send,
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: InvocationConfiguration {
@@ -651,7 +641,7 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
         tools: Vec::new(),
         tool_endpoint: None,
         resource_lease: None,
-        attempt_id: forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+        attempt_id: forge_provider_api::SendAttemptId::new("attempt").unwrap(),
         submission_id: forge_provider_api::SubmissionId::try_from("submission".to_owned())
             .expect("fixture identity is valid"),
         // A kind with instructions makes the turn inject one developer message first.

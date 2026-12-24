@@ -270,8 +270,8 @@ local function context_sections(view)
       target.source_kind = read.kind
     end
     target.path = read.path
-    local evidence = read.kind == "instruction" and "Observed load"
-      or target.tokens ~= nil and "Body read" or "Observed read"
+    local evidence = read.kind == "instruction" and "Instruction load reported"
+      or target.tokens ~= nil and "Body read" or "Read reported"
     add_evidence(target, evidence)
     add_evidence(target, ("Exchange %d · Turn %s"):format(read.exchange_ordinal, read.turn_id))
   end
@@ -401,7 +401,7 @@ local function toggle_group(view, row)
 end
 
 ---Open the context snapshot for the composer that received the command.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param host table
 function M.open(state, host)
   local target = state.session

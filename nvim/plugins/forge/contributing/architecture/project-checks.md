@@ -2,7 +2,7 @@
 
 A check belongs to the exchange that requested it. The supervisor owns admission, execution, cancellation and result collection. The exchange owner controls when the result reaches the provider.
 
-The session owns the relationship between a check run and its exchange. `forge-checks` defines selection and result records, `forge-check-adapters` interprets native runner output and `forge-output` provides captured output shared with exchange tools. The session sends the collected result through the same runner that handles other exchange events. [Supervisor](../../rust/crates/forge-harness/src/session/checks/supervisor.rs)
+The session owns the relationship between a check and its exchange. `forge-checks` defines selection and result records, `forge-check-adapters` interprets native command output and `forge-output` provides captured output shared with exchange tools. The session loop delivers collected check results alongside other exchange events. [Supervisor](../../rust/crates/forge-harness/src/session/checks/supervisor.rs) · [Check delivery](../../rust/crates/forge-harness/src/session/run/handlers/checks.rs)
 
 ## Configuration and process ownership
 

@@ -1,6 +1,6 @@
 use crate::error::{Context, Result, ensure};
 pub use forge_exchange::input::{AttachmentSelection, InputAttachment, PromptDraft};
-use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageAttachmentDelivery};
+use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageInput};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ impl AttachmentLabels {
     pub(crate) fn prepare(
         &mut self,
         attachment: &InputAttachment,
-        image_delivery: ImageAttachmentDelivery,
+        image_input: ImageInput,
     ) -> Result<FileAttachment> {
         let path = attachment.path();
         let label = path
@@ -39,7 +39,7 @@ impl AttachmentLabels {
             path,
             &label.to_string_lossy(),
             &self.next(path),
-            image_delivery,
+            image_input,
         )
     }
 }
@@ -47,9 +47,9 @@ impl AttachmentLabels {
 /// Check one source independently of its eventual position in a submission.
 pub(crate) fn prepare(
     attachment: &InputAttachment,
-    image_delivery: ImageAttachmentDelivery,
+    image_input: ImageInput,
 ) -> Result<FileAttachment> {
-    AttachmentLabels::default().prepare(attachment, image_delivery)
+    AttachmentLabels::default().prepare(attachment, image_input)
 }
 
 /// Resolve attached paths without opening their files.
@@ -76,7 +76,7 @@ pub(crate) fn render_source_references(
 /// Verify that each selected path can be opened as a source file.
 pub(crate) fn validate_source_references(attachments: &[InputAttachment]) -> Result<()> {
     for attachment in attachments {
-        prepare(attachment, ImageAttachmentDelivery::SourcePath)?;
+        prepare(attachment, ImageInput::SourcePath)?;
     }
     Ok(())
 }
@@ -127,7 +127,7 @@ fn prepare_source_file(
     path: &Path,
     label: &str,
     reference: &str,
-    image_delivery: ImageAttachmentDelivery,
+    image_input: ImageInput,
 ) -> Result<FileAttachment> {
     let source = std::fs::metadata(path)
         .with_context(|| format!("inspect attachment {}", path.display()))?;
@@ -153,7 +153,7 @@ fn prepare_source_file(
         .with_context(|| format!("read attachment {}", path.display()))?;
     let media_type = detect_media_type(&prefix);
     let contents =
-        if image_delivery == ImageAttachmentDelivery::Inline && media_type.starts_with("image/") {
+        if image_input == ImageInput::Inline && media_type.starts_with("image/") {
             file.read_to_end(&mut prefix)
                 .with_context(|| format!("read attachment {}", path.display()))?;
             AttachmentContents::InlineImage(Arc::new(prefix))

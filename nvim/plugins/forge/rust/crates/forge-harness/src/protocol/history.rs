@@ -1,6 +1,6 @@
 //! Session history queries available without activating a conversation owner.
 
-use crate::history::{SavedTranscriptDetail, SavedTranscriptTarget};
+use forge_transcript::history::{SavedExpansion, SavedTranscriptDetail};
 use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ pub struct TranscriptFocus {
 pub struct DetailRequest {
     #[serde(default)]
     pub width: WidthProfile,
-    pub target: SavedTranscriptTarget,
+    pub target: SavedExpansion,
 }
 
 impl RpcRequest for DetailRequest {
@@ -55,11 +55,11 @@ impl RpcRequest for DetailRequest {
 pub struct TranscriptResponse {
     #[serde(flatten)]
     pub snapshot: BufferSnapshot,
-    pub session: crate::session::HarnessSession,
+    pub session: crate::session::SessionInfo,
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
-    pub target: Vec<SavedTranscriptTarget>,
+    pub target: Vec<SavedExpansion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_block: Option<BlockId>,
 }

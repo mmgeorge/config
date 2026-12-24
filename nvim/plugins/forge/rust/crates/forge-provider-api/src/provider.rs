@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 
 use crate::{
-    capability::{ProviderFeature, UnsupportedCapability},
+    capability::{ProviderFeature, UnsupportedCapabilityError},
     catalog::{InstructionSource, McpDefinition, McpQuery, QueryContext, SkillDefinition},
     terminal::{TerminalId, TerminalInventory},
     *,
@@ -17,39 +17,6 @@ pub struct TemporaryGenerationOperations {
     pub submit: Option<OperationId>,
     pub close: Option<OperationId>,
     pub binding: Option<BindingId>,
-}
-
-impl TemporaryGenerationOperations {
-    /// Release each private record after its worker and interruption cleanup join.
-    pub async fn release(
-        &self,
-        open: &retained_operation::Store<SessionRequestIdentity, OpenedSession>,
-        models: &retained_operation::Store<QueryContext, Vec<ProviderModel>>,
-        submit: &retained_operation::Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
-        close: &retained_operation::Store<BindingId, ()>,
-    ) -> Result<(), ProviderError> {
-        let outcomes = tokio::join!(
-            open.release_utility_operation(self.open.as_ref()),
-            models.release_utility_operation(self.models.as_ref()),
-            submit.release_utility_operation(self.submit.as_ref()),
-            close.release_utility_operation(self.close.as_ref()),
-        );
-        let mut failures = [outcomes.0, outcomes.1, outcomes.2, outcomes.3]
-            .into_iter()
-            .filter_map(Result::err);
-        let Some(primary) = failures.next() else {
-            return Ok(());
-        };
-        let secondary: Vec<_> = failures.collect();
-        if secondary.is_empty() {
-            Err(primary)
-        } else {
-            Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary,
-            })
-        }
-    }
 }
 
 /// Own native resources behind exactly scoped provider-neutral operations.
@@ -67,7 +34,7 @@ impl TemporaryGenerationOperations {
 /// uncertainty. Every returned error path owns its required revocation and cleanup; a native
 /// future returning cancellation may complete before an observation interruption hook runs.
 /// Open transfers its sole stream once; a second completed transfer reports
-/// [`ProviderFailureKind::OperationResultTaken`] without allocating another binding.
+/// [`ProviderErrorKind::OperationResultTaken`] without allocating another binding.
 ///
 /// An operation future establishes its documented completion boundary. Stream observations
 /// establish execution history; native settlement additionally proves foreground collection.
@@ -93,23 +60,23 @@ pub trait Provider: Send + Sync + 'static {
     /// Read the registration baseline or one exact binding's negotiated capabilities.
     ///
     /// Never start a process or probe the provider here. A stale binding must fail even
-    /// if the same conversation has since opened on a different binding.
+    /// if the same thread has since opened on a different binding.
     async fn capabilities(
         &self,
         _binding: Option<&BindingId>,
     ) -> Result<CapabilityManifest, ProviderError> {
-        Err(ProviderFailure::new(ProviderOperation::Inspect, ProviderFailureKind::Rejected).into())
+        Err(ProviderOperationError::new(ProviderOperation::Inspect, ProviderErrorKind::Rejected).into())
     }
 
     /// Select how the adapter receives verified images. Negotiated capability checks
     /// still run at native dispatch.
-    fn image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {
-        crate::input::ImageAttachmentDelivery::SourcePath
+    fn image_input(&self) -> crate::input::ImageInput {
+        crate::input::ImageInput::SourcePath
     }
 
     /// Select how the adapter receives images from earlier undelivered input.
-    fn recovered_image_attachment_delivery(&self) -> crate::input::ImageAttachmentDelivery {
-        self.image_attachment_delivery()
+    fn recovered_image_input(&self) -> crate::input::ImageInput {
+        self.image_input()
     }
 
     /// Open fresh or resumed history together with a fresh binding, negotiated support, and its sole reader.
@@ -158,7 +125,7 @@ pub trait Provider: Send + Sync + 'static {
                 ProviderFeature::NativeFork
             }
         };
-        Err(UnsupportedCapability(feature).into())
+        Err(UnsupportedCapabilityError(feature).into())
     }
 
     /// Copy native history once and optionally transfer the resulting configured binding.
@@ -204,7 +171,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<CompactionResult, ProviderError> {
         context.check_admission(ProviderOperation::ThreadCompact)?;
         let _ = (binding, request);
-        Err(UnsupportedCapability(ProviderFeature::NativeCompact).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::NativeCompact).into())
     }
 
     /// Discard settled native history after the requested checkpoint on an idle binding.
@@ -219,7 +186,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::ThreadRewind)?;
         let _ = (binding, request);
-        Err(UnsupportedCapability(ProviderFeature::NativeConversationRewind).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::NativeThreadRewind).into())
     }
 
     /// Revoke admission and callback authority before transport waits, then collect the entire binding.
@@ -286,7 +253,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<SteeringAcceptance, ProviderError> {
         context.check_admission(ProviderOperation::TurnSteer)?;
         let _ = (binding, request);
-        Err(UnsupportedCapability(ProviderFeature::NativeSteer).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::NativeSteer).into())
     }
 
     /// Retract only the authorized cancelled submission at its checked settled history boundary.
@@ -302,7 +269,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<InputRetractOutcome, ProviderError> {
         context.check_admission(ProviderOperation::InputRetract)?;
         let _ = (binding, request);
-        Err(UnsupportedCapability(ProviderFeature::NativeTurnRollback).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::NativeTurnRollback).into())
     }
 
     /// Close provider admission and collect every binding, pending open, utility operation, and shared runtime.
@@ -332,13 +299,13 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Vec<ProviderModel>, ProviderError> {
         context.check_admission(ProviderOperation::ModelList)?;
         let _ = query;
-        Err(UnsupportedCapability(ProviderFeature::ModelSelection).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::ModelSelection).into())
     }
 
     /// Read account and native session usage through an exact open binding.
     ///
     /// Return an empty observation when the provider exposes no reading. A read
-    /// can run during a turn and may not open or reconfigure a conversation.
+    /// can run during a turn and may not open or reconfigure a thread.
     async fn usage_read(
         &self,
         context: OperationContext,
@@ -348,7 +315,7 @@ pub trait Provider: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Read billing details through an open binding without opening a target conversation.
+    /// Read billing details through an open binding without opening a target thread.
     async fn usage_breakdown(
         &self,
         context: OperationContext,
@@ -381,7 +348,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Vec<SkillDefinition>, ProviderError> {
         context.check_admission(ProviderOperation::SkillList)?;
         let _ = query;
-        Err(UnsupportedCapability(ProviderFeature::SkillCatalog).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::SkillCatalog).into())
     }
 
     /// Read discovered instruction paths for an exact binding without changing selection.
@@ -394,7 +361,7 @@ pub trait Provider: Send + Sync + 'static {
         let _ = binding;
         Err(ProviderError::failure(
             ProviderOperation::Inspect,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
 
@@ -419,7 +386,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Vec<McpDefinition>, ProviderError> {
         context.check_admission(ProviderOperation::McpList)?;
         let _ = query;
-        Err(UnsupportedCapability(ProviderFeature::McpCatalog).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::McpCatalog).into())
     }
 
     /// Read ordered todos from an existing binding without starting a session.
@@ -430,7 +397,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<Vec<crate::Todo>, ProviderError> {
         context.check_admission(ProviderOperation::GetTodos)?;
         let _ = binding;
-        Err(UnsupportedCapability(ProviderFeature::Todos).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::Todos).into())
     }
 
     /// Read shells owned by the exact binding independently of foreground execution.
@@ -443,7 +410,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<TerminalInventory, ProviderError> {
         context.check_admission(ProviderOperation::TerminalList)?;
         let _ = binding;
-        Err(UnsupportedCapability(ProviderFeature::BackgroundTerminals).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTerminals).into())
     }
 
     /// Stop the typed terminal belonging to the exact binding without cancelling unrelated work.
@@ -457,7 +424,7 @@ pub trait Provider: Send + Sync + 'static {
     ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TerminalTerminate)?;
         let _ = (binding, terminal);
-        Err(UnsupportedCapability(ProviderFeature::BackgroundTermination).into())
+        Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTermination).into())
     }
 }
 
@@ -479,9 +446,9 @@ impl CompactionRequest {
             }
             EventScope::SessionOperation { .. }
             | EventScope::Binding { .. }
-            | EventScope::Invocation { .. } => Err(ProviderFailure::new(
+            | EventScope::Invocation { .. } => Err(ProviderOperationError::new(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::OperationConflict,
+                ProviderErrorKind::OperationConflict,
             )
             .into()),
         }

@@ -32,7 +32,7 @@ fn complete() -> ControlToolDefinition {
         name: COMPLETE,
         description: "Complete an active Goal task only when its objective and all required work are satisfied. Not for \
                 Implement tasks, which use plan_complete. This records a request for Harness to resolve when the exchange closes.",
-        input_schema: input_schema::<Completion>(),
+        input_schema: input_schema::<GoalSummary>(),
     }
 }
 
@@ -49,7 +49,7 @@ fn status() -> ControlToolDefinition {
 /// Capture the reported summary for replay after task admission.
 #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Completion {
+pub struct GoalSummary {
     pub summary: String,
 }
 

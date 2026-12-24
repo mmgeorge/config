@@ -17,7 +17,7 @@ local M = {}
 ---@param source ForgePlanTestRow[]
 ---@param selected ForgePlanTestSelection[]
 ---@return ForgePlanTestRow[]
-function M.project(source, selected)
+function M.render(source, selected)
   local removed, retained_file, seen = {}, {}, {}
   for _, test in ipairs(selected) do removed[vim.json.encode({ test.file, test.name })] = true end
   local counts = { new = 0, modified = 0, removed = 0, reused = 0 }
@@ -30,12 +30,12 @@ function M.project(source, selected)
   end
   local preview = {}
   for index, row in ipairs(source) do
-    local projected = vim.tbl_extend("force", {}, row)
-    preview[index] = projected
+    local preview_row = vim.tbl_extend("force", {}, row)
+    preview[index] = preview_row
     if type(row.test) == "table" then
       local identity = vim.json.encode({ row.test.file, row.test.name })
       if removed[identity] then
-        projected.hidden = true
+        preview_row.hidden = true
         if not seen[identity] and type(row.test_change) == "string" then
           counts[row.test_change] = counts[row.test_change] - 1
           local file = file_counts[row.test.file]

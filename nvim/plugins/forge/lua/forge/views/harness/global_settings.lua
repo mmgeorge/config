@@ -95,7 +95,7 @@ end
 
 --- Edit explicit preferences without creating or resuming a Harness session.
 ---@param host table
----@param source? {workspace: string, provider?: string, session?: table, state?: ForgeHarnessPresentationState, on_model_change?: fun()}
+---@param source? {workspace: string, provider?: string, session?: table, state?: ForgeHarnessViewState, on_model_change?: fun()}
 ---@param resume_state? ForgePickerResumeState
 function M.open(host, source, resume_state)
   sequence = sequence + 1
@@ -167,7 +167,7 @@ function M.open(host, source, resume_state)
           completed(not save_failure and loaded)
         end
         -- Refresh the session's running values separately from the defaults shown in this scope.
-        if not save_failure and state.source and state.source.presentation then
+        if not save_failure and state.source and state.source.transcript_view then
           for _, key in ipairs({ "auto_scroll_timeline", "access", "subagent_tools", "lsp_tools", "session_tools" }) do
             if not vim.deep_equal(previous[key], desired[key]) then
               require("forge.views.harness.session_sync").synchronize_state(function() target.refresh(finish) end, state.source)

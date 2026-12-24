@@ -2,7 +2,7 @@
 
 The host shares repository storage, network access and a mutation queue across issue and [pull request review](pull-request-review.md) documents. Neovim owns local editing and presentation. The boundary matters when a request reaches GitHub but its confirmation never reaches the editor.
 
-`forge-github` owns remote access, storage and the mutation queue. `forge-github-documents` owns issue and review documents and their separate publication lifetimes. Both documents save through the same draft revision checks for the issue or pull request. [GitHub service](../../rust/crates/forge-github/src/service.rs) · [GitHub documents](../../rust/crates/forge-github-documents/src/lib.rs)
+`forge-github` handles remote requests, repository storage and the mutation queue. `forge-github-view` keeps editable issue and review documents open, renders their views and tracks their save results. Both views use draft revision checks for the underlying issue or pull request. [GitHub service](../../rust/crates/forge-github/src/service.rs) · [GitHub views](../../rust/crates/forge-github-view/src/lib.rs)
 
 ## GitHub HTTP client
 
@@ -52,7 +52,7 @@ The picker matches Git remotes to the PR's base repository before reading local 
 
 ## Issue details and metadata
 
-The host owns the issue snapshot, published comments and saved field baselines. Neovim projects them into an editable document with a [metadata sidebar](../../lua/github/sidebar.lua). Issues and pull requests share field pickers and comment rendering. Rendered Markdown retains source positions so links and edits address the original text even when lines wrap.
+The host keeps the issue snapshot, published comments and saved field values. Neovim displays them in an editable document with a metadata sidebar. Issues and pull requests share field pickers and comment rendering. Rendered Markdown retains source positions so links and edits address the original text even when lines wrap. [Issue editor](../../rust/crates/forge-github-view/src/issues/editor.rs) · [Metadata sidebar](../../lua/github/sidebar.lua)
 
 Saving captures the selected fields. The host checks current remote values, merges label and assignee changes by identity and rejects conflicting scalar edits. Confirmation advances only the submitted baseline. Text typed during the request stays dirty. A changed conversation can require another confirmation before a new comment is posted.
 
@@ -64,6 +64,6 @@ Notification rows use thread IDs independently of the issue or pull request they
 
 The queue orders writes to the same resource while unrelated resources can progress independently. A multi-step operation retains ownership across its steps. The host keeps admitted work alive if the editor stops waiting and records confirmed steps for recovery.
 
-A failure before dispatch can establish rejection. A lost response after dispatch can leave a write uncertain. A request ID correlates a response but cannot make replay safe. The queue blocks further writes to the resource until reconciliation addresses the unresolved operation. Reading a pull request title, for example, cannot settle a comment creation. The queue tracks uncertainty in memory, while the review service also saves submitted captures for recovery across restarts.
+A failure before sending can establish rejection. If GitHub receives a write but its response is lost, replaying the request could repeat the write. The queue blocks further writes to that resource until Forge can establish the original outcome. Reading a pull request title, for example, cannot settle a comment creation. The queue tracks uncertainty in memory. The review service also saves submitted requests to support recovery after restart. [Mutation queue](../../rust/crates/forge-github/src/queue.rs) · [Review mutations](../../rust/crates/forge-github/src/review_mutation.rs)
 
 If a project write loses confirmation, the service retains the affected resource, membership and field in the queue. It checks the remote state on refresh while holding the same resource’s queue lease. A match for the desired value confirms the edit. A match for the original value leaves the local edit staged for an explicit retry. A conflicting value, incomplete read or replaced item leaves the local edit available for review. The queue requires evidence for the same operation before releasing its uncertainty. [Project writes](../../rust/crates/forge-github/src/service.rs)

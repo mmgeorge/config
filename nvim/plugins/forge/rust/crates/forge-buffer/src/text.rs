@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ContractError;
 
-/// A text snapshot shares retained pages while a live owner replaces its tail.
+/// A text snapshot shares retained pages while an editor replaces its tail.
 #[derive(Debug, Clone, Default)]
 pub struct BufferText {
     root: Option<Arc<RowNode>>,

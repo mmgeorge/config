@@ -315,15 +315,15 @@ impl RustNextestAdapter {
         selector: Option<&forge_checks::explicit::Selector>,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        let run = self.prepare(context, selection, selector, events).await?;
-        self.execute(context, run, None, events).await
+        let run = self.build_and_list(context, selection, selector, events).await?;
+        self.run_groups(context, run, None, events).await
     }
 
     /// Release the build slot through `ready` once the selected executables are archived.
     ///
     /// Supply the planned case count once and use the granted workers across all groups.
     /// Empty plans, failed discovery and failed archives leave the build slot with the caller.
-    pub async fn run_scheduled<'pool, F>(
+    pub async fn run_archived<'pool, F>(
         &self,
         context: &AdapterContext<'_>,
         selection: &TestSelection,
@@ -334,7 +334,7 @@ impl RustNextestAdapter {
     where
         F: Future<Output = Result<tokio::sync::SemaphorePermit<'pool>, AdapterError>> + Send,
     {
-        let run = self.prepare(context, selection, selector, events).await?;
+        let run = self.build_and_list(context, selection, selector, events).await?;
         if run.case_count == 0 {
             events.accept(TestEvent::Complete)?;
             return Ok(RunExit {
@@ -351,18 +351,18 @@ impl RustNextestAdapter {
             name: TestPhase::Run,
             message: None,
         })?;
-        self.execute(context, run, Some((&archive, workers)), events)
+        self.run_groups(context, run, Some((&archive, workers)), events)
             .await
     }
 
-    /// Validate case eligibility before scheduling any executable.
-    async fn prepare(
+    /// Build the requested binaries and publish their eligible test cases.
+    async fn build_and_list(
         &self,
         context: &AdapterContext<'_>,
         selection: &TestSelection,
         selector: Option<&forge_checks::explicit::Selector>,
         events: &mut TestEventSink,
-    ) -> Result<PreparedRun, AdapterError> {
+    ) -> Result<NextestRun, AdapterError> {
         use forge_checks::explicit::{CaseAddress, Selector};
         // Publish the exact case set before starting any test execution.
         events.accept(TestEvent::Phase {
@@ -405,7 +405,7 @@ impl RustNextestAdapter {
             items,
             widened: filter.widened,
         })?;
-        Ok(PreparedRun {
+        Ok(NextestRun {
             workspace,
             version,
             scope: filter.scope,
@@ -419,7 +419,7 @@ impl RustNextestAdapter {
     async fn archive(
         &self,
         context: &AdapterContext<'_>,
-        run: &PreparedRun,
+        run: &NextestRun,
         events: &mut TestEventSink,
     ) -> Result<TestArchive, AdapterError> {
         let archive = TestArchive::new()?;
@@ -450,14 +450,14 @@ impl RustNextestAdapter {
     }
 
     /// Collect every execution group using the same build and worker allocation.
-    async fn execute(
+    async fn run_groups(
         &self,
         context: &AdapterContext<'_>,
-        run: PreparedRun,
-        scheduled: Option<(&TestArchive, NonZeroUsize)>,
+        run: NextestRun,
+        archived: Option<(&TestArchive, NonZeroUsize)>,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        let PreparedRun {
+        let NextestRun {
             workspace,
             version,
             scope,
@@ -478,7 +478,7 @@ impl RustNextestAdapter {
             if plan.names.is_empty() {
                 continue;
             }
-            let (mut args, _extraction) = match scheduled {
+            let (mut args, _extraction) = match archived {
                 Some((archive, workers)) => {
                     let (args, directory) = archive.arguments(self, &expression, workers)?;
                     (args, Some(directory))
@@ -567,7 +567,7 @@ impl RustNextestAdapter {
                 result = exit;
             }
         }
-        // Certify completion only after every owned process and terminal case is collected.
+        // Confirm each test group ended before reporting the final result.
         if let Some(error) = execution_failure {
             return Err(error);
         }
@@ -577,7 +577,7 @@ impl RustNextestAdapter {
 }
 
 /// Bind the selected binaries and case groups to the discovery that produced them.
-struct PreparedRun {
+struct NextestRun {
     workspace: WorkspaceModel,
     version: NextestVersion,
     scope: CargoScope,
@@ -821,7 +821,7 @@ mod tests {
     /// Keep colliding groups isolated after releasing Cargo. The public adapter launches real
     /// processes and its case reports cannot reveal a rebuild against the shared target.
     #[test]
-    fn scheduled_groups_share_only_the_archive() -> Result<(), AdapterError> {
+    fn archived_groups_share_only_the_archive() -> Result<(), AdapterError> {
         let mut options = RustNextestOptions::default();
         options.cargo_args.push("--target-dir=shared".into());
         let adapter = RustNextestAdapter::new(options)?;

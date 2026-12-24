@@ -4,7 +4,7 @@ globs:
   - 'nvim/plugins/forge/rust/crates/forge-provider*/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/provider/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/input*.rs'
-  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/tools/runtime.rs'
+  - 'nvim/plugins/forge/rust/crates/forge-harness/src/session/tools.rs'
   - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/runtime/retry.rs'
   - 'nvim/plugins/forge/rust/crates/forge-harness-service/tests/service/**/steering.rs'
 ---

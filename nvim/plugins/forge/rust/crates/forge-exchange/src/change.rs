@@ -1,8 +1,8 @@
-//! Preserve reported edits for attribution and count workspace effects separately.
+//! Preserve reported edits for attribution and count workspace changes separately.
 pub mod replay;
 
-use crate::{ConversationSection, Exchange, turn::ToolCall};
-use forge_diff::patch::UnifiedPatch;
+use crate::{Exchange, turn::ToolCall};
+use forge_diff::patch::{PatchStats, UnifiedPatch};
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use std::collections::{BTreeSet, HashSet};
 
@@ -60,7 +60,7 @@ impl ProviderChangeIndex {
     }
 
     /// Count reported workspace paths and the textual rows of their successful edits.
-    pub fn workspace_stats(section: ConversationSection<'_>) -> forge_diff::patch::PatchStats {
+    pub fn workspace_stats(exchange: &Exchange) -> PatchStats {
         let mut paths = BTreeSet::new();
         let mut additions = 0;
         let mut deletions = 0;
@@ -77,8 +77,8 @@ impl ProviderChangeIndex {
                 }
             }
         };
-        reported_changes(section.exchange).for_each(record);
-        forge_diff::patch::PatchStats {
+        reported_changes(exchange).for_each(record);
+        PatchStats {
             file_count: paths.len(),
             additions,
             deletions,
@@ -105,11 +105,11 @@ pub fn workspace_line_counts(exchange: &Exchange) -> Option<(u64, u64)> {
     let host_items: HashSet<_> = exchange
         .host_file_changes
         .iter()
-        .filter_map(|effect| {
-            effect
+        .filter_map(|change| {
+            change
                 .native_item_id
                 .as_ref()
-                .map(|id| (&effect.scope, id.as_str()))
+                .map(|id| (&change.scope, id.as_str()))
         })
         .collect();
     let native_changes = exchange.tools().filter_map(|(turn, tool)| {
@@ -120,7 +120,7 @@ pub fn workspace_line_counts(exchange: &Exchange) -> Option<(u64, u64)> {
     let host_changes = exchange
         .host_file_changes
         .iter()
-        .map(|effect| &effect.changes);
+        .map(|change| &change.changes);
     native_changes
         .chain(host_changes)
         .try_fold((0, 0), add_workspace_lines)
@@ -140,7 +140,7 @@ fn reported_changes(interaction: &Exchange) -> impl Iterator<Item = &ProviderFil
             interaction
                 .host_file_changes
                 .iter()
-                .flat_map(|effect| effect.changes.files()),
+                .flat_map(|change| change.changes.files()),
         )
 }
 
@@ -198,29 +198,36 @@ fn operation_line_counts(change: &ProviderFileChange) -> Option<(u64, u64)> {
 }
 
 #[derive(Default)]
-struct FileProjection {
+struct FilePatch {
     old_path: Option<String>,
     new_path: Option<String>,
     hunk_list: Vec<String>,
 }
 
-#[derive(Default)]
-/// Accumulates reported edit operations without claiming a net workspace comparison.
-pub struct ProviderDiffBuilder {
-    projection: Vec<FileProjection>,
-}
+/// Render patch text for reported edit operations.
+pub struct ProviderDiffBuilder;
 
 impl ProviderDiffBuilder {
     /// Build a unified operation diff from successful provider file-change tools.
     pub fn build(tool_list: &[ToolCall]) -> Option<String> {
-        let mut builder = Self::default();
-        builder.record_tools(tool_list.iter());
-        builder.finish()
+        Self::from_changes(
+            tool_list
+                .iter()
+                .filter(|tool| successful_file_change(tool))
+                .flat_map(|tool| tool.change.files()),
+        )
     }
 
     /// Render actual committed host operations separately from native tool snapshots.
     pub fn build_changes(changes: &ProviderChangeSet) -> Option<String> {
         Self::from_changes(changes.files().iter())
+    }
+
+    /// Count the displayed edits when the operations produce a usable patch.
+    pub fn display_stats(changes: &ProviderChangeSet) -> Option<PatchStats> {
+        let text = Self::build_changes(changes)?;
+        let patch = UnifiedPatch::parse(&text).ok()?.display().ok()?;
+        Some(patch.stats())
     }
 
     /// Render the plan operations in this report using the standard provider diff format.
@@ -233,41 +240,18 @@ impl ProviderDiffBuilder {
         )
     }
 
-    /// Include successful edits from each provider turn in an exchange.
-    pub fn record(&mut self, exchange: &Exchange) {
-        for change in reported_changes(exchange) {
-            merge_change(&mut self.projection, change);
-        }
-    }
-
-    fn record_tools<'tool>(&mut self, tool_list: impl Iterator<Item = &'tool ToolCall>) {
-        for tool in tool_list {
-            if !successful_file_change(tool) {
-                continue;
-            }
-            for change in tool.change.files() {
-                merge_change(&mut self.projection, change);
-            }
-        }
-    }
-
-    /// Emit one file section per reported path, preserving successive edit hunks.
-    pub fn finish(self) -> Option<String> {
-        let mut output = String::new();
-        for projection in self.projection {
-            render_projection(&mut output, projection);
-        }
-        (!output.is_empty()).then_some(output)
-    }
-
     fn from_changes<'change>(
         changes: impl Iterator<Item = &'change ProviderFileChange>,
     ) -> Option<String> {
-        let mut builder = Self::default();
+        let mut patches = Vec::new();
         for change in changes {
-            merge_change(&mut builder.projection, change);
+            merge_change(&mut patches, change);
         }
-        builder.finish()
+        let mut output = String::new();
+        for patch in patches {
+            render_patch(&mut output, patch);
+        }
+        (!output.is_empty()).then_some(output)
     }
 }
 
@@ -275,23 +259,23 @@ fn successful_file_change(tool: &ToolCall) -> bool {
     tool.kind == "file_change" && !tool.failed && tool.state() == crate::turn::ToolState::Completed
 }
 
-fn merge_change(projection_list: &mut Vec<FileProjection>, change: &ProviderFileChange) {
+fn merge_change(patches: &mut Vec<FilePatch>, change: &ProviderFileChange) {
     let path = normalize_path(&change.path);
     let move_path = change.move_path.as_deref().map(normalize_path);
     let hunk_list = operation_hunk_list(change.kind, &change.diff);
-    if let Some(projection) = projection_list.iter_mut().find(|projection| {
-        projection.new_path.as_deref() == Some(path.as_str())
-            || projection.old_path.as_deref() == Some(path.as_str())
+    if let Some(patch) = patches.iter_mut().find(|patch| {
+        patch.new_path.as_deref() == Some(path.as_str())
+            || patch.old_path.as_deref() == Some(path.as_str())
     }) {
-        projection.new_path = match change.kind {
+        patch.new_path = match change.kind {
             ProviderChangeKind::Delete => None,
             ProviderChangeKind::Move => move_path.or_else(|| Some(path.clone())),
             ProviderChangeKind::Add | ProviderChangeKind::Update => Some(path.clone()),
         };
-        projection.hunk_list.extend(hunk_list);
+        patch.hunk_list.extend(hunk_list);
     } else {
         let (old_path, new_path) = operation_path(change.kind, &path, move_path.as_deref());
-        projection_list.push(FileProjection {
+        patches.push(FilePatch {
             old_path,
             new_path,
             hunk_list,
@@ -377,18 +361,18 @@ fn operation_hunk_list(kind: ProviderChangeKind, diff: &str) -> Vec<String> {
     .collect()
 }
 
-fn render_projection(output: &mut String, projection: FileProjection) {
-    let Some(label_path) = projection
+fn render_patch(output: &mut String, patch: FilePatch) {
+    let Some(label_path) = patch
         .new_path
         .as_deref()
-        .or(projection.old_path.as_deref())
+        .or(patch.old_path.as_deref())
     else {
         return;
     };
-    let old_path = projection.old_path.as_deref().unwrap_or("/dev/null");
-    let new_path = projection.new_path.as_deref().unwrap_or("/dev/null");
-    let git_old = projection.old_path.as_deref().unwrap_or(label_path);
-    let git_new = projection.new_path.as_deref().unwrap_or(label_path);
+    let old_path = patch.old_path.as_deref().unwrap_or("/dev/null");
+    let new_path = patch.new_path.as_deref().unwrap_or("/dev/null");
+    let git_old = patch.old_path.as_deref().unwrap_or(label_path);
+    let git_new = patch.new_path.as_deref().unwrap_or(label_path);
     output.push_str(&format!("diff --git a/{git_old} b/{git_new}\n"));
     if old_path == "/dev/null" {
         output.push_str("--- /dev/null\n");
@@ -400,7 +384,7 @@ fn render_projection(output: &mut String, projection: FileProjection) {
     } else {
         output.push_str(&format!("+++ b/{new_path}\n"));
     }
-    for hunk in projection.hunk_list {
+    for hunk in patch.hunk_list {
         output.push_str(&hunk);
         output.push('\n');
     }

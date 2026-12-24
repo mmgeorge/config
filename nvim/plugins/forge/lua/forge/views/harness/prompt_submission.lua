@@ -10,13 +10,13 @@ local input_state = require("forge.views.harness.input_state")
 local M = {}
 
 ---Submit the captured composer draft once the view can transfer its ownership.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param draft ForgePromptDraft
----@param delivery_text? string
+---@param sent_text? string
 ---@param completed? fun(failure?: string)
-function M.submit_composer(state, draft, delivery_text, completed)
+function M.submit_composer(state, draft, sent_text, completed)
   local context, failure
-  if state.presentation then context, failure = state.presentation.capture_prompt()
+  if state.transcript_view then context, failure = state.transcript_view.capture_prompt()
   else failure = "Harness composer is not ready" end
   if not context then
     assert(failure)
@@ -25,7 +25,7 @@ function M.submit_composer(state, draft, delivery_text, completed)
   end
   require("forge.text").invalidate(context.buffer)
   recap.clear(state)
-  composer_draft.dismiss_completion(state.composer_buf)
+  composer_draft.dismiss_suggestions(state.composer_buf)
   local restore
   if (draft.text:find("%S") or #draft.attachments > 0)
     and vim.api.nvim_buf_is_valid(context.buffer) and context.is_current() then
@@ -35,21 +35,21 @@ function M.submit_composer(state, draft, delivery_text, completed)
   M.submit(state, draft, function(send_failure)
     if completed then completed(send_failure) end
     winbar.refresh(state)
-  end, restore, delivery_text)
+  end, restore, sent_text)
 end
 
----Submit a draft to a session and restore it if the host rejects delivery.
----@param state ForgeHarnessPresentationState
+---Submit a draft to a session and restore it if the host rejects it.
+---@param state ForgeHarnessViewState
 ---@param draft ForgePromptDraft
 ---@param completed fun(failure?: string)
 ---@param restore? fun(check_only?: boolean): boolean
----@param delivery_text? string
-function M.submit(state, draft, completed, restore, delivery_text)
+---@param sent_text? string
+function M.submit(state, draft, completed, restore, sent_text)
   if not draft.text:find("%S") and #draft.attachments == 0 then
     completed("Prompt requires text or an attachment")
     return
   end
-  local submitted_text = delivery_text or M.without_leading_blank_lines(draft.text)
+  local submitted_text = sent_text or M.without_leading_blank_lines(draft.text)
   local authored = draft.text ~= submitted_text
     and { text = draft.text, attachments = draft.attachments } or nil
   input_state.submit(state, {
@@ -83,10 +83,10 @@ function M.report_uninitialized(state, title)
 end
 
 ---Preserve drafts when the owner cannot execute them, while leaving navigation available.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return boolean
 function M.admit_execution(state)
-  local unavailable = state.startup_failure or activity.unavailable_reason(state)
+  local unavailable = state.provider_open_failure or activity.unavailable_reason(state)
   if not unavailable then return true end
   notifications.error("Session unavailable: " .. unavailable, "ForgeHarness")
   return false

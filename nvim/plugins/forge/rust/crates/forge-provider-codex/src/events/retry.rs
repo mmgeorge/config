@@ -1,5 +1,5 @@
 use crate::events::decode::NativeField;
-use forge_provider_api::{ProviderFailureKind, retry::RetryCategory};
+use forge_provider_api::{ProviderErrorKind, retry::RetryCategory};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -37,8 +37,8 @@ struct ConnectionFailure {
 }
 
 impl ErrorInfo<'_> {
-    fn kind(&self) -> ProviderFailureKind {
-        use ProviderFailureKind as Kind;
+    fn kind(&self) -> ProviderErrorKind {
+        use ProviderErrorKind as Kind;
         match self {
             Self::Code("contextWindowExceeded") => Kind::ContextLimit,
             Self::Code("usageLimitExceeded") => Kind::Quota,
@@ -67,19 +67,19 @@ impl ErrorInfo<'_> {
 
 impl Failure<'_> {
     /// Classify only typed codes, never provider message text.
-    pub(crate) fn kind(&self) -> ProviderFailureKind {
+    pub(crate) fn kind(&self) -> ProviderErrorKind {
         self.codex_error_info
             .as_ref()
-            .map_or(ProviderFailureKind::Unknown, ErrorInfo::kind)
+            .map_or(ProviderErrorKind::Unknown, ErrorInfo::kind)
     }
 
     /// Classify a failed completion without treating response stream loss as a refusal.
-    pub(crate) fn terminal_kind(&self) -> ProviderFailureKind {
+    pub(crate) fn terminal_kind(&self) -> ProviderErrorKind {
         match &self.codex_error_info {
             Some(ErrorInfo::Connection(
                 ConnectionError::ResponseStreamConnectionFailed(_)
                 | ConnectionError::ResponseStreamDisconnected(_),
-            )) => ProviderFailureKind::Transport,
+            )) => ProviderErrorKind::Transport,
             _ => self.kind(),
         }
     }
@@ -119,7 +119,7 @@ pub fn transient_category(error: &Failure<'_>) -> Option<RetryCategory> {
         ErrorInfo::Connection(_)
             if matches!(
                 info.kind(),
-                ProviderFailureKind::Transport | ProviderFailureKind::Timeout
+                ProviderErrorKind::Transport | ProviderErrorKind::Timeout
             ) =>
         {
             Some(RetryCategory::TemporaryTransport)

@@ -1,4 +1,4 @@
-//! Exercise complete documents through the same engine and source projection as Status.
+//! Exercise complete documents through the same engine and source diff view as Status.
 
 mod bash;
 mod c;
@@ -62,7 +62,7 @@ use forge_diff::{
     source::{Document, PairId},
     test_support::assert_inverse,
 };
-use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
 use forge_syntax::{
     profile::{Measurement, ProfileSink},
     source::SourceVersion,
@@ -94,8 +94,8 @@ struct Comparison {
 }
 
 impl Comparison {
-    fn view(&self) -> SourceDiffProjection {
-        SourceDiffProjection::new(
+    fn view(&self) -> SourceDiffView {
+        SourceDiffView::new(
             self.diff.handle(PAIR).unwrap(),
             self.before.clone(),
             self.after.clone(),
@@ -103,7 +103,7 @@ impl Comparison {
         )
     }
 
-    fn combined(&self) -> SourceDiffProjection {
+    fn combined(&self) -> SourceDiffView {
         self.view()
             .with_inline_replacements()
             .into_reconfigured(DiffViewOptions {
@@ -178,7 +178,7 @@ async fn compare(
     }
 }
 
-fn frame(view: &mut SourceDiffProjection, limits: ChunkLimits) -> Vec<BufferBlock> {
+fn frame(view: &mut SourceDiffView, limits: ChunkLimits) -> Vec<BufferBlock> {
     while view.more() {
         view.demand(limits).unwrap();
     }
@@ -195,7 +195,7 @@ fn one_row() -> ChunkLimits {
 }
 
 /// Reveal unchanged runs inside moved declarations before comparing the complete guide.
-fn expanded_frame(view: &mut SourceDiffProjection, limits: ChunkLimits) -> Vec<BufferBlock> {
+fn expanded_frame(view: &mut SourceDiffView, limits: ChunkLimits) -> Vec<BufferBlock> {
     let mut blocks = frame(view, limits);
     loop {
         let gaps = blocks.iter().flat_map(|block| &block.metadata.gaps);

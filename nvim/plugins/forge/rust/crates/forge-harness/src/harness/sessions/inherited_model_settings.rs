@@ -2,9 +2,9 @@
 
 use super::*;
 
-impl SessionControl {
+impl SessionHandle {
     /// Check the session's inherited model, thinking, context, and speed against the provider's
-    /// catalog in the background, once per controller, and publish any correction.
+    /// catalog in the background, once per handle, and publish any correction.
     ///
     /// A provider's model list can take tens of seconds on a loaded machine, and opening a
     /// session, which every provider switch waits on, must not depend on it. The catalog query
@@ -14,30 +14,29 @@ impl SessionControl {
     /// values as saved. Admission retries discovery before sending the first prompt.
     pub(super) fn resolve_inherited_model_settings(
         self: &Arc<Self>,
-        sink: &MessageSender,
-        catalog: Result<crate::session::state::InheritedModelCatalog>,
+        catalog: Result<crate::session::InheritedModelCatalog>,
     ) {
         let mut slot = self
             .inherited_model_resolution
             .lock()
             .expect("inherited model resolution slot poisoned");
-        if slot.is_some() {
+        // Read shutdown under the slot lock so a new task cannot escape cancellation.
+        if self.input_stopping.load(Ordering::Acquire) || slot.is_some() {
             return;
         }
-        let controller = Arc::downgrade(self);
-        let sink = sink.clone();
+        let handle = Arc::downgrade(self);
         *slot = Some(tokio::spawn(async move {
-            let Some(started_controller) = controller.upgrade() else {
+            let Some(started_handle) = handle.upgrade() else {
                 return;
             };
-            let session_id = started_controller.observer.session_id().to_owned();
-            // Discovery must not keep a closed session's controller alive.
-            drop(started_controller);
+            let session_id = started_handle.services.observer.session_id().to_owned();
+            // Discovery must not keep a closed session's handle alive.
+            drop(started_handle);
             let result = match catalog {
                 Ok(catalog) => catalog.run().await,
                 Err(error) => Err(error),
             };
-            let Some(controller) = controller.upgrade() else {
+            let Some(handle) = handle.upgrade() else {
                 return;
             };
             let catalog = match result {
@@ -45,7 +44,7 @@ impl SessionControl {
                 Err(_) => return,
             };
             let applied =
-                SessionState::apply_startup_catalog(&controller.session_state, catalog).await;
+                Session::apply_startup_catalog(&handle.session, catalog).await;
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
@@ -58,20 +57,7 @@ impl SessionControl {
                 )
                 .event(session_id.clone()),
             };
-            let _ = controller.publications.publish(event, Some(&sink));
+            let _ = handle.services.publications.publish(event);
         }));
-    }
-
-    /// Stop a catalog check that has not answered; it only reads the catalog, so stopping it
-    /// changes nothing.
-    pub(super) fn stop_inherited_model_resolution(&self) {
-        if let Some(task) = self
-            .inherited_model_resolution
-            .lock()
-            .expect("inherited model resolution slot poisoned")
-            .take()
-        {
-            task.abort();
-        }
     }
 }

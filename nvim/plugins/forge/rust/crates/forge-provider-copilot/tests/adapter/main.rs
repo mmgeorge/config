@@ -8,7 +8,7 @@ mod test_peer;
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 use forge_provider_api::{
     BindingId, CancelRequest, ForkSource, OpenedSession, OperationContext, ProviderError,
-    ProviderEvent, ProviderEventStream, ProviderFailureKind, SessionConfiguration,
+    ProviderEvent, ProviderEventStream, ProviderErrorKind, SessionConfiguration,
     SessionForkRequest, SessionHistory,
     provider::Provider,
     session::{ModelSelection, SessionRequest},
@@ -74,7 +74,7 @@ async fn startup_diagnostic_copilot_sdk_rejection() {
     assert!(!error.to_string().contains("private-rpc-data"));
     assert!(
         matches!(&error, ProviderError::Failure { failure, .. }
-        if failure.kind() == ProviderFailureKind::Initialization),
+        if failure.kind() == ProviderErrorKind::Initialization),
         "{error}"
     );
     provider
@@ -97,7 +97,7 @@ async fn completed_turn_events(
     );
     let receipt = Arc::new(AcceptedReceipt {
         id: format!("{label}-input").as_str().try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new(format!("{label}-attempt")).unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new(format!("{label}-attempt")).unwrap(),
         accepted: AtomicU64::new(0),
     });
     let request = queued_request(binding, scope, configuration(), receipt);
@@ -369,7 +369,7 @@ async fn rejected_resource_update_fences_a_partly_configured_session() {
     };
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ProviderFailureKind::BindingClosed
+        forge_provider_api::ProviderErrorKind::BindingClosed
     );
     provider.shutdown(context("shutdown")).await.unwrap();
 }
@@ -412,18 +412,18 @@ async fn manual_compaction_reports_its_owner_once_and_the_refusal_in_the_cli_wor
             .and_then(|context| context.current_tokens),
         Some(52024)
     );
-    let mut observed = Vec::new();
+    let mut compaction_events = Vec::new();
     while let Some(envelope) = events.try_next().unwrap() {
         if let ProviderEvent::Thread {
             event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
             ..
         } = envelope.event
         {
-            observed.push((compaction.id.clone(), compaction.state));
+            compaction_events.push((compaction.id.clone(), compaction.state));
         }
     }
     assert_eq!(
-        observed,
+        compaction_events,
         [
             (
                 "first-compaction".to_owned(),
@@ -756,7 +756,7 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
     let unreserved_tip = provider.thread_fork(context("unreserved-tip"), tip).await;
     assert!(
         matches!(unreserved_tip, Err(ProviderError::Failure { failure: error, .. })
-        if error.kind() == ProviderFailureKind::Rejected)
+        if error.kind() == ProviderErrorKind::Rejected)
     );
     assert_eq!(
         peer
@@ -838,7 +838,7 @@ async fn start_stalled_turn(
         forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "stalled-root");
     let receipt = Arc::new(AcceptedReceipt {
         id: "stalled-input".try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new("stalled-attempt").unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new("stalled-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
     let request = queued_request(binding, scope.clone(), configuration(), receipt);
@@ -955,7 +955,7 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
         forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "deferred-root");
     let receipt = Arc::new(AcceptedReceipt {
         id: "deferred-input".try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new("deferred-attempt").unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new("deferred-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
     let request = queued_request(&binding, scope.clone(), configuration(), receipt.clone());
@@ -1055,7 +1055,7 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
 
 /// Confirm an immediate steer against its own attempt on the already running turn.
 #[tokio::test(start_paused = true)]
-async fn tracked_steer_confirms_its_own_dispatch() {
+async fn tracked_steer_confirms_its_own_send() {
     check_steer_interrupt(HelperBehavior::DeferredStart(Arc::new(
         std::sync::atomic::AtomicBool::new(true),
     ))).await;
@@ -1067,8 +1067,8 @@ async fn stop_waits_for_a_dequeued_steers_own_start() {
 }
 
 async fn check_steer_interrupt(behavior: HelperBehavior) {
-    use forge_provider_api::session::{SteeringAcceptance, SteeringDelivery, SteeringRequest};
-    use forge_provider_api::submission::DispatchReporter;
+    use forge_provider_api::session::{SteeringAcceptance, SteeringSource, SteeringRequest};
+    use forge_provider_api::submission::SendReporter;
 
     let dequeued = matches!(behavior, HelperBehavior::DequeuedSteer);
     let (provider, opened, _root, peer) = opened_fixture(behavior).await;
@@ -1082,7 +1082,7 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
     let scope = forge_provider_api::InvocationScope::new(opened.binding.thread_id, "steer-root");
     let initial = Arc::new(AcceptedReceipt {
         id: "initial".try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new("initial-attempt").unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new("initial-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
     let request = queued_request(&binding, scope.clone(), configuration(), initial.clone());
@@ -1099,10 +1099,10 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
 
     let receipt = Arc::new(AcceptedReceipt {
         id: "steer".try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new("steer-attempt").unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new("steer-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
-    let (dispatch, observer) = DispatchReporter::channel(
+    let (send, observer) = SendReporter::channel(
         binding.clone(),
         scope.clone(),
         receipt.id.clone(),
@@ -1110,10 +1110,10 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
     );
     let request = SteeringRequest {
         scope: scope.clone(),
-        delivery: SteeringDelivery::Tracked {
+        source: SteeringSource::Tracked {
             receipt: receipt.clone(),
         },
-        dispatch: Some(dispatch),
+        send: Some(send),
         input: forge_provider_api::forge::TurnInput::user(forge_provider_api::PromptInput::Text(
             "change direction".into(),
         )),
@@ -1130,7 +1130,7 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
         }
     );
     assert_eq!(receipt.accepted.load(Ordering::Acquire), 1);
-    let confirmation = observer.current().unwrap().expect("steer dispatch");
+    let confirmation = observer.current().unwrap().expect("steering send confirmation");
     assert_eq!(confirmation.attempt_id(), &receipt.attempt);
     assert_eq!(confirmation.scope(), &scope);
     let requests = peer.requests();
@@ -1196,7 +1196,7 @@ async fn restoring_stop_withdraws_accepted_queued_input() {
         forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "withdraw-root");
     let receipt = Arc::new(AcceptedReceipt {
         id: "withdraw-input".try_into().unwrap(),
-        attempt: forge_provider_api::DeliveryAttemptId::new("withdraw-attempt").unwrap(),
+        attempt: forge_provider_api::SendAttemptId::new("withdraw-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
     let request = queued_request(&binding, scope.clone(), configuration(), receipt.clone());

@@ -191,7 +191,7 @@ impl DiagnosticSink {
         }
     }
 
-    /// Reconcile completion and exit independently from diagnostic severity and target coverage.
+    /// Compare the final record with the exit status independently of diagnostic severity.
     pub fn finish(mut self, exit: Option<RunExit>, cancelled: bool) -> DiagnosticResult {
         if !cancelled && !self.unsupported {
             if !self.complete && self.error.is_none() {
@@ -229,7 +229,7 @@ impl DiagnosticSink {
         }
     }
 
-    /// Enforce ordering and validate each record before retaining its effect.
+    /// Validate each diagnostic record before updating the result.
     fn event_accept(&mut self, event: DiagnosticEvent) -> Result<(), AdapterError> {
         if self.complete || self.unsupported || self.protocol_error.is_some() {
             return Err(AdapterError::Protocol(
@@ -344,7 +344,7 @@ impl DiagnosticSink {
         Ok(())
     }
 
-    /// Admit an observed target only when it agrees with a declared target set.
+    /// Accept a target only when it belongs to the declared target set.
     fn target_get(&mut self, id: &TargetId) -> Result<&mut TargetResult, AdapterError> {
         if !self.targets.contains_key(id) {
             if self.declared_targets {

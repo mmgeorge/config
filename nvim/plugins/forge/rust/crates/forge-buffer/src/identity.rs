@@ -47,7 +47,7 @@ macro_rules! counter {
 }
 
 identity!(
-    DocumentId, BlockId, TargetId, RegionId, FoldId, ViewId, EffectId
+    DocumentId, BlockId, TargetId, RegionId, FoldId, ViewId
 );
 counter!(
     DocumentRevision,

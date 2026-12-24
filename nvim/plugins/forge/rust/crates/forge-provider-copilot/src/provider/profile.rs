@@ -1,7 +1,7 @@
 //! Translate an admitted request into Copilot's per-session configuration.
 
 use super::callbacks::NativeCallbackRouter;
-use crate::session::SessionOptions;
+use crate::thread_open::ThreadOpenOptions;
 use forge_provider_api::SessionHistory;
 use forge_provider_api::session::SessionRequest;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ pub(super) fn delegation_enabled(request: &SessionRequest) -> bool {
 pub(super) fn options(
     request: &SessionRequest,
     callbacks: Arc<dyn NativeCallbackRouter>,
-) -> SessionOptions {
+) -> ThreadOpenOptions {
     let mut resources = request.configuration.resources.clone();
     resources.native_agents = delegation_enabled(request);
     // MCP launches are explicit extras. Copilot owns the native server definitions.
@@ -28,9 +28,9 @@ pub(super) fn options(
         // The asynchronous extra launch verifies its own startup after the session opens.
         resources.mcp_overrides.remove(&launch.name);
     }
-    SessionOptions {
+    ThreadOpenOptions {
         isolated_text: matches!(request.history, SessionHistory::Temporary),
-        session_id: request.history.resume_id().map(|id| id.as_str().to_owned()),
+        native_session_id: request.history.resume_id().map(|id| id.as_str().to_owned()),
         model: request.configuration.model.model.clone(),
         reasoning_effort: None,
         context_tier: request.configuration.model.context_window.clone(),

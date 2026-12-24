@@ -3,7 +3,7 @@
 use super::CopilotProvider;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    CompactionResult, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    CompactionResult, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
 };
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ impl CopilotProvider {
         let operation = crate::operation::current().ok_or_else(|| {
             failure(
                 ProviderOperation::Inspect,
-                ProviderFailureKind::OperationConflict,
+                ProviderErrorKind::OperationConflict,
             )
         })?;
         let context = operation.context.clone();
@@ -31,7 +31,7 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         let weak_state = Arc::downgrade(&state);
@@ -45,13 +45,13 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         state
@@ -63,9 +63,9 @@ impl CopilotProvider {
         state.compactions.lock().await.insert(
             operation_id.clone(),
             Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::ThreadCompact,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Observation,
@@ -74,7 +74,7 @@ impl CopilotProvider {
             )),
         );
         let result = self
-            .sessions
+            .threads
             .compact(&state.owner, operation_id.as_str().to_owned())
             .await
             .map(|compaction| CompactionResult {

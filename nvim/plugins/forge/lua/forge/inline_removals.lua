@@ -1,8 +1,8 @@
 local M = {}
 
--- Only the projected editor copy contains old bytes. The source replica,
+-- Only the displayed text contains old bytes. The source replica,
 -- its action targets and every Git selection retain the original coordinates.
-function M.project(text, metadata)
+function M.insert_removed_text(text, metadata)
   local rows
   for index, gutter in ipairs(metadata.gutter) do
     local chunk = gutter.chunk[1]

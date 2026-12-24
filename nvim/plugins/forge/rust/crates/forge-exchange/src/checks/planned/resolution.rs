@@ -1,6 +1,6 @@
 //! Match planned tests across all participating checks without interpreting adapter IDs.
 
-use super::inventory::{InventoryResult, PlannedInventory, SourceLocation};
+use super::discovery::{DiscoveryResult, CheckDiscovery, SourceLocation};
 use forge_checks::discovery::{DiscoverMode, TestItem, TestItemId};
 use forge_plan::{PlanTestChange, PlanTestFile};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// Keep adapter-local identity qualified by its configured check.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Candidate {
+pub(super) struct TestMatch {
     pub(super) check: String,
     pub(super) id: TestItemId,
     pub(super) name: String,
@@ -29,19 +29,19 @@ impl Resolution {
     pub(super) fn warning(&self) -> Option<String> {
         let problem = match &self.outcome {
             Outcome::Resolved(candidate) if candidate.source == SourceLocation::Unverified => format!(
-                "matches {} in check {} without a source location; source ownership is unverified",
+                "matches {} in check {} without a source location; the source path is unverified",
                 candidate.name, candidate.check,
             ),
             Outcome::Resolved(_) | Outcome::Absent => return None,
             Outcome::Problem(problem) => match problem {
-                Problem::NoOwner => "no enabled test check discovered this file or a matching locationless case".into(),
+                Problem::FileNotDiscovered => "no enabled test check discovered this file or a matching locationless case".into(),
                 Problem::NotFound => "the file has an enabled test check, but the named test was not found".into(),
                 Problem::Ambiguous(candidates) => format!(
                     "ambiguous across {}; qualify the name or disable an unintended check",
                     describe(candidates),
                 ),
                 Problem::DiscoveryFailed { check, message } => format!(
-                    "check {check} could not establish its test inventory: {message}",
+                    "check {check} could not establish its test discovery: {message}",
                 ),
                 Problem::StillPresent(candidates) => format!(
                     "planned removal still matches {}; exact discovery after implementation must prove absence",
@@ -65,7 +65,7 @@ impl Resolution {
 /// Presence, exact absence, and resolution problems are disjoint outcomes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Outcome {
-    Resolved(Candidate),
+    Resolved(TestMatch),
     Absent,
     Problem(Problem),
 }
@@ -73,49 +73,50 @@ pub(super) enum Outcome {
 /// Preserve the reason a planned entry cannot yet be certified.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum Problem {
-    NoOwner,
+    #[serde(rename = "NoOwner")]
+    FileNotDiscovered,
     NotFound,
-    Ambiguous(Vec<Candidate>),
+    Ambiguous(Vec<TestMatch>),
     DiscoveryFailed { check: String, message: String },
-    StillPresent(Vec<Candidate>),
+    StillPresent(Vec<TestMatch>),
     UnverifiedAbsence,
     InvalidTarget { target: String, reason: String },
-    Duplicate(Candidate),
+    Duplicate(TestMatch),
 }
 
-/// Resolve all entries from one captured set of inventories; never choose one ambiguous check.
+/// Match the planned tests against the saved discovery results.
 ///
 /// A case's target restricts its candidates to the test check `config` resolves it to.
 pub(super) fn resolve(
     planned: &[PlanTestFile],
     mode: DiscoverMode,
-    inventories: &[PlannedInventory],
+    discoveries: &[CheckDiscovery],
     config: &crate::checks::CheckConfig,
 ) -> Vec<Resolution> {
-    let failure = inventories
+    let failure = discoveries
         .iter()
-        .find_map(|inventory| match inventory.discovery() {
-            InventoryResult::Failed { reason } => {
-                Some((inventory.check().to_owned(), reason.clone()))
+        .find_map(|saved| match saved.discovery() {
+            DiscoveryResult::Failed { reason } => {
+                Some((saved.check().to_owned(), reason.clone()))
             }
-            InventoryResult::Available(discovery)
+            DiscoveryResult::Available(discovery)
                 if mode == DiscoverMode::Exact && discovery.mode() != DiscoverMode::Exact =>
             {
                 Some((
-                    inventory.check().to_owned(),
+                    saved.check().to_owned(),
                     format!(
                         "expected {mode:?} discovery, received {:?}",
                         discovery.mode()
                     ),
                 ))
             }
-            InventoryResult::Available(_) => None,
+            DiscoveryResult::Available(_) => None,
         });
     let mut cases = Vec::new();
-    let mut owned_files = std::collections::BTreeSet::new();
-    for inventory in inventories {
-        if let InventoryResult::Available(discovery) = inventory.discovery() {
-            let mut locations = inventory.locations();
+    let mut discovered_files = std::collections::BTreeSet::new();
+    for saved in discoveries {
+        if let DiscoveryResult::Available(discovery) = saved.discovery() {
+            let mut locations = saved.locations();
             let parents: BTreeMap<_, _> = discovery
                 .items()
                 .iter()
@@ -126,11 +127,11 @@ pub(super) fn resolve(
                     .remove(&item.id)
                     .expect("every primary item has an indexed location");
                 if let Some(path) = location.path() {
-                    owned_files.insert(path.to_owned());
+                    discovered_files.insert(path.to_owned());
                 }
                 if item.case {
                     cases.push(DiscoveredCase {
-                        check: inventory.check(),
+                        check: saved.check(),
                         item,
                         labels: label_chain(item, &parents),
                         mode: discovery.mode(),
@@ -171,7 +172,7 @@ pub(super) fn resolve(
                 if test.change == PlanTestChange::Removed {
                     if !candidates.is_empty() {
                         Outcome::Problem(Problem::StillPresent(candidates))
-                    } else if mode == DiscoverMode::Exact && !inventories.is_empty() {
+                    } else if mode == DiscoverMode::Exact && !discoveries.is_empty() {
                         Outcome::Absent
                     } else {
                         Outcome::Problem(Problem::UnverifiedAbsence)
@@ -179,10 +180,10 @@ pub(super) fn resolve(
                 } else {
                     match candidates.as_slice() {
                         [candidate] => Outcome::Resolved(candidate.clone()),
-                        [] if owned_files.contains(&file.file) => {
+                        [] if discovered_files.contains(&file.file) => {
                             Outcome::Problem(Problem::NotFound)
                         }
-                        [] => Outcome::Problem(Problem::NoOwner),
+                        [] => Outcome::Problem(Problem::FileNotDiscovered),
                         _ => Outcome::Problem(Problem::Ambiguous(candidates)),
                     }
                 }
@@ -197,16 +198,16 @@ pub(super) fn resolve(
     }
 
     // Mark every conflicting entry, including the first, so array order cannot pick a winner.
-    let mut owners = BTreeMap::<(String, TestItemId), Vec<usize>>::new();
+    let mut claimants = BTreeMap::<(String, TestItemId), Vec<usize>>::new();
     for (index, resolution) in resolutions.iter().enumerate() {
         if let Outcome::Resolved(candidate) = &resolution.outcome {
-            owners
+            claimants
                 .entry((candidate.check.clone(), candidate.id.clone()))
                 .or_default()
                 .push(index);
         }
     }
-    for indices in owners.values().filter(|indices| indices.len() > 1) {
+    for indices in claimants.values().filter(|indices| indices.len() > 1) {
         for &index in indices {
             let Outcome::Resolved(candidate) = &resolutions[index].outcome else {
                 unreachable!()
@@ -218,10 +219,10 @@ pub(super) fn resolve(
 }
 
 /// Retain one discovered case with the titles of its enclosing groups, outermost first.
-struct DiscoveredCase<'inventory> {
-    check: &'inventory str,
-    item: &'inventory TestItem,
-    labels: Vec<&'inventory str>,
+struct DiscoveredCase<'discovery> {
+    check: &'discovery str,
+    item: &'discovery TestItem,
+    labels: Vec<&'discovery str>,
     mode: DiscoverMode,
     source: SourceLocation,
 }
@@ -245,7 +246,7 @@ fn label_chain<'item>(
 ///
 /// A case in the planned file also matches by its own label or by trailing group labels, so a
 /// plan can name a test by the title its source declares rather than an adapter's full name.
-fn candidates(cases: &[DiscoveredCase<'_>], file: &str, name: &str) -> Vec<Candidate> {
+fn candidates(cases: &[DiscoveredCase<'_>], file: &str, name: &str) -> Vec<TestMatch> {
     let qualified = |case: &&DiscoveredCase<'_>| {
         case.item
             .name
@@ -268,7 +269,7 @@ fn candidates(cases: &[DiscoveredCase<'_>], file: &str, name: &str) -> Vec<Candi
     };
     chosen
         .into_iter()
-        .map(|case| Candidate {
+        .map(|case| TestMatch {
             check: case.check.into(),
             id: case.item.id.clone(),
             name: case
@@ -292,7 +293,7 @@ fn labels_match(labels: &[&str], planned: &str) -> bool {
 }
 
 /// Render qualified candidate identity without assigning semantics to the opaque item ID.
-fn describe(candidates: &[Candidate]) -> String {
+fn describe(candidates: &[TestMatch]) -> String {
     candidates
         .iter()
         .map(|candidate| format!("{} ({})", candidate.check, candidate.id.as_str()))
@@ -345,9 +346,9 @@ mod tests {
     fn resolve(
         planned: &[PlanTestFile],
         mode: DiscoverMode,
-        inventories: &[PlannedInventory],
+        discoveries: &[CheckDiscovery],
     ) -> Vec<Resolution> {
-        super::resolve(planned, mode, inventories, &config())
+        super::resolve(planned, mode, discoveries, &config())
     }
 
     /// Construct a discovered case with opaque identity and optional source ownership.
@@ -363,9 +364,9 @@ mod tests {
         }
     }
 
-    /// Construct one successful check inventory at the requested accuracy.
-    fn inventory(check: &str, mode: DiscoverMode, items: Vec<TestItem>) -> PlannedInventory {
-        PlannedInventory::new::<crate::ExchangeError>(
+    /// Construct one successful check discovery at the requested accuracy.
+    fn discovery(check: &str, mode: DiscoverMode, items: Vec<TestItem>) -> CheckDiscovery {
+        CheckDiscovery::new::<crate::ExchangeError>(
             check.into(),
             Ok(Discovery::new(items, mode).unwrap()),
         )
@@ -392,32 +393,32 @@ mod tests {
     #[test]
     fn cross_check_candidates_are_ambiguous_and_failures_block_partial_evidence() {
         let planned = planned(&[("tests.rs", "works", PlanTestChange::Modified)]);
-        let mut inventories = vec![
-            inventory(
+        let mut discoveries = vec![
+            discovery(
                 "a",
                 DiscoverMode::Exact,
                 vec![item("same-id", "module::works", Some("tests.rs"))],
             ),
-            inventory(
+            discovery(
                 "b",
                 DiscoverMode::Exact,
                 vec![item("same-id", "works", Some("tests.rs"))],
             ),
         ];
-        let result = resolve(&planned, DiscoverMode::Exact, &inventories);
+        let result = resolve(&planned, DiscoverMode::Exact, &discoveries);
         let Outcome::Problem(Problem::Ambiguous(candidates)) = &result[0].outcome else {
             panic!("ambiguous checks were selected")
         };
         assert_eq!(candidates.len(), 2);
         assert_eq!(describe(candidates), "a (same-id), b (same-id)");
-        inventories[1] = PlannedInventory::new::<crate::ExchangeError>(
+        discoveries[1] = CheckDiscovery::new::<crate::ExchangeError>(
             "b".into(),
-            Err(crate::checks::CheckOwnerFailure::Worker(
+            Err(crate::checks::CheckRequestError::Worker(
                 crate::error::rejected!("native list failed"),
             )),
         )
         .unwrap();
-        let result = resolve(&planned, DiscoverMode::Exact, &inventories);
+        let result = resolve(&planned, DiscoverMode::Exact, &discoveries);
         assert!(
             matches!(&result[0].outcome, Outcome::Problem(Problem::DiscoveryFailed { check, message }) if check == "b" && message.contains("native list failed"))
         );
@@ -427,8 +428,8 @@ mod tests {
     #[test]
     fn source_matching_respects_files_accuracy_and_namespace_boundaries() {
         let planned = planned(&[("tests.rs", "works", PlanTestChange::Reused)]);
-        let inventories = vec![
-            inventory(
+        let discoveries = vec![
+            discovery(
                 "a",
                 DiscoverMode::Exact,
                 vec![
@@ -437,17 +438,17 @@ mod tests {
                     item("substring", "notworks", Some("tests.rs")),
                 ],
             ),
-            inventory(
+            discovery(
                 "b",
                 DiscoverMode::Exact,
                 vec![item("generated", "works", None)],
             ),
         ];
-        let result = resolve(&planned, DiscoverMode::Exact, &inventories);
+        let result = resolve(&planned, DiscoverMode::Exact, &discoveries);
         assert!(
             matches!(&result[0].outcome, Outcome::Resolved(candidate) if candidate.id.as_str() == "located" && matches!(&candidate.source, SourceLocation::Exact { .. }))
         );
-        let generated = vec![inventory(
+        let generated = vec![discovery(
             "b",
             DiscoverMode::Exact,
             vec![item("generated", "qualified::works", None)],
@@ -461,29 +462,29 @@ mod tests {
             &resolve(&planned, DiscoverMode::Static, &generated)[0].outcome,
             Outcome::Resolved(candidate) if candidate.source == SourceLocation::Unverified
         ));
-        let static_items = vec![inventory(
+        let static_items = vec![discovery(
             "b",
             DiscoverMode::Static,
             vec![item("generated", "works", None)],
         )];
         assert_eq!(
             resolve(&planned, DiscoverMode::Static, &static_items)[0].outcome,
-            Outcome::Problem(Problem::NoOwner)
+            Outcome::Problem(Problem::FileNotDiscovered)
         );
         let mut file = item("file", "file", Some("tests.rs"));
         file.case = false;
-        let owner = vec![inventory("a", DiscoverMode::Static, vec![file])];
+        let check_discovery = vec![discovery("a", DiscoverMode::Static, vec![file])];
         assert_eq!(
-            resolve(&planned, DiscoverMode::Static, &owner)[0].outcome,
+            resolve(&planned, DiscoverMode::Static, &check_discovery)[0].outcome,
             Outcome::Problem(Problem::NotFound)
         );
     }
 
-    /// Only complete exact inventories can verify removal; static absence remains a warning.
+    /// Only complete exact discoveries can verify removal; static absence remains a warning.
     #[test]
     fn removal_requires_all_participating_exact_inventories() {
         let planned = planned(&[("tests.rs", "gone", PlanTestChange::Removed)]);
-        let exact = vec![inventory("a", DiscoverMode::Exact, Vec::new())];
+        let exact = vec![discovery("a", DiscoverMode::Exact, Vec::new())];
         assert_eq!(
             resolve(&planned, DiscoverMode::Exact, &exact)[0].outcome,
             Outcome::Absent
@@ -496,7 +497,7 @@ mod tests {
             resolve(&planned, DiscoverMode::Exact, &[])[0].outcome,
             Outcome::Problem(Problem::UnverifiedAbsence)
         );
-        let static_items = vec![inventory("a", DiscoverMode::Static, Vec::new())];
+        let static_items = vec![discovery("a", DiscoverMode::Static, Vec::new())];
         assert_eq!(
             resolve(&planned, DiscoverMode::Static, &static_items)[0].outcome,
             Outcome::Problem(Problem::UnverifiedAbsence)
@@ -505,7 +506,7 @@ mod tests {
             &resolve(&planned, DiscoverMode::Exact, &static_items)[0].outcome,
             Outcome::Problem(Problem::DiscoveryFailed { .. })
         ));
-        let present = vec![inventory(
+        let present = vec![discovery(
             "a",
             DiscoverMode::Exact,
             vec![item("existing", "gone", None)],
@@ -546,7 +547,7 @@ mod tests {
             ),
         ];
         let exact =
-            |items: &[TestItem]| vec![inventory("test", DiscoverMode::Exact, items.to_vec())];
+            |items: &[TestItem]| vec![discovery("test", DiscoverMode::Exact, items.to_vec())];
         for name in ["splits", "money > splits", "money splits"] {
             let planned = planned(&[(file, name, PlanTestChange::New)]);
             assert!(
@@ -581,13 +582,13 @@ mod tests {
         let file = "tests/money.test.ts";
         let mut planned = planned(&[(file, "money splits", PlanTestChange::New)]);
         planned[0].cases[0].target = Some("Vitest".into());
-        let inventories = vec![inventory(
+        let discoveries = vec![discovery(
             "test",
             DiscoverMode::Exact,
             vec![item("money > splits", "money splits", Some(file))],
         )];
         assert!(matches!(
-            &resolve(&planned, DiscoverMode::Exact, &inventories)[0].outcome,
+            &resolve(&planned, DiscoverMode::Exact, &discoveries)[0].outcome,
             Outcome::Resolved(candidate) if candidate.check == "test"
         ));
     }
@@ -599,12 +600,12 @@ mod tests {
             ("tests.rs", "works", PlanTestChange::Modified),
             ("tests.rs", "module::works", PlanTestChange::Reused),
         ]);
-        let inventories = vec![inventory(
+        let discoveries = vec![discovery(
             "a",
             DiscoverMode::Exact,
             vec![item("case", "module::works", Some("tests.rs"))],
         )];
-        let result = resolve(&planned, DiscoverMode::Exact, &inventories);
+        let result = resolve(&planned, DiscoverMode::Exact, &discoveries);
         assert!(
             result
                 .iter()
@@ -613,7 +614,7 @@ mod tests {
         planned.truncate(1);
         planned[0].cases[0].target = Some("legacy-binary".into());
         assert_eq!(
-            resolve(&planned, DiscoverMode::Exact, &inventories)[0].outcome,
+            resolve(&planned, DiscoverMode::Exact, &discoveries)[0].outcome,
             Outcome::Problem(Problem::InvalidTarget {
                 target: "legacy-binary".into(),
                 reason:

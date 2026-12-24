@@ -209,14 +209,13 @@ impl TrackedTurn {
 
 use crate::Exchange;
 use crate::RunningTurn;
-use forge_provider_api::TurnAddress;
 
 impl RunningTurn<'_> {
     pub fn observe_context(
         self,
         tracker: &mut ContextGrowth,
         observation: ContextObservation,
-    ) -> Option<ContextChange> {
+    ) -> bool {
         let address = self.record.turn[self.position].provider();
         let id = address.turn_id.as_str();
         let previous = self.record.metrics.context.turn(id);
@@ -231,50 +230,15 @@ impl RunningTurn<'_> {
             observation,
         );
         if previous == Some(current) {
-            return None;
+            return false;
         }
         self.record.metrics.context.apply(id, current);
-        Some(ContextChange {
-            address: address.clone(),
-            turn_count: self.record.turn.len(),
-            previous,
-            current,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct ContextChange {
-    pub address: TurnAddress,
-    pub turn_count: usize,
-    previous: Option<TurnContext>,
-    current: TurnContext,
-}
-
-impl ContextChange {
-    pub fn matches(&self, record: &Exchange) -> bool {
-        record.id == self.address.scope.exchange_id.as_str()
-            && record.turn.len() == self.turn_count
-            && record
-                .turn
-                .last()
-                .is_some_and(|turn| turn.provider() == &self.address)
-            && record.metrics.context.turn(self.address.turn_id.as_str()) == self.previous
+        true
     }
 }
 
 impl Exchange {
-    /// Install a measurement only on the matching projection of its predecessor.
-    pub fn project_context(&mut self, change: &ContextChange) -> bool {
-        if !change.matches(self) {
-            return false;
-        }
-        self.metrics
-            .context
-            .apply(change.address.turn_id.as_str(), change.current);
-        true
-    }
-
+    /// Read the measurements at the beginning and end of this exchange.
     pub fn context_endpoints(&self) -> (Option<u64>, Option<u64>) {
         let context = &self.metrics.context;
         let before = context

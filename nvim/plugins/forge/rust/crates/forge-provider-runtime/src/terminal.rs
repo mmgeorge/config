@@ -31,7 +31,7 @@ pub fn parse_snapshot<'a>(
             });
         }
     }
-    Ok(TerminalInventory::observed(terminal))
+    Ok(TerminalInventory::complete(terminal))
 }
 
 /// Validate the native identity before returning a cancellable terminal.

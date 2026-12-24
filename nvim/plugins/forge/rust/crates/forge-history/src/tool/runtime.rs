@@ -1,4 +1,4 @@
-use super::ToolOwner;
+use super::ToolKey;
 use crate::{Context, Result};
 use forge_exchange::turn::{ToolCall, ToolExecution, ToolOutputText};
 use forge_provider_api::{ItemId, ToolOutcome};
@@ -59,31 +59,27 @@ impl Snapshot {
     }
 }
 
+/// Save the input and reported file changes under an already saved tool row.
 pub fn retain_final_details(
     connection: &Connection,
-    owner: ToolOwner<'_>,
+    tool_key: ToolKey<'_>,
     tool: &ToolCall,
     execution: &ToolExecution,
-    occurred_at_ms: i64,
 ) -> Result<()> {
-    retain_input(connection, owner, &execution.input)?;
+    retain_input(connection, tool_key, &execution.input)?;
     if !tool.change.is_empty() {
-        owner.changes(connection, occurred_at_ms, &tool.change)?;
+        super::changes::record(connection, tool_key, &tool.change)?;
     }
     Ok(())
 }
 
-fn retain_input(
-    connection: &Connection,
-    owner: ToolOwner<'_>,
-    input: &ToolOutputText,
-) -> Result<()> {
-    let address = owner.display_owner()?;
+fn retain_input(connection: &Connection, tool_key: ToolKey<'_>, input: &ToolOutputText) -> Result<()> {
+    let turn_rows = tool_key.turn_rows()?;
     let input = (!input.is_empty()).then_some(&**input);
     connection.execute(
         "UPDATE tool_call SET input_text = ?4
          WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
-        params![address.exchange_id, address.turn_id, owner.item_id, input],
+        params![turn_rows.exchange_id, turn_rows.turn_id, tool_key.item_id, input],
     )?;
     Ok(())
 }
@@ -96,7 +92,7 @@ pub fn saved_for_exchange(
     saved_for_scope(connection, exchange_id, read_details, None)
 }
 
-/// Address retained tools by their own turn owner.
+/// Load retained tools for the root turns or the specified agent's turns.
 pub fn saved_for_scope(
     connection: &Connection,
     exchange_id: i64,

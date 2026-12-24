@@ -1,9 +1,9 @@
-//! Normalize execution permission intent while the exchange owner chooses collection and restart.
+//! Decode permission changes that can interrupt and restart a turn.
 
 use super::*;
 use crate::protocol::configuration::{ConfigurationAction, ConfigurationReceipt, SetPermission};
 use crate::session::command::{
-    Command, CommandId, CommandRequest, ConfigurationChange, InputControl, PermissionChange,
+    Command, CommandId, CommandRequest, ConfigurationChange, PermissionChange,
 };
 use serde::Deserialize;
 /// Decode execution-policy intent without accepting caller-controlled restart authority.
@@ -19,19 +19,18 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
         command: Command::ConfigureSession(ConfigurationChange::Permission(
             PermissionChange::ExecutionPolicy { change },
         )),
-        input_control: InputControl::AtExecution,
     })
 }
 
 /// Submit one immutable policy change and wait for committed policy plus any required handoff.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
     let command = decode_command(request)?;
     let id = command.id.clone();
-    let result = controller.execute_command(command, messages).await;
+    let result = handle.execute_command(command, messages).await;
     let response =
         ConfigurationReceipt::response(request, id, ConfigurationAction::Permission, result)?;
     messages.send_control_response(response).await?;

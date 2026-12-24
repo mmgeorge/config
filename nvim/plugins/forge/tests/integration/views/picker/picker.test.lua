@@ -143,7 +143,7 @@ T["viewport_preserves_highlight_spans_and_clears_previous_selection"] = function
       selected_line_count = selected_line_count + 1
       eq(mark[4].line_hl_group, "ForgePickerSelectedLine")
       eq(mark[2], styled_frame.primary_range[20].first - 1,
-        { fail_reason = "selection background must follow the projected selected row" })
+        { fail_reason = "selection background must follow the visible selected row" })
       eq(mark[3], 0, { fail_reason = "selection must include the leading gutter" })
       eq(mark[4].end_row, nil, { fail_reason = "line background must not extend into the next row" })
     end
@@ -1288,7 +1288,7 @@ local function open_scoped_settings(hold_catalogs, background_provider)
   local rpc = require("forge.rpc")
   local mock = mock_client.new()
   local layers = { global = { branch_prefix = "team/" }, user = {}, workspace = { branch_prefix = "orchard/" } }
-  stub(require("forge.integrations.generation"), "config", function(callback)
+  stub(require("forge.integrations.text_generation"), "load_config", function(callback)
     callback({ data_root = directory })
   end)
   local revision = 3
@@ -1667,7 +1667,7 @@ T["popup_parity"] = function()
   editor.save()
   vim.api.nvim_buf_set_lines(replica.buffer, issue_row, issue_row + 1, false, { "Issues: #78" })
   complete(true)
-  assert(editor.dirty and editor.text == "Issues: #78", "save completion discarded a newer Issues edit")
+  assert(editor.dirty and editor.text == "Issues: #78", "the save result discarded a newer Issues edit")
   local before_invalid = buffer.lines(replica.buffer)
   vim.api.nvim_buf_set_lines(replica.buffer, issue_row, issue_row + 1, false, { "Issues: #78", "unwanted extra row" })
   wait_until(function() return not editor.repairing end, "multi-line Issues edit was not repaired")
@@ -2049,7 +2049,7 @@ local function github_picker()
     if kind == "state" or kind == "data" then return directory end
     return original(kind)
   end)
-  stub(require("github.repo_cache"), "completion_repo", function() return "sample/project" end)
+  stub(require("github.repo_cache"), "active_repo", function() return "sample/project" end)
   local picker = require("forge.views.picker")
   MiniTest.finally(function() pcall(picker.close, false) end)
   local first = { kind = "pr", number = 7, repo = "sample/project", title = "First change",
@@ -2095,12 +2095,12 @@ end
 T["GitHub review picker shows a read-only PR Overview and restores the origin"] = function()
   local host, github = github_picker()
   local origin = vim.api.nvim_get_current_buf()
-  local delivery = mock_client.recording("review-semantic.json").initial
+  local host_reply = mock_client.recording("review-semantic.json").initial
   stub(require("github.issue_index"), "cached_title", function(_, number)
     if number == 4 then return "Linked issue" end
   end)
-  delivery.snapshot.block[14].text[1] = "See issue #4"
-  host:respond(github.review_document_open, { document = delivery.snapshot.document, field = delivery.field })
+  host_reply.snapshot.block[14].text[1] = "See issue #4"
+  host:respond(github.review_document_open, { document = host_reply.snapshot.document, field = host_reply.field })
   host:respond(github.review_document_header_load, {})
   host:defer(github.review_document_load)
   host:defer(github.review_document_render)
@@ -2110,7 +2110,7 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   host:defer(require("forge.rpc").markdown_source_style)
   require("github.pickers").reviews()
   local list = vim.api.nvim_get_current_buf()
-  local header = { document = delivery.snapshot.document, revision = 0, block = vim.list_slice(delivery.snapshot.block, 1, 14) }
+  local header = { document = host_reply.snapshot.document, revision = 0, block = vim.list_slice(host_reply.snapshot.block, 1, 14) }
   host:take(github.review_document_render):reply({ snapshot = header, comment = {}, inline_anchor = {} })
   local sections = host:take(github.review_document_load)
   local preview = assert(preview_buffer("Initial title"))
@@ -2119,7 +2119,7 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   eq(projects.spec.params.operation, "projects")
   projects:reply({ content_id = "pr-7", projects = issue_projects() })
   sections:reply({})
-  host:take(github.review_document_render):reply(delivery)
+  host:take(github.review_document_render):reply(host_reply)
   wait_until(function() return buffer.find_row(preview, "Changes (1)") end, "PR sections did not appear")
   isolation.drain_scheduled_work()
   local metadata = assert(preview_buffer("Assignees", "ForgeGithubSidebarPreview"))
@@ -2151,7 +2151,7 @@ end
 
 local function pr_handoff(kind)
   local host, github = github_picker()
-  local delivery = mock_client.recording("review-semantic.json").initial
+  local host_reply = mock_client.recording("review-semantic.json").initial
   stub(require("forge.text"), "attach", function() end)
   stub(require("github.repo_cache"), "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
@@ -2167,16 +2167,16 @@ local function pr_handoff(kind)
   host:defer(github.review_document_load)
   host:respond(github.review_document_close, {})
   require("github.pickers")[kind]()
-  host:take(github.review_document_open):reply({ document = delivery.snapshot.document, field = delivery.field })
-  return host, github, delivery
+  host:take(github.review_document_open):reply({ document = host_reply.snapshot.document, field = host_reply.field })
+  return host, github, host_reply
 end
 
 T["My PRs promotes the displayed Overview buffer synchronously"] = function()
-  local host, github, delivery = pr_handoff("prs")
-  host:take(github.review_document_render):reply({ snapshot = { document = delivery.snapshot.document,
-    revision = 0, block = vim.list_slice(delivery.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
+  local host, github, host_reply = pr_handoff("prs")
+  host:take(github.review_document_render):reply({ snapshot = { document = host_reply.snapshot.document,
+    revision = 0, block = vim.list_slice(host_reply.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
   host:take(github.review_document_load):reply({})
-  host:take(github.review_document_render):reply(delivery)
+  host:take(github.review_document_render):reply(host_reply)
   wait_until(function() return preview_buffer("Changes (1)") end, "Overview not ready")
   local preview = preview_buffer("Changes (1)")
   keymap.invoke("<CR>")
@@ -2190,19 +2190,19 @@ T["My PRs promotes the displayed Overview buffer synchronously"] = function()
 end
 
 T["Review requests keep the picker visible until the selected header arrives"] = function()
-  local host, github, delivery = pr_handoff("reviews")
+  local host, github, host_reply = pr_handoff("reviews")
   local header = host:take(github.review_document_render)
   local list = vim.api.nvim_get_current_buf()
   keymap.invoke("<CR>")
   eq(vim.api.nvim_get_current_buf(), list)
-  header:reply({ snapshot = { document = delivery.snapshot.document, revision = 0,
-    block = vim.list_slice(delivery.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
+  header:reply({ snapshot = { document = host_reply.snapshot.document, revision = 0,
+    block = vim.list_slice(host_reply.snapshot.block, 1, 14) }, comment = {}, inline_anchor = {} })
   local sections = host:take(github.review_document_load)
   eq(vim.bo.buftype, "acwrite")
   assert(buffer.find_row(0, "Initial title"))
   local editor = vim.api.nvim_get_current_buf()
   sections:reply({})
-  host:take(github.review_document_render):reply(delivery)
+  host:take(github.review_document_render):reply(host_reply)
   wait_until(function() return buffer.find_row(editor, "Changes (1)") end, "Sections did not reach Overview")
   eq(vim.api.nvim_get_current_buf(), editor)
   host:expect_no_request(github.review_document_close)
@@ -2300,9 +2300,9 @@ T["GitHub delayed PR open leaves the next picker selection focused"] = function(
   stub(require("forge.text"), "attach", function() end)
   stub(require("github.repo_cache"), "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
-  local delivery = mock_client.recording("review-semantic.json").initial
+  local host_reply = mock_client.recording("review-semantic.json").initial
   host:respond(github.actor_get, { login = "viewer" })
-  host:respond(github.review_document_open, { document = delivery.snapshot.document, field = delivery.field })
+  host:respond(github.review_document_open, { document = host_reply.snapshot.document, field = host_reply.field })
   host:respond(github.review_document_header_load, {})
   host:respond(github.review_document_view_set, vim.NIL)
   host:respond(github.review_document_close, {})
@@ -2315,8 +2315,8 @@ T["GitHub delayed PR open leaves the next picker selection focused"] = function(
   keymap.invoke("<Down>")
   local navigation = picker.capture_state()
   eq(navigation.selected_option_id_by_page.subjects, "second")
-  rendering:reply({ snapshot = { document = delivery.snapshot.document, revision = 0,
-    block = { delivery.snapshot.block[1] } } })
+  rendering:reply({ snapshot = { document = host_reply.snapshot.document, revision = 0,
+    block = { host_reply.snapshot.block[1] } } })
   host:take(github.review_document_load)
   eq(vim.api.nvim_get_current_win(), window)
   eq(picker.capture_state(), navigation)
@@ -2588,7 +2588,7 @@ end
 T["the input picker owns Insert Enter through immediate multi-select apply"] = function()
   local issue = issue_picker_editor(nil, { labels = { "bug", "documentation" } })
   local row = open_issue_field("Labels:")
-  eq(vim.b.completion, false, { fail_reason = "completion may intercept and defer Enter until after apply" })
+  eq(vim.b.completion, false, { fail_reason = "the suggestion menu can intercept Enter and defer it until after apply" })
   keymap.feed("Adoc<CR><C-s>")
   eq(vim.api.nvim_get_current_buf(), issue)
   eq(buffer.line(issue, row), "Labels:      bug, documentation")
@@ -3036,17 +3036,17 @@ T["an uncertain issue reply stays visible and cannot be submitted twice"] = func
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local requests = {}
   local issue = issue_picker_editor(function(request) requests[#requests + 1] = request end)
-  submit_issue_reply("Check delivery")
+  submit_issue_reply("Check outcome")
   keymap.invoke("<C-s>")
   wait_until(function() return requests[1] end, "missing reply request")
   eq(requests[1].spec.params.operation, "reply")
-  requests[1]:reply({ outcome = "uncertain", diagnostic = "Delivery unknown" })
-  wait_until(function() return table.concat(errors:messages(), "\n"):find("Delivery unknown", 1, true) end,
-    "missing delivery diagnostic")
+  requests[1]:reply({ outcome = "uncertain", diagnostic = "Submission outcome unknown" })
+  wait_until(function() return table.concat(errors:messages(), "\n"):find("Submission outcome unknown", 1, true) end,
+    "missing response diagnostic")
   keymap.invoke("<C-s>")
   isolation.drain_scheduled_work()
   eq(#requests, 1)
-  assert(buffer.find_row(issue, "Check delivery"))
+  assert(buffer.find_row(issue, "Check outcome"))
   eq(vim.bo[issue].modified, true)
 end
 

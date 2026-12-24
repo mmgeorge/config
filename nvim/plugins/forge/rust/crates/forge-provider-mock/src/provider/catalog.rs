@@ -24,14 +24,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::ModelList);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -42,7 +37,7 @@ impl MockProvider {
         operation: MockOperation,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<ProviderModel>, ProviderError> {
-        operation.dispatch(ProviderOperation::ModelList)?;
+        operation.start(ProviderOperation::ModelList)?;
         let selected = match query {
             forge_provider_api::catalog::QueryContext::Workspace(_)
                 if self
@@ -50,7 +45,7 @@ impl MockProvider {
                     .binding_model_catalog
                     .load(std::sync::atomic::Ordering::Acquire) =>
             {
-                return Err(capability::UnsupportedCapability(
+                return Err(capability::UnsupportedCapabilityError(
                     capability::ProviderFeature::ModelSelection,
                 )
                 .into());
@@ -63,9 +58,9 @@ impl MockProvider {
         let (selected_reasoning, selected_context_window) = if let Some(session) = selected {
             let model = session.model.lock().await;
             let reasoning = match &model.reasoning {
-                generation::ReasoningSelection::Default => Some("medium".into()),
-                generation::ReasoningSelection::Lowest => Some("low".into()),
-                generation::ReasoningSelection::Level(level) => Some(level.clone()),
+                ReasoningSelection::Default => Some("medium".into()),
+                ReasoningSelection::Lowest => Some("low".into()),
+                ReasoningSelection::Level(level) => Some(level.clone()),
             };
             (reasoning, model.context_window.clone())
         } else {
@@ -125,14 +120,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::SkillList);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -143,7 +133,7 @@ impl MockProvider {
         operation: MockOperation,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        operation.dispatch(ProviderOperation::SkillList)?;
+        operation.start(ProviderOperation::SkillList)?;
         match query {
             forge_provider_api::catalog::QueryContext::Workspace(_) => Ok(Vec::new()),
             forge_provider_api::catalog::QueryContext::Binding(binding) => Ok(self
@@ -180,14 +170,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::McpList);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -198,7 +183,7 @@ impl MockProvider {
         operation: MockOperation,
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        operation.dispatch(ProviderOperation::McpList)?;
+        operation.start(ProviderOperation::McpList)?;
         let forge_provider_api::catalog::QueryContext::Binding(binding) = query.context() else {
             return Ok(Vec::new());
         };

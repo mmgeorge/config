@@ -37,7 +37,7 @@ local function last_activity_at_ms(entry)
 end
 
 ---A loaded owner can be idle or applying a command. Only count the exchange's working clock.
----@param state? ForgeHarnessPresentationState
+---@param state? ForgeHarnessViewState
 ---@return integer?
 local function working_seconds(state)
   if not state or not activity.turn_running(state) or state.status.kind ~= "working" then return nil end
@@ -55,7 +55,7 @@ local phase_label = { planning = "planning", revising = "revising plan", impleme
 local progress_icon = "◉"
 
 ---@param row table
----@param state? ForgeHarnessPresentationState
+---@param state? ForgeHarnessViewState
 ---@return boolean changed
 local function set_activity(row, state)
   local seconds = working_seconds(state)
@@ -338,7 +338,7 @@ local function fork_supported(entry)
   return not (descriptor and descriptor.capability and descriptor.capability.native_fork == false)
 end
 
-local function dispatch_selection(instance, entry, action, open_mode)
+local function open_selection(instance, entry, action, open_mode)
   if action == "fork" and not fork_supported(entry) then
     notifications.warn("This provider does not support session fork.", "ForgeSessions")
     return
@@ -353,7 +353,7 @@ end
 ---@param open_mode "current"|"tab"
 local function select_session(instance, entry, open_mode)
   if not entry or stopping[entry.id] then return end
-  dispatch_selection(instance, entry, "resume", open_mode)
+  open_selection(instance, entry, "resume", open_mode)
 end
 
 ---@param instance table
@@ -401,7 +401,7 @@ build_spec = function(instance)
     { id = "fork", key = control_keys.fork, desc = "Fork selected session",
       callback = function(context)
         local entry = context.option and context.option.value
-        if entry and not stopping[entry.id] then dispatch_selection(instance, entry, "fork", "tab") end
+        if entry and not stopping[entry.id] then open_selection(instance, entry, "fork", "tab") end
       end },
     { command = "toggle_pin", desc = "Pin or unpin selected session", show_hint = "after_search",
       callback = function(context) toggle_pin(instance, context) end },

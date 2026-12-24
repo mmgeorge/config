@@ -1,8 +1,8 @@
-//! Inspect and rewind persisted conversation history.
+//! Inspect and rewind persisted thread history.
 
 use super::CopilotProvider;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::sync::atomic::Ordering;
 
@@ -20,14 +20,14 @@ impl CopilotProvider {
             let source = self.binding(binding, OPERATION).await?;
             let _admission = source.admission.lock().await;
             if self.closed.load(Ordering::Acquire) || source.closing.load(Ordering::Acquire) {
-                return Err(failure(OPERATION, ProviderFailureKind::BindingClosed));
+                return Err(failure(OPERATION, ProviderErrorKind::BindingClosed));
             }
             if source.unsafe_history.load(Ordering::Acquire) {
-                return Err(failure(OPERATION, ProviderFailureKind::BindingInvalidated));
+                return Err(failure(OPERATION, ProviderErrorKind::BindingInvalidated));
             }
             source.require_native_idle(OPERATION).await?;
-            let session = source.session.read().await.clone();
-            if session.id() != history.as_str() {
+            let session = source.thread.read().await.clone();
+            if session.native_session_id() != history.as_str() {
                 return Ok(false);
             }
             session.ensure_healthy()?;
@@ -43,8 +43,8 @@ impl CopilotProvider {
         }
     }
 
-    /// Rewind an idle binding's conversation to a recorded turn checkpoint.
-    pub(super) async fn rewind_conversation(
+    /// Rewind an idle binding's thread to a recorded turn checkpoint.
+    pub(super) async fn rewind_thread(
         &self,
         binding: &BindingId,
         request: forge_provider_api::ThreadRewindRequest,
@@ -56,19 +56,19 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadRewind,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadRewind,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         state
             .require_native_idle(ProviderOperation::ThreadRewind)
             .await?;
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         session
             .rewind_after(request.after.as_ref().map(|checkpoint| checkpoint.as_str()))
             .await

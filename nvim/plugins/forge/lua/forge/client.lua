@@ -30,13 +30,13 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@alias ForgeSubscriber fun(event: string, payload: any, session_id?: string)
 
 ---@class ForgePendingRequest
----@field runtime_epoch? string Session owner observed when the request entered transport.
+---@field runtime_epoch? string Session owner when the request entered transport.
 ---@field method string
 ---@field callback ForgeCallback
 ---@field progress? fun(payload: table)
 ---@field session_id? string
 ---@field timing? table
----@field dispatched? boolean
+---@field sent? boolean
 ---@field admitted? boolean
 ---@field start? fun()
 
@@ -54,7 +54,6 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field pending table<integer, ForgePendingRequest>
 ---@field admission_queue integer[]
 ---@field transfer table<integer, ForgeJsonTransfer>
----@field transfer_bytes integer
 ---@field subscriber table<integer, ForgeSubscriber>
 ---@field document_subscriber table<integer, {document: string, callback: fun(event: string, update: table, generation: integer)}>
 ---@field completed_status_operation table<string, boolean>
@@ -79,12 +78,12 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field runtime_ready boolean
 ---@field runtime_starting boolean
 ---@field runtime_initialize_callback ForgeCallback[]
----@field owner_by_session table<string, {runtime_epoch?: string, snapshot_revision: integer}>
+---@field snapshot_version_by_session table<string, {runtime_epoch?: string, snapshot_revision: integer}>
 ---@field initial_session_id? string
 ---@field initial_session_stopped? boolean
 ---@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
 ---@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
----@field observed_live_by_session table<string, {epoch: string, sequence: integer, timeline_revision: integer}>
+---@field live_notice_cursor_by_session table<string, {epoch: string, sequence: integer, timeline_revision: integer}>
 
 ---@type ForgeClient?
 M._client = nil
@@ -100,7 +99,6 @@ local function host_state()
     pending = {},
     admission_queue = {},
     transfer = {},
-    transfer_bytes = 0,
     subscriber = {},
     document_subscriber = {},
     completed_status_operation = {},
@@ -116,10 +114,10 @@ local function host_state()
     draining = false,
     stop_callback = {},
     initialize_callback = {},
-    owner_by_session = {},
+    snapshot_version_by_session = {},
     publication_by_session = {},
     live_publication_by_session = {},
-    observed_live_by_session = {},
+    live_notice_cursor_by_session = {},
     harness_ready = false,
     harness_starting = false,
     harness_initialize_callback = {},
@@ -417,13 +415,13 @@ local function host_ensure_shutdown_autocmd()
   })
 end
 
-local function account_frame(delivery, timing)
-  delivery.wire_bytes = delivery.wire_bytes + timing.bytes
-  delivery.frames = delivery.frames + 1
-  delivery.frame_decode_us = delivery.frame_decode_us + timing.decode_us
-  delivery.json_us = delivery.json_us + (timing.json_us or 0)
-  delivery.normalize_us = delivery.normalize_us + (timing.normalize_us or 0)
-  delivery.max_queue_us = math.max(delivery.max_queue_us, timing.queue_wait_us)
+local function account_frame(receive_timing, timing)
+  receive_timing.wire_bytes = receive_timing.wire_bytes + timing.bytes
+  receive_timing.frames = receive_timing.frames + 1
+  receive_timing.frame_decode_us = receive_timing.frame_decode_us + timing.decode_us
+  receive_timing.json_us = receive_timing.json_us + (timing.json_us or 0)
+  receive_timing.normalize_us = receive_timing.normalize_us + (timing.normalize_us or 0)
+  receive_timing.max_queue_us = math.max(receive_timing.max_queue_us, timing.queue_wait_us)
 end
 
 ---@param client ForgeClient
@@ -431,7 +429,7 @@ end
 ---@param timing? table
 ---@return table? response
 ---@return string? failure
----@return table? delivery
+---@return table? receive_timing
 local function host_receive_transfer(client, message, timing)
   local document = message.document
   local session_id = message.session_id
@@ -460,32 +458,30 @@ local function host_receive_transfer(client, message, timing)
       transfer.started_at = vim.uv.hrtime()
       transfer.accept_us = 0
       if document and timing and perf.enabled("diff") then
-        transfer.delivery = { first_byte_at = timing.first_byte_at, wire_bytes = 0, frames = 0,
+        transfer.receive_timing = { first_byte_at = timing.first_byte_at, wire_bytes = 0, frames = 0,
           frame_decode_us = 0, json_us = 0, normalize_us = 0, max_queue_us = 0 }
       end
       client.transfer[request_id] = transfer
-      client.transfer_bytes = client.transfer_bytes + part.total_bytes
     end
     local started_at = vim.uv.hrtime()
-    if transfer.delivery and timing then account_frame(transfer.delivery, timing) end
+    if transfer.receive_timing and timing then account_frame(transfer.receive_timing, timing) end
     local failure = json_transfer.accept(transfer, part)
     transfer.accept_us = transfer.accept_us + math.floor((vim.uv.hrtime() - started_at) / 1000)
     return nil, failure
   end
   if not transfer or type(part) ~= "table" or part.part_count ~= transfer.part_count or part.total_bytes ~= transfer.total_bytes then
-    return nil, "result completion has no matching transfer"
+    return nil, "result end marker has no matching transfer"
   end
   for key in pairs(part) do
-    if key ~= "part_count" and key ~= "total_bytes" then return nil, "unexpected result completion field" end
+    if key ~= "part_count" and key ~= "total_bytes" then return nil, "unexpected result end marker field" end
   end
   local assembly_started = vim.uv.hrtime()
   local encoded, failure = json_transfer.finish(transfer)
   local assembly_us = math.floor((vim.uv.hrtime() - assembly_started) / 1000)
   if not encoded then return nil, failure end
   client.transfer[request_id] = nil
-  client.transfer_bytes = client.transfer_bytes - transfer.total_bytes
   local decode_started = vim.uv.hrtime()
-  local details = transfer.delivery and {} or nil
+  local details = transfer.receive_timing and {} or nil
   local response, decode_failure = protocol.decode_message(encoded, details)
   local decode_us = math.floor((vim.uv.hrtime() - decode_started) / 1000)
   require("forge.startup_log").write("host.result.decoded", { id = request_id, bytes = #encoded,
@@ -497,8 +493,8 @@ local function host_receive_transfer(client, message, timing)
     if not response or response.document ~= document or response.event ~= "status.update" then
       return nil, decode_failure or "invalid assembled document update"
     end
-    if transfer.delivery and timing and details then
-      local d = transfer.delivery
+    if transfer.receive_timing and timing and details then
+      local d = transfer.receive_timing
       account_frame(d, timing)
       d.json_us = d.json_us + details.json_us
       d.normalize_us = d.normalize_us + details.normalize_us
@@ -615,13 +611,13 @@ end
 local function session_epoch(client, session_id)
   if not session_id then return end
   local active = session.harness_by_id[session_id]
-  local cached = client.owner_by_session[session_id]
+  local cached = client.snapshot_version_by_session[session_id]
   return active and active.runtime_epoch or cached and cached.runtime_epoch
 end
 
 ---@param message table
 ---@param replayed? boolean
-local function host_dispatch_message(message, timing, replayed)
+local function handle_message(message, timing, replayed)
   local client = host_state()
   if message.event == "event.part" or message.event == "event.complete" then
     local assembled, failure = host_receive_transfer(client, message)
@@ -645,15 +641,12 @@ local function host_dispatch_message(message, timing, replayed)
       end
       return
     end
-    local delivery
+    local receive_timing
     if message.event == "document.part" or message.event == "document.complete" then
       local assembled, failure
-      assembled, failure, delivery = host_receive_transfer(client, message, timing)
+      assembled, failure, receive_timing = host_receive_transfer(client, message, timing)
       if failure then
-        local key = "document:" .. message.document
-        local transfer = client.transfer[key]
-        if transfer then client.transfer_bytes = client.transfer_bytes - transfer.total_bytes end
-        client.transfer[key] = nil
+        client.transfer["document:" .. message.document] = nil
         message = { document = message.document, event = "status.resync", payload = { diagnostic = { failure } } }
       elseif assembled then message = assembled
       else return end
@@ -661,7 +654,7 @@ local function host_dispatch_message(message, timing, replayed)
     local update = message.payload
     if message.event == "status.update" and timing and perf.enabled("diff") and
       (update.phase == "accepted" or update.phase == "settled") then
-      local d = delivery or { first_byte_at = timing.first_byte_at, wire_bytes = timing.bytes, frames = 1,
+      local d = receive_timing or { first_byte_at = timing.first_byte_at, wire_bytes = timing.bytes, frames = 1,
         message_bytes = timing.bytes, frame_decode_us = timing.decode_us, json_us = timing.json_us,
         normalize_us = timing.normalize_us, max_queue_us = timing.queue_wait_us }
       d.first_byte_us = math.floor(d.first_byte_at / 1000)
@@ -725,18 +718,18 @@ local function host_dispatch_message(message, timing, replayed)
   local epoch = type(live) == "table" and live.epoch or payload and payload._live_owner_epoch
   if type(message.session_id) == "string" and type(epoch) == "string"
     and (not boundary or epoch ~= boundary.epoch and not boundary.retired[epoch]) then
-    -- The owner can publish before its first attachment response. Retain the observed watermark
+    -- The owner can publish before its first attachment response. Save the received sequence and revision
     -- so adoption can detect a missed delta even if no later notification arrives.
-    local observed = client.observed_live_by_session[message.session_id]
-    if not observed or observed.epoch ~= epoch then
-      observed = { epoch = epoch, sequence = 0, timeline_revision = 0 }
-      client.observed_live_by_session[message.session_id] = observed
+    local notice_cursor = client.live_notice_cursor_by_session[message.session_id]
+    if not notice_cursor or notice_cursor.epoch ~= epoch then
+      notice_cursor = { epoch = epoch, sequence = 0, timeline_revision = 0 }
+      client.live_notice_cursor_by_session[message.session_id] = notice_cursor
     end
     if type(live) == "table" and type(live.sequence) == "number" then
-      observed.sequence = math.max(observed.sequence, live.sequence)
+      notice_cursor.sequence = math.max(notice_cursor.sequence, live.sequence)
     end
     if message.event == "document_changed" and type(payload.revision) == "number" then
-      observed.timeline_revision = math.max(observed.timeline_revision, payload.revision)
+      notice_cursor.timeline_revision = math.max(notice_cursor.timeline_revision, payload.revision)
     end
   end
   if boundary and payload._live_owner_epoch and payload._live_owner_epoch ~= boundary.epoch then return end
@@ -749,7 +742,7 @@ local function host_dispatch_message(message, timing, replayed)
       if live.epoch == boundary.epoch and sequence > boundary.sequence then boundary.pending[sequence] = message end
       if not boundary.waiting then
         boundary.waiting = true
-        host_dispatch_message({ event = "state_invalidated", session_id = message.session_id, payload = {} })
+        handle_message({ event = "state_invalidated", session_id = message.session_id, payload = {} })
       end
       return
     end
@@ -788,9 +781,8 @@ local function host_dispatch_message(message, timing, replayed)
   end
   local transfer = client.transfer[message.id]
   if transfer then
-    if not message.error then error("Forge result transfer was replaced before completion") end
+    if not message.error then error("Forge result transfer was replaced before the end marker arrived") end
     client.transfer[message.id] = nil
-    client.transfer_bytes = client.transfer_bytes - transfer.total_bytes
   end
   release_request(client, message.id)
   if message.error then
@@ -802,15 +794,15 @@ local function host_dispatch_message(message, timing, replayed)
   else
     if message.result and pending.method == "session.active.stop" then
       local stopped_id = message.result.stopped
-      local cached = stopped_id and client.owner_by_session[stopped_id]
+      local cached = stopped_id and client.snapshot_version_by_session[stopped_id]
       if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then
-        client.owner_by_session[stopped_id] = nil
+        client.snapshot_version_by_session[stopped_id] = nil
         if stopped_id == client.initial_session_id then client.initial_session_stopped = true end
       end
     end
     local result_session_id = message.result and message.result.session and message.result.session.id
     if result_session_id and pending.method ~= "session.transcript.get" then
-      local cached = client.owner_by_session[result_session_id]
+      local cached = client.snapshot_version_by_session[result_session_id]
       local current_epoch = session_epoch(client, result_session_id)
       local result_epoch = message.result.runtime_epoch
       local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
@@ -820,7 +812,7 @@ local function host_dispatch_message(message, timing, replayed)
         M.replay_publication(message.result)
         if not cached or cached.runtime_epoch ~= result_epoch
           or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
-          client.owner_by_session[result_session_id] = {
+          client.snapshot_version_by_session[result_session_id] = {
             runtime_epoch = result_epoch, snapshot_revision = message.result.snapshot_revision or 0,
           }
         end
@@ -833,7 +825,7 @@ local function host_dispatch_message(message, timing, replayed)
   end
 end
 
----Recover missing retained events through the live dispatch path before adopting the final snapshot.
+---Recover missing retained events through the incoming message handler before adopting the final snapshot.
 ---@param snapshot table
 function M.replay_publication(snapshot)
   local page = snapshot.owner_publication
@@ -842,7 +834,7 @@ function M.replay_publication(snapshot)
   local session_id = snapshot.session.id
   local retained = client.publication_by_session[session_id]
   if not retained or retained.generation ~= client.generation then
-    -- A newly attached view adopts current state without replaying historical one-shot effects.
+    -- A newly attached view adopts current state without replaying historical editor actions.
     client.publication_by_session[session_id] = {
       generation = client.generation, cursor = page.high_water or page.through or page.after or 0, seen = {},
     }
@@ -851,7 +843,7 @@ function M.replay_publication(snapshot)
   for _, entry in ipairs(page.events or {}) do
     assert(entry.event.session_id == session_id and entry.event.payload._publication.sequence == entry.sequence,
       "Forge publication page belongs to a different event")
-    host_dispatch_message(entry.event, nil, true)
+    handle_message(entry.event, nil, true)
   end
 end
 
@@ -875,20 +867,20 @@ function M.adopt_live_publication(snapshot)
     retired = retired,
   }
   client.live_publication_by_session[session_id] = boundary
-  local observed = client.observed_live_by_session[session_id]
-  if observed and observed.epoch == incoming.epoch then
-    if observed.sequence > incoming.sequence or observed.timeline_revision > (snapshot.timeline_revision or 0) then
+  local notice_cursor = client.live_notice_cursor_by_session[session_id]
+  if notice_cursor and notice_cursor.epoch == incoming.epoch then
+    if notice_cursor.sequence > incoming.sequence or notice_cursor.timeline_revision > (snapshot.timeline_revision or 0) then
       boundary.waiting = true
-      host_dispatch_message({ event = "state_invalidated", session_id = session_id, payload = { live_gap = true } })
+      handle_message({ event = "state_invalidated", session_id = session_id, payload = { live_gap = true } })
     else
-      client.observed_live_by_session[session_id] = nil
+      client.live_notice_cursor_by_session[session_id] = nil
     end
   end
   if not same_owner then return end
   local pending = vim.tbl_keys(previous.pending)
   table.sort(pending)
   for _, sequence in ipairs(pending) do
-    if sequence > boundary.sequence then host_dispatch_message(previous.pending[sequence], nil, true) end
+    if sequence > boundary.sequence then handle_message(previous.pending[sequence], nil, true) end
   end
 end
 
@@ -1058,7 +1050,7 @@ local function host_spawn(binary, callback, launch_token, lease)
     current.harness_ready = false
     current.runtime_ready = false
     current.initial_session_id, current.initial_session_stopped = nil, nil
-    current.owner_by_session = {}
+    current.snapshot_version_by_session = {}
     current.starting = false
     current.draining = true
     if close_lsp and not current.stop_reason then close_lsp() end
@@ -1075,10 +1067,9 @@ local function host_spawn(binary, callback, launch_token, lease)
     current.pending = {}
     current.admission_queue = {}
     current.transfer = {}
-    current.transfer_bytes = 0
     for id, pending in pairs(pending_list) do
       pending.callback(nil, (current.stop_reason or "Forge host stopped") .. ": unresolved request " .. id .. " (" .. pending.method .. ")", {
-        code = pending.dispatched and "outcome_unknown" or "not_admitted", request_id = id, method = pending.method,
+        code = pending.sent and "outcome_unknown" or "not_admitted", request_id = id, method = pending.method,
       })
     end
     session_fail_initialization(current, stop_reason)
@@ -1093,7 +1084,7 @@ local function host_spawn(binary, callback, launch_token, lease)
     active = function() return generation == host_state().generation end,
     decode = protocol.decode_message,
     measure_decode = function() return perf.enabled("diff") end,
-    dispatch = host_dispatch_message,
+    handle_message = handle_message,
     consumed = function(bytes, frames)
       consumed_bytes, consumed_frames = consumed_bytes + bytes, consumed_frames + frames
       if exiting or generation ~= host_state().generation or not client.process then return end
@@ -1349,7 +1340,7 @@ send_request = function(session_id, method, params, callback, sending, progress)
         if sending then sending(generation) end
         if not client.pending[id] then return end
         client.pending[id].runtime_epoch = session_epoch(client, session_id)
-        client.pending[id].dispatched = true
+        client.pending[id].sent = true
         host_write_request(id, method, params, session_id)
       end)
     end
@@ -1369,11 +1360,11 @@ end
 ---@param id integer
 ---@param generation integer
 ---@return "cancelled"|"sent"?
-function M.cancel_before_dispatch(id, generation)
+function M.cancel_before_send(id, generation)
   local client = host_state()
   local pending = client.generation == generation and client.pending[id]
   if not pending then return end
-  if pending.dispatched then return "sent" end
+  if pending.sent then return "sent" end
   release_request(client, id)
   return "cancelled"
 end
@@ -1383,12 +1374,12 @@ end
 ---@field params? table Method-owned parameters.
 ---@field session_id? string Explicit target required by session operations.
 
----Dispatch one request while preserving its target and transport correlation.
+---Send one request while preserving its target and transport correlation.
 ---@param spec ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
 ---@return integer? request_id Transport identity for requests without command recovery.
-local function dispatch_request(spec, callback, progress, owned_command)
+local function send_validated_request(spec, callback, progress, owned_command)
   callback = callback or function() end
   local valid, policy = pcall(contract.validate_request, spec)
   if not valid then
@@ -1399,19 +1390,19 @@ local function dispatch_request(spec, callback, progress, owned_command)
     return send_request(session_id, method, params, receive, sending, progress)
   end
   if (owned_command or policy.recovery == "session_command") and spec.session_id then
-    require("forge.command").dispatch(M, transport, spec.session_id, spec.method, spec.params, callback)
+    require("forge.command").send(M, transport, spec.session_id, spec.method, spec.params, callback)
   else
     return transport(spec.session_id, spec.method, spec.params, callback)
   end
 end
 
----Dispatch a command with its original wire shape and normalize its result.
+---Send a command with its original wire shape and normalize its result.
 ---@param request ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
 local function request_command(request, callback, progress)
   callback = callback or function() end
-  return dispatch_request(request, function(result, failure, detail)
+  return send_validated_request(request, function(result, failure, detail)
     if not failure and result and result.state == "failed" then
       callback(nil, result.error or "Command failed", { code = result.error_code or "command_failed", operation_id = result.id })
     elseif not failure and result and result.state == "outcome_unknown" then
@@ -1424,14 +1415,14 @@ local function request_command(request, callback, progress)
   end, progress, true)
 end
 
----Dispatch a request, retaining command recovery for lifecycle aliases.
+---Send a request, retaining command recovery for lifecycle aliases.
 ---@param spec ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
 ---@return integer? request_id
 function M.request(spec, callback, progress)
   if command_intent.is_legacy_command(spec) then return request_command(spec, callback, progress) end
-  return dispatch_request(spec, callback, progress)
+  return send_validated_request(spec, callback, progress)
 end
 
 ---@param callback ForgeSubscriber
@@ -1455,7 +1446,7 @@ function M.document_events_subscribe(document, callback)
   return function() client.document_subscriber[subscriber_id] = nil end
 end
 
----Drain admitted requests and notify completion after the host process is collected.
+---Drain admitted requests and notify the caller after the host exits.
 ---@param reason string?
 ---@param on_stopped fun()?
 function M.host_stop(reason, on_stopped)
@@ -1526,15 +1517,14 @@ function M.host_stop(reason, on_stopped)
   client.harness_ready = false
   client.runtime_ready = false
   client.initial_session_id, client.initial_session_stopped = nil, nil
-  client.owner_by_session = {}
+  client.snapshot_version_by_session = {}
   client.starting = false
   local pending_list = client.pending
   client.pending = {}
   client.admission_queue = {}
   client.transfer = {}
-  client.transfer_bytes = 0
   for id, pending in pairs(pending_list) do
-    pending.callback(nil, reason, { code = pending.dispatched and "outcome_unknown" or "not_admitted",
+    pending.callback(nil, reason, { code = pending.sent and "outcome_unknown" or "not_admitted",
       request_id = id, method = pending.method })
   end
   if client.start_callback then host_finish_start(client.start_callback, nil, reason) end
@@ -1571,9 +1561,9 @@ function M.history_clear(callback, clear_views)
     if current_cleared then
       local client = host_state()
       client.initial_session_id, client.initial_session_stopped = nil, nil
-      client.owner_by_session, client.publication_by_session = {}, {}
+      client.snapshot_version_by_session, client.publication_by_session = {}, {}
       client.live_publication_by_session = {}
-      client.observed_live_by_session = {}
+      client.live_notice_cursor_by_session = {}
       if clear_views then
         local cleaned, cleanup_error = pcall(clear_views)
         if not cleaned then

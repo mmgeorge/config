@@ -38,7 +38,7 @@ pub enum ItemEvent {
     /// Apply tool metadata, execution, output, or changes.
     Tool { event: crate::tool::ToolItemEvent },
     /// Freeze the matching item type's final snapshot.
-    Completed(ItemCompletion),
+    Completed(FinishedItem),
 }
 
 /// Preserve message interpretation and ordered text.
@@ -74,19 +74,19 @@ pub enum ReasoningKind {
 /// Freeze the same item type that was admitted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "completion", rename_all = "snake_case")]
-pub enum ItemCompletion {
+pub enum FinishedItem {
     /// Freeze an observed user message.
-    UserMessage(MessageCompletion),
+    UserMessage(MessageSnapshot),
     /// Freeze completed or interrupted assistant prose.
-    AgentMessage(MessageCompletion),
+    AgentMessage(MessageSnapshot),
     /// Freeze completed or interrupted reasoning.
-    Reasoning(MessageCompletion),
+    Reasoning(MessageSnapshot),
     /// Finish a command operation with its actual outcome.
-    CommandExecution(crate::tool::ToolCompletion),
+    CommandExecution(crate::tool::ToolSnapshot),
     /// Finish a native file-change operation.
-    FileChange(crate::tool::ToolCompletion),
+    FileChange(crate::tool::ToolSnapshot),
     /// Finish another native tool operation.
-    ToolCall(crate::tool::ToolCompletion),
+    ToolCall(crate::tool::ToolSnapshot),
 }
 
 /// Distinguish authoritative final text from interrupted partial content.
@@ -128,7 +128,7 @@ pub struct ReasoningStart {
 
 /// Freeze authoritative final text or the content left by interruption.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct MessageCompletion {
+pub struct MessageSnapshot {
     /// Replace previously accumulated text with this final snapshot.
     pub text: Arc<String>,
     /// Preserve whether the snapshot is authoritative final content.

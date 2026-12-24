@@ -1,13 +1,13 @@
-//! Open and publish a binding after native session preparation.
+//! Open a native session and register its binding.
 
 use super::callbacks::{CallbackRouter, NativeCallbackRouter};
 use super::configure::resolve_model_selection;
-use super::{BindingState, CopilotProvider, InterruptedResource, OpeningSessions};
-use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
+use super::{BindingState, CopilotProvider, InterruptedResource, OpeningThreads};
+use crate::thread_registry::{ThreadOpenResources, ThreadReuse, ThreadSelection};
 use forge_provider_api::events;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_api::{
-    OpenedSession, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    OpenedSession, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, SessionHistory,
 };
 use forge_provider_runtime::error::failure;
@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, RwLock};
 
 struct OpeningReservation {
-    opening: Arc<OpeningSessions>,
+    opening: Arc<OpeningThreads>,
     owner: forge_provider_api::ThreadId,
     cleanup_confirmed: bool,
 }
@@ -40,19 +40,21 @@ impl CopilotProvider {
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
         request.validate_thread_owner()?;
-        let admission =
-            crate::operation::Admission::new(context.clone(), ProviderOperation::ThreadOpen);
+        let native_operation = Arc::new(crate::operation::NativeOperation::new(
+            context.clone(),
+            ProviderOperation::ThreadOpen,
+        ));
         let resource = InterruptedResource::Opening {
             owner: request.thread_id.clone(),
             operation: context.id().clone(),
         };
         let provider = self.clone();
         let cleanup = self.clone();
-        let boundary = admission.clone();
+        let opening = native_operation.clone();
         let payload = request.identity();
         let (finished, mut completed) = tokio::sync::watch::channel(false);
         let work = async move {
-            let result = admission.scope(provider.open_binding(request)).await;
+            let result = native_operation.scope(provider.open_binding(request)).await;
             finished.send_replace(true);
             result
         };
@@ -64,15 +66,15 @@ impl CopilotProvider {
                 payload,
                 work,
                 move |reason| {
-                    let dispatched = boundary.dispatched();
+                    let mutation_started = opening.mutation_started();
                     let observation = reason.failure(
                         ProviderOperation::ThreadOpen,
-                        if dispatched {
+                        if mutation_started {
                             forge_provider_api::ProviderPhase::Observation
                         } else {
                             forge_provider_api::ProviderPhase::Admission
                         },
-                        if dispatched {
+                        if mutation_started {
                             forge_provider_api::FailureDisposition::Uncertain
                         } else {
                             forge_provider_api::FailureDisposition::Unchanged
@@ -81,7 +83,7 @@ impl CopilotProvider {
                     forge_provider_api::retained_operation::Interruption::new(
                         observation,
                         async move {
-                            if !dispatched {
+                            if !mutation_started {
                                 return Ok(());
                             }
                             loop {
@@ -109,7 +111,7 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if matches!(request.history, SessionHistory::Temporary)
@@ -122,24 +124,24 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         if request.thread_id.as_str().trim().is_empty() || request.workspace.trim().is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         self.descriptor()
             .capability
             .validate_access(&request.configuration.access)
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected))?;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Rejected))?;
         let mut reservation = self.reserve_opening(&request)?;
         if self.owners.lock().await.contains_key(&request.thread_id) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         if let Some(resume) = request.history.resume_id() {
@@ -151,16 +153,16 @@ impl CopilotProvider {
                 .cloned()
                 .collect::<Vec<_>>();
             for state in bindings {
-                if state.session.read().await.id() == resume.as_str() {
+                if state.thread.read().await.native_session_id() == resume.as_str() {
                     return Err(failure(
                         ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::ResourceConflict,
+                        ProviderErrorKind::ResourceConflict,
                     ));
                 }
             }
         }
         let owner = request.thread_id.clone();
-        match self.prepare_binding(request).await {
+        match self.connect_binding(request).await {
             Ok(opened) => Ok(opened),
             Err(primary) => match self.retire_failed_open(&owner).await {
                 Ok(()) => Err(primary),
@@ -189,7 +191,7 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         opening.insert(request.thread_id.clone(), history);
@@ -200,19 +202,19 @@ impl CopilotProvider {
         })
     }
 
-    /// Prepare the native session after reserving its Harness owner and native history.
-    async fn prepare_binding(
+    /// Connect the native thread after reserving its host thread ID and native history.
+    async fn connect_binding(
         &self,
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
         let runtime_key = request.thread_id.clone();
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string())
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown))?;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Unknown))?;
         let session_scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
         };
         let (sink, stream) = events::channel(binding_id.clone(), session_scope);
-        self.sessions
+        self.threads
             .subscribe(runtime_key.clone(), sink.clone())
             .await;
         let callbacks = Arc::new(CallbackRouter::new(self.closed.clone()));
@@ -239,10 +241,10 @@ impl CopilotProvider {
         };
         let lease = request.resource_lease.clone();
         let options = super::profile::options(&request, callbacks.clone());
-        let selection = SessionSelection {
+        let selection = ThreadSelection {
             execution_owner: request.thread_id.clone(),
             correlation_id: request.thread_id.to_string(),
-            session_id: request
+            native_session_id: request
                 .history
                 .resume_id()
                 .as_ref()
@@ -250,14 +252,14 @@ impl CopilotProvider {
             model: request.configuration.model.model.clone(),
             context_tier: request.configuration.model.context_window.clone(),
             tools: Some(options.tools.clone()),
-            reuse: SessionReuse::Compatible,
+            reuse: ThreadReuse::Compatible,
         };
         let session = self
-            .sessions
+            .threads
             .acquire(
                 client,
                 selection,
-                move || async move { Ok(PreparedSession { options, lease }) },
+                move || async move { Ok(ThreadOpenResources { options, lease }) },
                 |_| Ok(()),
             )
             .await
@@ -265,17 +267,17 @@ impl CopilotProvider {
                 error.into_provider().unwrap_or_else(|error| {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::Initialization,
+                        ProviderErrorKind::Initialization,
                         error,
                     )
                 })
             })?;
         callbacks.register_mcp_tools(&session).await;
-        let turn = self.sessions.turn(&runtime_key).await;
+        let turn = self.threads.turn(&runtime_key).await;
         let provider_session_id = session
-            .id()
+            .native_session_id()
             .try_into()
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol))?;
         let binding = SessionBinding {
             thread_id: request.thread_id.clone(),
             id: binding_id.clone(),
@@ -287,7 +289,7 @@ impl CopilotProvider {
             name: forge_provider_runtime::thread_name::ThreadName::new(),
             open_operation: crate::operation::id()?,
             owner: request.thread_id.clone(),
-            session: RwLock::new(session),
+            thread: RwLock::new(session),
             request: Mutex::new(request),
             reported_event_types: Default::default(),
             sink,
@@ -321,7 +323,7 @@ impl CopilotProvider {
             .lock()
             .await
             .insert(state.owner.clone(), binding_id);
-        self.sessions
+        self.threads
             .observe_terminals(crate::terminal::TerminalPublication {
                 owner: state.owner.clone(),
                 sink: state.sink.clone(),
@@ -329,13 +331,13 @@ impl CopilotProvider {
                 publisher: state.callbacks.shell().map(|shell| shell.publisher()),
             })
             .await
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime))?;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime))?;
         if self.closed.load(Ordering::Acquire) {
             self.close_binding(&binding.id).await?;
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Close,

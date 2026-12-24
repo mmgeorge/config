@@ -399,7 +399,7 @@ pub struct CaseResult {
     pub output_truncated_bytes: u64,
 }
 
-/// Resident output may be attached or evicted without changing the recorded case result.
+/// Cached output may be attached or evicted without changing the recorded case result.
 impl PartialEq for CaseResult {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -414,7 +414,7 @@ impl PartialEq for CaseResult {
 impl Eq for CaseResult {}
 
 impl CaseResult {
-    /// Borrow the transient output while this case remains resident.
+    /// Borrow the transient output while this case remains cached.
     pub fn output(&self) -> Option<&forge_output::ToolOutputText> {
         self.output.as_ref()
     }
@@ -501,7 +501,7 @@ pub fn pending_case(id: TestItemId, item: Option<TestItem>) -> Result<CaseResult
     })
 }
 
-/// Publish observed diagnostic and target counts, without inventing a processed set.
+/// Report diagnostic counts and the targets the adapter has processed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DiagnosticProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -21,7 +21,7 @@ impl MockProvider {
             .histories
             .lock()
             .unwrap()
-            .get(&source.owner)
+            .get(&source.thread_id)
             .is_some_and(|checkpoints| checkpoints.contains(checkpoint)))
     }
 
@@ -59,7 +59,7 @@ impl MockProvider {
             .await
     }
 
-    /// Truncate the owner's retained checkpoints after the requested one.
+    /// Truncate the thread's retained checkpoints after the requested one.
     async fn thread_rewind_native(
         &self,
         operation: MockOperation,
@@ -69,19 +69,19 @@ impl MockProvider {
         let session = self
             .binding(binding, ProviderOperation::ThreadRewind)
             .await?;
-        self.control.arrive_rewind(&session.owner).await?;
+        self.control.arrive_rewind(&session.thread_id).await?;
         let _admission = session.admission.lock().await;
         ensure_open(&session, ProviderOperation::ThreadRewind)?;
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::ThreadRewind,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let retained = {
             let histories = self.control.histories.lock().unwrap();
             let history = histories
-                .get(&session.owner)
+                .get(&session.thread_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let retained = match &request.after {
@@ -92,7 +92,7 @@ impl MockProvider {
                     .ok_or_else(|| {
                         failure(
                             ProviderOperation::ThreadRewind,
-                            ProviderFailureKind::Rejected,
+                            ProviderErrorKind::Rejected,
                         )
                     })?,
                 None => 0,
@@ -100,13 +100,13 @@ impl MockProvider {
             (retained < history.len()).then_some(retained)
         };
         if let Some(retained) = retained {
-            operation.dispatch(ProviderOperation::ThreadRewind)?;
+            operation.start(ProviderOperation::ThreadRewind)?;
             if let Some(history) = self
                 .control
                 .histories
                 .lock()
                 .unwrap()
-                .get_mut(&session.owner)
+                .get_mut(&session.thread_id)
             {
                 history.truncate(retained);
             }

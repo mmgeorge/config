@@ -40,7 +40,7 @@ impl MutationWork {
             state.active += 1;
         }
         let (sender, receiver) = oneshot::channel();
-        let owner = self.clone();
+        let mutations = self.clone();
         let worker = tokio::task::spawn_blocking(work);
         tokio::spawn(async move {
             let result = worker
@@ -62,14 +62,14 @@ impl MutationWork {
                 .cloned();
             let lost = sender.send(result).err().and_then(|result| result.err());
             {
-                let mut state = owner
+                let mut state = mutations
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.failure = state.failure.take().or(uncertain).or(lost);
                 state.active -= 1;
             }
-            owner.changed.notify_waiters();
+            mutations.changed.notify_waiters();
         });
         receiver
             .await
@@ -111,9 +111,9 @@ mod tests {
         let destination = directory.path().join("after.txt");
         std::fs::write(&source, "retained")?;
         let owner = Arc::new(MutationWork::default());
-        let archive = Arc::new(crate::session::provider::CompletionSlot::default());
+        let archive = Arc::new(crate::session::provider::TurnUpdates::default());
         let scope = crate::session::provider::InvocationScope::new(
-            crate::session::provider::ThreadOwner::root("session"),
+            crate::session::provider::ThreadIdentity::root("session"),
             "original",
         );
         let change = crate::session::tools::lsp::HostFileChange {
@@ -138,7 +138,7 @@ mod tests {
         let reservation = crate::session::checks::CheckReservation::acquire(
             &(directory.path()).join("harness-state"),
             directory.path(),
-            crate::session::checks::CheckPurpose::Prepare,
+            crate::session::checks::CheckPurpose::Edit,
         )?;
         let waiter = tokio::spawn(async move {
             worker_owner
@@ -148,7 +148,7 @@ mod tests {
                     entered.send(()).expect("test observes physical commit");
                     held.recv().expect("test releases worker");
                     worker_archive
-                        .publish(crate::session::provider::ProviderCompletion {
+                        .record(crate::session::provider::TurnReport {
                             host_file_changes: vec![change],
                             ..Default::default()
                         })

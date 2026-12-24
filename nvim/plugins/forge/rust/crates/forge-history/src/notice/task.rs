@@ -1,4 +1,4 @@
-use super::{NoticeBody, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice, insert_row};
+use super::{NoticeBody, NoticeKind, NoticeLocation, NoticeRowWrite, StatusNotice, insert_row};
 use crate::Result;
 use crate::{bail, ensure};
 use rusqlite::{Connection, params};
@@ -9,16 +9,16 @@ pub fn record_task_row(
     event: &forge_exchange::timeline::SessionEventRecord,
 ) -> Result<()> {
     ensure!(
-        event.owner.session_id() == event.session_id,
-        "task notice crosses session ownership"
+        event.placement.session_id() == event.session_id,
+        "task notice placement belongs to another session"
     );
-    let owner = match event.owner.exchange_id() {
-        Some(exchange_id) => NoticeOwner::Exchange {
+    let location = match event.placement.exchange_id() {
+        Some(exchange_id) => NoticeLocation::Exchange {
             session_id: &event.session_id,
             exchange_id: crate::identity::row_id(exchange_id)?,
             turn_id: None,
         },
-        None => NoticeOwner::Session(&event.session_id),
+        None => NoticeLocation::Session(&event.session_id),
     };
     let (kind, heading, body_text) = task_notice_parts(&event.detail)?;
     let body_text = body_text.filter(|body| !body.trim().is_empty());
@@ -39,7 +39,7 @@ pub fn record_task_row(
     insert_row(
         connection,
         NoticeRowWrite {
-            owner,
+            location,
             item_id: Some(&event.id),
             detail_json: Some(&detail),
             display_at_ms: event.created_at_ms,
@@ -121,15 +121,15 @@ pub fn task_rows(
 
 fn read_task_rows(
     connection: &Connection,
-    owner: &str,
+    row_filter: &str,
     parameters: impl rusqlite::Params,
     session_id: &str,
 ) -> Result<Vec<forge_exchange::timeline::SessionEventRecord>> {
-    use forge_exchange::timeline::{SessionEventRecord, TimelineOwner};
+    use forge_exchange::timeline::{SessionEventRecord, TimelinePlacement};
 
     let mut statement = connection.prepare_cached(&format!(
         "SELECT item_id, exchange_id, display_at_ms, coalesce(projected_detail_json, detail_json) FROM notice
-         WHERE session_id = ?1 AND {owner} AND kind IN (0, 1, 2, 3)
+         WHERE session_id = ?1 AND {row_filter} AND kind IN (0, 1, 2, 3)
            AND detail_json IS NOT NULL AND item_id IS NOT NULL AND retired_at_ms IS NULL
          ORDER BY display_at_ms, id"
     ))?;
@@ -137,18 +137,18 @@ fn read_task_rows(
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
         let exchange_id: Option<i64> = row.get(1)?;
-        let owner = match exchange_id {
-            Some(exchange_id) => TimelineOwner::Exchange {
+        let placement = match exchange_id {
+            Some(exchange_id) => TimelinePlacement::Exchange {
                 session_id: session_id.to_owned(),
                 exchange_id: exchange_id.to_string(),
                 node_count: 0,
             },
-            None => TimelineOwner::session(session_id),
+            None => TimelinePlacement::session(session_id),
         };
         events.push(SessionEventRecord {
             id: row.get(0)?,
             session_id: session_id.to_owned(),
-            owner,
+            placement,
             created_at_ms: row.get(2)?,
             detail: forge_protocol::codec::from_str(&row.get::<_, String>(3)?)?,
         });
@@ -170,11 +170,11 @@ pub fn apply_task_row_disposition(
     );
     if let Some(detail) = detail {
         let (_, heading, _) = task_notice_parts(detail)?;
-        let projected = forge_protocol::codec::to_string(detail)?;
+        let detail_json = forge_protocol::codec::to_string(detail)?;
         connection.execute(
             "UPDATE notice SET heading = ?3, projected_detail_json = ?4
              WHERE session_id = ?1 AND item_id = ?2 AND kind = 1 AND retired_at_ms IS NULL",
-            params![session_id, item_id, heading, projected],
+            params![session_id, item_id, heading, detail_json],
         )?;
     } else {
         connection.execute(

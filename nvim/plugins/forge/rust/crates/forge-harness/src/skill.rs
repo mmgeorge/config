@@ -2,11 +2,10 @@ use crate::error::{Context, Result};
 use crate::session::approvals::command::{CommandInvocation, normalize_command_in};
 use crate::session::approvals::matcher::PermissionTarget;
 use crate::session::approvals::shell::CommandShell;
-use crate::session::provider::{ProviderEvent, ThreadOwner};
 use crate::settings::SkillResource;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A binding uses one source for path identity, file type and instructions.
 /// An embedded catalog never resolves a missing file against the host disk.
@@ -218,8 +217,8 @@ impl SkillAccess {
     }
 }
 
-/// Reconciles sparse tool input and completion before attaching confirmed read metadata.
-pub(crate) struct SkillObserver {
+/// Track skill files named by a tool until its final result confirms the read.
+pub(crate) struct SkillReads {
     access: Arc<SkillAccess>,
     pending: HashMap<
         (
@@ -231,29 +230,26 @@ pub(crate) struct SkillObserver {
     >,
 }
 
-impl SkillObserver {
-    /// Observe one execution using its immutable selected-skill catalog.
-    pub(crate) fn new(access: Arc<SkillAccess>) -> Self {
-        Self {
-            access,
+impl SkillReads {
+    /// Skip tool tracking when no file can match a selected skill.
+    pub(crate) fn new(access: &Arc<SkillAccess>) -> Option<Self> {
+        (!access.selected.is_empty()).then(|| Self {
+            access: access.clone(),
             pending: HashMap::new(),
-        }
+        })
     }
 
-    /// Annotate successful completions without treating progress or filenames in output as reads.
-    pub(crate) fn observe(&mut self, event: &ProviderEvent) -> Vec<SkillRead> {
-        use forge_provider_api::message::{ItemCompletion, ItemEvent, ItemStart};
-        let ProviderEvent::Item {
-            thread_id,
-            turn_id,
-            item_id,
-            event,
-        } = event
-        else {
-            return Vec::new();
-        };
-        let key = (thread_id.clone(), turn_id.clone(), item_id.clone());
-        let descriptor = match event {
+    /// Record the latest tool description and report reads only on success.
+    pub(crate) fn record(
+        &mut self,
+        thread_id: &forge_provider_api::ThreadId,
+        turn_id: &forge_provider_api::TurnId,
+        item_id: &forge_provider_api::ItemId,
+        event: &forge_provider_api::message::ItemEvent,
+    ) -> Vec<SkillRead> {
+        use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart};
+        let key = || (thread_id.clone(), turn_id.clone(), item_id.clone());
+        match event {
             ItemEvent::Started(
                 ItemStart::CommandExecution(descriptor)
                 | ItemStart::FileChange(descriptor)
@@ -261,78 +257,33 @@ impl SkillObserver {
             )
             | ItemEvent::Tool {
                 event: forge_provider_api::tool::ToolItemEvent::DescriptorUpdated(descriptor),
-            } => Some(descriptor),
+            } => {
+                self.pending.insert(key(), self.access.reads(item_id, descriptor));
+                Vec::new()
+            }
             ItemEvent::Completed(
-                ItemCompletion::CommandExecution(completion)
-                | ItemCompletion::FileChange(completion)
-                | ItemCompletion::ToolCall(completion),
-            ) => completion.descriptor.as_ref(),
-            ItemEvent::Started(
-                ItemStart::UserMessage(_) | ItemStart::AgentMessage(_) | ItemStart::Reasoning(_),
-            )
-            | ItemEvent::Message { .. }
-            | ItemEvent::Tool { .. }
-            | ItemEvent::Completed(
-                ItemCompletion::UserMessage(_)
-                | ItemCompletion::AgentMessage(_)
-                | ItemCompletion::Reasoning(_),
-            ) => None,
-        };
-        if let Some(descriptor) = descriptor {
-            let reads = self.access.reads(item_id, descriptor);
-            self.pending.insert(key.clone(), reads);
-        }
-        match event {
-            ItemEvent::Completed(
-                ItemCompletion::CommandExecution(completion)
-                | ItemCompletion::FileChange(completion)
-                | ItemCompletion::ToolCall(completion),
+                FinishedItem::CommandExecution(item)
+                | FinishedItem::FileChange(item)
+                | FinishedItem::ToolCall(item),
             ) => {
-                let reads = self.pending.remove(&key).unwrap_or_default();
-                if matches!(
-                    completion.outcome,
-                    crate::session::provider::ToolOutcome::Succeeded
-                ) {
-                    reads
-                } else {
-                    Vec::new()
+                let pending = self.pending.remove(&key());
+                if !matches!(item.outcome, crate::session::provider::ToolOutcome::Succeeded) {
+                    return Vec::new();
+                }
+                match &item.descriptor {
+                    Some(descriptor) => self.access.reads(item_id, descriptor),
+                    None => pending.unwrap_or_default(),
                 }
             }
             ItemEvent::Started(_)
             | ItemEvent::Message { .. }
             | ItemEvent::Tool { .. }
             | ItemEvent::Completed(
-                ItemCompletion::UserMessage(_)
-                | ItemCompletion::AgentMessage(_)
-                | ItemCompletion::Reasoning(_),
+                FinishedItem::UserMessage(_)
+                | FinishedItem::AgentMessage(_)
+                | FinishedItem::Reasoning(_),
             ) => Vec::new(),
         }
-    }
-}
-
-/// Removes an execution's temporary skill grants on every completion or cancellation path.
-pub(crate) struct SkillExecution {
-    pub(crate) observer: Arc<Mutex<SkillObserver>>,
-    pub(crate) access: Arc<SkillAccess>,
-    pub(crate) owner: ThreadOwner,
-    pub(crate) coordinator: Arc<crate::session::provider::approval::PermissionCoordinator>,
-}
-
-impl SkillExecution {
-    /// Observe normalized tool events without exposing provider wire decoding.
-    ///
-    /// The bridge relay calls this observer through `HostInvocation::observe`, which appends
-    /// each derived skill read after its source event under the same invocation scope.
-    pub(crate) fn event_observer(
-        &self,
-    ) -> Arc<dyn crate::session::provider::events::EventObserver> {
-        Arc::new(SkillEventObserver(self.observer.clone()))
-    }
-}
-
-impl Drop for SkillExecution {
-    fn drop(&mut self) {
-        self.coordinator.release_skills(&self.owner, &self.access);
     }
 }
 
@@ -389,47 +340,6 @@ fn script_path(invocation: &CommandInvocation) -> Option<&str> {
 }
 
 pub use forge_exchange::SkillRead;
-
-struct SkillEventObserver(Arc<Mutex<SkillObserver>>);
-
-impl crate::session::provider::events::EventObserver for SkillEventObserver {
-    fn additional_events(
-        &self,
-        _scope: &crate::session::provider::EventScope,
-        event: &ProviderEvent,
-    ) -> Result<
-        Vec<crate::session::provider::HostEvent>,
-        forge_provider_api::events::EventDeliveryError,
-    > {
-        let read = self
-            .0
-            .lock()
-            .map_err(|_| {
-                forge_provider_api::events::EventDeliveryError::transport(
-                    std::sync::PoisonError::new(()),
-                )
-            })?
-            .observe(event);
-        match event {
-            ProviderEvent::Item {
-                thread_id,
-                turn_id,
-                item_id,
-                ..
-            } if !read.is_empty() => Ok(vec![crate::session::provider::HostEvent::SkillRead {
-                thread_id: thread_id.clone(),
-                turn_id: turn_id.clone(),
-                item_id: item_id.clone(),
-                read,
-            }]),
-            ProviderEvent::Provider { .. }
-            | ProviderEvent::Thread { .. }
-            | ProviderEvent::Turn { .. }
-            | ProviderEvent::Item { .. }
-            | ProviderEvent::Agent { .. } => Ok(Vec::new()),
-        }
-    }
-}
 
 /// Expand a leading skill selector for a destination that carries authored text.
 pub(crate) fn expand_text_prompt(

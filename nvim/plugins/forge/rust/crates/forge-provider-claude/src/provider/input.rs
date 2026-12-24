@@ -3,40 +3,40 @@
 use super::ClaudeBinding;
 use super::error::unanswered_interrupt;
 use super::interrupt::INTERRUPT_GRACE;
-use crate::transport::conversation::wait_command;
+use crate::thread_events::wait_for_command;
 use crate::transport::wire::stdin::UserInput;
 use crate::transport::wire::stdout::CommandState;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 
-/// The turn one written input belongs to, as its delivery sees it.
-pub(super) struct DeliveryTurn<'a> {
-    /// Reports that the turn's prompt was written; a steer joins a turn that already reported.
-    pub(super) dispatch: Option<&'a forge_provider_api::submission::DispatchReporter>,
+/// The tracked handoff and cancellation signal for a native input write.
+pub(super) struct InputSendContext<'a> {
+    /// Reports that this prompt or steer was written.
+    pub(super) send: Option<&'a forge_provider_api::submission::SendReporter>,
     /// Fires when the turn is interrupted.
     pub(super) cancellation: &'a tokio_util::sync::CancellationToken,
 }
 
-/// Write one user input and commit its delivery evidence through the host receipt.
+/// Write one user input and record the CLI's acknowledgement through the host receipt.
 ///
 /// The CLI reports `command_lifecycle queued` once it owns the input, which is the acceptance
-/// evidence; the write alone proves nothing. When the turn's cancellation fires while the CLI has
+/// evidence. When the turn's cancellation fires while the CLI has
 /// not acknowledged the written input, `INTERRUPT_GRACE` bounds the rest of that wait. A steer
-/// needs the bound as much as a prompt: the turn ends only after every steer's delivery settles,
+/// needs the same bound as a prompt because the turn waits for all outstanding steer receipts,
 /// so an unanswered steer would otherwise hold the interrupted turn open.
-pub(super) async fn deliver_input(
-    session: &ClaudeBinding,
+pub(super) async fn send_input(
+    bound: &ClaudeBinding,
     operation: ProviderOperation,
     input: UserInput,
-    session_id: &str,
     receipt: Option<&Arc<dyn forge_provider_api::submission::InputReceipt>>,
-    turn: DeliveryTurn<'_>,
+    turn: InputSendContext<'_>,
     observer: &mut tokio::sync::watch::Receiver<CommandState>,
 ) -> Result<(), ProviderError> {
+    let session_id = bound.thread.id();
     let sending = receipt
         .map(|receipt| {
             checkpoint_token(false, session_id, &input.uuid, receipt.as_ref(), operation)
@@ -53,11 +53,11 @@ pub(super) async fn deliver_input(
             .map_err(|error| error.for_operation(operation))?;
     }
     let result = async {
-        session.conversation.write(&input).await?;
-        if let Some(dispatch) = turn.dispatch {
-            dispatch.confirm();
+        bound.thread.write(&input).await?;
+        if let Some(send) = turn.send {
+            send.confirm();
         }
-        let acknowledged = wait_command(observer, |state| state != CommandState::Other, operation);
+        let acknowledged = wait_for_command(observer, |state| state != CommandState::Other, operation);
         tokio::pin!(acknowledged);
         tokio::select! {
             biased;
@@ -88,7 +88,7 @@ pub(super) async fn deliver_input(
                     .with_source(error),
                     _ => ProviderError::Combined {
                         primary: Box::new(
-                            ProviderFailure::new(operation, ProviderFailureKind::Unknown)
+                            ProviderOperationError::new(operation, ProviderErrorKind::Unknown)
                                 .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain)
                                 .into(),
                         ),
@@ -141,9 +141,9 @@ fn checkpoint_token(
         submission: receipt.id().as_str(),
         version: 1,
     })
-    .map_err(|error| failure(operation, ProviderFailureKind::Protocol).with_source(error))?;
+    .map_err(|error| failure(operation, ProviderErrorKind::Protocol).with_source(error))?;
     forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|error| failure(operation, ProviderFailureKind::Rejected).with_source(error))
+        .map_err(|error| failure(operation, ProviderErrorKind::Rejected).with_source(error))
 }
 
 fn prompt_input(input: &forge_provider_api::PromptInput) -> String {

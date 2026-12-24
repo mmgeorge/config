@@ -1,5 +1,5 @@
 //! Decode persisted session creation and fork lifecycle records.
-use crate::state_code::{StateCode, StoredState, UnknownStateCode};
+use crate::state_code::{StateCode, StoredState, UnknownStateCodeError};
 
 pub mod background;
 pub mod configuration;
@@ -11,7 +11,7 @@ pub mod row;
 /// Identify how a session was created and retain its immediate source or spawning session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionParent {
-    Conversation,
+    Chat,
     Aside(String),
     Background,
     Fork(String),
@@ -20,7 +20,7 @@ pub enum SessionParent {
 
 #[derive(Clone, Copy)]
 pub enum SessionType {
-    Conversation,
+    Chat,
     Aside,
     Background,
     Fork,
@@ -37,7 +37,7 @@ impl SessionParent {
         let StateCode(kind) = row.get::<_, StateCode<SessionType>>(kind_column)?;
         let parent = row.get(parent_column)?;
         match (kind, parent) {
-            (SessionType::Conversation, None) => Ok(Self::Conversation),
+            (SessionType::Chat, None) => Ok(Self::Chat),
             (SessionType::Background, None) => Ok(Self::Background),
             (SessionType::Aside, Some(parent)) => Ok(Self::Aside(parent)),
             (SessionType::Fork, Some(parent)) => Ok(Self::Fork(parent)),
@@ -57,7 +57,7 @@ impl SessionParent {
     /// Get the persisted type code and immediate parent for session insertion.
     pub fn columns(&self) -> (i64, Option<&str>) {
         let (kind, parent) = match self {
-            Self::Conversation => (SessionType::Conversation, None),
+            Self::Chat => (SessionType::Chat, None),
             Self::Aside(parent) => (SessionType::Aside, Some(parent.as_str())),
             Self::Background => (SessionType::Background, None),
             Self::Fork(parent) => (SessionType::Fork, Some(parent.as_str())),
@@ -71,7 +71,7 @@ impl SessionParent {
         match self {
             Self::Aside(parent) | Self::Fork(parent) => Some(parent),
             Self::InlineDiscussion(parent) => parent.as_deref(),
-            Self::Conversation | Self::Background => None,
+            Self::Chat | Self::Background => None,
         }
     }
 }
@@ -79,7 +79,7 @@ impl SessionParent {
 impl StoredState for SessionType {
     fn storage_code(self) -> i64 {
         match self {
-            Self::Conversation => 0,
+            Self::Chat => 0,
             Self::Aside => 1,
             Self::Background => 2,
             Self::Fork => 5,
@@ -87,14 +87,14 @@ impl StoredState for SessionType {
         }
     }
 
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
         match code {
-            0 => Ok(Self::Conversation),
+            0 => Ok(Self::Chat),
             1 => Ok(Self::Aside),
             2 => Ok(Self::Background),
             5 => Ok(Self::Fork),
             6 => Ok(Self::InlineDiscussion),
-            _ => Err(UnknownStateCode::new("SessionType", code)),
+            _ => Err(UnknownStateCodeError::new("SessionType", code)),
         }
     }
 }

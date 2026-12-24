@@ -6,13 +6,13 @@ local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/plugins/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local temp = dofile("nvim/plugins/forge/tests/support/temp.lua")
-local encode_delivery = dofile("nvim/plugins/forge/tests/support/plan_delivery.lua")
+local encode_review_reply = dofile("nvim/plugins/forge/tests/support/plan_response.lua")
 local wait_until = dofile("nvim/plugins/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 local function plan_client()
-  local host = mock_client.new({ wrap_callback = encode_delivery })
+  local host = mock_client.new({ wrap_callback = encode_review_reply })
   local rpc = require("forge.rpc")
   host:respond(rpc.review_thread_list, {})
   host:respond(rpc.harper_settings, {})
@@ -57,31 +57,31 @@ T["plan_optimistic_edit"] = function()
   selected[#selected + 1] = test("tests/second.rs", "fourth", "reused")
   for index, row in ipairs(source) do row.source_line = index row.position = { row = 0, column = 0 } end
   local baseline = vim.deepcopy(source)
-  local projected = preview.project(source, selected)
+  local preview_rows = preview.render(source, selected)
   assert(vim.deep_equal(source, baseline), "preview mutated the canonical source")
-  assert(projected[2].text == " Tests · 1 new ", projected[2].text)
-  local heading = projected[2]
+  assert(preview_rows[2].text == " Tests · 1 new ", preview_rows[2].text)
+  local heading = preview_rows[2]
   for _, span in ipairs(heading.metadata.decoration) do
     local text = heading.text:sub(span.range.start.column + 1, span.range["end"].column)
     if span.capture == "ForgeMarkdownH1" then assert(text == " Tests ", "counts retained the section background") end
     if text == "1 new" then assert(span.capture == "ForgeAddRange", "new count lost its foreground color") end
   end
-  assert(projected[3].hidden and not projected[1].hidden, "empty file removal hid unrelated text")
-  assert(projected[8].text == "New tests/second.rs +1 -0", "file counts included descriptions or modified tests")
-  assert(projected[8].test_summary.removed == 0, "file summary did not update")
-  for index, row in ipairs(projected) do
+  assert(preview_rows[3].hidden and not preview_rows[1].hidden, "empty file removal hid unrelated text")
+  assert(preview_rows[8].text == "New tests/second.rs +1 -0", "file counts included descriptions or modified tests")
+  assert(preview_rows[8].test_summary.removed == 0, "file summary did not update")
+  for index, row in ipairs(preview_rows) do
     assert(row.source_line == source[index].source_line and row.block == source[index].block, "preview changed source identity")
     if row.test and row.test.name ~= "keep" then assert(row.hidden, "deleted test description remained visible") end
   end
   selected[#selected + 1] = retained
-  projected = preview.project(source, selected)
-  assert(projected[2].text == " Tests · None planned ", projected[2].text)
-  assert(projected[2].metadata.decoration[3].capture == "Comment", "empty inventory must use neutral text")
-  assert(projected[8].hidden, "last test deletion retained its empty file heading")
+  preview_rows = preview.render(source, selected)
+  assert(preview_rows[2].text == " Tests · None planned ", preview_rows[2].text)
+  assert(preview_rows[2].metadata.decoration[3].capture == "Comment", "empty inventory must use neutral text")
+  assert(preview_rows[8].hidden, "last test deletion retained its empty file heading")
 
   local folded = vim.deepcopy(source)
   folded[2].test_summary.reused = 8
-  local with_folded = preview.project(folded, selected)
+  local with_folded = preview.render(folded, selected)
   assert(with_folded[2].text == " Tests · 7 reused ", "deletion lost tests inside collapsed files")
 
   local rename = require("forge.views.plan_review.entity_rename")
@@ -194,7 +194,7 @@ T["recovery"] = function()
   vim.cmd("write")
   assert(owner.pending_operation[1] and owner.pending_operation[1].capture[1].source.body == "draft\nλ\r\n")
   host.generation = 2
-  require("forge.views.plan_review.native_controller").open(plan)
+  require("forge.views.plan_review").open(plan)
   assert(#pending == 2)
   assert(vim.deep_equal(buffer.lines(native_buffer), before),
     "recovery replaced the retained draft before host validation")
@@ -223,7 +223,7 @@ T["recovery"] = function()
   local retained_text = buffer.lines(native_buffer)
   local notices = notify.capture()
   host.generation = 3
-  require("forge.views.plan_review.native_controller").open(plan)
+  require("forge.views.plan_review").open(plan)
   assert(#pending == 4)
   pending[4]:fail("physical source conflict")
   assert(harness.plan_review == replacement, "failed rebind discarded the retained owner")
@@ -240,7 +240,7 @@ T["recovery"] = function()
   assert(replacement.owner.pending_operation[1])
   local frozen = vim.deepcopy(replacement.owner.pending_operation[1].params)
   host.generation = 4
-  require("forge.views.plan_review.native_controller").open(plan)
+  require("forge.views.plan_review").open(plan)
   assert(#pending == 5)
   local submission_owner = harness.plan_review.owner
   local reopened = vim.deepcopy(response)
@@ -335,7 +335,7 @@ local function test_plan(version)
       request:reply(presentation(params.document))
     end
   end)
-  local native = require("forge.views.plan_review.native_controller")
+  local native = require("forge.views.plan_review")
   native.open({ id = "plan", state = "awaiting_review", document_version = version,
     working_path = path, review_digest = "digest:" .. version })
   assert(state.plan_review, table.concat(notices:messages(), "\n"))
@@ -905,7 +905,7 @@ T["a submitted revision reanchors an unsaved comment without shifting focus"] = 
   local previous_window = vim.api.nvim_get_current_win()
 
   local revision = fixture.revise({ "Overview", "", declaration })
-  require("forge.views.plan_review.native_controller").observe(revision)
+  require("forge.views.plan_review").observe(revision)
   local reopened = require("forge.session").harness.plan_review
   local draft = require("forge.views.review.draft_comments").capture(reopened.buf)[1].source
   MiniTest.expect.equality(vim.api.nvim_get_current_win(), previous_window)
@@ -1197,7 +1197,7 @@ T["acceptance questions wait for the Harness tab"] = function()
   })
   plan_host.client:respond("session.active.input.get", { revision = 0, messages = {}, suspended = false })
   stub(require("forge.views.harness.winbar"), "render", function() end)
-  stub(require("forge.views.harness.workspace"), "attach", function() end)
+  stub(require("forge.views.harness.pane_lock"), "attach", function() end)
   state.transcript_buf = vim.api.nvim_get_current_buf()
   vim.cmd("belowright split")
   state.composer_win, state.composer_buf = vim.api.nvim_get_current_win(), buffer.scratch()
@@ -1296,7 +1296,7 @@ local function deferred_catalog()
     snapshot = { document = owner.document, revision = 1, block = blocks },
   })
   assert(owner.ready)
-  assert(owner.replica.block[file] ~= owner.replica.projection.source.block[file])
+  assert(owner.replica.block[file] ~= owner.replica.block_view.source.block[file])
   assert(owner.replica.node_action(file, true))
   return owner, file, code, next_file
 end
@@ -1324,7 +1324,7 @@ T["deferred diff rows are complete before the first resize"] = function()
   MiniTest.expect.equality(colors(), expected)
 end
 
-T["a second body delivery preserves source coordinates"] = function()
+T["a second body response preserves source coordinates"] = function()
   local owner, file, code, next_file = deferred_catalog()
   local replica = owner.replica
   local buffer_module = require("forge.buffer")

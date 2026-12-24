@@ -1,5 +1,5 @@
 //! Preserve close decisions and execution boundaries in the owning transaction.
-use super::ExchangeOwner;
+use super::ExchangeKey;
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{identity::row_id, state_code::StateCode, turn::InterruptionCause};
@@ -19,7 +19,7 @@ pub struct ExchangeCloseIntent {
 /// Keep the terminal decision available while its checkpoint is captured.
 pub fn write_close_intent(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     intent: &ExchangeCloseIntent,
 ) -> Result<()> {
     super::require_transaction(connection)?;
@@ -31,8 +31,8 @@ pub fn write_close_intent(
                 OR ?6 = ?7
                 OR (?6 = ?8 AND close_cause = 'stopped'))",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(exchange_key.exchange_id)?,
+            exchange_key.session_id,
             serde_json::to_string(intent)?,
             StateCode(ExchangeState::Queued),
             StateCode(ExchangeState::Running),
@@ -48,7 +48,7 @@ pub fn write_close_intent(
 /// Set the accepted Stop or owner-loss cause on the open exchange it applies to.
 pub fn write_close_cause(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     cause: InterruptionCause,
 ) -> Result<()> {
     super::require_transaction(connection)?;
@@ -61,8 +61,8 @@ pub fn write_close_cause(
          WHERE id = ?1 AND session_id = ?2 AND state IN (?4, ?5)
            AND (close_cause IS NULL OR close_cause = ?3)",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(exchange_key.exchange_id)?,
+            exchange_key.session_id,
             cause,
             StateCode(ExchangeState::Queued),
             StateCode(ExchangeState::Running),
@@ -78,7 +78,7 @@ pub fn write_close_cause(
 /// Commit the terminal exchange row after its related facts have been staged.
 pub fn write_close(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     intent: &ExchangeCloseIntent,
     closing_checkpoint_id: Option<&str>,
 ) -> Result<()> {
@@ -97,8 +97,8 @@ pub fn write_close(
            AND (json_extract(close_intent_json, '$.outcome') = ?8
                 OR (close_intent_json IS NULL AND ?5 IS NULL))",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(exchange_key.exchange_id)?,
+            exchange_key.session_id,
             StateCode(intent.outcome),
             intent.occurred_at_ms,
             closing_checkpoint_id,
@@ -111,13 +111,13 @@ pub fn write_close(
     Ok(())
 }
 
-pub fn clear_restart_intent(transaction: &Connection, owner: ExchangeOwner<'_>) -> Result<()> {
+pub fn clear_restart_intent(transaction: &Connection, exchange_key: ExchangeKey<'_>) -> Result<()> {
     transaction.execute(
         "UPDATE exchange SET close_intent_json = NULL
                     WHERE id = ?1 AND session_id = ?2 AND state = ?3 AND close_cause IS NULL",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(exchange_key.exchange_id)?,
+            exchange_key.session_id,
             StateCode(ExchangeState::Running)
         ],
     )?;
@@ -145,8 +145,8 @@ pub fn write_event_check_setup(connection: &Connection, exchange: &Exchange) -> 
 }
 
 /// Write the committed terminal state and its final timing observations.
-pub fn close_resident(connection: &Connection, exchange: &Exchange) -> Result<()> {
-    let owner = ExchangeOwner {
+pub fn close_exchange(connection: &Connection, exchange: &Exchange) -> Result<()> {
+    let exchange_key = ExchangeKey {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
@@ -159,24 +159,24 @@ pub fn close_resident(connection: &Connection, exchange: &Exchange) -> Result<()
             turn.state(),
             forge_exchange::turn::TurnState::Finished { .. }
         )),
-        "exchange {} has an unsettled resident turn",
-        owner.exchange_id,
+        "exchange {} has an unsettled live turn",
+        exchange_key.exchange_id,
     );
     let intent = ExchangeCloseIntent {
         outcome,
         occurred_at_ms: completed_at_ms,
     };
     if outcome == ExchangeOutcome::Cancelled && exchange.cancellation_requested {
-        write_close_cause(connection, owner, InterruptionCause::Stopped)?;
+        write_close_cause(connection, exchange_key, InterruptionCause::Stopped)?;
     }
     if outcome == ExchangeOutcome::Failed
         || (outcome == ExchangeOutcome::Cancelled && exchange.cancellation_requested)
     {
-        write_close_intent(connection, owner, &intent)?;
+        write_close_intent(connection, exchange_key, &intent)?;
     }
     write_close(
         connection,
-        owner,
+        exchange_key,
         &intent,
         exchange.checkpoint_after.as_deref(),
     )?;
@@ -184,8 +184,8 @@ pub fn close_resident(connection: &Connection, exchange: &Exchange) -> Result<()
             "UPDATE exchange SET observed_elapsed_ms = ?3, close_diagnostic = COALESCE(?4, close_diagnostic)
              WHERE id = ?1 AND session_id = ?2",
             params![
-                row_id(owner.exchange_id)?,
-                owner.session_id,
+                row_id(exchange_key.exchange_id)?,
+                exchange_key.session_id,
                 i64::try_from(exchange.elapsed(completed_at_ms))?,
                 exchange.finalization_error,
             ],
@@ -197,13 +197,13 @@ pub fn write_finalization(connection: &Connection, exchange: &Exchange, now_ms: 
     let outcome = exchange
         .finalization_outcome()
         .context("finalization has no outcome")?;
-    let owner = ExchangeOwner {
+    let exchange_key = ExchangeKey {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
     write_close_intent(
         connection,
-        owner,
+        exchange_key,
         &ExchangeCloseIntent {
             outcome,
             occurred_at_ms: now_ms,
@@ -212,9 +212,9 @@ pub fn write_finalization(connection: &Connection, exchange: &Exchange, now_ms: 
 }
 
 /// Retain elapsed time in the transaction that commits the owning activity.
-pub fn retain_observed_elapsed(
+pub fn save_elapsed_time(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     elapsed_ms: u64,
 ) -> Result<()> {
     super::require_transaction(connection)?;
@@ -222,8 +222,8 @@ pub fn retain_observed_elapsed(
         "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
          WHERE id = ?1 AND session_id = ?2",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(exchange_key.exchange_id)?,
+            exchange_key.session_id,
             i64::try_from(elapsed_ms)?
         ],
     )?;
@@ -232,7 +232,7 @@ pub fn retain_observed_elapsed(
 }
 
 /// Hide an exchange while preserving the summary and body it owns.
-pub fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
+pub fn hide_exchange(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
     use forge_exchange::HistoryDisposition;
 
     let id = row_id(&exchange.id)?;
@@ -255,7 +255,7 @@ pub fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -
     )?;
     ensure!(
         updated == 1,
-        "the resident exchange is no longer retractable"
+        "the exchange is no longer in the current history"
     );
     Ok(())
 }

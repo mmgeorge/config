@@ -1,7 +1,7 @@
 use super::AcpProvider;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    OperationContext, ProviderError, ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
 
@@ -17,7 +17,7 @@ impl AcpProvider {
         request.validate_context(&context)?;
         Err(failure(
             ProviderOperation::ThreadCompact,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
 }

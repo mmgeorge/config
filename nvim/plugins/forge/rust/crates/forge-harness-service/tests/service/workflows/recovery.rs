@@ -17,7 +17,7 @@ async fn open(
     client: &Client,
     workspace: &tempfile::TempDir,
     data: &tempfile::TempDir,
-) -> Result<(String, SqliteStore)> {
+) -> Result<(String, HistoryStore)> {
     forge_test::checks::empty_config(workspace)?;
     let mut options = initialize(data)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
@@ -422,7 +422,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
         options.session_id = Some(session.clone());
         let reopened = host.open_session(3, options.clone()).await?;
         forge_harness::ensure!(reopened.is_success(), "reopen failed");
-        let store = SqliteStore::read_only(std::path::Path::new(&options.data_root))?;
+        let store = HistoryStore::read_only(std::path::Path::new(&options.data_root))?;
         let saved = store
             .load_exchange(&id)?
             .context("interrupted exchange missing")?;
@@ -462,7 +462,7 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     assert!(
         test.client
             .service
-            .dispatch(
+            .handle_request(
                 Some(test.session.clone()),
                 forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
                 request,

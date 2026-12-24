@@ -1,4 +1,4 @@
-//! Exercise saved plan projection through editor document requests.
+//! Exercise saved plan review through editor document requests.
 use super::*;
 use forge_buffer::{
     block::{BufferBlock, TextPosition},
@@ -8,7 +8,7 @@ use forge_buffer::{
 };
 use forge_harness::{
     session::planning::{PlanFileStore, PlanRecord, PlanState},
-    session::presentation::session::PresentationRequest,
+    session::timeline::ViewRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ fn save_revision(
         clippy::disallowed_methods,
         reason = "seed one saved revision without running a model turn"
     )]
-    let mut store = SqliteStore::open(&data)?;
+    let mut store = HistoryStore::open(&data)?;
     store.save_plan(&saved)?;
     Ok(digest)
 }
@@ -67,8 +67,8 @@ fn open(
     name: &str,
     digest: &str,
     plan: &forge_plan::document::PlanDocument,
-) -> PresentationRequest {
-    PresentationRequest::PlanOpen {
+) -> ViewRequest {
+    ViewRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
         plan_id: "review".into(),
@@ -104,8 +104,8 @@ impl Review {
 
     async fn request(
         &self,
-        request: PresentationRequest,
-    ) -> Result<forge_harness::harness::sessions::ReviewDelivery> {
+        request: ViewRequest,
+    ) -> Result<forge_harness::harness::sessions::ReviewResponse> {
         let response = self
             .test
             .client
@@ -130,7 +130,7 @@ impl Review {
         deferred: bool,
     ) -> Result<forge_harness::harness::sessions::OpenedReview> {
         let mut request = open(name, &self.digest, &self.plan);
-        if let PresentationRequest::PlanOpen {
+        if let ViewRequest::PlanOpen {
             revision,
             expanded_files,
             ..
@@ -181,7 +181,7 @@ impl Review {
             .service
             .document(
                 Some(self.test.session.clone()),
-                PresentationRequest::PlanSaveAnnotations {
+                ViewRequest::PlanSaveAnnotations {
                     document: opened.snapshot.document.clone(),
                     saved_source_digest: opened.saved_source_digest().into(),
                     annotation,
@@ -208,7 +208,7 @@ impl Review {
         {
             input.position = target.range.start;
         }
-        self.request(PresentationRequest::PlanAction {
+        self.request(ViewRequest::PlanAction {
             input,
             selected_blocks: Some(blocks.iter().map(|block| block.id.clone()).collect()),
         })
@@ -378,7 +378,7 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     let snapshot = review.snapshot("fence-review").await?;
     let before = highlighted_fence(&snapshot)?;
     let response = review
-        .request(PresentationRequest::PlanView {
+        .request(ViewRequest::PlanView {
             document: snapshot.document.clone(),
             view: ViewId("plan".into()),
             width: Some(WidthProfile {
@@ -576,7 +576,7 @@ async fn change_navigation_jumps_to_the_revised_parameter() -> Result<()> {
         .context("missing Change navigation target")?;
     input.target = Some(target.id.clone());
     let destination = review
-        .request(PresentationRequest::PlanAction {
+        .request(ViewRequest::PlanAction {
             input,
             selected_blocks: None,
         })
@@ -707,7 +707,7 @@ fn expanded_bodies() -> &'static [(&'static str, &'static [&'static str])] {
 
 async fn toggle(review: &Review, input: &mut DocumentInput) -> Result<BufferPatch> {
     let result = review
-        .request(PresentationRequest::PlanAction {
+        .request(ViewRequest::PlanAction {
             input: input.clone(),
             selected_blocks: None,
         })
@@ -770,7 +770,7 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
 }
 
 #[derive(Deserialize)]
-struct DeliveredRows {
+struct ReplyRows {
     source_edit: SourceRows,
 }
 
@@ -786,8 +786,8 @@ struct SourceAddress {
     source_line: u32,
 }
 
-fn source_rows(delivery: &impl Serialize) -> Result<SourceRows> {
-    let rows: DeliveredRows = serde_json::from_slice(&serde_json::to_vec(delivery)?)?;
+fn source_rows(reply: &impl Serialize) -> Result<SourceRows> {
+    let rows: ReplyRows = serde_json::from_slice(&serde_json::to_vec(reply)?)?;
     Ok(rows.source_edit)
 }
 
@@ -863,7 +863,7 @@ async fn removed_change_references_use_the_authored_callable() -> Result<()> {
     toggle(&review, &mut fold).await?;
     toggle(&review, &mut fold).await?;
     let reflow = review
-        .request(PresentationRequest::PlanView {
+        .request(ViewRequest::PlanView {
             document: opened.snapshot.document.clone(),
             view: ViewId("plan".into()),
             width: Some(WidthProfile {
@@ -878,7 +878,7 @@ async fn removed_change_references_use_the_authored_callable() -> Result<()> {
     input.sequence = fold.sequence;
     input.position.column = REMOVED_ROUTE.find("destination").unwrap();
     let jump = review
-        .request(PresentationRequest::PlanAction {
+        .request(ViewRequest::PlanAction {
             input,
             selected_blocks: None,
         })
@@ -1039,7 +1039,7 @@ async fn compact_file_bodies_keep_saved_feedback_positions() -> Result<()> {
         .find(|block| block.id.0 == file_id("ledger.rs"))
         .context("missing later file")?;
     let toggle = review
-        .request(PresentationRequest::PlanAction {
+        .request(ViewRequest::PlanAction {
             input: action_input(&opened.snapshot, "toggle_tests", second),
             selected_blocks: None,
         })
@@ -1065,7 +1065,7 @@ async fn compact_file_bodies_keep_saved_feedback_positions() -> Result<()> {
         .find(|block| block.id.0 == file_id("catalog.rs"))
         .context("missing catalog file")?;
     let body = review
-        .request(PresentationRequest::PlanBody {
+        .request(ViewRequest::PlanBody {
             document: opened.snapshot.document.clone(),
             saved_source_digest: opened.saved_source_digest().into(),
             file: file.id.0.clone(),
@@ -1098,7 +1098,7 @@ async fn compact_file_bodies_keep_saved_feedback_positions() -> Result<()> {
     positions.apply(&mut addresses);
 
     let reflow = review
-        .request(PresentationRequest::PlanView {
+        .request(ViewRequest::PlanView {
             document: opened.snapshot.document.clone(),
             view: ViewId("plan".into()),
             width: Some(WidthProfile {

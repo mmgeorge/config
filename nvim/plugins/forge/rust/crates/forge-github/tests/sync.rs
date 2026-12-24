@@ -13,7 +13,7 @@ use forge_github::issue_store::IssueStore;
 use forge_github::lease::RepositoryLease;
 use forge_github::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SnapshotState, SyncScope};
 use forge_github::remote::{
-    GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
+    GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
 };
 use forge_github::service::{GithubService, IssueOperation};
 use forge_github::sync::SyncRequest;
@@ -26,10 +26,10 @@ struct PublishedSnapshot {
 
 #[derive(Default)]
 struct RemoteFixture {
-    page: Mutex<VecDeque<Result<IssuePage, RemoteFailure>>>,
+    page: Mutex<VecDeque<Result<IssuePage, RemoteError>>>,
     request: Mutex<Vec<IssuePageRequest>>,
     snapshot: Option<PathBuf>,
-    observed_count: Mutex<Vec<usize>>,
+    row_counts: Mutex<Vec<usize>>,
 }
 
 impl GithubRemote for RemoteFixture {
@@ -37,7 +37,7 @@ impl GithubRemote for RemoteFixture {
         &self,
         _: PullRequestTarget,
         _: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
         panic!("unexpected PR state read")
     }
     fn mutate_pull_request(
@@ -53,7 +53,7 @@ impl GithubRemote for RemoteFixture {
         _: GithubRepositoryId,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<forge_github::metadata::RepositoryUsers, RemoteFailure>>
+            dyn Future<Output = Result<forge_github::metadata::RepositoryUsers, RemoteError>>
                 + Send
                 + '_,
         >,
@@ -64,14 +64,14 @@ impl GithubRemote for RemoteFixture {
     fn read_issue_detail(
         &self,
         _: IssueDetailRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>> {
         panic!("issue sync must not fetch details")
     }
 
     fn read_issues(
         &self,
         request: IssuePageRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteError>> + Send + '_>> {
         self.request.lock().unwrap().push(request);
         if let Some(path) = &self.snapshot {
             let count = std::fs::read(path)
@@ -82,7 +82,7 @@ impl GithubRemote for RemoteFixture {
                         .issue_count
                 })
                 .unwrap_or(0);
-            self.observed_count.lock().unwrap().push(count);
+            self.row_counts.lock().unwrap().push(count);
         }
         let result = self
             .page
@@ -104,7 +104,7 @@ impl GithubRemote for BlockedRemote {
         &self,
         _: PullRequestTarget,
         _: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
         panic!("unexpected PR state read")
     }
     fn mutate_pull_request(
@@ -120,7 +120,7 @@ impl GithubRemote for BlockedRemote {
         _: GithubRepositoryId,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<forge_github::metadata::RepositoryUsers, RemoteFailure>>
+            dyn Future<Output = Result<forge_github::metadata::RepositoryUsers, RemoteError>>
                 + Send
                 + '_,
         >,
@@ -131,14 +131,14 @@ impl GithubRemote for BlockedRemote {
     fn read_issue_detail(
         &self,
         _: IssueDetailRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>> {
         panic!("issue sync must not fetch details")
     }
 
     fn read_issues(
         &self,
         _: IssuePageRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteError>> + Send + '_>> {
         Box::pin(async move {
             self.started.notify_one();
             self.release.notified().await;
@@ -172,7 +172,7 @@ fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
             url: format!("https://github.com/owner/repo/issues/{number}"),
             created_at: None,
             updated_at: Some(updated.into()),
-            body: Some("Excluded from completion".into()),
+            body: Some("Excluded from the issue snapshot".into()),
             metadata: None,
             labels: vec![],
         }],
@@ -209,7 +209,7 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
         .sync(remote.clone(), store.clone(), request.clone(), None)
         .await?;
     assert_eq!((outcome.pages, outcome.fetched), (2, 2));
-    assert_eq!(*remote.observed_count.lock().unwrap(), vec![0, 1]);
+    assert_eq!(*remote.row_counts.lock().unwrap(), vec![0, 1]);
     {
         let history = remote.request.lock().unwrap();
         assert!(!history[0].incremental && history[0].cursor.is_none());
@@ -220,7 +220,7 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
         Some("2026-09-07T02:00:00Z")
     );
     let snapshot = std::fs::read_to_string(&request.snapshot)?;
-    assert!(!snapshot.contains("Excluded from completion"));
+    assert!(!snapshot.contains("Excluded from the issue snapshot"));
     let mut closed = page(2, "2026-09-07T03:00:00Z", None);
     closed.issues.clear();
     closed.closed = vec![
@@ -262,7 +262,7 @@ async fn interrupted_refresh_retries_past_equal_timestamps_to_find_closures() ->
     remote.page.lock().unwrap().extend([
         Ok(page(1, original, None)),
         Ok(changes.clone()),
-        Err(RemoteFailure { source: None, kind: RemoteFailureKind::Transport, message: "offline".into() }),
+        Err(RemoteError { source: None, kind: RemoteFailureKind::Transport, message: "offline".into() }),
         Ok(changes),
         Ok(closed),
     ]);
@@ -322,7 +322,7 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
     let remote = Arc::new(RemoteFixture::default());
     remote.page.lock().unwrap().extend([
         Ok(page(2, "2026-09-07T02:00:00Z", Some("resume"))),
-        Err(RemoteFailure {
+        Err(RemoteError {
             source: None,
             kind: RemoteFailureKind::Transport,
             message: "offline".into(),
@@ -357,12 +357,12 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
         .lock()
         .unwrap()
         .push_back(Ok(page(1, "2026-09-07T01:00:00Z", None)));
-    let (progress, observed) = tokio::sync::watch::channel(Default::default());
+    let (progress, updates) = tokio::sync::watch::channel(Default::default());
     let restarted = GithubService::default();
     restarted
         .sync(remote.clone(), store.clone(), request, Some(progress))
         .await?;
-    assert_eq!(observed.borrow().fetched, 2);
+    assert_eq!(updates.borrow().fetched, 2);
     assert_drained(&restarted).await;
     assert_eq!(
         remote

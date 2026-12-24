@@ -1,4 +1,4 @@
-use super::{CommentarySource, ConversationSection, Exchange, ExchangeEntry, ExchangeNode};
+use super::{CommentarySource, Exchange, ExchangeEntry, ExchangeNode};
 use crate::error::{Context, Result};
 use crate::turn::{
     Message, MessageState, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState,
@@ -75,7 +75,7 @@ impl<'source> ExchangeContentView<'source> {
         for commentary in &mut self.commentary {
             if commentary
                 .turn
-                .is_none_or(|owner| result_turn_ids.contains(owner.id()))
+                .is_none_or(|turn| result_turn_ids.contains(turn.id()))
             {
                 checks.append(&mut commentary.checks);
             }
@@ -91,19 +91,19 @@ impl<'source> ExchangeContentView<'source> {
         checks
     }
 
-    fn merge_activity(&mut self, owner: usize, source: usize) {
+    fn merge_activity(&mut self, destination: usize, source: usize) {
         let source = &mut self.commentary[source];
         let tools = std::mem::take(&mut source.tools);
         let writes = std::mem::take(&mut source.writes);
         let checks = std::mem::take(&mut source.checks);
-        let owner = &mut self.commentary[owner];
-        owner.tools.live |= tools.live;
-        owner.tools.current |= tools.current;
-        owner.tools.call.extend(tools.call);
-        owner.writes.live |= writes.live;
-        owner.writes.current |= writes.current;
-        owner.writes.call.extend(writes.call);
-        owner.checks.extend(checks);
+        let destination = &mut self.commentary[destination];
+        destination.tools.live |= tools.live;
+        destination.tools.current |= tools.current;
+        destination.tools.call.extend(tools.call);
+        destination.writes.live |= writes.live;
+        destination.writes.current |= writes.current;
+        destination.writes.call.extend(writes.call);
+        destination.checks.extend(checks);
     }
 }
 
@@ -130,41 +130,17 @@ impl Exchange {
             )
         })
     }
-}
-
-impl<'source> ConversationSection<'source> {
-    /// Select the latest response in this section when it has all of its result dependencies.
-    pub fn response(&self) -> Option<(&'source ExchangeNode, &'source Message)> {
-        self.exchange.response()
-    }
-
-    /// Choose among indexed response candidates that belong to the requested question branch.
-    pub fn response_where(
-        &self,
-        includes: impl FnMut(&ExchangeNode) -> bool,
-    ) -> Option<(&'source ExchangeNode, &'source Message)> {
-        self.exchange.response_where(includes)
-    }
-
-    pub fn awaits_check_result(&self, node: &ExchangeNode, message: &Message) -> bool {
-        self.exchange.awaits_check_result(node, message)
-    }
-
-    pub fn response_continues_with_checks(&self, node: &ExchangeNode) -> bool {
-        self.exchange.response_continues_with_checks(node)
-    }
 
     /// Borrow commentary and tools at their retained section-local positions.
-    pub fn content(
-        &self,
+    pub fn content<'source>(
+        &'source self,
         nodes: &[&'source ExchangeNode],
         include_initial: bool,
     ) -> Result<ExchangeContentView<'source>> {
-        let exchange = self.exchange;
         let nodes = nodes
             .iter()
             .copied()
-            .filter(|node| exchange.displays_node(node))
+            .filter(|node| self.displays_node(node))
             .collect::<Vec<_>>();
         let nodes = nodes.as_slice();
         let visible: HashMap<_, _> = nodes
@@ -174,7 +150,7 @@ impl<'source> ConversationSection<'source> {
             .collect();
         let mut visible_tools = HashMap::<&str, Vec<((usize, usize), ThoughtCall<'source>)>>::new();
         let mut has_question = false;
-        for node in self.nodes() {
+        for node in self.node_list.iter() {
             match node {
                 ExchangeNode::QuestionPresented { .. } => has_question = true,
                 ExchangeNode::TurnContent {
@@ -182,11 +158,11 @@ impl<'source> ConversationSection<'source> {
                     item: TurnItem::Tool { id },
                     ..
                 } => {
-                    let Some((_, entry, order, tool)) = exchange.tool_content(turn_id, id) else {
+                    let Some((_, entry, order, tool)) = self.tool_content(turn_id, id) else {
                         continue;
                     };
                     if visible.contains_key(node.id()) {
-                        let turn = exchange
+                        let turn = self
                             .turn_by_id(turn_id)
                             .context("tool references a missing turn")?;
                         visible_tools.entry(entry.id()).or_default().push((
@@ -202,17 +178,17 @@ impl<'source> ConversationSection<'source> {
                 _ => {}
             }
         }
-        let active = exchange.entry.iter().rev()
+        let active = self.entry.iter().rev()
             .find(|entry| match entry {
-                ExchangeEntry::Commentary { commentary } => exchange.commentary_is_eligible(commentary)
+                ExchangeEntry::Commentary { commentary } => self.commentary_is_eligible(commentary)
                     || matches!(&commentary.source, CommentarySource::Provider { turn_id, message_id }
-                        if exchange.turn_by_id(turn_id)
+                        if self.turn_by_id(turn_id)
                             .and_then(|turn| turn.message(message_id))
                             .is_some_and(|message| message.role() == Some(forge_provider_api::AgentMessageRole::Response))),
                 ExchangeEntry::Response { .. } => true,
-                ExchangeEntry::Event { id } => exchange.content_node_position(id).is_some_and(|position| {
+                ExchangeEntry::Event { id } => self.content_node_position(id).is_some_and(|position| {
                     matches!(
-                            &exchange.node_list[position],
+                            &self.node_list[position],
                             ExchangeNode::QuestionPresented { .. }
                                 | ExchangeNode::ExchangeInput { .. }
                         )
@@ -220,24 +196,24 @@ impl<'source> ConversationSection<'source> {
                 ExchangeEntry::Steering { .. } => false,
             })
             .filter(|entry| matches!(entry, ExchangeEntry::Commentary { commentary }
-                if exchange.commentary_is_eligible(commentary)))
+                if self.commentary_is_eligible(commentary)))
             .map(ExchangeEntry::id);
-        // A parked, finalizing, or finished exchange runs nothing, so only a running execution
+        // A waiting, finalizing, or finished exchange runs nothing, so only a running turn
         // clock keeps the newest group open; otherwise its label would report stale running tools.
         // A stop pauses that clock as it begins collecting, yet it settles the exchange moments
         // later, so its rows change in place instead of folding the group a frame early.
         let executing = !self.is_finished()
-            && (self.tool_clock().clock.started_at_ms().is_some() || self.collection().is_some());
+            && (self.tool_clock().clock.started_at_ms().is_some() || self.collection.is_some());
         let mut content = ExchangeContentView {
             commentary: Vec::new(),
             part: Vec::new(),
         };
         let mut ordered = Vec::new();
-        for entry in exchange.entry.iter() {
+        for entry in self.entry.iter() {
             let ExchangeEntry::Commentary { commentary } = entry else {
                 continue;
             };
-            let position = if entry.anchor() == exchange.id && include_initial {
+            let position = if entry.anchor() == self.id && include_initial {
                 0
             } else if let Some(position) = visible.get(entry.anchor()) {
                 *position
@@ -250,7 +226,7 @@ impl<'source> ConversationSection<'source> {
                     turn_id,
                     message_id,
                 } => {
-                    let turn = exchange
+                    let turn = self
                         .turn_by_id(turn_id)
                         .context("commentary references a missing turn")?;
                     let message = turn
@@ -325,15 +301,14 @@ impl<'source> ConversationSection<'source> {
                 match item {
                     TurnItem::Tool { .. } => continue,
                     TurnItem::Message { .. } => {
-                        let message = exchange
+                        let message = self
                             .message_for_node(node)
                             .context("timeline references a missing provider message")?;
-                        // Reasoning has no agent role, so delivery, not role, separates
-                        // outer response content from private or commentary text.
+                        // The transcript category distinguishes private reasoning from displayed responses.
                         if !matches!(
-                            message.delivery(),
-                            crate::turn::MessageDelivery::Final
-                                | crate::turn::MessageDelivery::Unknown
+                            message.display(),
+                            crate::turn::MessageDisplay::Response
+                                | crate::turn::MessageDisplay::Unclassified
                         ) || !message.has_visible_text
                         {
                             continue;
@@ -345,9 +320,9 @@ impl<'source> ConversationSection<'source> {
         }
         ordered.sort_by_key(|(position, _)| *position);
         // Group visible activity after filtering. Persisted ownership can end at a check input
-        // whose row the reader never sees, including in exchanges saved before this projection.
+        // whose row the reader never sees, including in exchanges saved before hidden check rows.
         let response = self.response().map(|(node, _)| node.id());
-        let mut owner: Option<usize> = None;
+        let mut group_start: Option<usize> = None;
         let mut initial_heading_available = include_initial;
         for (_, part) in ordered {
             match &part {
@@ -355,7 +330,7 @@ impl<'source> ConversationSection<'source> {
                     let view = &content.commentary[*index];
                     if view.message.is_some() {
                         initial_heading_available = false;
-                    } else if let Some(previous) = owner
+                    } else if let Some(previous) = group_start
                         && content.commentary[previous].continues_into(view)
                     {
                         content.merge_activity(previous, *index);
@@ -364,14 +339,14 @@ impl<'source> ConversationSection<'source> {
                         content.commentary[*index].initial_heading =
                             std::mem::take(&mut initial_heading_available);
                     }
-                    owner = Some(*index);
+                    group_start = Some(*index);
                 }
                 EntryPart::Event(nodes) => {
                     for node in nodes {
                         match node {
                             ExchangeNode::QuestionPresented { .. }
                             | ExchangeNode::ExchangeInput { .. } => {
-                                owner = None;
+                                group_start = None;
                             }
                             ExchangeNode::TurnContent {
                                 item: TurnItem::Message { .. },
@@ -379,7 +354,7 @@ impl<'source> ConversationSection<'source> {
                             } => {
                                 initial_heading_available = false;
                                 if response == Some(node.id()) {
-                                    owner = None;
+                                    group_start = None;
                                 }
                             }
                             _ => {}

@@ -48,34 +48,22 @@ impl CheckSelection {
         Ok(())
     }
 
-    pub fn empty(&self) -> bool {
-        match self {
-            Self::All => false,
-            Self::Inputs { .. } => false,
-            Self::Files { files } => files.is_empty(),
-            Self::Tests { .. } => false,
-            Self::Paths { .. } => false,
-            Self::Explicit { .. } => false,
-        }
-    }
-
-    /// Recognize no applicable work in an implicit default without changing explicit all semantics.
-    pub fn default_empty(&self) -> bool {
+    /// Detect an empty default derived from changed paths. An explicit all selection stays valid.
+    pub fn no_changed_paths(&self) -> bool {
         match self {
             Self::Tests { tests } => tests.is_all(),
             Self::Paths { paths } => paths.paths.is_empty(),
-            Self::All | Self::Inputs { .. } | Self::Files { .. } | Self::Explicit { .. } => {
-                self.empty()
-            }
+            Self::Files { files } => files.is_empty(),
+            Self::All | Self::Inputs { .. } | Self::Explicit { .. } => false,
         }
     }
 }
 
 impl From<super::explicit::Invocation> for RunRequest {
-    /// Preserve the requested operation and scope through owner admission.
+    /// Preserve the requested operation and scope for check admission.
     fn from(invocation: super::explicit::Invocation) -> Self {
         let purpose = if invocation.operation == super::explicit::Operation::Fix {
-            super::CheckPurpose::Prepare
+            super::CheckPurpose::Edit
         } else {
             super::CheckPurpose::Verify
         };
@@ -86,85 +74,6 @@ impl From<super::explicit::Invocation> for RunRequest {
             include: Vec::new(),
             selections: BTreeMap::from([(name, CheckSelection::Explicit { invocation })]),
         })
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Runs one saved check, with at most one explicit coverage override.
-pub struct CheckRunRequest {
-    pub check: CheckNames,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<super::CheckInputValues>,
-    /// Explicit adapter item IDs and affected paths; empty arrays select all tests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tests: Option<super::adapter::TestSelection>,
-    /// Explicit paths for a diagnostic or formatting adapter; empty selects all.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paths: Option<Vec<String>>,
-    /// Request format apply or lint fix instead of read-only verification.
-    #[serde(default)]
-    pub apply: bool,
-    #[serde(default)]
-    pub all: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(untagged)]
-pub enum CheckNames {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl TryFrom<CheckRunRequest> for RunRequest {
-    type Error = crate::CheckError;
-
-    fn try_from(request: CheckRunRequest) -> Result<Self> {
-        let names = match request.check {
-            CheckNames::One(name) => vec![name],
-            CheckNames::Many(names) => names,
-        };
-        ensure!(
-            !names.is_empty() && names.iter().all(|name| !name.is_empty()),
-            "check is required"
-        );
-        ensure!(
-            usize::from(request.inputs.is_some())
-                + usize::from(request.tests.is_some())
-                + usize::from(request.paths.is_some())
-                + usize::from(request.all)
-                <= 1,
-            "choose inputs, tests, paths, or all, not more than one"
-        );
-        let selection = if let Some(inputs) = request.inputs {
-            Some(CheckSelection::Inputs { inputs })
-        } else if let Some(tests) = request.tests {
-            Some(CheckSelection::Tests { tests })
-        } else if let Some(paths) = request.paths {
-            Some(CheckSelection::Paths {
-                paths: super::adapter::PathSelection { paths },
-            })
-        } else if request.all {
-            Some(CheckSelection::All)
-        } else {
-            None
-        };
-        let mut result = RunRequestWire {
-            ids: names.clone(),
-            apply: request.apply,
-            ..RunRequestWire::default()
-        };
-        if let Some(mut selection) = selection {
-            selection.normalize()?;
-            ensure!(
-                !selection.empty(),
-                "explicit check selection cannot be empty"
-            );
-            for name in names {
-                result.selections.insert(name, selection.clone());
-            }
-        }
-        Self::try_from(result)
     }
 }
 
@@ -226,7 +135,7 @@ impl TryFrom<RunRequestWire> for RunRequest {
             );
             Ok(Self::Selected(SelectedChecks {
                 purpose: if request.apply {
-                    super::CheckPurpose::Prepare
+                    super::CheckPurpose::Edit
                 } else {
                     super::CheckPurpose::Verify
                 },
@@ -246,7 +155,7 @@ impl From<RunRequest> for RunRequestWire {
                 ..Self::default()
             },
             RunRequest::Selected(selection) => Self {
-                apply: selection.purpose == super::CheckPurpose::Prepare,
+                apply: selection.purpose == super::CheckPurpose::Edit,
                 all: false,
                 ids: selection.ids,
                 include: selection.include,
@@ -287,7 +196,7 @@ impl RunRequest {
     pub fn selections(
         &self,
         config: &CheckConfig,
-        inventory: &super::ChangeInventory,
+        changed_paths: Option<&[String]>,
     ) -> Result<BTreeMap<String, CheckSelection>> {
         let known: BTreeSet<_> = config
             .definitions
@@ -322,13 +231,13 @@ impl RunRequest {
                 match definition.scope {
                     CheckScope::All => CheckSelection::All,
                     CheckScope::Paths | CheckScope::Tests => {
-                        ensure!(
-                            inventory.tracked(),
-                            "{} requires declared inputs or full context outside a task execution",
-                            definition.id
-                        );
-                        let paths = inventory
-                            .files()
+                        let changed_paths = changed_paths.ok_or_else(|| {
+                            crate::error::rejected!(
+                                "{} requires declared inputs or full context outside a task execution",
+                                definition.id
+                            )
+                        })?;
+                        let paths = changed_paths
                             .iter()
                             .filter(|file| definition.trigger.matches_path(file))
                             .cloned()

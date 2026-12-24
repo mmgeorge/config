@@ -451,7 +451,7 @@ async fn uncertain_retraction_never_repeats_native_rollback() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::OperationConflict)
+        matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::OperationConflict)
     );
     assert!(provider.shutdown(context()).await.is_err());
 }

@@ -18,7 +18,7 @@ pub struct HostFileChange {
     pub call_id: forge_provider_api::control::ToolCallId,
     /// Attach a native item only after a positive adapter correlation exists.
     pub native_item_id: Option<forge_provider_api::ItemId>,
-    /// Share the immutable file operations with the completion receipt and committed projection.
+    /// Share the immutable file operations with the native result and transcript.
     pub changes: forge_provider_api::ProviderChangeSet,
 }
 

@@ -31,7 +31,7 @@ pub struct Measurement {
 pub enum Outcome {
     /// Newly executed work.
     Completed,
-    /// Resident result.
+    /// Cached result.
     Hit,
     /// Caller waited on a shared job.
     Joined,

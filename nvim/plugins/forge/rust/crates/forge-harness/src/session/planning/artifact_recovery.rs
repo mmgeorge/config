@@ -1,13 +1,82 @@
 //! Recover working-plan file changes across the separate artifact and SQLite commits.
 
 use super::*;
+use serde::Deserialize;
 
-/// Retain both complete file images until SQLite proves which view owns the plan.
+const RECOVERY_FILE: &str = "artifact-recovery.json";
+
+#[derive(Clone, Copy)]
+enum RecoverySide {
+    Prior,
+    Target,
+}
+
+/// Retain both complete file images until the database record selects the current revision.
 #[derive(Serialize, Deserialize)]
-struct ArtifactJournal {
+struct ArtifactRecovery {
     prior: PlanRecord,
     target: Option<PlanRecord>,
     files: Vec<ArtifactImage>,
+}
+
+impl ArtifactRecovery {
+    fn replace_files(&self, directory: &Path) -> Result<()> {
+        self.save(&directory.join(RECOVERY_FILE))?;
+        self.apply(directory, RecoverySide::Target)
+    }
+
+    /// Validate all current images before replacing any of them.
+    fn apply(&self, directory: &Path, side: RecoverySide) -> Result<()> {
+        for file in &self.files {
+            file.validate(directory)?;
+        }
+        for file in &self.files {
+            file.install(directory, side)?;
+        }
+        Ok(())
+    }
+
+    fn seal(mut self, path: &Path, target: &PlanRecord) -> Result<()> {
+        crate::error::ensure!(
+            self.prior.id == target.id && self.prior.session_id == target.session_id,
+            "artifact target identity changed"
+        );
+        crate::error::ensure!(
+            artifact_proof(&self.prior) != artifact_proof(target),
+            "artifact preparation requires distinct database commit evidence"
+        );
+        if let Some(recorded) = &self.target {
+            crate::error::ensure!(
+                artifact_proof(recorded) == artifact_proof(target),
+                "artifact target changed after preparation"
+            );
+        } else {
+            self.validate_target_document(target)?;
+        }
+        self.target = Some(target.clone());
+        self.save(path)
+    }
+
+    fn validate_target_document(&self, target: &PlanRecord) -> Result<()> {
+        let working = self
+            .files
+            .iter()
+            .find(|file| {
+                matches!(&file.path, ArtifactPath::Working { extension } if extension == "json")
+            })
+            .context("artifact recovery has no target document")?;
+        let document: PlanDocument = super::codec::from_slice(&working.target)?;
+        crate::error::ensure!(
+            document.plan_id == target.id && document.version == target.document_version,
+            "database target does not authorize the prepared document"
+        );
+        Ok(())
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        write_json_atomically(path, self)?;
+        sync_written_file(path)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -15,6 +84,48 @@ struct ArtifactImage {
     path: ArtifactPath,
     prior: Option<Vec<u8>>,
     target: Vec<u8>,
+}
+
+impl ArtifactImage {
+    fn capture(directory: &Path, path: ArtifactPath, target: Vec<u8>) -> Result<Self> {
+        let prior = read_optional_bytes(&path.resolve(directory)?)?;
+        if matches!(&path, ArtifactPath::Submitted { .. }) {
+            crate::error::ensure!(
+                prior.as_ref().is_none_or(|bytes| bytes == &target),
+                "submitted plan revision already has different contents"
+            );
+        }
+        Ok(Self { path, prior, target })
+    }
+
+    fn validate(&self, directory: &Path) -> Result<()> {
+        let current = read_optional_bytes(&self.path.resolve(directory)?)?;
+        crate::error::ensure!(
+            current == self.prior || current.as_deref() == Some(self.target.as_slice()),
+            "working plan has intervening edits; artifact recovery retained"
+        );
+        Ok(())
+    }
+
+    fn install(&self, directory: &Path, side: RecoverySide) -> Result<()> {
+        let path = self.path.resolve(directory)?;
+        let expected = match side {
+            RecoverySide::Prior => self.prior.as_ref(),
+            RecoverySide::Target => Some(&self.target),
+        };
+        match expected {
+            Some(bytes) => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_bytes_atomically(&path, bytes)?;
+                sync_written_file(&path)?;
+            }
+            None if path.exists() => fs::remove_file(path)?,
+            None => {}
+        }
+        Ok(())
+    }
 }
 
 /// Restrict replay to recognized working and submitted artifact paths.
@@ -28,49 +139,52 @@ enum ArtifactPath {
 impl ArtifactPath {
     /// Resolve only known artifact names under the selected plan directory.
     fn resolve(&self, directory: &Path) -> Result<PathBuf> {
-        if let Self::Authoring { path } = self {
-            let plan = directory
-                .file_name()
-                .context("plan directory has no identity")?;
-            let session = directory
-                .parent()
-                .and_then(Path::file_name)
-                .context("plan directory has no session")?;
-            let state = directory
-                .ancestors()
-                .nth(3)
-                .context("plan directory has no state root")?;
-            return super::authoring::checked_destination(
-                &state
-                    .join(super::authoring::AUTHORING_ROOT)
-                    .join(session)
-                    .join(plan),
-                path,
-            );
-        }
-        let extension = match self {
-            Self::Working { extension } | Self::Submitted { extension, .. } => extension,
-            Self::Authoring { .. } => unreachable!("authoring paths were resolved above"),
-        };
-        crate::error::ensure!(
-            ["json", "md", "index.json"].contains(&extension.as_str()),
-            "invalid artifact journal file"
-        );
-        Ok(match self {
-            Self::Authoring { .. } => unreachable!("authoring paths were resolved above"),
-            Self::Working { extension } => directory.join(format!("working.{extension}")),
+        let (extension, path) = match self {
+            Self::Working { extension } => {
+                (extension, directory.join(format!("working.{extension}")))
+            }
             Self::Submitted {
                 revision,
                 extension,
-            } => directory
-                .join("revisions")
-                .join(format!("submitted-{revision:04}.{extension}")),
-        })
+            } => (
+                extension,
+                directory
+                    .join("revisions")
+                    .join(format!("submitted-{revision:04}.{extension}")),
+            ),
+            Self::Authoring { path } => return Self::resolve_authored(directory, path),
+        };
+        crate::error::ensure!(
+            ["json", "md", "index.json"].contains(&extension.as_str()),
+            "invalid artifact recovery file"
+        );
+        Ok(path)
+    }
+
+    fn resolve_authored(directory: &Path, path: &str) -> Result<PathBuf> {
+        let plan = directory
+            .file_name()
+            .context("plan directory has no identity")?;
+        let session = directory
+            .parent()
+            .and_then(Path::file_name)
+            .context("plan directory has no session")?;
+        let state = directory
+            .ancestors()
+            .nth(3)
+            .context("plan directory has no state root")?;
+        super::authoring::checked_destination(
+            &state
+                .join(super::authoring::AUTHORING_ROOT)
+                .join(session)
+                .join(plan),
+            path,
+        )
     }
 }
 
 /// Reclaim a submitted revision proven unreachable by an owned history snapshot.
-/// Keep the revision available if an artifact journal still owns its file state.
+/// Keep the revision available while an artifact recovery record is present.
 pub(crate) fn remove_unreachable_submitted_revision(
     state_root: &Path,
     session_id: &str,
@@ -105,11 +219,11 @@ pub(crate) fn remove_unreachable_submitted_revision(
             }
         }
     }
-    match fs::symlink_metadata(directory.join("artifact-recovery.json")) {
+    match fs::symlink_metadata(directory.join(RECOVERY_FILE)) {
         Ok(_) => return Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => {
-            return Err(error).context("inspect submitted revision's artifact journal");
+            return Err(error).context("inspect submitted revision's artifact recovery file");
         }
     }
     for extension in ["json", "md", "index.json"] {
@@ -190,24 +304,16 @@ impl PlanFileStore {
                 )?,
             });
         }
-        let journal = ArtifactJournal {
+        let recovery = ArtifactRecovery {
             prior: prior.clone(),
             target: Some(target.clone()),
             files,
         };
-        let path = directory.join("artifact-recovery.json");
-        write_json_atomically(&path, &journal)?;
-        // Windows durability flushes require write access; opening does not create or truncate the file.
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)?
-            .sync_all()?;
-        self.apply_artifact_images(&directory, &journal, true)?;
+        recovery.replace_files(&directory)?;
         Ok(document)
     }
 
-    /// Journal submitted and working artifact images before admitting any filesystem replacement.
+    /// Save recovery images before replacing submitted or working artifacts.
     pub(crate) fn submit_reviewed_revision_guarded(
         &self,
         prior: &PlanRecord,
@@ -227,7 +333,7 @@ impl PlanFileStore {
                 && current.saved_digest == reviewed.saved_digest,
             "working plan changed before the review decision"
         );
-        self.journal_revision_locked(
+        self.replace_revision_with_recovery(
             prior,
             Some(revision),
             &reviewed.document,
@@ -236,7 +342,7 @@ impl PlanFileStore {
     }
 
     /// Retain working and immutable revision images under the held plan mutation gate.
-    pub(super) fn journal_revision_locked(
+    pub(super) fn replace_revision_with_recovery(
         &self,
         prior: &PlanRecord,
         revision: Option<u32>,
@@ -257,42 +363,34 @@ impl PlanFileStore {
         ];
         let mut files = Vec::new();
         for image in self.authoring_review_images(&prior.session_id, document)? {
-            let (path, prior, target) = image.into_parts();
             files.push(ArtifactImage {
-                path: ArtifactPath::Authoring { path },
-                prior: Some(prior),
-                target,
+                path: ArtifactPath::Authoring { path: image.path },
+                prior: Some(image.prior),
+                target: image.target,
             });
         }
         for (extension, target) in contents {
-            let mut paths = vec![ArtifactPath::Working {
-                extension: extension.into(),
-            }];
-            if let Some(revision) = revision {
-                paths.push(ArtifactPath::Submitted {
-                    revision,
+            let working = ArtifactImage::capture(
+                &directory,
+                ArtifactPath::Working {
                     extension: extension.into(),
-                });
-            }
-            for path in paths {
-                let resolved = path.resolve(&directory)?;
-                let prior = match fs::read(&resolved) {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error.into()),
-                };
-                if matches!(&path, ArtifactPath::Submitted { .. }) {
-                    crate::error::ensure!(
-                        prior.as_ref().is_none_or(|bytes| bytes == &target),
-                        "submitted plan revision already has different contents"
-                    );
-                }
-                files.push(ArtifactImage {
-                    path,
-                    prior,
-                    target: target.clone(),
-                });
-            }
+                },
+                target,
+            )?;
+            let submitted = revision
+                .map(|revision| {
+                    ArtifactImage::capture(
+                        &directory,
+                        ArtifactPath::Submitted {
+                            revision,
+                            extension: extension.into(),
+                        },
+                        working.target.clone(),
+                    )
+                })
+                .transpose()?;
+            files.push(working);
+            files.extend(submitted);
         }
         if files
             .iter()
@@ -300,22 +398,15 @@ impl PlanFileStore {
         {
             return Ok(());
         }
-        let journal = ArtifactJournal {
+        let recovery = ArtifactRecovery {
             prior: prior.clone(),
             target: None,
             files,
         };
-        let journal_path = directory.join("artifact-recovery.json");
-        write_json_atomically(&journal_path, &journal)?;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(journal_path)?
-            .sync_all()?;
-        self.apply_artifact_images(&directory, &journal, true)
+        recovery.replace_files(&directory)
     }
 
-    /// Claim only a file-revision change for sealing; unrelated task metadata leaves live journals alone.
+    /// Seal recovery only for a change to the file revision or the exact target already recorded.
     pub(crate) fn claim_plan_artifacts(&self, target: &PlanRecord) -> Result<bool> {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
@@ -324,92 +415,46 @@ impl PlanFileStore {
         self.claim_plan_artifacts_locked(target)
     }
 
-    /// Claim a journal while the caller already owns the working-document lock.
+    /// Claim recovery while the caller holds the working-document lock.
     pub(super) fn claim_plan_artifacts_locked(&self, target: &PlanRecord) -> Result<bool> {
         let path = self
             .plan_dir(&target.session_id, &target.id)
-            .join("artifact-recovery.json");
-        let journal: ArtifactJournal = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+            .join(RECOVERY_FILE);
+        let recovery: ArtifactRecovery = {
+            let Some(bytes) = read_optional_bytes(&path)? else {
+                return Ok(false);
+            };
+            serde_json::from_slice(&bytes)?
         };
-        if journal
+        let matches_recorded_target = recovery
             .target
             .as_ref()
-            .is_some_and(|recorded| artifact_proof(recorded) == artifact_proof(target))
-        {
-            self.seal_plan_artifacts_locked(target)?;
-            return Ok(true);
-        }
+            .is_some_and(|recorded| artifact_proof(recorded) == artifact_proof(target));
         // Receipt acknowledgments, task status, and question metadata do not authorize file recovery.
-        if target.document_version == journal.prior.document_version
-            && target.model_revision == journal.prior.model_revision
-            && target.submitted_version == journal.prior.submitted_version
+        if !matches_recorded_target
+            && target.document_version == recovery.prior.document_version
+            && target.model_revision == recovery.prior.model_revision
+            && target.submitted_version == recovery.prior.submitted_version
         {
             return Ok(false);
         }
-        self.seal_plan_artifacts_locked(target)?;
+        recovery.seal(&path, target)?;
         Ok(true)
     }
 
-    /// Seal the exact target database record after preparation and before the owner can commit it.
+    /// Seal the exact target database record before the transaction commits it.
     pub(crate) fn seal_plan_artifacts(&self, target: &PlanRecord) -> Result<()> {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        self.seal_plan_artifacts_locked(target)
-    }
-
-    /// Seal artifacts while the caller retains the exact working-document lock.
-    pub(super) fn seal_plan_artifacts_locked(&self, target: &PlanRecord) -> Result<()> {
         let directory = self.plan_dir(&target.session_id, &target.id);
-        let path = directory.join("artifact-recovery.json");
+        let path = directory.join(RECOVERY_FILE);
         if !path.exists() {
             return Ok(());
         }
-        let mut journal: ArtifactJournal = serde_json::from_slice(&fs::read(&path)?)?;
-        crate::error::ensure!(
-            journal.prior.id == target.id && journal.prior.session_id == target.session_id,
-            "artifact target identity changed"
-        );
-        crate::error::ensure!(
-            artifact_proof(&journal.prior) != artifact_proof(target),
-            "artifact preparation requires distinct database commit evidence"
-        );
-        if let Some(recorded) = &journal.target {
-            crate::error::ensure!(
-                artifact_proof(recorded) == artifact_proof(target),
-                "artifact target changed after preparation"
-            );
-        } else {
-            let working = journal
-                .files
-                .iter()
-                .find_map(|file| match &file.path {
-                    ArtifactPath::Working { extension } if extension == "json" => {
-                        Some(&file.target)
-                    }
-                    ArtifactPath::Working { .. }
-                    | ArtifactPath::Submitted { .. }
-                    | ArtifactPath::Authoring { .. } => None,
-                })
-                .context("artifact journal has no target document")?;
-            let document: PlanDocument = crate::session::planning::codec::from_slice(working)?;
-            crate::error::ensure!(
-                document.plan_id == target.id && document.version == target.document_version,
-                "database target does not authorize the prepared document"
-            );
-        }
-        journal.target = Some(target.clone());
-        write_json_atomically(&path, &journal)?;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?
-            .sync_all()?;
-        Ok(())
+        let recovery: ArtifactRecovery = serde_json::from_slice(&fs::read(&path)?)?;
+        recovery.seal(&path, target)
     }
 
     /// Reconcile an interrupted file operation using the atomically committed plan record as proof.
@@ -430,83 +475,56 @@ impl PlanFileStore {
         crate::error::ensure!(
             !self
                 .plan_dir(session_id, plan_id)
-                .join("artifact-recovery.json")
+                .join(RECOVERY_FILE)
                 .exists(),
             "plan artifact recovery must complete before another mutation"
         );
         Ok(())
     }
 
-    /// Resolve a retained journal without overwriting a file edited outside this operation.
+    /// Resolve retained recovery images without overwriting an intervening edit.
     pub(super) fn reconcile_artifact_locked(&self, committed: &PlanRecord) -> Result<()> {
         let directory = self.plan_dir(&committed.session_id, &committed.id);
-        let path = directory.join("artifact-recovery.json");
+        let path = directory.join(RECOVERY_FILE);
         if !path.exists() {
             return Ok(());
         }
-        let journal: ArtifactJournal = serde_json::from_slice(&fs::read(&path)?)?;
+        let recovery: ArtifactRecovery = serde_json::from_slice(&fs::read(&path)?)?;
         let committed = artifact_proof(committed);
-        let target = if journal
+        let side = if recovery
             .target
             .as_ref()
             .is_some_and(|target| artifact_proof(target) == committed)
         {
-            true
-        } else if committed == artifact_proof(&journal.prior) {
-            false
+            RecoverySide::Target
+        } else if committed == artifact_proof(&recovery.prior) {
+            RecoverySide::Prior
         } else {
             crate::error::bail!("plan artifact recovery requires its recorded database revision")
         };
-        self.apply_artifact_images(&directory, &journal, target)?;
+        recovery.apply(&directory, side)?;
         self.review_cache.invalidate()?;
         fs::remove_file(path)?;
         Ok(())
     }
+}
 
-    /// Validate every file before changing any, and permit only the journal's original or replacement bytes.
-    fn apply_artifact_images(
-        &self,
-        directory: &Path,
-        journal: &ArtifactJournal,
-        target: bool,
-    ) -> Result<()> {
-        for file in &journal.files {
-            let path = file.path.resolve(directory)?;
-            let current = match fs::read(&path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            crate::error::ensure!(
-                current == file.prior || current.as_deref() == Some(file.target.as_slice()),
-                "working plan has intervening edits; artifact recovery retained"
-            );
-        }
-        for file in &journal.files {
-            let path = file.path.resolve(directory)?;
-            let expected = if target {
-                Some(&file.target)
-            } else {
-                file.prior.as_ref()
-            };
-            match expected {
-                Some(bytes) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    write_bytes_atomically(&path, bytes)?;
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(path)?
-                        .sync_all()?;
-                }
-                None if path.exists() => fs::remove_file(path)?,
-                None => {}
-            }
-        }
-        Ok(())
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
+}
+
+fn sync_written_file(path: &Path) -> Result<()> {
+    // Windows requires write access to flush an existing file.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -563,7 +581,7 @@ mod tests {
         target.review_digest = Some("accepted".into());
         let directory = store.plan_dir("session", "plan");
         fs::create_dir_all(&directory)?;
-        let journal = ArtifactJournal {
+        let recovery = ArtifactRecovery {
             prior: prior.clone(),
             target: Some(target.clone()),
             files: vec![ArtifactImage {
@@ -574,30 +592,30 @@ mod tests {
                 target: b"accepted".to_vec(),
             }],
         };
-        let journal_path = directory.join("artifact-recovery.json");
-        write_json_atomically(&journal_path, &journal)?;
+        let recovery_path = directory.join(RECOVERY_FILE);
+        write_json_atomically(&recovery_path, &recovery)?;
         fs::write(directory.join("working.md"), b"accepted")?;
         store.reconcile_plan_artifacts(&prior)?;
         assert_eq!(fs::read(directory.join("working.md"))?, b"proposal");
-        assert!(!journal_path.exists());
+        assert!(!recovery_path.exists());
 
-        write_json_atomically(&journal_path, &journal)?;
+        write_json_atomically(&recovery_path, &recovery)?;
         fs::write(directory.join("working.md"), b"proposal")?;
         let mut independently_updated = target.clone();
         independently_updated.updated_at_ms = 9;
         store.reconcile_plan_artifacts(&independently_updated)?;
         assert_eq!(fs::read(directory.join("working.md"))?, b"accepted");
 
-        write_json_atomically(&journal_path, &journal)?;
+        write_json_atomically(&recovery_path, &recovery)?;
         fs::write(directory.join("working.md"), b"new user edit")?;
         assert!(store.reconcile_plan_artifacts(&target).is_err());
-        assert!(journal_path.exists());
+        assert!(recovery_path.exists());
         assert_eq!(fs::read(directory.join("working.md"))?, b"new user edit");
-        fs::remove_file(&journal_path)?;
+        fs::remove_file(&recovery_path)?;
         let revision_path = directory.join("revisions/submitted-0003.json");
         fs::create_dir_all(revision_path.parent().unwrap())?;
         fs::write(&revision_path, b"new revision")?;
-        let pending = ArtifactJournal {
+        let pending = ArtifactRecovery {
             prior: prior.clone(),
             target: None,
             files: vec![ArtifactImage {
@@ -609,17 +627,17 @@ mod tests {
                 target: b"new revision".to_vec(),
             }],
         };
-        write_json_atomically(&journal_path, &pending)?;
+        write_json_atomically(&recovery_path, &pending)?;
         store.reconcile_plan_artifacts(&prior)?;
         assert!(
             !revision_path.exists(),
             "uncommitted immutable artifacts must not survive recovery"
         );
-        write_json_atomically(&journal_path, &journal)?;
+        write_json_atomically(&recovery_path, &recovery)?;
         let mut unrelated = target;
         unrelated.document_version = 3;
         assert!(store.reconcile_plan_artifacts(&unrelated).is_err());
-        assert!(journal_path.exists());
+        assert!(recovery_path.exists());
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! A prepared steer can outlive the turn it captured while the failed owner awaits replacement.
+//! A prepared steer can outlive the turn it captured while the failed session awaits replacement.
 
 use super::bootstrap::{drain_output, initialize, service_with};
 use crate::error::{Context, Result};
@@ -15,14 +15,14 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     service.open_session(1, initialize(&root, "mock")).await?;
     let registry = service.registry().await?;
     let session = registry.initial_session_id();
-    let controller = registry.resolve(session).await?;
+    let handle = registry.resolve(session).await?;
     let (sink, frames) = forge_protocol::outbound::channel();
     let reader = drain_output(frames);
-    controller.start_provider(&sink).await;
-    controller.attach_input(&sink).await?;
-    super::owner_transition::submit_input(
+    handle.start_provider(&sink).await;
+    handle.attach_input(&sink).await?;
+    super::bootstrap::submit_input(
         &service,
-        &controller,
+        &handle,
         session,
         2,
         "first",
@@ -31,15 +31,15 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     )
     .await?;
     failure.started.await?;
-    let target = controller
-        .session_state
+    let target = handle
+        .session
         .lock()
         .await
         .parent_input
         .capture()
         .context("the running turn exposed no steering lane")?;
     failure.finish.send(()).unwrap();
-    while controller.observer.activity.read().unwrap().phase
+    while handle.services.observer.activity.read().unwrap().phase
         != crate::session::ActivityPhase::Unavailable
     {
         tokio::time::sleep(Duration::from_secs(1)).await;

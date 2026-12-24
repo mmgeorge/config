@@ -19,11 +19,31 @@ pub enum TranscriptError {
     #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
+    ParseInt(#[from] std::num::ParseIntError),
+    #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
     Utf8(#[from] std::string::FromUtf8Error),
+    /// A saved body contains malformed UTF-8.
+    #[error("{0}")]
+    Utf8Slice(#[from] std::str::Utf8Error),
     #[error("{0}")]
     Exchange(#[source] Box<forge_exchange::ExchangeError>),
+    /// A saved row or its addressed content could not be read.
+    #[error("{0}")]
+    Storage(#[source] Box<forge_history::StorageError>),
+    /// A saved plan patch could not be parsed.
+    #[error("{0}")]
+    PlanPatch(#[from] forge_diff::patch::PatchParseError),
+    /// The open transcript can no longer produce a valid document.
+    #[error("transcript requires reopening: {0}")]
+    RequiresReopen(String),
+    /// Source syntax could not be analyzed for excerpt context.
+    #[error("{0}")]
+    Syntax(#[from] forge_syntax::syntax::SyntaxError),
+    /// Excerpt source bytes could not be validated.
+    #[error("{0}")]
+    Source(#[from] forge_syntax::source::SourceError),
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
@@ -58,6 +78,12 @@ impl TranscriptError {
 impl From<forge_exchange::ExchangeError> for TranscriptError {
     fn from(source: forge_exchange::ExchangeError) -> Self {
         Self::Exchange(Box::new(source))
+    }
+}
+
+impl From<forge_history::StorageError> for TranscriptError {
+    fn from(source: forge_history::StorageError) -> Self {
+        Self::Storage(Box::new(source))
     }
 }
 

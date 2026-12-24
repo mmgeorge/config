@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use copilot_sdk::Client;
 use forge_provider_api::ProviderError;
-use forge_provider_api::lifecycle::ExecutionFault;
+use forge_provider_api::lifecycle::ExecutionError;
 
 /// Share one transport's sticky health and collection state.
 #[derive(Clone)]
@@ -56,12 +56,12 @@ impl ClientGeneration {
     /// Reject work on a disconnected or collected transport.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         if self.disconnected() {
-            return Err(ProviderError::Execution(ExecutionFault::EventStreamClosed));
+            return Err(ProviderError::Execution(ExecutionError::EventStreamClosed));
         }
         if self.is_collected() {
             return Err(native_failure(
                 forge_provider_api::error::ProviderOperation::TurnStart,
-                forge_provider_api::error::ProviderFailureKind::SessionMissing,
+                forge_provider_api::error::ProviderErrorKind::SessionMissing,
             ));
         }
         Ok(())
@@ -70,9 +70,9 @@ impl ClientGeneration {
 
 fn native_failure(
     operation: forge_provider_api::error::ProviderOperation,
-    kind: forge_provider_api::error::ProviderFailureKind,
+    kind: forge_provider_api::error::ProviderErrorKind,
 ) -> ProviderError {
-    ProviderError::from(forge_provider_api::error::ProviderFailure::new(
+    ProviderError::from(forge_provider_api::error::ProviderOperationError::new(
         operation, kind,
     ))
 }

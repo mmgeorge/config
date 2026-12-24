@@ -2,7 +2,7 @@ use super::{HarnessEvent, InvocationScope, ProviderEvent, TurnAddress};
 use crate::error::{HarnessError, Result};
 use forge_provider_api::permissions::PermissionSubject;
 use forge_provider_api::{
-    ItemCompletion, ItemEvent, ItemId, ThreadId, ToolItemEvent, TurnEvent, TurnId,
+    FinishedItem, ItemEvent, ItemId, ThreadId, ToolItemEvent, TurnEvent, TurnId,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -134,9 +134,9 @@ impl ToolAdmission {
                         event: ToolItemEvent::Backgrounded,
                     } => ToolWork::Background,
                     ItemEvent::Completed(
-                        ItemCompletion::CommandExecution(_)
-                        | ItemCompletion::FileChange(_)
-                        | ItemCompletion::ToolCall(_),
+                        FinishedItem::CommandExecution(_)
+                        | FinishedItem::FileChange(_)
+                        | FinishedItem::ToolCall(_),
                     ) => ToolWork::Finished,
                     _ => return Ok(()),
                 };

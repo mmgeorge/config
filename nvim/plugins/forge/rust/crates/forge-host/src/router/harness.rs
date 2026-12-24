@@ -1,4 +1,4 @@
-use super::{reply, send_completed_result};
+use super::{reply, send_result};
 use crate::error::{Result, ensure};
 use crate::rpc::InitializeSession;
 use forge_buffer::identity::DocumentId;
@@ -48,12 +48,12 @@ pub(super) async fn route(
                 let result = sources
                     .open_saved_diff(document, "Saved diff".into(), text)
                     .await?;
-                send_completed_result(sink, request.id, result).await?;
+                send_result(sink, request.id, result).await?;
                 return Ok(());
             }
             let params = request.take_params()?;
             let result = harness.document(session_id, params).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BackgroundSessionDocument => {
             let result = harness
@@ -61,15 +61,15 @@ pub(super) async fn route(
                 .background
                 .timeline(request.take_params()?)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BackgroundSettings => {
-            let result = forge_harness::settings::utility::dispatch(
+            let result = forge_harness::settings::utility::apply_async(
                 harness.sessions.providers,
                 request.take_params()?,
             )
             .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::SessionInitialize => {
             ensure!(

@@ -135,7 +135,7 @@ impl FileAttachment {
 
 /// Select the preparation required by an adapter's native image input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ImageAttachmentDelivery {
+pub enum ImageInput {
     /// Pass the selected source path with the input.
     SourcePath,
     /// Give the adapter verified bytes to encode into its native frame.

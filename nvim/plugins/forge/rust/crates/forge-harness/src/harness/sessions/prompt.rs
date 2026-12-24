@@ -1,184 +1,207 @@
-//! Normalize legacy prompt transport into one durable user-input command.
+//! Queue prompt commands and resolve their composer submissions.
 
 use super::*;
 use crate::protocol::input::{ComposerSubmission, InputChoice, InputConfig, SubmitPrompt};
 use crate::session::command::{
-    Command, CommandId, CommandRequest, InputCommand, InputControl, InputId,
+    CommandId, CommandRequest, CommandResult, ExecuteCommandError, InputId,
 };
-use crate::session::input::{InputAction, InputIntent, InputMessage, InputOperation, InputPurpose};
+use crate::session::input::{InputDraft, InputIntent, InputKind};
+use crate::session::SessionObserver;
+use forge_buffer::identity::DocumentId;
 
-/// Retain presentation completion observers after their original RPC caller disconnects.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum ComposerEvent {
+    PromptSubmission(forge_transcript::SubmissionUpdate),
+}
+
+/// Keep prompt requests running after their original RPC caller disconnects.
 #[derive(Default)]
 pub(super) struct PromptWorkers {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     settlements: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 
-pub(super) struct PromptAdmission {
-    pub(super) presentation:
-        Arc<std::sync::Mutex<crate::session::presentation::session::SessionPresentation>>,
-    pub(super) document: forge_buffer::identity::DocumentId,
-    pub(super) token: u64,
+impl PromptWorkers {
+    async fn collect_finished(&mut self) -> Result<()> {
+        let mut index = 0;
+        while index < self.tasks.len() {
+            if !self.tasks[index].is_finished() {
+                index += 1;
+                continue;
+            }
+            self.tasks
+                .swap_remove(index)
+                .await
+                .context("prompt worker panicked")?;
+        }
+        Ok(())
+    }
 }
 
-impl Drop for PromptAdmission {
+struct PendingComposerSubmission {
+    timeline: Arc<std::sync::Mutex<crate::session::timeline::SessionTimeline>>,
+    document: DocumentId,
+    token: u64,
+}
+
+impl PendingComposerSubmission {
+    fn begin(observer: &SessionObserver, document: DocumentId, token: u64, text: &str) -> Result<Self> {
+        observer
+            .timeline
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
+            .begin_submission(&document, token, text)?;
+        Ok(Self {
+            timeline: observer.timeline.clone(),
+            document,
+            token,
+        })
+    }
+
+    fn resolve(self, session_id: &str, accepted: bool) -> Result<Option<SessionEvent>> {
+        let update = self
+            .timeline
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
+            .resolve_submission(&self.document, self.token, accepted)?;
+        update
+            .map(|update| {
+                SessionEvent::new(
+                    session_id.into(),
+                    forge_protocol::contract::SessionEventName::ProviderEvent,
+                    ComposerEvent::PromptSubmission(update),
+                )
+                .map_err(Into::into)
+            })
+            .transpose()
+    }
+}
+
+impl Drop for PendingComposerSubmission {
     fn drop(&mut self) {
-        if let Ok(mut presentation) = self.presentation.lock() {
-            let _ = presentation.complete_submission(&self.document, self.token, false);
+        if let Ok(mut timeline) = self.timeline.lock() {
+            let _ = timeline.resolve_submission(&self.document, self.token, false);
         }
     }
 }
 
-/// Admit exactly one normalized user input and retain only its presentation observer.
+#[derive(serde::Serialize)]
+struct AcceptedPrompt {
+    #[serde(flatten)]
+    snapshot: Option<crate::session::LiveSessionSnapshot>,
+    input_id: InputId,
+    accepted: bool,
+    command_result: CommandResult,
+}
+
+/// Submit a prompt and retain its composer update if the caller disconnects.
 pub(super) async fn apply(
-    controller: &Arc<SessionControl>,
+    handle: &Arc<SessionHandle>,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
+    let observer = &handle.services.observer;
     let (command, composer) =
-        normalize(controller.observer.session_id(), request.decode_params()?)?;
-    let input_id = match &command.command {
-        Command::Input(InputCommand::Submit(input)) => input.id.as_str().to_owned(),
-        _ => unreachable!("prompt normalization creates user input submission"),
-    };
-    let prior = controller
-        .executor
-        .command_status(command.id.clone())
-        .await?;
-    let mut workers = controller.prompt_workers.lock().await;
-    let mut index = 0;
-    while index < workers.tasks.len() {
-        if workers.tasks[index].is_finished() {
-            workers
-                .tasks
-                .swap_remove(index)
-                .await
-                .context("prompt presentation worker panicked")?;
-        } else {
-            index += 1;
+        normalize(observer.session_id(), request.decode_params()?)?;
+    let input = command.command.submission().expect("prompt submits user input");
+    let input_id = input.id.clone();
+    // Retries already admitted by the session must leave the composer alone.
+    let composer = match composer {
+        Some(ComposerSubmission { document: Some(document), token })
+            if handle.sender.command_status(command.id.clone()).await?.is_none() =>
+        {
+            Some((document, token))
         }
-    }
+        _ => None,
+    };
+    let mut workers = handle.prompt_workers.lock().await;
+    workers.collect_finished().await?;
     workers.settlements.retain_mut(|settled| {
         matches!(
             settled.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         )
     });
-    let mut admission = None;
-    if prior.is_none()
-        && let Some(ComposerSubmission {
-            document: Some(document),
-            token,
-        }) = composer
-    {
-        controller
-            .presentation
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
-            })?
-            .begin_submission(
-                &document,
-                token,
-                match &command.command {
-                    Command::Input(InputCommand::Submit(input)) => &input.text,
-                    _ => unreachable!("prompt normalization creates user input submission"),
-                },
-            )?;
-        admission = Some(PromptAdmission {
-            presentation: controller.presentation.clone(),
-            document,
-            token,
-        });
-    }
-    let controller = Arc::clone(controller);
+    let composer = composer
+        .map(|(document, token)| {
+            PendingComposerSubmission::begin(observer, document, token, &input.text)
+        })
+        .transpose()?;
+    let handle = Arc::clone(handle);
     let sink = sink.clone();
-    let (completed, response) = tokio::sync::oneshot::channel();
+    let (finished, request_finished) = tokio::sync::oneshot::channel();
     let (settled, settlement) = tokio::sync::oneshot::channel();
     workers.settlements.push(settlement);
     let caller_admission = crate::session::ordering::take_notification();
     workers.tasks.push(tokio::spawn(async move {
         let result = crate::session::ordering::observe(
             caller_admission,
-            controller.execute_command(command, &sink),
+            handle.execute_command(command, &sink),
         )
         .await;
-        let projected: Result<(Option<SessionEvent>, Response)> = (|| {
-            let event = if let Some(admission) = admission {
-                let transition = {
-                    let mut presentation = admission.presentation.lock().map_err(|_| {
-                        crate::error::HarnessError::Poisoned("session presentation lock poisoned")
-                    })?;
-                    presentation.complete_submission(
-                        &admission.document,
-                        admission.token,
-                        result.is_ok(),
-                    )?
-                };
-                #[derive(serde::Serialize)]
-                #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-                enum SubmissionEvent {
-                    PromptSubmission(forge_timeline::presentation::SubmissionUpdate),
-                }
-                transition
-                    .map(|transition| -> Result<_> {
-                        Ok(SessionEvent::new(
-                            controller.observer.session_id().into(),
-                            forge_protocol::contract::SessionEventName::ProviderEvent,
-                            SubmissionEvent::PromptSubmission(transition),
-                        )?)
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let response = match result {
-                Ok(result) => {
-                    #[derive(serde::Serialize)]
-                    struct Accepted<T> {
-                        #[serde(flatten)]
-                        snapshot: Option<crate::session::state::LiveSessionSnapshot>,
-                        input_id: String,
-                        accepted: bool,
-                        command_result: T,
-                    }
-                    Response::success(
-                        request.id,
-                        Accepted {
-                            snapshot: controller.observer.snapshot().ok(),
-                            input_id,
-                            accepted: true,
-                            command_result: result,
-                        },
-                    )?
-                }
-                Err(error) => Response::failure(request.id, error.code(), error.to_string()),
-            };
-            Ok((event, response))
-        })();
-        drop(controller);
-        // Native/domain ownership has settled; outbound backpressure owns only these prepared UI messages.
+        let messages = prompt_reply(&handle, request.id, input_id, composer, result);
+        drop(handle);
+        // Release shutdown and the request waiter before an editor send can block.
         let _ = settled.send(());
-        let _ = completed.send(());
-        let delivered: Result<()> = async {
-            let (event, response) = projected?;
-            if let Some(event) = event {
-                sink.send_event(event).await?;
-            }
-            sink.send_control_response(response).await?;
-            Ok(())
+        let _ = finished.send(());
+        let Ok((event, response)) = messages else {
+            return;
+        };
+        if let Some(event) = event && sink.send_event(event).await.is_err() {
+            return;
         }
-        .await;
-        let _ = delivered;
+        let _ = sink.send_control_response(response).await;
     }));
     drop(workers);
-    response
+    request_finished
         .await
-        .context("prompt presentation observer ended without a response")?;
+        .context("prompt worker ended before preparing the response")?;
     Ok(())
 }
 
-/// Decode model choices and immutable identity before handing input to the owner.
+impl SessionHandle {
+    /// Wait for prompt commands and composer updates independently of editor output.
+    pub(super) async fn finish_prompt_workers(&self) -> Result<()> {
+        let mut workers = self.prompt_workers.lock().await;
+        while let Some(settlement) = workers.settlements.last_mut() {
+            settlement
+                .await
+                .context("prompt worker ended before settling the command")?;
+            workers.settlements.pop();
+        }
+        workers.collect_finished().await
+    }
+}
+
+fn prompt_reply(
+    handle: &SessionHandle,
+    request_id: u64,
+    input_id: InputId,
+    composer: Option<PendingComposerSubmission>,
+    result: Result<CommandResult, ExecuteCommandError>,
+) -> Result<(Option<SessionEvent>, Response)> {
+    let observer = &handle.services.observer;
+    let event = match composer {
+        Some(composer) => composer.resolve(observer.session_id(), result.is_ok())?,
+        None => None,
+    };
+    let response = match result {
+        Ok(command_result) => Response::success(
+            request_id,
+            AcceptedPrompt {
+                snapshot: observer.snapshot().ok(),
+                input_id,
+                accepted: true,
+                command_result,
+            },
+        )?,
+        Err(error) => Response::failure(request_id, error.code(), error.to_string()),
+    };
+    Ok((event, response))
+}
+
+/// Resolve the prompt's IDs, input intent and model choices before queueing it.
 fn normalize(
     session_id: &str,
     prompt: SubmitPrompt,
@@ -221,42 +244,33 @@ fn normalize(
         (true, _) => InputIntent::Queue,
         (false, intent) => intent.unwrap_or_default(),
     };
-    let operation_id = operation_id.unwrap_or(CommandId::new(match (&input_id, &submission) {
-        (Some(input), _) => format!("prompt:{}", input.as_str()),
-        (
-            _,
-            Some(ComposerSubmission {
-                document: Some(document),
-                token,
-            }),
-        ) => format!("prompt:{session_id}:{}:{token}", document.0),
-        _ => uuid::Uuid::new_v4().to_string(),
-    })?);
-    let input_id = input_id.unwrap_or(InputId::new(format!(
-        "prompt-input:{}",
-        operation_id.as_str()
-    ))?);
+    let operation_id = match operation_id {
+        Some(id) => id,
+        None => CommandId::new(match (&input_id, &submission) {
+            (Some(input), _) => format!("prompt:{}", input.as_str()),
+            (_, Some(ComposerSubmission { document: Some(document), token })) => {
+                format!("prompt:{session_id}:{}:{token}", document.0)
+            }
+            _ => uuid::Uuid::new_v4().to_string(),
+        })?,
+    };
+    let input_id = match input_id {
+        Some(id) => id,
+        None => InputId::new(format!("prompt-input:{}", operation_id.as_str()))?,
+    };
     let mut config = config.unwrap_or_default();
     merge_choice(&mut config.model, model.into())?;
     merge_choice(&mut config.effort, effort.into())?;
     merge_choice(&mut config.service_tier, service_tier.into())?;
     merge_choice(&mut config.context_window, context_window)?;
-    let mut command = CommandRequest::from_input(InputOperation {
-        id: operation_id.as_str().into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Submit {
-            message: Box::new(InputMessage::queued(crate::session::input::InputDraft {
-                id: input_id.as_str().into(),
-                text,
-                purpose: InputPurpose::User,
-                attachments,
-                config: (config != InputConfig::default()).then_some(config),
-                intent,
-            })),
-        },
+    let command = CommandRequest::prompt(operation_id, InputDraft {
+        id: input_id,
+        text,
+        kind: InputKind::User,
+        attachments,
+        config: (config != InputConfig::default()).then_some(config),
+        intent,
     })?;
-    command.input_control = InputControl::AtExecution;
     Ok((command, submission))
 }
 
@@ -270,30 +284,4 @@ fn merge_choice<T: PartialEq>(nested: &mut InputChoice<T>, direct: InputChoice<T
         *nested = direct;
     }
     Ok(())
-}
-
-impl SessionControl {
-    /// Wait for domain/composer settlement while retaining backpressured UI delivery independently.
-    pub(super) async fn finish_prompt_workers(&self) -> Result<()> {
-        let mut workers = self.prompt_workers.lock().await;
-        while let Some(settlement) = workers.settlements.last_mut() {
-            settlement
-                .await
-                .context("prompt observer ended before domain settlement")?;
-            workers.settlements.pop();
-        }
-        let mut index = 0;
-        while index < workers.tasks.len() {
-            if workers.tasks[index].is_finished() {
-                workers
-                    .tasks
-                    .swap_remove(index)
-                    .await
-                    .context("prompt presentation worker panicked")?;
-            } else {
-                index += 1;
-            }
-        }
-        Ok(())
-    }
 }

@@ -157,7 +157,7 @@ pub struct DisplayChunk {
     pub state: DisplayState,
 }
 impl ChunkLimits {
-    /// Largest source page a consumer can request in one delivery.
+    /// Largest source page a consumer can request.
     pub const MAX: Self = Self {
         rows: 2048,
         text_bytes: 2 * 1024 * 1024,

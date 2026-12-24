@@ -21,33 +21,34 @@ pub enum InterruptionCause {
 pub struct TurnFinish {
     pub outcome: TurnOutcome,
     pub checkpoint_id: Option<CheckpointId>,
-    pub observed_duration_ms: Option<u64>,
+    #[serde(rename = "observed_duration_ms")]
+    pub elapsed_ms: Option<u64>,
     pub reported_duration_ms: Option<u64>,
     pub cause: Option<InterruptionCause>,
 }
 
 /// Address one local turn within its exact owning exchange.
 #[derive(Clone, Copy, Debug)]
-pub struct TurnOwner<'turn> {
+pub struct TurnKey<'turn> {
     pub session_id: &'turn str,
     pub exchange_id: &'turn str,
     pub turn_id: &'turn str,
 }
 
-pub fn addressed_owner<'turn>(
+pub fn turn_key<'turn>(
     session_id: &'turn str,
     address: &'turn forge_provider_api::TurnAddress,
-) -> Result<TurnOwner<'turn>> {
+) -> Result<TurnKey<'turn>> {
     let scope = &address.scope;
     let agent = forge_thread_identity::primary_agent_id(session_id);
-    let owner = forge_provider_api::ThreadId::host(session_id, &agent)?;
+    let root_thread = forge_provider_api::ThreadId::host(session_id, &agent)?;
     ensure!(
         scope.thread_id.host_parts()? == (session_id.to_owned(), agent)
-            && address.thread_id == owner
+            && address.thread_id == root_thread
             && address.turn_id == scope.turn_id,
         "turn does not belong to the addressed session runtime"
     );
-    Ok(TurnOwner {
+    Ok(TurnKey {
         session_id,
         exchange_id: scope.exchange_id.as_str(),
         turn_id: scope.turn_id.as_str(),

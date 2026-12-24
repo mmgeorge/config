@@ -159,7 +159,7 @@ pub fn for_open<Task: DeserializeOwned, Settings: DeserializeOwned>(
 }
 
 /// Fetch the winning row in the same snapshot that determines eligibility.
-pub fn latest_conversation<Task: DeserializeOwned, Settings: DeserializeOwned>(
+pub fn latest_session<Task: DeserializeOwned, Settings: DeserializeOwned>(
     connection: &Connection,
     workspace: &str,
     provider: &str,
@@ -308,6 +308,31 @@ pub fn set_settings(
         updated == 1,
         "session {id} is unavailable or the configuration changed its established native conversation"
     );
+    Ok(())
+}
+
+/// Save a workspace move with the destination settings in the owner's transaction.
+///
+/// Preserve the previous workspace until the provider receives its next workspace notice.
+pub fn move_workspace(
+    transaction: &Connection,
+    id: &str,
+    workspace: &str,
+    repository: Option<&str>,
+    settings: &impl SessionConfiguration,
+) -> Result<()> {
+    ensure!(
+        !transaction.is_autocommit(),
+        "workspace moves require a write transaction"
+    );
+    let updated = transaction.execute(
+        "UPDATE session SET workspace_path = ?2, repository_id = ?3,
+         settings = json_set(?4, '$.previous_workspace',
+            coalesce(json_extract(settings, '$.previous_workspace'), workspace_path))
+         WHERE id = ?1 AND deleted = 0",
+        params![id, workspace, repository, serde_json::to_string(settings)?],
+    )?;
+    ensure!(updated == 1, "session unavailable during resume");
     Ok(())
 }
 

@@ -5,11 +5,11 @@ use std::error::Error;
 #[test]
 fn provider_error_message_blank_uses_failure_display() {
     for kind in [
-        ProviderFailureKind::Authentication,
-        ProviderFailureKind::HistoryConflict,
-        ProviderFailureKind::Unknown,
+        ProviderErrorKind::Authentication,
+        ProviderErrorKind::HistoryConflict,
+        ProviderErrorKind::Unknown,
     ] {
-        let failure = ProviderFailure::new(ProviderOperation::ThreadOpen, kind);
+        let failure = ProviderOperationError::new(ProviderOperation::ThreadOpen, kind);
         for message in [None, Some(String::new()), Some(" \n\t\u{2003}".into())] {
             let error = ProviderError::from_failure(failure, message);
             assert!(matches!(
@@ -28,8 +28,8 @@ fn provider_error_message_blank_uses_failure_display() {
 fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
     let text = "  未知のエラー\nthread α-42!  ";
     for failure in [
-        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown),
-        ProviderFailure::terminal_inventory(
+        ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Unknown),
+        ProviderOperationError::terminal_inventory(
             ProviderOperation::ThreadOpen,
             forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
         ),
@@ -46,7 +46,7 @@ fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
         );
         assert_eq!(error.primary_failure(), Some(&expected));
         assert_eq!(
-            error.source().unwrap().downcast_ref::<ProviderFailure>(),
+            error.source().unwrap().downcast_ref::<ProviderOperationError>(),
             Some(&expected)
         );
     }
@@ -57,7 +57,7 @@ fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
 fn provider_failure_source_is_typed_and_redacted_from_debug_and_display() {
     use std::error::Error;
 
-    let error = ProviderError::failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
+    let error = ProviderError::failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime)
         .with_source(std::io::Error::other("private native detail"));
     let reattributed = error.clone().for_operation(ProviderOperation::TurnStart);
     assert_eq!(
@@ -81,13 +81,13 @@ fn provider_failure_source_is_typed_and_redacted_from_debug_and_display() {
 fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
     use std::error::Error;
 
-    let failure = forge_provider_api::ExecutionFault::InvalidRequiredEvent.with_cause(
+    let failure = forge_provider_api::ExecutionError::InvalidRequiredEvent.with_cause(
         "native event normalization failed",
         std::io::Error::other("private detail"),
     );
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ExecutionFaultKind::InvalidRequiredEvent
+        forge_provider_api::ExecutionErrorKind::InvalidRequiredEvent
     );
     assert_eq!(
         failure.to_string(),
@@ -105,7 +105,7 @@ fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
         serde_json::to_value(&failure).unwrap(),
         serde_json::json!({"kind": "invalid_required_event"})
     );
-    let restored: forge_provider_api::ExecutionFault =
+    let restored: forge_provider_api::ExecutionError =
         serde_json::from_value(serde_json::json!({"kind": "invalid_required_event"})).unwrap();
     assert_eq!(restored.kind(), failure.kind());
     assert!(restored.causes().next().is_none());
@@ -134,13 +134,13 @@ fn host_thread_identity_error_retains_json_decoder_source() {
 /// Keep independent cleanup causes out of the requested operation's diagnostic.
 #[test]
 fn provider_error_message_follows_only_the_primary_cause() {
-    let failure = ProviderFailure::new(
+    let failure = ProviderOperationError::new(
         ProviderOperation::TurnStart,
-        ProviderFailureKind::ResourceConflict,
+        ProviderErrorKind::ResourceConflict,
     )
     .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged);
     let cleanup = ProviderError::from_failure(
-        ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
+        ProviderOperationError::new(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime),
         Some("close refused".into()),
     );
     for message in [None, Some("writer busy")] {
@@ -161,8 +161,8 @@ fn provider_error_message_follows_only_the_primary_cause() {
             )
         );
 
-        let report = ObservationCleanup::new(
-            forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed,
+        let report = ObservationCleanupError::new(
+            forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
             None,
             None,
             None,
@@ -183,17 +183,17 @@ fn provider_error_message_follows_only_the_primary_cause() {
 /// A thread whose saved history cannot be resumed names the remedy instead of a bare kind.
 #[test]
 fn unresumable_history_names_the_remedy() {
-    let message = ProviderFailure::new(
+    let message = ProviderOperationError::new(
         ProviderOperation::ThreadOpen,
-        ProviderFailureKind::HistoryConflict,
+        ProviderErrorKind::HistoryConflict,
     )
     .to_string();
     assert!(message.contains("cannot be resumed"), "{message}");
     assert!(message.contains("/new"), "{message}");
     assert_eq!(
-        ProviderFailure::new(
+        ProviderOperationError::new(
             ProviderOperation::ThreadRewind,
-            ProviderFailureKind::HistoryConflict
+            ProviderErrorKind::HistoryConflict
         )
         .to_string(),
         "provider ThreadRewind failed: HistoryConflict"
@@ -203,20 +203,20 @@ fn unresumable_history_names_the_remedy() {
 /// Preserve the original failure alongside independently failed collection in UI diagnostics.
 #[test]
 fn cleanup_display_preserves_origin_and_inventory_failure() {
-    let origin = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+    let origin = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
-    let collection = ProviderFailure::terminal_inventory(
+    let collection = ProviderOperationError::terminal_inventory(
         ProviderOperation::ThreadClose,
         forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
     )
     .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
-    let retained: ProviderFailure =
+    let retained: ProviderOperationError =
         serde_json::from_slice(&serde_json::to_vec(&collection).unwrap()).unwrap();
-    let report = ObservationCleanup::new(
-        forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed,
+    let report = ObservationCleanupError::new(
+        forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
         None,
         None,
-        Some(CleanupFailure::Failed(Box::new(retained.into()))),
+        Some(ProviderCleanupError::Failed(Box::new(retained.into()))),
     )
     .with_origin(origin.into());
     let message = report.to_string();
@@ -235,11 +235,11 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
 /// Observation notices carry normalized evidence while native sources stay private.
 #[test]
 fn observation_notice_preserves_operation_and_safe_reason() {
-    let failure = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+    let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
     let error = ProviderError::from_failure(failure, Some("missing result owner".into()))
         .with_source(std::io::Error::other("private transport bytes"));
-    let observation = forge_provider_api::ExecutionFault::InvalidRequiredEvent
+    let observation = forge_provider_api::ExecutionError::InvalidRequiredEvent
         .with_cause("result decoding", error);
     let message = observation.to_string();
     assert!(message.contains("result decoding [TurnStart, Protocol, Observation, Uncertain]"));
@@ -258,15 +258,15 @@ fn observation_notice_preserves_operation_and_safe_reason() {
 /// Reclassifying a lower-level loss must preserve its reason and original category.
 #[test]
 fn observation_notice_preserves_nested_stage_without_repeating_header() {
-    let inner = forge_provider_api::ExecutionFault::EventStreamClosed.with_cause(
+    let inner = forge_provider_api::ExecutionError::EventStreamClosed.with_cause(
         "stream ended before acknowledgement",
         std::io::Error::other("private"),
     );
-    let outer = forge_provider_api::ExecutionFault::InvalidRequiredEvent
+    let outer = forge_provider_api::ExecutionError::InvalidRequiredEvent
         .at_provider_stage("fixture event intake", &ProviderError::Execution(inner));
     assert_eq!(
         outer.kind(),
-        forge_provider_api::ExecutionFaultKind::EventStreamClosed
+        forge_provider_api::ExecutionErrorKind::EventStreamClosed
     );
     let text = outer.to_string();
     assert_eq!(text.matches("provider event stream closed").count(), 1);

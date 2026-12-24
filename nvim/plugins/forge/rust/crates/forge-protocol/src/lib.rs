@@ -12,7 +12,6 @@ pub mod input;
 pub mod message;
 pub use forge_rpc_policy as method_policy;
 pub mod outbound;
-pub mod snapshot;
 pub mod timeout;
 pub mod transfer;
 

@@ -1,3 +1,5 @@
+mod turn_stop;
+
 use super::{history::undo, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::session::HistoryDisposition;
@@ -5,7 +7,7 @@ use serde::Deserialize;
 
 /// Undo rewinds native history without replaying the retained exchange into the next prompt.
 #[tokio::test]
-async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> {
+async fn undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let kept = test.chat("Keep this exchange").await?;
     let removed = test.chat("Roll back this exchange").await?;

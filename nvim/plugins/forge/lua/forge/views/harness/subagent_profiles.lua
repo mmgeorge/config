@@ -60,7 +60,7 @@ local function open_source(source)
 end
 
 --- Show only definitions reported by the active provider, including agents without a file.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param host {window_list: integer[], control_win: integer}
 ---@param selected_name? string
 function Profiles.open(state, host, selected_name)

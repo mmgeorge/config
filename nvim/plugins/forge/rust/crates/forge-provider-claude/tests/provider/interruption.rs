@@ -92,7 +92,7 @@ async fn assert_binding_usable(
 /// turn as interrupted.
 #[tokio::test]
 async fn interrupt_ends_the_turn_as_interrupted() {
-    use forge_provider_api::message::{ItemCompletion, ItemEvent, MessageOutcome};
+    use forge_provider_api::message::{FinishedItem, ItemEvent, MessageOutcome};
 
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
@@ -133,9 +133,9 @@ async fn interrupt_ends_the_turn_as_interrupted() {
         .iter()
         .filter_map(|event| match event {
             forge_provider_api::ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::AgentMessage(completion)),
+                event: ItemEvent::Completed(FinishedItem::AgentMessage(snapshot)),
                 ..
-            } => Some((completion.text.as_str(), completion.outcome)),
+            } => Some((snapshot.text.as_str(), snapshot.outcome)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -155,7 +155,7 @@ async fn interrupt_ends_the_turn_as_interrupted() {
 /// tools the CLI leaves without any result do.
 #[tokio::test]
 async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
-    use forge_provider_api::message::{ItemCompletion, ItemEvent, ItemStart};
+    use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart};
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         Box::new(move |frame| {
@@ -204,9 +204,9 @@ async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
         .iter()
         .filter_map(|event| match event {
             forge_provider_api::ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+                event: ItemEvent::Completed(FinishedItem::CommandExecution(snapshot)),
                 ..
-            } => Some(completion.outcome.clone()),
+            } => Some(snapshot.outcome.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -307,7 +307,7 @@ async fn completed_turn_does_not_wait_for_an_unanswered_context_query() {
     assert_eq!(
         completed.result().outcome(),
         forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal
         }
     );
     assert_eq!(context_queries(&launcher), 2);
@@ -348,7 +348,7 @@ async fn interrupt_after_the_result_abandons_the_context_query() {
     assert_eq!(
         completed.result().outcome(),
         forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal
         }
     );
     assert!(

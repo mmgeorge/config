@@ -1,7 +1,7 @@
 //! Host-issued identities, optional deadlines, and explicit cancellation for retained operations.
 
 use crate::{
-    FailureDisposition, OperationId, ProviderError, ProviderFailure, ProviderFailureKind,
+    FailureDisposition, OperationId, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use std::{sync::Arc, time::Duration};
@@ -160,10 +160,10 @@ impl OperationInterruption {
         disposition: FailureDisposition,
     ) -> ProviderError {
         let kind = match self {
-            Self::Cancelled => ProviderFailureKind::Cancelled,
-            Self::DeadlineElapsed => ProviderFailureKind::Timeout,
+            Self::Cancelled => ProviderErrorKind::Cancelled,
+            Self::DeadlineElapsed => ProviderErrorKind::Timeout,
         };
-        ProviderFailure::new(operation, kind)
+        ProviderOperationError::new(operation, kind)
             .at_phase(phase, disposition)
             .into()
     }

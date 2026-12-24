@@ -15,7 +15,7 @@ local prompt = require("forge.shared.prompt")
 ---@field window integer
 ---@field parent integer
 ---@field title string
----@field harness? ForgeHarnessPresentationState
+---@field harness? ForgeHarnessViewState
 ---@field kind "main"|"ask"
 ---@field discussion? ForgeInlineThread
 ---@field is_current? fun(): boolean
@@ -146,7 +146,7 @@ local function thought_segments(block)
 end
 
 ---Render the model and live activity in a question card or composer.
----@param state ForgeHarnessPresentationState?
+---@param state ForgeHarnessViewState?
 ---@param progress ForgeCommentAnswerProgress?
 ---@param catalog? table[]
 ---@return ForgeCommentStatusSegment[]

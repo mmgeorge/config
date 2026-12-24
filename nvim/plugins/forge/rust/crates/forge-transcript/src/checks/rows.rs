@@ -8,12 +8,13 @@ use crate::error::Result;
 use crate::heading::HeadingText;
 use crate::{
     identity::DisplayId,
-    tool::ToolOutputView,
-    transcript::{ToolHeading, TranscriptRenderer},
+    tool_output::ToolOutputView,
+    blocks::{self, ToolHeading},
 };
 use forge_buffer::{
     block::BufferBlock,
     identity::{BlockId, TargetId},
+    width::LayoutWidth,
 };
 use forge_checks::{
     CheckCategory, CheckState,
@@ -490,102 +491,101 @@ fn check_test_tree<R: CheckRows>(
     Ok(())
 }
 
-impl TranscriptRenderer<'_> {
-    /// Build one check heading and retain its output source for lazy expansion.
-    pub fn check_output(
-        &self,
-        leaf: &CheckLeaf<'_>,
-        label: &str,
-        call_id: DisplayId,
-        now_ms: i64,
-        expanded: bool,
-    ) -> Result<(BufferBlock, ToolOutputView)> {
-        let check = leaf.check;
-        let state = leaf.state();
-        let elapsed = leaf.elapsed_ms(now_ms);
-        let failed = matches!(
-            state,
-            CheckState::Failed
-                | CheckState::Blocked
-                | CheckState::ConfigurationError
-                | CheckState::ExecutionError
-        );
-        let command_log = matches!(leaf.result, LeafResult::Command)
-            && check.context.as_ref().is_some_and(|context| {
-                matches!(context.category, CheckCategory::Build | CheckCategory::Test)
-            });
-        let label = label.replace(['\r', '\n'], " ");
-        let output_row = label == "Output";
-        let title = if output_row || command_log {
-            label
+/// Build one check heading and retain its output source for lazy expansion.
+pub fn check_output<'width>(
+    width: impl Into<LayoutWidth<'width>>,
+    leaf: &CheckLeaf<'_>,
+    label: &str,
+    call_id: DisplayId,
+    now_ms: i64,
+    expanded: bool,
+) -> Result<(BufferBlock, ToolOutputView)> {
+    let check = leaf.check;
+    let state = leaf.state();
+    let elapsed = leaf.elapsed_ms(now_ms);
+    let failed = matches!(
+        state,
+        CheckState::Failed
+            | CheckState::Blocked
+            | CheckState::ConfigurationError
+            | CheckState::ExecutionError
+    );
+    let command_log = matches!(leaf.result, LeafResult::Command)
+        && check.context.as_ref().is_some_and(|context| {
+            matches!(context.category, CheckCategory::Build | CheckCategory::Test)
+        });
+    let label = label.replace(['\r', '\n'], " ");
+    let output_row = label == "Output";
+    let title = if output_row || command_log {
+        label
+    } else {
+        format!("{label} · {}", leaf.status_label())
+    };
+    let heading = forge_exchange::turn::ToolCall::for_display(
+        call_id.to_string(),
+        "check".into(),
+        title.clone(),
+        if failed {
+            forge_exchange::turn::ToolState::Failed
+        } else if check.completed_at_ms.is_some()
+            || elapsed.is_some()
+            || state == CheckState::Skipped
+        {
+            forge_exchange::turn::ToolState::Completed
         } else {
-            format!("{label} · {}", leaf.status_label())
-        };
-        let heading = forge_exchange::turn::ToolCall::projection(
-            call_id.to_string(),
-            "check".into(),
-            title.clone(),
-            if failed {
-                forge_exchange::turn::ToolState::Failed
-            } else if check.completed_at_ms.is_some()
-                || elapsed.is_some()
-                || state == CheckState::Skipped
-            {
-                forge_exchange::turn::ToolState::Completed
-            } else {
-                forge_exchange::turn::ToolState::Running
-            },
-            elapsed.map(|_| 0),
-            elapsed.map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-        );
-        let mut output = if let LeafResult::Case(case) = leaf.result {
-            match case.output() {
-                Some(text) => ToolOutputView::from_stream(call_id, text.clone()),
-                None => ToolOutputView::new(
-                    call_id,
-                    if check.live_output.available() {
-                        "No case output was captured."
-                    } else {
-                        "Raw output is available only from the live run."
-                    },
-                ),
-            }
-        } else if let LeafResult::NotFound(_) = leaf.result {
-            ToolOutputView::new(call_id, "The requested item has no case in the run plan.")
-        } else if state == CheckState::Skipped {
-            ToolOutputView::new(
+            forge_exchange::turn::ToolState::Running
+        },
+        elapsed.map(|_| 0),
+        elapsed.map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+    );
+    let mut output = if let LeafResult::Case(case) = leaf.result {
+        match case.output() {
+            Some(text) => ToolOutputView::from_stream(call_id, text.clone()),
+            None => ToolOutputView::new(
                 call_id,
-                check.error.as_deref().unwrap_or("The check did not start."),
-            )
-        } else {
-            ToolOutputView::check_log(call_id, check.live_output.clone())
-        };
-        output.heading(&heading, forge_exchange::turn::ToolInstant::wall(now_ms));
-        output.group = leaf.group.clone();
-
-        if expanded {
-            output.load_check_log();
-        }
-        let block = self.tool_header(
-            BlockId(format!("{call_id}:tool")),
-            TargetId(format!("{call_id}:tool")),
-            ToolHeading {
-                shell: None,
-                kind: "check",
-                elapsed_ms: if output_row || command_log {
-                    None
+                if check.live_output.available() {
+                    "No case output was captured."
                 } else {
-                    elapsed
+                    "Raw output is available only from the live run."
                 },
-                live_clock: None,
-                state: heading.state(),
-                title: &title,
-                expanded,
-            },
-        )?;
+            ),
+        }
+    } else if let LeafResult::NotFound(_) = leaf.result {
+        ToolOutputView::new(call_id, "The requested item has no case in the run plan.")
+    } else if state == CheckState::Skipped {
+        ToolOutputView::new(
+            call_id,
+            check.error.as_deref().unwrap_or("The check did not start."),
+        )
+    } else {
+        ToolOutputView::check_log(call_id, check.live_output.clone())
+    };
+    output.heading(&heading, forge_exchange::turn::ToolInstant::wall(now_ms));
+    output.group = leaf.group.clone();
 
-        Ok((block, output))
+    if expanded {
+        output.load_check_log();
     }
+    let block = blocks::tool_header(
+        width,
+        BlockId(format!("{call_id}:tool")),
+        TargetId(format!("{call_id}:tool")),
+        ToolHeading {
+            shell: None,
+            kind: "check",
+            elapsed_ms: if output_row || command_log {
+                None
+            } else {
+                elapsed
+            },
+            live_clock: None,
+            state: heading.state(),
+            title: &title,
+            expanded,
+        },
+    )?;
+
+    Ok((block, output))
 }
 
 /// Present retained failures, file locations, and output truncation after the log.

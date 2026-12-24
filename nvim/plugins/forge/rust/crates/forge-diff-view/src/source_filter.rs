@@ -213,7 +213,7 @@ pub(crate) fn is_comment_row(syntax: &HighlightedSource, row: usize, text: &str)
         .filter(|capture| {
             capture.family == SyntaxFamily::Highlight && capture.name.starts_with("comment")
         })
-        .filter_map(|capture| crate::projection::syntax_row_range(capture, row, row, text, 0))
+        .filter_map(|capture| crate::blocks::syntax_row_range(capture, row, row, text, 0))
         .any(|range| {
             text[..range.start.column].trim().is_empty()
                 && text[range.end.column..].trim().is_empty()

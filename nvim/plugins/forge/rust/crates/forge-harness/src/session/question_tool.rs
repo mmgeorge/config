@@ -1,17 +1,18 @@
-//! Stage authenticated question-tool effects until the owner has applied same-step lifecycle transitions.
-use crate::session::provider::ScopeOwner;
+//! Apply authenticated question callbacks after the session processes its commands.
+use crate::session::provider::ThreadScope;
 
 use super::{
+    SessionObserver,
     question_event::{QuestionChange, QuestionCreation, QuestionEventError, QuestionToolCall},
     question_wait::QuestionWaits,
-    services::ExecutionServices,
+    services::SessionServices,
 };
 use tokio::sync::oneshot;
 
-/// Carry the owner's post-command admission decision and exact live invocation.
+/// Record whether the current provider invocation can change questions.
 #[derive(Clone, Copy)]
 pub(super) enum QuestionToolAdmission<'scope> {
-    /// Cancellation, shutdown, or unavailable storage prevents a new effect.
+    /// Cancellation, shutdown, or unavailable storage prevents new changes.
     Closed,
     /// Admission is open; a missing live scope still rejects authenticated callbacks.
     Open {
@@ -38,7 +39,7 @@ pub(super) enum QuestionTool {
     Wait {
         creation: QuestionCreation,
         reply: oneshot::Sender<
-            Result<crate::session::questions::OwnedQuestionWait, QuestionEventError>,
+            Result<crate::session::questions::QuestionWait, QuestionEventError>,
         >,
     },
 }
@@ -50,7 +51,7 @@ impl QuestionTool {
         matches!(self, Self::Wait { .. }) && !waits.has_capacity()
     }
 
-    /// Reject excess staged work without dropping its caller's completion observation.
+    /// Tell the tool when the callback queue is full.
     pub(super) fn reject(self) {
         match self {
             Self::Change { reply, .. } => {
@@ -65,39 +66,38 @@ impl QuestionTool {
         }
     }
 
-    /// Replay committed results first, then admit only a live invocation through the current owner gate.
+    /// Replay committed results before checking whether the invocation can write.
     pub(super) fn apply(
         self,
         admission: QuestionToolAdmission<'_>,
-        services: &ExecutionServices,
+        services: &SessionServices,
         waits: &mut QuestionWaits,
-        session: &str,
-        step: u64,
     ) -> bool {
+        let observer = &services.observer;
         match self {
             Self::Change { change, reply } => {
-                let result = match change.replay(&services.questions) {
+                let result = match change.replay(&observer.questions) {
                     Ok(Some(snapshot)) => Ok(snapshot),
-                    Ok(None) => validate_new_effect(change.tool_call(), admission, services)
-                        .and_then(|()| change.apply(&services.questions, &services.tasks)),
+                    Ok(None) => validate_live_call(change.tool_call(), admission, observer)
+                        .and_then(|()| change.apply_new(&observer.questions, &services.tasks)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
             Self::Create { creation, reply } => {
-                let result = match creation.replay(&services.questions) {
+                let result = match creation.replay(&observer.questions) {
                     Ok(Some(ids)) => Ok(ids),
-                    Ok(None) => validate_new_effect(creation.call(), admission, services)
-                        .and_then(|()| creation.publish(&services.questions, services)),
+                    Ok(None) => validate_live_call(creation.call(), admission, observer)
+                        .and_then(|()| creation.publish(services)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
             Self::Wait { creation, reply } => {
-                let result = match creation.replay_wait(&services.questions) {
-                    Ok(Some(_)) => waits.begin(creation, services, session, step),
-                    Ok(None) => validate_new_effect(creation.call(), admission, services)
-                        .and_then(|()| waits.begin(creation, services, session, step)),
+                let result = match creation.replay_wait(&observer.questions) {
+                    Ok(Some(ids)) => waits.begin(creation, Some(ids), services),
+                    Ok(None) => validate_live_call(creation.call(), admission, observer)
+                        .and_then(|()| waits.begin(creation, None, services)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
@@ -107,10 +107,10 @@ impl QuestionTool {
 }
 
 /// Authenticate the exact live source after cancellation/configuration has had its admission opportunity.
-fn validate_new_effect(
+fn validate_live_call(
     call: Option<&QuestionToolCall>,
     admission: QuestionToolAdmission<'_>,
-    services: &ExecutionServices,
+    observer: &SessionObserver,
 ) -> Result<(), QuestionEventError> {
     let QuestionToolAdmission::Open { scope: live_scope } = admission else {
         return Err(QuestionEventError::AdmissionClosed);
@@ -122,18 +122,18 @@ fn validate_new_effect(
             Err(QuestionEventError::ForeignScope)
         };
     };
-    let presentation = services.presentation.lock().map_err(|_| {
+    let timeline = observer.timeline.lock().map_err(|_| {
         QuestionEventError::State(crate::error::HarnessError::Rejected(
-            "session presentation lock poisoned".to_owned(),
+            "session timeline lock poisoned".to_owned(),
         ))
     })?;
-    let source = presentation
-        .resident_exchange(call.scope().exchange_id.as_str())
+    let source = timeline
+        .exchange(call.scope().exchange_id.as_str())
         .ok_or(QuestionEventError::TargetMissing)?;
     validate_live_source(
         call.scope(),
         live_scope,
-        services.observer.session_id(),
+        observer.session_id(),
         source,
     )
 }
@@ -145,9 +145,9 @@ fn validate_live_source(
     session: &str,
     source: &super::Exchange,
 ) -> Result<(), QuestionEventError> {
-    // A fast callback can reach owner intake before its native TurnStarted observation.
+    // A callback can reach the session before the provider sends TurnStarted.
     if live_scope != Some(scope)
-        || scope.owner().session_id().as_str() != session
+        || scope.thread().session_id().as_str() != session
         || source.session_id != session
     {
         return Err(QuestionEventError::ForeignScope);
@@ -158,7 +158,7 @@ fn validate_live_source(
     Ok(())
 }
 
-/// Report whether the effect succeeded even if the observer disconnected.
+/// Report whether the callback succeeded even if the tool stopped waiting.
 fn respond<T>(
     reply: oneshot::Sender<Result<T, QuestionEventError>>,
     result: Result<T, QuestionEventError>,

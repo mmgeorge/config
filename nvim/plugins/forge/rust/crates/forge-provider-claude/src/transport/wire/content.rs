@@ -252,3 +252,33 @@ pub(crate) struct ImageSource {
     pub media_type: String,
     pub data: String,
 }
+
+/// Encode Harness input text and image attachments as user content blocks.
+pub(crate) fn input_blocks(
+    texts: Vec<String>,
+    attachments: &[forge_provider_api::input::FileAttachment],
+) -> Vec<InputBlock> {
+    use base64::Engine;
+    let mut blocks = Vec::new();
+    for attachment in attachments {
+        blocks.push(InputBlock::Text {
+            text: attachment.context.clone(),
+        });
+        if let Some(contents) = attachment.image_bytes() {
+            blocks.push(InputBlock::Image {
+                source: ImageSource {
+                    kind: "base64",
+                    media_type: attachment.media_type.clone(),
+                    data: base64::engine::general_purpose::STANDARD.encode(contents),
+                },
+            });
+        }
+    }
+    blocks.extend(
+        texts
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .map(|text| InputBlock::Text { text }),
+    );
+    blocks
+}

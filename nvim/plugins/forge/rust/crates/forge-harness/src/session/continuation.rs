@@ -32,8 +32,13 @@ impl ContinuationBudget {
         } else {
             self.consecutive_no_progress = self.consecutive_no_progress.saturating_add(1);
         }
-        self.turn_count < self.max_turn_count
-            && self.consecutive_no_progress < self.max_consecutive_no_progress
+        !self.exhausted()
+    }
+
+    /// Check both limits before starting another turn.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.turn_count >= self.max_turn_count
+            || self.consecutive_no_progress >= self.max_consecutive_no_progress
     }
 
     /// Reset all consumed allowance while preserving configured limits.

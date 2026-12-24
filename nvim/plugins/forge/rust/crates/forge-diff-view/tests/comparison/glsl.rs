@@ -24,7 +24,7 @@ async fn color_pipeline() {
     review("glsl/color_pipeline", &[Keep(5, 4), Keep(4, 5), Keep(6, 6)]).await;
 }
 
-/// Is only the tangent normalized before projection?
+/// Does normalizing the tangent leave the bitangent computation unchanged?
 #[tokio::test]
 async fn normal_basis() {
     review("glsl/normal_basis", &[

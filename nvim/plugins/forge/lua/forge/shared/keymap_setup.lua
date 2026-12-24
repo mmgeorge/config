@@ -1,5 +1,5 @@
 --- Resolve and install keymaps and hints for Forge views.
---- Status, PR, and review command dispatch belongs to their native document owners.
+--- Status, PR, and review commands run through their document views.
 ---@class ForgeKeymapSetupModule
 local M = {}
 
@@ -141,7 +141,7 @@ function M.setup_view_keymaps(buf, group, command_set, context)
       handlers[command_id] = function(key)
         local event = context
         if primary then event = vim.tbl_extend("force", context, { primary = key == primary }) end
-        require("forge.shared.view_command_set").dispatch(command_set, command_id, event)
+        require("forge.shared.view_command_set").invoke(command_set, command_id, event)
       end
     end
   end
@@ -171,7 +171,7 @@ function M.view_hint_entries(group, command_set, context, surface)
   return segments
 end
 
--- Both commit editors expose the same commands with different completion callbacks.
+-- Both commit editors expose the same commands with different result callbacks.
 function M.bind_commit(buf, action, submit, abort, regenerate)
   local keys = keymaps.controls
   local function bind(modes, key, callback, desc)

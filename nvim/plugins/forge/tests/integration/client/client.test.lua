@@ -1,7 +1,6 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/plugins/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/plugins/forge/tests/support/wait.lua")
-local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/plugins/forge/tests/support/notify.lua")
 local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
 local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
@@ -16,7 +15,7 @@ T["a nested editor event loop cannot acknowledge a frame twice"] = function()
   local receiver
   receiver = receive.new({
     decode = function(line) return line end,
-    dispatch = function(line)
+    handle_message = function(line)
       table.insert(messages, line)
       if #messages == 1 then
         receive.push(receiver, "pear\n")
@@ -48,7 +47,7 @@ T["explicit pruning reports the result from a separate process"] = function()
     return {}
   end)
   client.prune_history()
-  wait_until(function() return #notices > 0 end, "prune did not report completion")
+  wait_until(function() return #notices > 0 end, "prune did not report a result")
   eq(notices:messages(), { "History pruned. Removed 2 objects." })
 end
 
@@ -263,7 +262,7 @@ T["publication_replay"] = function()
         after = state.publication_cursor, through = high_water, more = false, events = entries } }
   end
   -- The transport replays a page's retained events when the response carrying it arrives, before
-  -- the caller adopts the snapshot, so each delivery takes both steps in that order.
+  -- the caller adopts the snapshot, so each response takes both steps in that order.
   local function deliver(target, result)
     client.replay_publication(result)
     return snapshot.apply(target, result)
@@ -287,7 +286,7 @@ T["publication_replay"] = function()
   wait_until(function() return #received == 1 end, "live publication 6 was not delivered")
   assert(deliver(state, page(state, 2, 5, { event(5) })))
   assert(#received == 1, "later initial page replayed history or hid a new live event")
-  local completion = event(7, "command_completed", { id = "missed-command", revision = 1 })
+  local command_result = event(7, "command_completed", { id = "missed-command", revision = 1 })
   local consumed
   local session = require("forge.session")
   local initiating = session.new_harness_state()
@@ -303,15 +302,15 @@ T["publication_replay"] = function()
   assert(snapshot_request, consumed and consumed.failure)
   local selected = session.new_harness_state()
   session.select_harness(selected)
-  host.emit({ id = snapshot_request.id, result = page(state, 3, 7, { event(6), completion }) })
+  host.emit({ id = snapshot_request.id, result = page(state, 3, 7, { event(6), command_result }) })
   wait_until(function() return consumed end, "snapshot callback did not run")
   eq(consumed.selected == selected, true)
   eq(consumed.failure, nil)
   eq(consumed.has_result, true)
   eq(consumed.sequence, 7)
   assert(#received == 2 and received[2].sequence == 7 and received[2].name == "command_completed",
-    "live/page duplication or missed command completion recovery failed")
-  emit(completion)
+    "live/page duplication or missed command result recovery failed")
+  emit(command_result)
   emit(event(9))
   wait_until(function() return #received == 3 end, "live publication 9 was not delivered")
   assert(deliver(state, page(state, 4, 9, { event(8), event(9) })))
@@ -331,7 +330,7 @@ T["publication_replay"] = function()
     and state.runtime_epoch == "replacement", "runtime replay did not precede its final canonical snapshot")
   -- A host generation change starts a fresh baseline without historical notifications.
   client._client.generation = client._client.generation + 1
-  emit = function(message) client._client.receiver.options.dispatch(message) end
+  emit = function(message) client._client.receiver.options.handle_message(message) end
   assert(deliver(state, page(state, 2, 12, { event(11, "background_error", { error = "old host failure" }), event(12) })))
   assert(#received == 5 and #errors == 0, "new host replayed historical notifications")
   emit(event(13))
@@ -414,7 +413,7 @@ T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] =
   eq(#delivered, 3)
 end
 
-T["multipart_reply_waits_for_completion_without_blocking_other_requests"] = function()
+T["multipart_reply_waits_for_its_end_marker_without_blocking_other_requests"] = function()
   local client = require("forge.client")
   local requests, replies = {}, {}
   local host = mock_host(function(request) requests[#requests + 1] = request.id end)
@@ -437,10 +436,10 @@ T["multipart_reply_waits_for_completion_without_blocking_other_requests"] = func
   wait_until(function() return #replies > 0 end, "an incomplete transfer blocked an independent reply")
   eq(replies, { { index = 2, result = { revision = 2 } } })
 
-  local completion = { request_id = requests[1], event = "result.complete",
+  local end_marker = { request_id = requests[1], event = "result.complete",
     payload = { part_count = 2, total_bytes = #message } }
-  host.emit(completion)
-  host.emit(completion)
+  host.emit(end_marker)
+  host.emit(end_marker)
   wait_until(function() return #replies >= 2 end, "completed transfer did not reach the callback")
   isolation.drain_scheduled_work()
   eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
@@ -473,7 +472,7 @@ T["a replaced session ignores the previous owner reply"] = function()
   session.harness_by_id.garden = snapshot("replacement", 1)
   host.emit({ id = requests[2].id, result = snapshot("active", 3) })
   wait_until(delayed, "previous owner reply never arrived")
-  eq(client._client.owner_by_session.garden.runtime_epoch, "cached")
+  eq(client._client.snapshot_version_by_session.garden.runtime_epoch, "cached")
   eq(session.harness_by_id.garden.runtime_epoch, "replacement")
 end
 
@@ -560,54 +559,6 @@ T["host_exit_mid_frame_releases_pending_requests_and_allows_restart"] = function
 end
 
 T["command_reconciliation"] = function()
-  local replica = require("forge.replica").new({ count = 0 }, 0, function(value, intent) value.count = value.count + intent.amount end)
-  replica.begin("first", { amount = 1 })
-  replica.begin("second", { amount = 2 })
-  assert(replica.view().count == 3)
-  replica.remove("first")
-  assert(replica.view().count == 2, "rejecting one operation restored an old application snapshot")
-  assert(not replica.patch(1, 2, function(value) value.count = 10 end))
-  assert(not replica.patch(0, 1, function(value) value.count = 10 end), "a delta advanced a replica awaiting recovery")
-  assert(replica.view().count == 2)
-  replica.replace({ count = 5 }, 2)
-  assert(replica.view().count == 7 and not replica.needs_snapshot())
-  local exposed = replica.view()
-  exposed.count = 100
-  assert(replica.view().count == 7, "view mutation changed authoritative state")
-
-  require("forge").setup({ walkthrough_inventory = "sem", harness = { provider = "mock" } })
-  local view = require("forge.views.harness.plan_question")
-  local pending, continued = {}, 0
-  local initial = { revision = 1, answer_revision = 0, answer = {}, current_index = 0,
-    question_set = { id = "delayed", questions = {
-      { id = "first", header = "First", question = "First?", options = { { label = "Yes", description = "First choice" } }, allow_freeform = true },
-      { id = "second", header = "Second", question = "Second?", options = { { label = "Yes", description = "Second choice" } }, allow_freeform = true },
-    } } }
-  local host = { transcript_win = vim.api.nvim_get_current_win(),
-    answer = function(params, callback) pending[#pending + 1] = { params = params, callback = callback } end,
-    continue = function() continued = continued + 1 end }
-  view.open(initial, host)
-  keymap.invoke("<CR>")
-  assert(#pending == 1 and view._state_for_test().state.page_index == 2, "answer waited for its acknowledgement before advancing")
-  keymap.invoke("<CR>")
-  assert(#pending == 2)
-  local footer = vim.api.nvim_win_get_config(view._state_for_test().win).footer[1][1]
-  assert(footer:find("y Submit answers  n Revise answers", 1, true))
-  keymap.invoke("y")
-  assert(not view.is_open() and continued == 0, "continuation ran before answers committed")
-  local first = vim.deepcopy(initial)
-  first.answer_revision, first.current_index = 1, 1
-  first.answer = { { question_id = "first", response = pending[1].params.response } }
-  local second = vim.deepcopy(first)
-  second.answer_revision, second.current_index = 2, 2
-  second.answer[#second.answer + 1] = { question_id = "second", response = pending[2].params.response }
-  pending[2].callback(second)
-  assert(continued == 0, "a newer acknowledgement discarded another pending operation")
-  pending[1].callback(first)
-  assert(continued == 1, "confirmed answers did not resume exactly once")
-  pending[1].callback(first)
-  assert(continued == 1, "duplicate acknowledgement resumed twice")
-
   local command = require("forge.command")
   local client = require("forge.client")
   local broker = mock_client.new()
@@ -618,10 +569,10 @@ T["command_reconciliation"] = function()
     if sending then sending(broker.generation) end
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
-  command.dispatch(client, transport, "session", "session.active.rename", { name = "New name" },
+  command.send(client, transport, "session", "session.active.rename", { name = "New name" },
     function(result, failure) outcome[#outcome + 1] = { result = result, failure = failure } end)
   requests[1].callback(nil, "lost acknowledgement")
-  assert(requests[2].method == "session.active.command.status.get", "unknown delivery replayed the mutation")
+  assert(requests[2].method == "session.active.command.status.get", "unknown response replayed the mutation")
   requests[2].callback({ state = "active" })
   assert(#requests == 2 and #outcome == 0, "running work was polled or marked complete")
   broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
@@ -631,12 +582,12 @@ T["command_reconciliation"] = function()
   requests[1].callback({ name = "New name" })
   broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
   assert(#outcome == 1 and #requests == 3 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
-  command.dispatch(client, transport, "session", "session.active.rename", { name = "Uncertain" },
+  command.send(client, transport, "session", "session.active.rename", { name = "Uncertain" },
     function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
   broker.generation = 2
   requests[4].callback(nil, "host stopped")
   assert(#requests == 4 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
-  command.dispatch(client, transport, "session", "session.active.question.answer", {
+  command.send(client, transport, "session", "session.active.question.answer", {
     command = { operation_id = "question-intent", question_id = "question", revision = 1, action = { kind = "skip" } },
   }, function() end)
   assert(requests[#requests].params._command.id == "question-intent", "question command changed recovery identity")
@@ -646,7 +597,7 @@ T["command_reconciliation"] = function()
   -- A recovered plan mutation may need one readback through its original review route.
   local offset = #requests
   local reviewed = {}
-  command.dispatch(client, transport, "session", "session.active.plan.entity.rename", {
+  command.send(client, transport, "session", "session.active.plan.entity.rename", {
     review_document = { id = "review" }, plan_id = "plan", entity_id = "entity", name = "Renamed",
   }, function(result, failure) reviewed[#reviewed + 1] = { result = result, failure = failure } end, true)
   requests[offset + 1].callback(nil, "lost response")
@@ -657,14 +608,14 @@ T["command_reconciliation"] = function()
   assert(#requests == offset + 4 and #reviewed == 1, "review recovery repeated its mutation indefinitely")
   assert(broker:subscriber_count() == 0, "review recovery retained its subscription")
 
-  -- Completion arriving during the status read must wake the retained waiter.
+  -- A result arriving during the status read must wake the retained waiter.
   offset = #requests
   local raced = 0
-  command.dispatch(client, transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
+  command.send(client, transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
   requests[offset + 1].callback(nil, "lost response")
   broker:publish("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 }, "session")
   requests[offset + 2].callback({ state = "active" })
-  assert(#requests == offset + 3, "completion raced past the retained waiter")
+  assert(#requests == offset + 3, "the result bypassed the retained waiter")
   requests[offset + 3].callback({ state = "completed", response = { result = {} } })
   assert(raced == 1 and broker:subscriber_count() == 0)
 end
@@ -677,20 +628,20 @@ T["active_stop_invalidates_the_matching_session_owner"] = function()
   host = mock_host(function(request)
     request_seen = request
     client._client.initial_session_id = "stopped-session"
-    client._client.owner_by_session["stopped-session"] = { runtime_epoch = "epoch-a", snapshot_revision = 1 }
+    client._client.snapshot_version_by_session["stopped-session"] = { runtime_epoch = "epoch-a", snapshot_revision = 1 }
     host.emit({ id = request.id, result = { stopped = request.session_id, runtime_epoch = "epoch-a" } })
   end)
-  local completion
+  local response
   require("forge.rpc").active.stop("stopped-session", {}, function(result, failure)
-    completion = { result = result, failure = failure }
+    response = { result = result, failure = failure }
   end)
-  wait_until(function() return completion ~= nil end, "stop response did not reach its callback")
+  wait_until(function() return response ~= nil end, "stop response did not reach its callback")
   eq(request_seen.method, "session.active.stop")
   eq(request_seen.session_id, "stopped-session")
-  eq(completion.failure, nil)
-  eq(completion.result, { stopped = "stopped-session", runtime_epoch = "epoch-a" })
+  eq(response.failure, nil)
+  eq(response.result, { stopped = "stopped-session", runtime_epoch = "epoch-a" })
   eq(client.stopped_initial_session_id(), "stopped-session")
-  eq(client._client.owner_by_session["stopped-session"], nil)
+  eq(client._client.snapshot_version_by_session["stopped-session"], nil)
 end
 
 return T

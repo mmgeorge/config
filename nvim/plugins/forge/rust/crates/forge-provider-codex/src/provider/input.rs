@@ -46,8 +46,8 @@ pub(super) async fn interrupt_and_fence(
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }
-    session.sink.fail(events::EventDeliveryError::Execution(
-        forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed.with_cause(
+    session.sink.fail(events::EventSendError::Execution(
+        forge_provider_api::lifecycle::ExecutionError::EventStreamClosed.with_cause(
             "Codex input acceptance could not be observed",
             primary.clone(),
         ),
@@ -87,7 +87,7 @@ pub(super) fn joined(parts: impl IntoIterator<Item = String>) -> String {
 /// Encode the exact attempt identity for native message correlation.
 pub(super) fn native_input_id(
     submission: &forge_provider_api::SubmissionId,
-    attempt: &forge_provider_api::DeliveryAttemptId,
+    attempt: &forge_provider_api::SendAttemptId,
 ) -> String {
     serde_json::to_string(&["forge-input-v2", submission.as_str(), attempt.as_str()])
         .expect("string identity arrays always serialize")

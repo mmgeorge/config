@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use forge_git::command::{CommandLimits, read_command};
 
-use super::{RequestNotSent, diagnostic};
+use super::{RequestNotSentError, diagnostic};
 use crate::remote::RemoteFailureKind;
 
 type HostToken = Arc<tokio::sync::Mutex<Option<Arc<str>>>>;
@@ -29,7 +29,7 @@ impl TokenStore {
         }
     }
 
-    pub(super) async fn token(&self, hostname: &str) -> Result<Arc<str>, RequestNotSent> {
+    pub(super) async fn token(&self, hostname: &str) -> Result<Arc<str>, RequestNotSentError> {
         let slot = self.slot(hostname);
         let mut cached = slot.lock().await;
         if let Some(token) = cached.as_ref() {
@@ -60,7 +60,7 @@ impl TokenStore {
         Arc::clone(host_token_map.entry(hostname.to_owned()).or_default())
     }
 
-    async fn fetch(&self, hostname: &str) -> Result<String, RequestNotSent> {
+    async fn fetch(&self, hostname: &str) -> Result<String, RequestNotSentError> {
         let executable = self.gh_executable.clone();
         let host = hostname.to_owned();
         let output = tokio::task::spawn_blocking(move || {
@@ -81,7 +81,7 @@ impl TokenStore {
             )
         })
         .await;
-        let unauthorized = |detail: String| RequestNotSent {
+        let unauthorized = |detail: String| RequestNotSentError {
             kind: RemoteFailureKind::Unauthorized,
             message: diagnostic(&format!(
                 "GitHub token for {hostname} is unavailable: {detail}; run `gh auth login --hostname {hostname}`"

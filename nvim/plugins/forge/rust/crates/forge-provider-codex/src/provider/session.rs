@@ -10,10 +10,10 @@ use crate::runtime::CodexRuntime;
 use crate::transport::protocol::NativeMessage;
 use crate::transport::requests;
 use crate::transport::rpc::{NativeRpc, RpcHandle};
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
 use forge_provider_api::session::{BindingId, SessionBinding};
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,9 +27,9 @@ impl CodexProvider {
             return Ok(binding);
         }
         let kind = if self.closed_bindings.lock().await.contains(id) {
-            ProviderFailureKind::BindingClosed
+            ProviderErrorKind::BindingClosed
         } else {
-            ProviderFailureKind::SessionMissing
+            ProviderErrorKind::SessionMissing
         };
         Err(failure(ProviderOperation::TurnStart, kind))
     }
@@ -112,15 +112,15 @@ pub(super) fn resolve_native_model(
         .map(|model| {
             Ok(forge_provider_api::ResolvedModel {
                 model_id: forge_provider_api::ModelId::new(model).map_err(|source| {
-                    failure(operation, ProviderFailureKind::Protocol).with_source(source)
+                    failure(operation, ProviderErrorKind::Protocol).with_source(source)
                 })?,
-                observed_at_ms: now_ms(),
+                confirmed_at_ms: now_ms(),
             })
         })
         .transpose()
 }
 
-pub(super) struct ActiveExecution {
+pub(super) struct ActiveInvocation {
     pub(super) scope: forge_provider_api::InvocationScope,
     pub(super) native_turn_id: String,
     pub(super) turn_updates: watch::Sender<Option<String>>,
@@ -143,7 +143,7 @@ pub(super) struct RollbackAuthorization {
     pub(super) scope: forge_provider_api::InvocationScope,
     pub(super) turn_id: NativeTurnId,
     pub(super) submission_id: forge_provider_api::SubmissionId,
-    pub(super) attempt_id: forge_provider_api::DeliveryAttemptId,
+    pub(super) attempt_id: forge_provider_api::SendAttemptId,
 }
 
 pub(super) struct BackgroundReader {
@@ -175,14 +175,14 @@ pub(super) struct CodexBinding {
     pub(super) system_instructions: String,
     pub(super) approval_context: crate::tools::approval::ApprovalContext,
     pub(super) collectors: Mutex<Vec<forge_provider_runtime::retained_task::RetainedTask>>,
-    pub(super) active: Mutex<Option<ActiveExecution>>,
+    pub(super) active: Mutex<Option<ActiveInvocation>>,
     pub(super) admitting: Mutex<Option<Arc<AdmittingInput>>>,
     pub(super) background_reader: Mutex<Option<BackgroundReader>>,
     pub(super) terminal_observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// A fresh thread holds its latest title until the first turn ends.
     pub(super) pending_name: std::sync::Mutex<Option<String>>,
     pub(super) rollback: Mutex<Option<RollbackAuthorization>>,
-    pub(super) turn_context: Mutex<crate::turn_context::TurnContextDelivery>,
+    pub(super) turn_context: Mutex<crate::turn_context::ContextInjection>,
     pub(super) admission: Mutex<()>,
     pub(super) observations: Arc<tokio::sync::RwLock<bool>>,
     pub(super) fenced: AtomicBool,
@@ -259,14 +259,14 @@ impl CodexBinding {
         let kind = if self.provider_closed.load(Ordering::Acquire)
             || self.closing.load(Ordering::Acquire)
         {
-            Some(ProviderFailureKind::BindingClosed)
+            Some(ProviderErrorKind::BindingClosed)
         } else if self.invalidated.load(Ordering::Acquire) || self.fenced.load(Ordering::Acquire) {
-            Some(ProviderFailureKind::BindingInvalidated)
+            Some(ProviderErrorKind::BindingInvalidated)
         } else {
             None
         };
         match kind {
-            Some(kind) => Err(ProviderFailure::new(operation, kind)
+            Some(kind) => Err(ProviderOperationError::new(operation, kind)
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
                     forge_provider_api::FailureDisposition::Invalidated,

@@ -5,11 +5,11 @@ use crate::ensure;
 use rusqlite::{Connection, Row, named_params};
 use serde::{Deserialize, Serialize};
 
-use crate::state_code::{StateCode, StoredState, UnknownStateCode};
+use crate::state_code::{StateCode, StoredState, UnknownStateCodeError};
 use forge_checks::CheckState;
 use forge_exchange::{ExchangeOutcome, agent::AgentTotals};
 
-/// Identify the saved evidence or projection step that prevented displaying edits.
+/// Identify why the transcript could not display the saved edits.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum EditsUnavailableReason {
     InvalidPatch,
@@ -26,12 +26,12 @@ impl StoredState for EditsUnavailableReason {
         }
     }
 
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
         match code {
             0 => Ok(Self::InvalidPatch),
             1 => Ok(Self::InvalidDisplaySource),
             2 => Ok(Self::MissingClosingCheckpoint),
-            _ => Err(UnknownStateCode::new("EditsUnavailableReason", code)),
+            _ => Err(UnknownStateCodeError::new("EditsUnavailableReason", code)),
         }
     }
 }

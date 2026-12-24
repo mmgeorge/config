@@ -1,4 +1,4 @@
-//! Freeze planned ownership decisions independently of later configuration changes.
+//! Retain the inputs used to match planned tests.
 
 use crate::checks::CheckCategory;
 use crate::checks::model::CheckRunContext;
@@ -8,7 +8,7 @@ use forge_checks::DiscoveryInputs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Bind source, configuration, task and reviewer choices, and run ownership.
+/// Record the source, check configuration, task, and test choices for a run.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RawInputs")]
 pub struct ResolutionInputs {
@@ -21,10 +21,11 @@ pub struct ResolutionInputs {
 
 impl ResolutionInputs {
     /// Bind discovery to the run rather than the contents of the checkout.
-    pub fn capture(
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(super) fn capture(
         session_id: &str,
         workspace: &std::path::Path,
-        run: &crate::checks::PreparedCheckRun,
+        run: &crate::checks::LiveCheckRun,
         discovery: DiscoveryInputs,
         test_scopes: BTreeMap<String, forge_plan::PlanTestScope>,
     ) -> Result<Self> {
@@ -66,15 +67,9 @@ impl ResolutionInputs {
             .collect()
     }
 
-    /// Get the retained source owner for this run.
+    /// Get the source requirements this check run must verify.
     pub(super) fn verification(&self) -> &ResolutionRequirements {
         &self.verification
-    }
-
-    /// Reject changed run inputs before accepting more evidence.
-    pub fn validated_discovery(&self, context: &CheckRunContext) -> Result<&DiscoveryInputs> {
-        self.validate_context(context, &self.test_scopes)?;
-        Ok(&self.discovery)
     }
 
     /// Require the enclosing run and planned choices to describe this captured input.
@@ -177,7 +172,7 @@ pub fn validate_context(inputs: &DiscoveryInputs, context: &CheckRunContext) -> 
             .matches_preferences(&context.snapshot, &inputs.overrides)
             && inputs.overrides == context.task_overrides
             && inputs.task_id == context.task_id,
-        "check configuration, helpers, or task settings changed since preparation"
+        "check configuration, helpers, or task settings changed since this check was queued"
     );
     Ok(())
 }

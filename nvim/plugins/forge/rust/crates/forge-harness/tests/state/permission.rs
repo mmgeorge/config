@@ -1,4 +1,4 @@
-use forge_harness::session::tasks::PermissionChange;
+use forge_harness::protocol::configuration::PermissionChange;
 use forge_harness::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 
 #[test]

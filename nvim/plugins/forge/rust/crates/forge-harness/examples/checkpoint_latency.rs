@@ -2,8 +2,8 @@
 #![allow(clippy::disallowed_methods)]
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result, ensure};
-use forge_harness::history::SqliteStore;
-use forge_harness::session::HarnessSession;
+use forge_harness::history::HistoryStore;
+use forge_harness::session::SessionInfo;
 use forge_harness::session::checkpoints::GitCheckpoint;
 use std::{
     path::PathBuf,
@@ -20,10 +20,10 @@ async fn main() -> Result<()> {
     );
     let data = tempfile::tempdir()?;
     let repositories = Arc::new(RepositoryStore::default());
-    let mut store = SqliteStore::open(data.path())?;
+    let mut store = HistoryStore::open(data.path())?;
     let checkpoint = GitCheckpoint::new(&workspace);
     for session in ["first", "second"] {
-        store.save_session(&HarnessSession {
+        store.save_session(&SessionInfo {
             id: session.into(),
             primary_agent_id: forge_thread_identity::primary_agent_id(session),
             name: "Checkpoint latency".into(),

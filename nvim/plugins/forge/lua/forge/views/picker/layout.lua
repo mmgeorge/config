@@ -635,28 +635,28 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
   local section_set = {}
   for _, row in ipairs(frame.section_line) do section_set[row] = true end
   while last > top and (section_set[last] or frame.lines[last] == "") do last = last - 1 end
-  local projected = vim.deepcopy(frame)
-  projected.lines = {}
+  local visible_frame = vim.deepcopy(frame)
+  visible_frame.lines = {}
   local row_map = {}
   local body_rows = 0
   for row, line in ipairs(frame.lines) do
     local hidden_content = content_first and row >= scroll.first and row <= scroll.last
       and (row < content_first or row > content_last)
     if not hidden_content and (row <= header_height or (row >= top and row <= last) or row > frame.body_end) then
-      projected.lines[#projected.lines + 1] = line
-      row_map[row] = #projected.lines
+      visible_frame.lines[#visible_frame.lines + 1] = line
+      row_map[row] = #visible_frame.lines
       if row > header_height and row <= frame.body_end then body_rows = body_rows + 1 end
     end
     if fill_height and row == frame.body_end then
-      for _ = body_rows + 1, capacity do projected.lines[#projected.lines + 1] = "" end
+      for _ = body_rows + 1, capacity do visible_frame.lines[#visible_frame.lines + 1] = "" end
     end
     if content_hint and row == scroll.last then
-      projected.lines[#projected.lines + 1] = content_hint
-      projected.content_hint_line = #projected.lines
+      visible_frame.lines[#visible_frame.lines + 1] = content_hint
+      visible_frame.content_hint_line = #visible_frame.lines
     end
   end
   for _, field in ipairs({ "option_range", "primary_range", "child_range", "content_range" }) do
-    projected[field] = {}
+    visible_frame[field] = {}
     for index, range in pairs(frame[field]) do
       local first, final
       for row = range.first, range.last do
@@ -668,57 +668,57 @@ function PickerLayout.viewport(frame, height, previous_top, content_offset, opti
         if not row_map[range.first] then
           mapped.spans, mapped.key_start, mapped.key_end = nil, nil, nil
         end
-        projected[field][index] = mapped
+        visible_frame[field][index] = mapped
       end
     end
   end
-  if projected.content_hint_line then
-    projected.content_range[#frame.content_range + 1] = {
-      first = projected.content_hint_line, last = projected.content_hint_line, group = "ForgePickerHint",
+  if visible_frame.content_hint_line then
+    visible_frame.content_range[#frame.content_range + 1] = {
+      first = visible_frame.content_hint_line, last = visible_frame.content_hint_line, group = "ForgePickerHint",
     }
   end
-  projected.section_line = {}
-  projected.content_span_list = {}
+  visible_frame.section_line = {}
+  visible_frame.content_span_list = {}
   for _, span in ipairs(frame.content_span_list or {}) do
     if row_map[span.line] then
       local visible = vim.tbl_extend("force", span, { line = row_map[span.line] })
-      projected.content_span_list[#projected.content_span_list + 1] = visible
+      visible_frame.content_span_list[#visible_frame.content_span_list + 1] = visible
     end
   end
   for _, row in ipairs(frame.section_line) do
-    if row_map[row] then projected.section_line[#projected.section_line + 1] = row_map[row] end
+    if row_map[row] then visible_frame.section_line[#visible_frame.section_line + 1] = row_map[row] end
   end
   for _, field in ipairs({ "search_start", "input_start" }) do
-    projected[field] = row_map[frame[field]]
+    visible_frame[field] = row_map[frame[field]]
   end
   -- Rows past the window's edges scroll into view with the selection; the frame names the ones it
   -- shows so the picker can say that the list continues beyond them.
   local option_count = #frame.option_range
   local first_visible, last_visible
   for index = 1, option_count do
-    if projected.option_range[index] then
+    if visible_frame.option_range[index] then
       first_visible = first_visible or index
       last_visible = index
     end
   end
   if first_visible and (first_visible > 1 or last_visible < option_count) then
-    projected.option_overflow = { first = first_visible, last = last_visible, count = option_count }
+    visible_frame.option_overflow = { first = first_visible, last = last_visible, count = option_count }
   end
   local visible_rows = fill_height and capacity or body_rows
   if frame.details then
     local offset = math.min(option_offset, math.max(0, #frame.details - capacity))
-    PaneLayout.append_details(projected, frame, visible_header_height, visible_rows, offset)
+    PaneLayout.append_details(visible_frame, frame, visible_header_height, visible_rows, offset)
   end
   if frame.panes.category_width > 0 then
-    PaneLayout.prepend_categories(projected, frame, visible_header_height, visible_rows)
+    PaneLayout.prepend_categories(visible_frame, frame, visible_header_height, visible_rows)
   end
-  projected.viewport_top = top
-  projected.option_offset = option_offset
-  projected.option_scroll_max = option_scroll_max
-  projected.option_page_size = capacity
-  projected.content_offset = content_first and content_first - scroll.first or 0
-  projected.content_page_size = content_first and content_last - content_first + 1 or 1
-  return projected
+  visible_frame.viewport_top = top
+  visible_frame.option_offset = option_offset
+  visible_frame.option_scroll_max = option_scroll_max
+  visible_frame.option_page_size = capacity
+  visible_frame.content_offset = content_first and content_first - scroll.first or 0
+  visible_frame.content_page_size = content_first and content_last - content_first + 1 or 1
+  return visible_frame
 end
 
 ---@param window_list integer[]

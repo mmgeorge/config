@@ -157,7 +157,7 @@ function M.attach(buffer, lookup)
     queued = false
     if closed then return end
     if not vim.api.nvim_buf_is_loaded(buffer) then return clear() end
-    -- Both the original Markdown and the projected card already show the alt text.
+    -- Both the original Markdown and the preview card already show the alt text.
     if supported == false then return end
     local rebuild = dirty
     if dirty then

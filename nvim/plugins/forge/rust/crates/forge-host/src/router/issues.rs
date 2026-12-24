@@ -140,7 +140,7 @@ struct IssueListParams {
 }
 
 pub(super) async fn route(
-    issues: &forge_github_documents::issues::issue_service::IssueDocumentService,
+    issues: &forge_github_view::issues::editor::IssueDocumentService,
     github: &forge_github::service::GithubService,
     remote: &std::sync::Arc<forge_github::remote::GithubClient>,
     route: Route,
@@ -197,7 +197,7 @@ pub(super) async fn route(
 }
 
 async fn document(
-    issues: &forge_github_documents::issues::issue_service::IssueDocumentService,
+    issues: &forge_github_view::issues::editor::IssueDocumentService,
     github: &forge_github::service::GithubService,
     remote: &std::sync::Arc<forge_github::remote::GithubClient>,
     request: Request,

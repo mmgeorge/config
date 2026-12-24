@@ -139,10 +139,10 @@ impl DeclarationIndex {
         }
         let started = Instant::now();
         let mut tree = super::plan_surrogate::declaration_tree(language, source)?;
-        if let Some(projection) =
+        if let Some(surrogate) =
             super::plan_surrogate::for_language(language).repair_index(source, tree.root_node())
         {
-            tree = super::plan_surrogate::declaration_tree(language, &projection)?;
+            tree = super::plan_surrogate::declaration_tree(language, &surrogate)?;
         }
         let parse = started.elapsed();
         let started = Instant::now();

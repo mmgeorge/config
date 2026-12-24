@@ -77,20 +77,20 @@ async fn manual_compaction_reports_the_host_operation_identity() {
     assert!(command.client_composed.is_none());
     assert_eq!(compacted.id, operation_id.as_str());
     assert_eq!(compacted.result.context_tokens_after, Some(13787));
-    let mut observed = Vec::new();
+    let mut compaction_ids = Vec::new();
     while let Some(envelope) = opened.events.try_next().unwrap() {
         if let forge_provider_api::ProviderEvent::Thread {
             event: forge_provider_api::ThreadEvent::CompactionUpdated { compaction, .. },
             ..
         } = envelope.event
         {
-            observed.push(compaction.id.clone());
+            compaction_ids.push(compaction.id.clone());
         }
     }
-    assert!(!observed.is_empty());
+    assert!(!compaction_ids.is_empty());
     assert!(
-        observed.iter().all(|id| id == operation_id.as_str()),
-        "{observed:?}"
+        compaction_ids.iter().all(|id| id == operation_id.as_str()),
+        "{compaction_ids:?}"
     );
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -177,7 +177,7 @@ async fn native_compaction_progress_updates_one_record() {
 
 /// A `/compact` the CLI declines keeps the CLI's own words as the explanation.
 ///
-/// With too little conversation the CLI answers "Not enough messages to compact." through a
+/// With too little history the CLI answers "Not enough messages to compact." through a
 /// failed compaction status, whose `compact_error` it sends only in some sessions, and through
 /// the command's result text. The adapter once kept neither, so the transcript read
 /// `Context compaction failed` and the notice `context compaction failed (Unknown)`.

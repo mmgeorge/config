@@ -7,27 +7,26 @@ use forge_buffer::{
 };
 use forge_exchange::{agent::AgentTotals, checks::CheckRun};
 use forge_transcript::error::{Context, Result};
+use forge_transcript::blocks;
 use forge_transcript::{
     agent::{AgentResultRow, aligned_agent_results, totals_label},
     checks::summary::check_summary,
-    discussion::answer_thought,
+    question::answer_thought,
     duration::{duration_label, tool_duration},
     heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, ToolTally, compose_heading},
-    message::{prepare, project},
+    message::{prepare, preview as message_preview},
     nodes::NodeMap,
-    tool::ToolOutputView,
+    tool_output::ToolOutputView,
     tool_group::ToolGroupSummary,
-    transcript::{ToolHeading, TranscriptRenderer},
+    blocks::ToolHeading,
 };
 
 /// Style a prompt from its admitted policy while keeping its semantic marker.
 #[test]
 fn write_scope_labels_keep_the_prompt_marker() -> Result<()> {
-    let profile = WidthProfile::default();
-    let renderer = TranscriptRenderer::new(&profile)?;
     for label in [None, Some("r"), Some("rx"), Some("rwx")] {
         let block =
-            renderer.prompt_with_access(BlockId("prompt".into()), "Inspect the sources", label)?;
+            blocks::prompt_with_access(BlockId("prompt".into()), "Inspect the sources", label)?;
         assert_eq!(block.text.row(0), Some("● Inspect the sources"));
         assert_eq!(
             block.metadata.layout.unwrap().marker.unwrap().capture,
@@ -56,7 +55,8 @@ fn write_scope_labels_keep_the_prompt_marker() -> Result<()> {
 fn a_command_that_never_ran_names_its_tool_before_the_dash() -> Result<()> {
     let profile = WidthProfile::default();
     let heading = |elapsed_ms| -> Result<String> {
-        let block = TranscriptRenderer::new(&profile)?.tool_header(
+        let block = blocks::tool_header(
+            &profile,
             BlockId("denied:tool".into()),
             TargetId("denied:tool".into()),
             ToolHeading {
@@ -90,19 +90,20 @@ fn skill_heading_uses_shared_marker_layout() -> Result<()> {
             columns,
             ..WidthProfile::default()
         };
-        let mut block = TranscriptRenderer::new(&profile)?.literal(
+        let mut block = blocks::literal(
+            &profile,
             BlockId("skill-heading".into()),
             "≡ Skill · technical-writing",
             2,
         )?;
-        TranscriptRenderer::heading_marker(&mut block, "ForgeText");
+        blocks::heading_marker(&mut block, "ForgeText");
         let layout = block.metadata.layout.as_ref().unwrap();
         assert_eq!(layout.indent, 2);
         assert_eq!(layout.marker.as_ref().unwrap().text, "≡");
         assert_eq!(block.metadata.conceal[0].range.end.column, "≡ ".len());
 
-        TranscriptRenderer::prepare_event(&mut block, 1);
-        TranscriptRenderer::resolve_marker(&mut block)?;
+        blocks::prepare_event(&mut block, 1);
+        blocks::resolve_marker(&mut block)?;
         let wrapped = columns == 16;
         assert_eq!(!block.metadata.fold.is_empty(), wrapped);
         let marker = &block
@@ -159,7 +160,7 @@ fn agent_result_rows_show_task_settings_and_files() -> Result<()> {
         agent_file_changed_count: Some(1),
         ..Default::default()
     };
-    let row = AgentResultRow::observed(
+    let row = AgentResultRow::new(
         "harvest-7",
         Some("scout · model-a · medium".into()),
         "completed",
@@ -169,7 +170,10 @@ fn agent_result_rows_show_task_settings_and_files() -> Result<()> {
     );
     let width = WidthProfile::default();
     let labels = aligned_agent_results(&[row], forge_buffer::width::LayoutWidth::from(&width))?;
-    assert_eq!(labels, ["✓ harvest-7 · scout · model-a · medium · 2s · 1 file +8 -0"]);
+    assert_eq!(
+        labels,
+        ["✓ harvest-7 · scout · model-a · medium · 2s · 1 file +8 -0"]
+    );
     Ok(())
 }
 
@@ -186,7 +190,7 @@ fn agent_result_rows_align_task_duration_and_tool_columns() -> Result<()> {
             agent_file_changed_count: Some(files),
             ..Default::default()
         };
-        AgentResultRow::observed(name, None, "completed", &totals, None, display)
+        AgentResultRow::new(name, None, "completed", &totals, None, display)
     };
     let rows = [
         row("orchard-1", 670_000, 58, 61, 27_000, 9),
@@ -292,12 +296,13 @@ fn mapped_markdown_matches_editor_recording() -> Result<()> {
         columns: 15,
         ..WidthProfile::default()
     };
-    let block = TranscriptRenderer::new(&width)?
-        .response(
-            BlockId("mapped-table".into()),
-            "| A | B |\n| --- | --- |\n| red | one two |",
-        )?
-        .block;
+    let block = blocks::response(
+        &width,
+        BlockId("mapped-table".into()),
+        "| A | B |\n| --- | --- |\n| red | one two |",
+        None,
+    )?
+    .block;
     forge_test_support::protocol::assert_matches_recording("mapped-markdown.json", &block);
     Ok(())
 }
@@ -308,7 +313,6 @@ fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
         columns: 12,
         ..Default::default()
     };
-    let renderer = TranscriptRenderer::new(&width)?;
     for (language, body, expected) in [
         (
             "diff",
@@ -330,7 +334,8 @@ fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
         ("rust", "- old\n+ new", &["rust", "Title", "Context"][..]),
     ] {
         let reply = format!("```{language}\nTitle\nContext\n{body}\n```");
-        let mut source = renderer.response(BlockId("answer".into()), &reply)?.block;
+        let mut source =
+            blocks::response(&width, BlockId("answer".into()), &reply, None)?.block;
         let node = NodeState::new(
             FoldId("answer".into()),
             NodeKind::Message,
@@ -338,7 +343,7 @@ fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
         );
         source.metadata.node = Some(node.clone());
         prepare(&mut source, &width)?;
-        let preview = project(&source, &node, None)?;
+        let preview = message_preview(&source, &node, None)?;
         preview.validate()?;
         assert_eq!(preview.text.wire_rows(), expected, "{reply}");
     }
@@ -348,9 +353,11 @@ fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
 #[test]
 fn signed_response_screen_recording() -> Result<()> {
     let width = WidthProfile::default();
-    let mut source = TranscriptRenderer::new(&width)?.response(
+    let mut source = blocks::response(
+        &width,
         BlockId("response".into()),
         "```diff\nComparison\n\n  start\n-     _proxy.updateFileProvider\n+     this.reload\n  finish\n```",
+        None,
     )?.block;
     let mut node = NodeState::new(
         FoldId("response".into()),
@@ -360,8 +367,8 @@ fn signed_response_screen_recording() -> Result<()> {
     node.lifecycle = NodeLifecycle::Settled;
     source.metadata.node = Some(node.clone());
     prepare(&mut source, &width)?;
-    let folded = project(&source, &node, Some(false))?;
-    let expanded = project(&source, &node, Some(true))?;
+    let folded = message_preview(&source, &node, Some(false))?;
+    let expanded = message_preview(&source, &node, Some(true))?;
     folded.validate()?;
     expanded.validate()?;
     forge_test_support::protocol::assert_matches_recording(
@@ -374,7 +381,6 @@ fn signed_response_screen_recording() -> Result<()> {
 #[test]
 fn message_preview_trims_blank_response_rows() -> Result<()> {
     let width = WidthProfile::default();
-    let renderer = TranscriptRenderer::new(&width)?;
     for (text, expected) in [
         ("First\nSecond\n\nFourth", &["First", "Second"][..]),
         ("First\n\n   \nFourth", &["First"][..]),
@@ -385,7 +391,8 @@ fn message_preview_trims_blank_response_rows() -> Result<()> {
         ),
         ("\n\n\nFourth", &[""][..]),
     ] {
-        let mut source = renderer.response(BlockId("response".into()), text)?.block;
+        let mut source =
+            blocks::response(&width, BlockId("response".into()), text, None)?.block;
         let mut node = NodeState::new(
             FoldId("response".into()),
             NodeKind::Message,
@@ -394,13 +401,13 @@ fn message_preview_trims_blank_response_rows() -> Result<()> {
         node.lifecycle = NodeLifecycle::Live;
         source.metadata.node = Some(node.clone());
         prepare(&mut source, &width)?;
-        let preview = project(&source, &node, Some(false))?;
+        let preview = message_preview(&source, &node, Some(false))?;
         preview.validate()?;
         assert_eq!(preview.text.wire_rows(), expected, "{text:?}");
         let preview_node = preview.metadata.node.context("preview node is missing")?;
         assert_eq!(preview_node.loaded_rows, expected.len());
         assert!(preview_node.more);
-        let expanded = project(&source, &node, Some(true))?;
+        let expanded = message_preview(&source, &node, Some(true))?;
         assert_eq!(expanded.text, source.text);
     }
     Ok(())
@@ -409,18 +416,17 @@ fn message_preview_trims_blank_response_rows() -> Result<()> {
 #[test]
 fn prompt_preview_joins_lines_only_while_closed() -> Result<()> {
     let width = WidthProfile::default();
-    let renderer = TranscriptRenderer::new(&width)?;
-    let mut prompt = renderer.prompt(BlockId("prompt".into()), "First  \n  Second\n\nFourth")?;
+    let mut prompt = blocks::prompt(BlockId("prompt".into()), "First  \n  Second\n\nFourth")?;
     prepare(&mut prompt, &width)?;
     let node = prompt
         .metadata
         .node
         .as_ref()
         .context("prompt node is missing")?;
-    let preview = project(&prompt, node, None)?;
+    let preview = message_preview(&prompt, node, None)?;
     preview.validate()?;
     assert_eq!(preview.text.wire_rows(), ["● First Second Fourth"]);
-    let expanded = project(&prompt, node, Some(true))?;
+    let expanded = message_preview(&prompt, node, Some(true))?;
     expanded.validate()?;
     assert_eq!(
         expanded.text.wire_rows(),
@@ -432,18 +438,17 @@ fn prompt_preview_joins_lines_only_while_closed() -> Result<()> {
 #[test]
 fn prompt_preview_replaces_blocks_only_when_folded() -> Result<()> {
     let width = WidthProfile::default();
-    let renderer = TranscriptRenderer::new(&width)?;
     let text = "Check\n````lua\n```\n> inside\n````\nagainst\n> one\n>\n> two\n\nthen\n~~~\ncode\n~~~\nplease";
-    let mut prompt = renderer.prompt(BlockId("prompt".into()), text)?;
+    let mut prompt = blocks::prompt(BlockId("prompt".into()), text)?;
     prepare(&mut prompt, &width)?;
     let node = prompt.metadata.node.as_ref().context("missing prompt")?;
-    let preview = project(&prompt, node, None)?;
+    let preview = message_preview(&prompt, node, None)?;
     preview.validate()?;
     assert_eq!(
         preview.text.wire_rows(),
         ["● Check <lua> against <quote> then <code> please"]
     );
-    let expanded = project(&prompt, node, Some(true))?;
+    let expanded = message_preview(&prompt, node, Some(true))?;
     assert_eq!(expanded.text.wire_rows().join("\n"), format!("● {text}"));
     Ok(())
 }
@@ -451,7 +456,7 @@ fn prompt_preview_replaces_blocks_only_when_folded() -> Result<()> {
 #[test]
 fn expanded_opening_keeps_the_folded_prompt_for_scrolling() -> Result<()> {
     let width = WidthProfile::default();
-    let mut prompt = TranscriptRenderer::new(&width)?.prompt_with_access(
+    let mut prompt = blocks::prompt_with_access(
         BlockId("42:prompt".into()),
         "Compare [Image #1]\n```rust src/lib.rs#L1-L1\nexample\n```\n> notes",
         Some("rx"),
@@ -459,7 +464,7 @@ fn expanded_opening_keeps_the_folded_prompt_for_scrolling() -> Result<()> {
     prompt.metadata.transcript_exchange = Some("42".into());
     prepare(&mut prompt, &width)?;
     let node = prompt.metadata.node.as_ref().context("missing prompt")?;
-    let expanded = project(&prompt, node, Some(true))?;
+    let expanded = message_preview(&prompt, node, Some(true))?;
     expanded.validate()?;
     assert_eq!(expanded.text, prompt.text);
     assert_eq!(
@@ -476,21 +481,20 @@ fn prompt_preview_measures_the_filename_before_clipping() -> Result<()> {
         columns: 16,
         ..WidthProfile::default()
     };
-    let renderer = TranscriptRenderer::new(&width)?;
     let text = "```rust src/lib.rs#L2-L3\nexample\n```\n> quoted text that wraps\n\nmore";
-    let mut prompt = renderer.prompt(BlockId("prompt".into()), text)?;
+    let mut prompt = blocks::prompt(BlockId("prompt".into()), text)?;
     prepare(&mut prompt, &width)?;
     let node = prompt.metadata.node.as_ref().context("missing prompt")?;
-    let preview = project(&prompt, node, None)?;
+    let preview = message_preview(&prompt, node, None)?;
     preview.validate()?;
     assert_eq!(preview.text.wire_rows(), ["● <lib.rs> <quote>"]);
-    let mut quote = renderer.prompt(
+    let mut quote = blocks::prompt(
         BlockId("quote".into()),
         "> This one line wraps across the window",
     )?;
     prepare(&mut quote, &width)?;
     let node = quote.metadata.node.as_ref().context("missing quote")?;
-    assert_eq!(project(&quote, node, None)?.text.wire_rows(), ["● <quote>"]);
+    assert_eq!(message_preview(&quote, node, None)?.text.wire_rows(), ["● <quote>"]);
     Ok(())
 }
 
@@ -500,16 +504,15 @@ fn prompt_preview_respects_display_width_without_splitting_source_lines() -> Res
         columns: 10,
         ..WidthProfile::default()
     };
-    let renderer = TranscriptRenderer::new(&width)?;
     for text in ["界界\nhello world", "界界 hello world"] {
-        let mut prompt = renderer.unconfirmed_prompt(BlockId("steer".into()), text)?;
+        let mut prompt = blocks::unconfirmed_prompt(BlockId("steer".into()), text)?;
         prepare(&mut prompt, &width)?;
         let node = prompt.metadata.node.as_ref().context("missing prompt")?;
-        let preview = project(&prompt, node, None)?;
+        let preview = message_preview(&prompt, node, None)?;
         preview.validate()?;
         assert_eq!(preview.text.row_count(), 1);
         assert_eq!(preview.text.row(0).unwrap().trim_end(), "● 界界");
-        let expanded = project(&prompt, node, Some(true))?;
+        let expanded = message_preview(&prompt, node, Some(true))?;
         assert_eq!(expanded.text.wire_rows().join("\n"), format!("● {text}"));
     }
     Ok(())
@@ -519,12 +522,13 @@ fn annotated_message() -> Result<(BufferBlock, NodeState)> {
     use forge_buffer::block::{Gutter, MarkdownSegment, SourceOverlay, TextChunk};
 
     let width = WidthProfile::default();
-    let mut source = TranscriptRenderer::new(&width)?
-        .response(
-            BlockId("annotation-preview".into()),
-            "first\nsecond\nthird\nfourth",
-        )?
-        .block;
+    let mut source = blocks::response(
+        &width,
+        BlockId("annotation-preview".into()),
+        "first\nsecond\nthird\nfourth",
+        None,
+    )?
+    .block;
     let id = FoldId("annotation-preview".into());
     let mut node = NodeState::new(id, NodeKind::Message, NodeDisplay::Preview);
     node.generation = 7;
@@ -599,7 +603,7 @@ fn annotated_message() -> Result<(BufferBlock, NodeState)> {
 fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
     let (source, node) = annotated_message()?;
     let boundary = TextPosition { row: 3, column: 0 };
-    let preview = project(&source, &node, Some(false))?;
+    let preview = message_preview(&source, &node, Some(false))?;
     preview.validate()?;
     assert_eq!(preview.metadata.target.len(), 1);
     assert_eq!(preview.metadata.target[0].id, TargetId("crossing".into()));
@@ -616,10 +620,10 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
         source.metadata.markdown_segment[..1]
     );
     assert_eq!(preview.metadata.fold[0].end.position, boundary);
-    let projected_node = preview.metadata.node.unwrap();
-    assert_eq!(projected_node.id, node.id);
-    assert_eq!(projected_node.generation, 7);
-    assert_eq!(projected_node.loaded_rows, 3);
+    let rendered_node = preview.metadata.node.unwrap();
+    assert_eq!(rendered_node.id, node.id);
+    assert_eq!(rendered_node.generation, 7);
+    assert_eq!(rendered_node.loaded_rows, 3);
     Ok(())
 }
 
@@ -627,9 +631,9 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
 fn expanding_a_preview_restores_annotations_without_clipping_the_source() -> Result<()> {
     let (source, node) = annotated_message()?;
     let crossing = source.metadata.target[0].range.clone();
-    let preview = project(&source, &node, Some(false))?;
+    let preview = message_preview(&source, &node, Some(false))?;
     assert_ne!(preview.metadata.target[0].range, crossing);
-    let expanded = project(&source, &node, Some(true))?;
+    let expanded = message_preview(&source, &node, Some(true))?;
     expanded.validate()?;
     assert_eq!(expanded.metadata.target, source.metadata.target);
     assert_eq!(
@@ -686,7 +690,7 @@ fn a_missing_planned_test_is_the_only_named_gate_failure() {
     use forge_exchange::{
         checks::model::CheckCommand,
         test_support::{check_run, command_check},
-        timeline::TimelineOwner,
+        timeline::TimelinePlacement,
     };
     let command = |id: &str, category, state| {
         let mut command = command_check(id);
@@ -709,7 +713,7 @@ fn a_missing_planned_test_is_the_only_named_gate_failure() {
             resolved: None,
             depends_on: Vec::new(),
             outcome: None,
-            preparation: None,
+            edit_checkpoints: None,
             operation: None,
             invocation: None,
         });
@@ -717,7 +721,7 @@ fn a_missing_planned_test_is_the_only_named_gate_failure() {
     };
     let run = |state| -> CheckRun {
         let mut run = check_run("plan-run", "session", "exchange", 10);
-        run.owner = Box::new(TimelineOwner::session("session"));
+        run.placement = Box::new(TimelinePlacement::session("session"));
         run.revision = 1;
         run.environment_digest = "test".into();
         run.completed_at_ms = Some(20);
@@ -824,7 +828,7 @@ fn tool_group_label<'tool>(
 #[test]
 fn denied_calls_have_no_duration() {
     use forge_exchange::turn::{ToolCall, ToolInstant, ToolState};
-    let denied = ToolCall::projection(
+    let denied = ToolCall::for_display(
         "denied".into(),
         "command".into(),
         "sleep 4sec".into(),
@@ -854,7 +858,7 @@ fn tool_group_duration_counts_occupied_time_once() {
             .into_iter()
             .enumerate()
             .map(|(id, (start, end))| {
-                ToolCall::projection(
+                ToolCall::for_display(
                     id.to_string(),
                     "command".into(),
                     "Inspect".into(),
@@ -876,7 +880,7 @@ fn tool_group_duration_counts_occupied_time_once() {
 fn tool_group_duration_uses_active_clock_for_live_and_completed_calls() {
     use forge_exchange::turn::{ToolCall, ToolInstant, ToolState};
 
-    let mut completed = ToolCall::projection(
+    let mut completed = ToolCall::for_display(
         "completed".into(),
         "command".into(),
         "Inspect".into(),
@@ -886,7 +890,7 @@ fn tool_group_duration_uses_active_clock_for_live_and_completed_calls() {
     );
     completed.started_active_ms = Some(0);
     completed.completed_active_ms = Some(1_000);
-    let mut running = ToolCall::projection(
+    let mut running = ToolCall::for_display(
         "running".into(),
         "command".into(),
         "Inspect".into(),
@@ -913,7 +917,7 @@ fn tool_group_duration_uses_active_clock_for_live_and_completed_calls() {
 fn tool_group_duration_handles_wall_fallback_and_missing_endpoints() {
     use forge_exchange::turn::{ToolCall, ToolInstant, ToolState};
 
-    let mut active = ToolCall::projection(
+    let mut active = ToolCall::for_display(
         "active".into(),
         "command".into(),
         "Inspect".into(),
@@ -923,7 +927,7 @@ fn tool_group_duration_handles_wall_fallback_and_missing_endpoints() {
     );
     active.started_active_ms = Some(0);
     active.completed_active_ms = Some(100);
-    let wall = ToolCall::projection(
+    let wall = ToolCall::for_display(
         "wall".into(),
         "command".into(),
         "Inspect".into(),
@@ -949,7 +953,7 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
         columns: 40,
         ..WidthProfile::default()
     };
-    let running = ToolCall::projection(
+    let running = ToolCall::for_display(
         "cmd".into(),
         "command".into(),
         "cargo nextest run --package forge-harness --lib buffer::session".into(),
@@ -959,7 +963,8 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
     );
     let instant = ToolInstant::wall(6_000);
     let heading = ToolHeading::of(&running, instant, false).with_live_clock(6_000, true);
-    let block = TranscriptRenderer::new(&profile)?.tool_header(
+    let block = blocks::tool_header(
+        &profile,
         BlockId("cmd:tool".into()),
         TargetId("cmd:tool".into()),
         heading,
@@ -985,7 +990,7 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
         block.metadata.decoration
     );
 
-    let settled = ToolCall::projection(
+    let settled = ToolCall::for_display(
         "cmd".into(),
         "command".into(),
         "cargo nextest run".into(),
@@ -993,12 +998,16 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
         Some(1_000),
         Some(6_000),
     );
-    let settled_block = TranscriptRenderer::new(&profile)?.tool_header(
+    let settled_block = blocks::tool_header(
+        &profile,
         BlockId("cmd:tool".into()),
         TargetId("cmd:tool".into()),
         ToolHeading::of(&settled, instant, false).with_live_clock(6_000, true),
     )?;
-    assert_eq!(settled_block.text.wire_rows()[0], "•    5s cargo nextest run");
+    assert_eq!(
+        settled_block.text.wire_rows()[0],
+        "•    5s cargo nextest run"
+    );
     assert!(settled_block.metadata.clocks.is_empty());
 
     let mut summary = ToolGroupSummary::new(&forge_exchange::ThoughtGroup {

@@ -28,7 +28,7 @@ fn count<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::E
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PromptOutcome {
     /// The agent reported a non-cancelled terminal reason.
-    Completed(forge_provider_api::turn::TurnCompletionReason),
+    Completed(forge_provider_api::turn::TurnEndReason),
     /// The agent acknowledged native cancellation.
     Cancelled,
     /// The prompt ended with an unrecognized stop reason.
@@ -88,7 +88,7 @@ impl NativePromptUsage {
 pub(crate) struct NativePromptEnd {
     outcome: PromptOutcome,
     completed_at_ms: i64,
-    observed_order: u64,
+    receipt_order: u64,
     usage: Option<NativePromptUsage>,
 }
 
@@ -97,7 +97,7 @@ impl NativePromptEnd {
     pub(crate) fn parse(
         value: &Value,
         completed_at_ms: i64,
-        observed_order: u64,
+        receipt_order: u64,
     ) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -107,7 +107,7 @@ impl NativePromptEnd {
         Ok(Self {
             outcome: prompt_outcome(&Terminal::deserialize(value)?.stop_reason),
             completed_at_ms,
-            observed_order,
+            receipt_order,
             usage: Report::deserialize(value)
                 .ok()
                 .and_then(|report| report.usage)
@@ -122,7 +122,7 @@ impl NativePromptEnd {
 
     /// Select the later observed response on the same connection.
     pub(crate) fn latest(self, other: Self) -> Self {
-        if other.observed_order > self.observed_order {
+        if other.receipt_order > self.receipt_order {
             other
         } else {
             self
@@ -140,14 +140,14 @@ impl NativePromptEnd {
 
 /// Decode ACP stop reasons without treating an unknown reason as success.
 fn prompt_outcome(reason: &str) -> PromptOutcome {
-    use forge_provider_api::turn::TurnCompletionReason;
+    use forge_provider_api::turn::TurnEndReason;
 
     match reason {
         "cancelled" => PromptOutcome::Cancelled,
-        "end_turn" => PromptOutcome::Completed(TurnCompletionReason::Normal),
-        "max_tokens" => PromptOutcome::Completed(TurnCompletionReason::TokenLimit),
-        "max_turn_requests" => PromptOutcome::Completed(TurnCompletionReason::RequestLimit),
-        "refusal" => PromptOutcome::Completed(TurnCompletionReason::Refusal),
+        "end_turn" => PromptOutcome::Completed(TurnEndReason::Normal),
+        "max_tokens" => PromptOutcome::Completed(TurnEndReason::TokenLimit),
+        "max_turn_requests" => PromptOutcome::Completed(TurnEndReason::RequestLimit),
+        "refusal" => PromptOutcome::Completed(TurnEndReason::Refusal),
         _ => PromptOutcome::Unknown,
     }
 }

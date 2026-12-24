@@ -15,11 +15,11 @@ use crate::transport::requests::{
     History, Model, OpenThread, UpdateThreadSettings, UpdatedThreadSettings,
 };
 use crate::transport::rpc::NativeRpc;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
-use forge_provider_api::generation::ReasoningSelection;
+use forge_provider_api::ReasoningSelection;
 use forge_provider_api::session::{BindingId, ModelSelection, SessionConfiguration};
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -36,7 +36,7 @@ impl CodexProvider {
         if session.isolated {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         let _admission = session.admission.lock().await;
@@ -45,7 +45,7 @@ impl CodexProvider {
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let current = session.configuration.lock().await.clone();
@@ -147,7 +147,7 @@ impl CodexProvider {
             )
             .await?;
             current_rpc.retire_routes();
-            let candidates = next_rpc.route_candidates();
+            let early_events = next_rpc.buffer_thread_events();
             let method = match &history {
                 NativeHistory::Virgin(_) => "thread/start",
                 NativeHistory::Established(_) => "thread/resume",
@@ -158,7 +158,7 @@ impl CodexProvider {
             let applied = applied.map_err(|source| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
                 .with_source(source)
             })?;
@@ -169,25 +169,25 @@ impl CodexProvider {
                 .ok_or_else(|| {
                     failure(
                         ProviderOperation::ThreadConfigure,
-                        ProviderFailureKind::Protocol,
+                        ProviderErrorKind::Protocol,
                     )
                 })?;
             let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned())
                 .map_err(|source| {
                     failure(
                         ProviderOperation::ThreadConfigure,
-                        ProviderFailureKind::Protocol,
+                        ProviderErrorKind::Protocol,
                     )
                     .with_source(source)
                 })?;
             if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             next_rpc.bind_root(next_id.as_str(), ProviderOperation::ThreadConfigure)?;
-            drop(candidates);
+            drop(early_events);
             let model_provider = applied.model_provider.clone();
             Ok::<_, ProviderError>((
                 next_id,
@@ -264,7 +264,7 @@ impl CodexProvider {
                         session,
                         failure(
                             ProviderOperation::ThreadConfigure,
-                            ProviderFailureKind::Runtime,
+                            ProviderErrorKind::Runtime,
                         ),
                         forge_provider_api::ProviderPhase::Collection,
                     ));
@@ -362,7 +362,7 @@ async fn require_collected_background(session: &CodexBinding) -> Result<(), Prov
     {
         return Err(configuration_preflight_error(failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::ResourceConflict,
+            ProviderErrorKind::ResourceConflict,
         )));
     }
     Ok(())
@@ -433,8 +433,8 @@ fn invalidate_configuration(
     session.fenced.store(true, Ordering::Release);
     // Replacement failure revokes lifecycle observation, even when the native transport
     // remains connected and the cause is rejection, authentication, or version validation.
-    session.sink.fail(events::EventDeliveryError::Execution(
-        forge_provider_api::ExecutionFault::CompletionUnconfirmed.with_cause(
+    session.sink.fail(events::EventSendError::Execution(
+        forge_provider_api::ExecutionError::ResultUnconfirmed.with_cause(
             "Codex binding configuration could not be completed",
             error.clone(),
         ),
@@ -475,9 +475,9 @@ fn invalidate_configuration(
 fn configuration_failure(
     error: &ProviderError,
     fallback_phase: forge_provider_api::ProviderPhase,
-) -> ProviderFailure {
+) -> ProviderOperationError {
     use forge_provider_api::ProviderPhase as Phase;
-    use forge_provider_api::version::{RuntimeProbeFailure, RuntimeVersionError};
+    use forge_provider_api::version::{RuntimeProbeError, RuntimeVersionError};
     let (kind, phase) = match error {
         ProviderError::Failure { failure: cause, .. } => (
             cause.kind(),
@@ -497,9 +497,9 @@ fn configuration_failure(
         ProviderError::Cleanup(report) => {
             return match report.origin() {
                 Some(origin) => configuration_failure(origin, fallback_phase),
-                None => ProviderFailure::new(
+                None => ProviderOperationError::new(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 )
                 .at_phase(
                     Phase::Collection,
@@ -510,59 +510,59 @@ fn configuration_failure(
         ProviderError::RuntimeVersion(version) => (
             match version {
                 RuntimeVersionError::Missing { .. } | RuntimeVersionError::Unsupported { .. } => {
-                    ProviderFailureKind::Initialization
+                    ProviderErrorKind::Initialization
                 }
-                RuntimeVersionError::Malformed { .. } => ProviderFailureKind::Protocol,
+                RuntimeVersionError::Malformed { .. } => ProviderErrorKind::Protocol,
                 RuntimeVersionError::Probe { failure, .. } => match failure {
-                    RuntimeProbeFailure::PermissionDenied => ProviderFailureKind::Authorization,
-                    RuntimeProbeFailure::Unavailable => ProviderFailureKind::Transport,
-                    RuntimeProbeFailure::TimedOut { .. } => ProviderFailureKind::Timeout,
+                    RuntimeProbeError::PermissionDenied => ProviderErrorKind::Authorization,
+                    RuntimeProbeError::Unavailable => ProviderErrorKind::Transport,
+                    RuntimeProbeError::TimedOut { .. } => ProviderErrorKind::Timeout,
                 },
             },
             Phase::TransportSetup,
         ),
         ProviderError::RuntimeLaunch { .. } => {
-            (ProviderFailureKind::Initialization, Phase::TransportSetup)
+            (ProviderErrorKind::Initialization, Phase::TransportSetup)
         }
         ProviderError::Execution(observation) => (observation.provider_kind(), Phase::Observation),
-        ProviderError::Delivery(delivery) => (
-            match delivery {
-                events::EventDeliveryError::Execution(observation) => {
+        ProviderError::EventSend(send_error) => (
+            match send_error {
+                events::EventSendError::Execution(observation) => {
                     return configuration_failure(
                         &ProviderError::Execution(observation.clone()),
                         Phase::Observation,
                     );
                 }
-                events::EventDeliveryError::Closed => ProviderFailureKind::Transport,
-                events::EventDeliveryError::OwnershipMismatch { .. } => {
-                    ProviderFailureKind::WrongInvocation
+                events::EventSendError::Closed => ProviderErrorKind::Transport,
+                events::EventSendError::OwnershipMismatch { .. } => {
+                    ProviderErrorKind::WrongInvocation
                 }
-                events::EventDeliveryError::Transport(_)
-                | events::EventDeliveryError::InvalidTransportData
-                | events::EventDeliveryError::IncompleteTransfer { .. } => {
-                    ProviderFailureKind::Protocol
+                events::EventSendError::Transport(_)
+                | events::EventSendError::InvalidTransportData
+                | events::EventSendError::IncompleteTransfer { .. } => {
+                    ProviderErrorKind::Protocol
                 }
-                events::EventDeliveryError::Empty => ProviderFailureKind::Runtime,
+                events::EventSendError::Empty => ProviderErrorKind::Runtime,
             },
             Phase::Observation,
         ),
-        ProviderError::Contract(_) => (ProviderFailureKind::Protocol, fallback_phase),
-        ProviderError::Unsupported(_) => (ProviderFailureKind::Policy, fallback_phase),
-        ProviderError::InputNotConsumed(None) => (ProviderFailureKind::Rejected, fallback_phase),
-        ProviderError::MutationUnconfirmed => (ProviderFailureKind::Unknown, Phase::Dispatch),
+        ProviderError::Contract(_) => (ProviderErrorKind::Protocol, fallback_phase),
+        ProviderError::Unsupported(_) => (ProviderErrorKind::Policy, fallback_phase),
+        ProviderError::InputNotConsumed(None) => (ProviderErrorKind::Rejected, fallback_phase),
+        ProviderError::MutationUnconfirmed => (ProviderErrorKind::Unknown, Phase::Dispatch),
         ProviderError::Cancelled | ProviderError::Interrupted => {
-            (ProviderFailureKind::Cancelled, fallback_phase)
+            (ProviderErrorKind::Cancelled, fallback_phase)
         }
-        ProviderError::Retryable(_) => (ProviderFailureKind::Runtime, fallback_phase),
+        ProviderError::Retryable(_) => (ProviderErrorKind::Runtime, fallback_phase),
     };
-    ProviderFailure::new(ProviderOperation::ThreadConfigure, kind)
+    ProviderOperationError::new(ProviderOperation::ThreadConfigure, kind)
         .at_phase(phase, forge_provider_api::FailureDisposition::Invalidated)
 }
 
 /// Reject model controls absent from the native protocol before acquiring resources.
 pub(super) fn validate_model_selection(selection: &ModelSelection) -> Result<(), ProviderError> {
     if selection.context_window.is_some() {
-        return Err(forge_provider_api::capability::UnsupportedCapability(
+        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
             forge_provider_api::capability::ProviderFeature::ContextWindowSelection,
         )
         .into());
@@ -582,18 +582,18 @@ pub(super) async fn resolve_model(
         Some(id) => models.iter().find(|entry| entry.model.id == id),
         None => models.iter().find(|entry| entry.model.is_default),
     }
-    .ok_or_else(|| failure(operation, ProviderFailureKind::Rejected))?;
+    .ok_or_else(|| failure(operation, ProviderErrorKind::Rejected))?;
     let supports_v2 = selected.supports_v2;
     let selected = &selected.model;
     selection
         .service_tier
         .validate_model(selected)
-        .map_err(|source| failure(operation, ProviderFailureKind::Policy).with_source(source))?;
+        .map_err(|source| failure(operation, ProviderErrorKind::Policy).with_source(source))?;
     let reasoning = match &selection.reasoning {
         ReasoningSelection::Default => selected.default_reasoning.clone(),
         ReasoningSelection::Level(level) => {
             if !selected.reasoning.contains(level) {
-                return Err(failure(operation, ProviderFailureKind::Policy));
+                return Err(failure(operation, ProviderErrorKind::Policy));
             }
             Some(level.clone())
         }

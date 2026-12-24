@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,22 +13,31 @@ use forge_plan::{
     PlanQuestionResponse,
 };
 
-use super::super::{exchange::ExchangeOwner, identity::row_id};
+use super::super::{exchange::ExchangeKey, identity::row_id};
 use super::{display, require_transaction};
 
-/// Read the latest active local interaction decision set in the supplied snapshot.
-pub fn latest(connection: &Connection, session: &str) -> Result<Option<(String, PlanElicitation)>> {
-    let row: Option<(i64, String)> = connection
-        .query_row(
-            "SELECT id, question_elicitation_json FROM exchange
+/// Load closed local interaction gates and open gates already held by the live owner.
+pub fn load(
+    connection: &Connection,
+    session: &str,
+    current: &BTreeMap<i64, PlanElicitation>,
+) -> Result<BTreeMap<i64, PlanElicitation>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT id, question_elicitation_json, closed_at_ms IS NOT NULL FROM exchange
          WHERE session_id = ?1 AND question_elicitation_json IS NOT NULL
-         ORDER BY id DESC LIMIT 1",
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(id, encoded)| Ok((id.to_string(), serde_json::from_str(&encoded)?)))
-        .transpose()
+           AND history_disposition = 0 AND retracted_at_ms IS NULL",
+    )?;
+    let mut gates = BTreeMap::new();
+    let rows = statement.query_map([session], |row| {
+        Ok((row.get(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+    })?;
+    for row in rows {
+        let (id, encoded, closed) = row?;
+        if closed || current.contains_key(&id) {
+            gates.insert(id, serde_json::from_str(&encoded)?);
+        }
+    }
+    Ok(gates)
 }
 
 /// Read the addressed interaction gate, including answers awaiting continuation.
@@ -91,7 +102,7 @@ pub fn save(
     ensure!(updated == 1, "interaction question has no owning exchange");
     save_display(
         connection,
-        ExchangeOwner {
+        ExchangeKey {
             session_id: session,
             exchange_id,
         },
@@ -198,16 +209,16 @@ fn display_revision(
 
 fn save_display(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     elicitation: &PlanElicitation,
     revision: u64,
     introduced_at: i64,
-    observed_at: i64,
+    event_at_ms: i64,
     plan_id: Option<&str>,
 ) -> Result<()> {
     // The workflow owns answers and can rebuild an uncommitted presentation on revision.
-    let session = owner.session_id;
-    let exchange = row_id(owner.exchange_id)?;
+    let session = exchange_key.session_id;
+    let exchange = row_id(exchange_key.exchange_id)?;
     let set_id = &elicitation.question_set.id;
     let mut previous_answers = std::collections::HashMap::new();
     for question in display::set(connection, session, exchange, set_id)? {
@@ -277,7 +288,7 @@ fn save_display(
                         &id,
                         &content,
                         answer,
-                        observed_at,
+                        event_at_ms,
                         previous_answers.get(&question.id),
                     )?
                 }
@@ -294,7 +305,7 @@ fn save_display_answer(
     id: &QuestionId,
     content: &QuestionContent,
     decision: &PlanQuestionAnswer,
-    observed_at: i64,
+    answered_at_ms: i64,
     previous: Option<&display::SavedQuestionMessage>,
 ) -> Result<display::Resolution> {
     let answer = match &decision.response {
@@ -331,7 +342,7 @@ fn save_display_answer(
                     reply_to: None,
                 },
                 content.revision,
-                observed_at,
+                answered_at_ms,
             )?;
             message_id
         }
@@ -365,7 +376,7 @@ pub fn plan_lifecycle_display(connection: &Connection, event: &PlanLifecycleReco
                 )?;
                 save_display(
                     connection,
-                    ExchangeOwner {
+                    ExchangeKey {
                         session_id: &event.session_id,
                         exchange_id: &anchor.exchange_id,
                     },
@@ -421,7 +432,7 @@ pub fn plan_answer_display(
     let (revision, _) = display_revision(connection, session, exchange, set_id, now)?;
     save_display(
         connection,
-        ExchangeOwner {
+        ExchangeKey {
             session_id: session,
             exchange_id: &exchange.to_string(),
         },

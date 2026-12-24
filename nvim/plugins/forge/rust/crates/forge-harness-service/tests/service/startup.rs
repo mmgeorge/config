@@ -2,7 +2,7 @@
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     provider::Provider,
     session::{BindingId, InputAcceptance, PromptRequest, SessionRequest},
 };
@@ -82,9 +82,9 @@ impl Provider for StartupProvider {
             return Err(provisional_open_cancellation());
         }
         Err(ProviderError::from_failure(
-            ProviderFailure::new(
+            ProviderOperationError::new(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::SessionMissing,
+                ProviderErrorKind::SessionMissing,
             ),
             Some(MISSING_THREAD_MESSAGE.into()),
         ))
@@ -99,7 +99,7 @@ impl Provider for StartupProvider {
         context.check_admission(ProviderOperation::TurnStart)?;
         Err(startup_failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
     async fn thread_configure(
@@ -111,7 +111,7 @@ impl Provider for StartupProvider {
         context.check_admission(ProviderOperation::ThreadConfigure)?;
         Err(startup_failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
     async fn thread_close(
@@ -136,7 +136,7 @@ impl Provider for StartupProvider {
         context.check_admission(ProviderOperation::TurnInterrupt)?;
         Err(startup_failure(
             ProviderOperation::TurnInterrupt,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
     async fn shutdown(
@@ -151,14 +151,14 @@ impl Provider for StartupProvider {
     }
 }
 
-fn startup_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+fn startup_failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     ProviderError::failure(operation, kind)
 }
 
 fn provisional_open_cancellation() -> ProviderError {
-    ProviderFailure::new(
+    ProviderOperationError::new(
         ProviderOperation::ThreadOpen,
-        ProviderFailureKind::Cancelled,
+        ProviderErrorKind::Cancelled,
     )
     .at_phase(
         forge_provider_api::ProviderPhase::Collection,
@@ -265,7 +265,7 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
 pub(super) async fn saved_session(
     client: &mut Client,
     source: &str,
-) -> Result<forge_harness::session::HarnessSession> {
+) -> Result<forge_harness::session::SessionInfo> {
     use forge_harness::protocol::session::{NewSessionRequest, StopSession};
     let session = open_attached(
         client,
@@ -284,7 +284,7 @@ pub(super) async fn saved_session(
 pub(super) async fn open_attached(
     client: &mut Client,
     request: forge_harness::protocol::session::NewSessionRequest,
-) -> Result<forge_harness::session::HarnessSession> {
+) -> Result<forge_harness::session::SessionInfo> {
     use forge_harness::protocol::session::{NewSessionRequest, SessionSnapshot};
     #[derive(serde::Serialize)]
     struct Opening {
@@ -344,7 +344,7 @@ struct Attachment {
 async fn attach_interactive(
     client: &mut Client,
     root: &tempfile::TempDir,
-) -> Result<(String, forge_harness::history::SqliteStore)> {
+) -> Result<(String, forge_harness::history::HistoryStore)> {
     let options = initialize(root)?;
     let data_root = std::path::PathBuf::from(&options.data_root);
     let opened = client.service.open_interactive_session(1, options).await?;
@@ -373,7 +373,7 @@ async fn attach_interactive(
         clippy::disallowed_methods,
         reason = "observe the provisional session through an independent history reader"
     )]
-    let store = forge_harness::history::SqliteStore::read_only(&data_root)?;
+    let store = forge_harness::history::HistoryStore::read_only(&data_root)?;
     Ok((session, store))
 }
 
@@ -403,7 +403,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
                 if fail {
                     Err(startup_failure(
                         ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ))
                 } else {
                     Ok(())
@@ -420,7 +420,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
     let receipt = client
         .rpc(
             Some(&session),
-            ApplyInput::submit("garden", "Water seedlings", InputIntent::Auto),
+            ApplyInput::submit("garden", "Water seedlings", InputIntent::Auto)?,
         )
         .await?;
     assert!(receipt.error.is_none());
@@ -454,12 +454,12 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
         assert!(turns.try_recv().is_err());
         assert!(store.list_exchange(&session)?.is_empty());
         let queue = client.rpc(Some(&session), GetInput {}).await?;
-        let mut follow_up = ApplyInput::submit("flowers", "Plant flowers", InputIntent::Auto);
+        let mut follow_up = ApplyInput::submit("flowers", "Plant flowers", InputIntent::Auto)?;
         follow_up.operation.control_revision = queue.control_revision;
         follow_up.operation.after_control = queue.control_operation_id;
         let resumed = client.rpc(Some(&session), follow_up).await?;
         assert!(resumed.error.is_none());
-        let turn = turns.recv().await.context("new input was not delivered")?;
+        let turn = turns.recv().await.context("new input did not reach the provider")?;
         assert_eq!(turn.input.label(), "Plant flowers");
         assert_eq!(
             settled(&store, &session, 1).await?[0].prompt,
@@ -469,7 +469,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
         let turn = turns
             .recv()
             .await
-            .context("admitted input was not delivered")?;
+            .context("admitted input did not reach the provider")?;
         assert_eq!(turn.input.label(), "Water seedlings");
         let saved = store
             .load_session(&session)?
@@ -495,7 +495,7 @@ async fn successful_interactive_open_releases_the_live_draft_after_session_commi
 }
 
 #[tokio::test]
-async fn stop_before_interactive_open_restores_the_draft_without_dispatch() -> Result<()> {
+async fn stop_before_interactive_open_restores_the_unsent_draft() -> Result<()> {
     provisional_input(false, true).await
 }
 

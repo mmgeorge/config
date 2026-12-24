@@ -1,4 +1,4 @@
-/// Preserve message meaning independently of active-turn delivery.
+/// Preserve message meaning independently of the active-turn route.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UserInputContent {
@@ -48,7 +48,7 @@ impl UserInputContent {
         }
     }
 
-    /// Preserve semantic input content when recording an active-turn delivery.
+    /// Preserve semantic input content when recording an the active-turn route.
     pub fn exchange_input(&self) -> (crate::InputIntent, String) {
         match self {
             Self::UserText { text } => (crate::InputIntent::user_text(text.clone()), text.clone()),
@@ -68,7 +68,7 @@ impl UserInputContent {
     }
 }
 
-/// Freeze the answered revision and its display value with the exact delivered reply.
+/// Freeze the answered revision and its display value with the exact provider reply.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionReplyContent {

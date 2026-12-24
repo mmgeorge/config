@@ -1,21 +1,21 @@
 //! Control native work independently of host event logging.
 use forge_provider_api::{
     OperationCancellation, OperationCancellationSource, OperationContext, OperationId,
-    ProviderError, ProviderFailureKind, ProviderOperation,
+    ProviderError, ProviderErrorKind, ProviderOperation,
 };
-use forge_thread_identity::{ScopeOwner, ThreadOwner};
+use forge_thread_identity::{ThreadScope, ThreadIdentity};
 use std::time::Duration;
 
 #[derive(Debug)]
-struct RegistryLockPoisoned;
+struct RegistryLockError;
 
-impl std::fmt::Display for RegistryLockPoisoned {
+impl std::fmt::Display for RegistryLockError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("provider operation registry lock is poisoned")
     }
 }
 
-impl std::error::Error for RegistryLockPoisoned {}
+impl std::error::Error for RegistryLockError {}
 
 /// Retain exact request identity and generation for operation-scoped native warnings.
 #[derive(Default)]
@@ -58,7 +58,7 @@ impl OperationRegistry {
         id: &OperationId,
         binding: &forge_provider_api::SessionBinding,
     ) -> Result<(), ProviderError> {
-        let owner = ThreadOwner::from_thread_id(&binding.thread_id)
+        let owner = ThreadIdentity::from_thread_id(&binding.thread_id)
             .map_err(|_| operation_ownership_failure())?;
         self.bind_open_owner(id, binding.id.clone(), Some(&owner))
     }
@@ -67,7 +67,7 @@ impl OperationRegistry {
         &self,
         id: &OperationId,
         binding: forge_provider_api::BindingId,
-        owner: Option<&ThreadOwner>,
+        owner: Option<&ThreadIdentity>,
     ) -> Result<(), ProviderError> {
         let mut records = self
             .records
@@ -76,7 +76,7 @@ impl OperationRegistry {
         let original = records
             .get_mut(id)
             .ok_or_else(|| operation_ownership_failure())?;
-        if owner.is_some_and(|owner| original.scope.owner() != *owner)
+        if owner.is_some_and(|owner| original.scope.thread() != *owner)
             || original
                 .binding
                 .as_ref()
@@ -92,8 +92,8 @@ impl OperationRegistry {
         &self,
         id: &OperationId,
         binding: &forge_provider_api::BindingId,
-        owner: &ThreadOwner,
-    ) -> Result<forge_provider_api::EventScope, forge_provider_api::events::EventDeliveryError>
+        owner: &ThreadIdentity,
+    ) -> Result<forge_provider_api::EventScope, forge_provider_api::events::EventSendError>
     {
         let records = self
             .records
@@ -102,7 +102,7 @@ impl OperationRegistry {
         let original = records
             .get(id)
             .ok_or_else(|| operation_warning_conflict())?;
-        if original.binding.as_ref() != Some(binding) || original.scope.owner() != *owner {
+        if original.binding.as_ref() != Some(binding) || original.scope.thread() != *owner {
             return Err(operation_warning_conflict());
         }
         Ok(forge_provider_api::EventScope::SessionOperation {
@@ -177,7 +177,7 @@ impl OperationControl {
         let (cancellation, observer) = OperationCancellation::channel();
         let context = match timeout {
             Some(timeout) => OperationContext::new(id, timeout, observer)
-                .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Rejected))?,
+                .map_err(|_| ProviderError::failure(operation, ProviderErrorKind::Rejected))?,
             None => OperationContext::unbounded(id, observer),
         };
         Ok(Self {
@@ -206,23 +206,23 @@ impl OperationControl {
 /// Reject operation identity reassignment before dispatch.
 #[track_caller]
 fn operation_ownership_failure() -> ProviderError {
-    ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
+    ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
 }
 /// Reject an unregistered, foreign, or retired-generation operation warning.
 #[track_caller]
-fn operation_warning_conflict() -> forge_provider_api::events::EventDeliveryError {
-    forge_provider_api::events::EventDeliveryError::Execution(
-        forge_provider_api::ExecutionFault::ownership_conflict(),
+fn operation_warning_conflict() -> forge_provider_api::events::EventSendError {
+    forge_provider_api::events::EventSendError::Execution(
+        forge_provider_api::ExecutionError::ownership_conflict(),
     )
 }
 
 fn operation_registry_lock_failure() -> ProviderError {
-    ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
-        .with_source(RegistryLockPoisoned)
+    ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
+        .with_source(RegistryLockError)
 }
 
-fn operation_warning_lock_failure() -> forge_provider_api::events::EventDeliveryError {
-    forge_provider_api::events::EventDeliveryError::transport(RegistryLockPoisoned)
+fn operation_warning_lock_failure() -> forge_provider_api::events::EventSendError {
+    forge_provider_api::events::EventSendError::transport(RegistryLockError)
 }
 
 #[cfg(test)]
@@ -253,11 +253,11 @@ mod tests {
                 Some(&error as &(dyn std::error::Error + 'static)),
                 |error| { (*error).source() }
             )
-            .any(|cause| cause.downcast_ref::<RegistryLockPoisoned>().is_some())
+            .any(|cause| cause.downcast_ref::<RegistryLockError>().is_some())
         );
         assert_eq!(
             error.primary_failure().unwrap().kind(),
-            ProviderFailureKind::Runtime
+            ProviderErrorKind::Runtime
         );
     }
 }

@@ -151,7 +151,7 @@ impl EmbeddedRegion {
             .extend(block.text.rows().map(|line| format!("{prefix}{line}")));
     }
 
-    /// Get the projected rows and their absolute metadata for one publication.
+    /// Get the rendered rows and their absolute metadata for one publication.
     pub fn into_parts(self) -> (Vec<String>, BlockMetadata) {
         (self.text, self.metadata)
     }
@@ -159,7 +159,7 @@ impl EmbeddedRegion {
 
 /// Hide closed child bodies while keeping every surviving Markdown coordinate
 /// and the owning message's action range in the same row space.
-pub fn project_children(
+pub fn apply_child_folds(
     block: &mut BufferBlock,
     expanded: impl Fn(&str) -> Option<bool>,
 ) -> Result<(), crate::ContractError> {

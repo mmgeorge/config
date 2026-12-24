@@ -24,9 +24,9 @@ pub(crate) fn interrupt_ownership_failure(error: &ProviderError) -> bool {
         ProviderError::Execution(_) => true,
         ProviderError::Failure { failure, .. } => matches!(
             failure.kind(),
-            forge_provider_api::ProviderFailureKind::WrongInvocation
-                | forge_provider_api::ProviderFailureKind::SessionMissing
-                | forge_provider_api::ProviderFailureKind::BindingClosed
+            forge_provider_api::ProviderErrorKind::WrongInvocation
+                | forge_provider_api::ProviderErrorKind::SessionMissing
+                | forge_provider_api::ProviderErrorKind::BindingClosed
         ),
         _ => false,
     }

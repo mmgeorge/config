@@ -103,7 +103,7 @@ fn apply_suggestion(
         pages == retained.map_or(1, |stream| stream.pages() + 1),
         "stale suggestion extent"
     );
-    let next = forge_diff_view::view::suggestion::project(rendered, target, retained, pages)?;
+    let next = forge_diff_view::view::suggestion::embed_preview(rendered, target, retained, pages)?;
     ensure!(
         retained.is_none() || next.is_some(),
         "suggestion fence changed"
@@ -154,7 +154,7 @@ pub(crate) async fn render(
             RequestEventName::MarkdownPreviewProgress,
             payload,
         )?);
-        // The final response also supports multipart delivery when the interim frame cannot fit.
+        // The final response also supports multipart transfer when the interim frame cannot fit.
         sink.send_inline(&event, None).await?;
     }
     let output = markdown_math.resolve(&rendered.math).await;
@@ -174,7 +174,7 @@ pub(crate) async fn render(
             forge_markdown::suggestion::interpret(&rendered.suggestion_fence, target)
     {
         let id = forge_markdown::suggestion::target_id(&rendered.block.id);
-        let preview = forge_harness::session::presentation::resolve_suggestion(
+        let preview = forge_harness::session::timeline::resolve_suggestion(
             &edit,
             &id,
             Some(workspace),

@@ -113,7 +113,7 @@ impl PermissionStore {
     /// every other writer's change. It re-evaluates the approved request and fails when that
     /// request is now denied; rule changes that do not affect the request leave the approval
     /// valid.
-    pub(crate) fn commit_approval(
+    pub(crate) fn validate_and_save_approval(
         &mut self,
         admit: impl FnOnce(&Self) -> Result<()>,
         rules: &[(String, String, PermissionDecision)],

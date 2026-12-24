@@ -48,13 +48,13 @@ async fn dropped_observer_does_not_cancel_or_repeat_native_work() {
     let count = Arc::new(AtomicUsize::new(0));
     let native_count = count.clone();
     let interruptions = Arc::new(AtomicUsize::new(0));
-    let observed_interruptions = interruptions.clone();
+    let interruption_count = interruptions.clone();
     let owner = store.clone();
-    let observed_context = operation.clone();
+    let observer_context = operation.clone();
     let observer = tokio::spawn(async move {
         owner
             .observe(
-                observed_context,
+                observer_context,
                 ProviderOperation::ThreadFork,
                 1_u8,
                 async move {
@@ -64,7 +64,7 @@ async fn dropped_observer_does_not_cancel_or_repeat_native_work() {
                     Ok(7_u8)
                 },
                 move |reason| {
-                    observed_interruptions.fetch_add(1, Ordering::AcqRel);
+                    interruption_count.fetch_add(1, Ordering::AcqRel);
                     interrupted(reason)
                 },
             )
@@ -90,74 +90,10 @@ async fn dropped_observer_does_not_cancel_or_repeat_native_work() {
     assert_eq!(interruptions.load(Ordering::Acquire), 0);
 }
 
-/// Report both failed utility workers when one generation releases its private operations.
-#[tokio::test]
-async fn generation_release_retains_each_failed_worker() {
-    use forge_provider_api::catalog::QueryContext;
-    use forge_provider_api::provider::TemporaryGenerationOperations;
-    use forge_provider_api::{BindingId, ProviderFailureKind};
-
-    let models = Store::new();
-    let close = Store::new();
-    let (_models_source, models_operation) = context("temporary-models");
-    let (_close_source, close_operation) = context("temporary-close");
-    let binding = BindingId::new("temporary-binding").unwrap();
-    assert!(
-        models
-            .observe(
-                models_operation.clone(),
-                ProviderOperation::ModelList,
-                QueryContext::Binding(binding.clone()),
-                async { panic!("model worker failed") },
-                interrupted,
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        close
-            .observe(
-                close_operation.clone(),
-                ProviderOperation::ThreadClose,
-                binding,
-                async { panic!("close worker failed") },
-                interrupted,
-            )
-            .await
-            .is_err()
-    );
-
-    let error = TemporaryGenerationOperations {
-        models: Some(models_operation.id().clone()),
-        close: Some(close_operation.id().clone()),
-        ..Default::default()
-    }
-    .release(&Store::new(), &models, &Store::new(), &close)
-    .await
-    .unwrap_err();
-    let ProviderError::Combined { primary, secondary } = error else {
-        panic!("release lost an independent worker failure");
-    };
-    assert_eq!(secondary.len(), 1);
-    for (error, operation) in std::iter::once(*primary)
-        .chain(secondary)
-        .zip([ProviderOperation::ModelList, ProviderOperation::ThreadClose])
-    {
-        let ProviderError::Failure { failure, .. } = error else {
-            panic!("release lost the typed collection failure");
-        };
-        assert_eq!(
-            failure,
-            forge_provider_api::ProviderFailure::new(operation, ProviderFailureKind::Runtime)
-                .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated),
-        );
-    }
-}
-
 /// Keep a retained worker's join failure typed through the authoritative operation result.
 #[tokio::test]
 async fn retained_worker_panic_keeps_its_join_error_source() {
-    use forge_provider_api::ProviderFailureKind;
+    use forge_provider_api::ProviderErrorKind;
     use std::error::Error;
 
     let store = Store::<u8, u8>::new();
@@ -175,7 +111,7 @@ async fn retained_worker_panic_keeps_its_join_error_source() {
     let ProviderError::Failure { failure, .. } = &error else {
         panic!("worker join did not retain the classified failure");
     };
-    assert_eq!(failure.kind(), ProviderFailureKind::Runtime);
+    assert_eq!(failure.kind(), ProviderErrorKind::Runtime);
     assert!(
         error
             .source()

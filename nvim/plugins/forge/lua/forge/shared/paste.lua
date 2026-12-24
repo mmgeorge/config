@@ -1,4 +1,4 @@
----Dispatch one terminal paste to the owner that accepted its first phase.
+---Send all phases of a terminal paste to the buffer that accepted the first.
 local M = {}
 local subscribers = {}
 local active

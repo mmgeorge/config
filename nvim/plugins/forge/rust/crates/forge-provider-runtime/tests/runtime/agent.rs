@@ -3,7 +3,7 @@ use forge_provider_api::{
     InvocationScope, ItemEvent, ItemId, ItemStart, ProviderEvent, TurnEvent, TurnResult, events,
     testing::root_thread, turn::TurnOutcome,
 };
-use forge_provider_runtime::agent::ObservedAgent;
+use forge_provider_runtime::agent::AgentPublisher;
 
 /// Siblings may use identical local item IDs without sharing completion.
 #[tokio::test]
@@ -18,7 +18,7 @@ async fn native_siblings_keep_item_ownership_and_independent_collection() {
             definition: AgentProfile::Pending, nickname: Some(name.into()), task: None,
             parent_agent_id: None, delegation: None, thread_id: None,
         };
-        let agent = ObservedAgent::start(
+        let agent = AgentPublisher::start(
             &sink, &parent, AgentId::new(name).unwrap(), description, 1,
         ).await.unwrap();
         assert!(matches!(stream.recv().await.unwrap().unwrap().event,
@@ -66,7 +66,7 @@ async fn pending_agent_profile_is_published_after_resolution() {
         thread_id: None,
     };
     let id = AgentId::new("north").unwrap();
-    let mut agent = ObservedAgent::start(&sink, &parent, id.clone(), description, 1).await.unwrap();
+    let mut agent = AgentPublisher::start(&sink, &parent, id.clone(), description, 1).await.unwrap();
     let started = stream.recv().await.unwrap().unwrap().event;
     assert!(matches!(started, ProviderEvent::Agent { event: AgentEvent::Lifecycle {
         event: AgentLifecycleEvent::Started { agent, .. },

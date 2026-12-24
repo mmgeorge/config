@@ -109,15 +109,15 @@ impl<CommandContext: Eq> Eq for CommandCheck<CommandContext> {}
 
 /// Look up captured output while the check supervisor still owns its record.
 #[derive(Clone, Default)]
-pub struct ResidentCheckRuns(
+pub struct LiveCheckRuns(
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<CheckRun>>>>,
 );
 
-impl ResidentCheckRuns {
+impl LiveCheckRuns {
     pub fn remember(&self, run: &std::sync::Arc<CheckRun>) {
         self.0
             .lock()
-            .expect("resident check lock poisoned")
+            .expect("cached check lock poisoned")
             .insert(run.id.clone(), std::sync::Arc::downgrade(run));
     }
 
@@ -125,10 +125,10 @@ impl ResidentCheckRuns {
         let live = self
             .0
             .lock()
-            .expect("resident check lock poisoned")
+            .expect("cached check lock poisoned")
             .get(&run.id)
             .and_then(std::sync::Weak::upgrade);
-        let Some(live) = live.filter(|live| live.owner == run.owner) else {
+        let Some(live) = live.filter(|live| live.placement == run.placement) else {
             return;
         };
         for (command, captured) in run.commands.iter_mut().zip(&live.commands) {
@@ -266,7 +266,7 @@ impl<CommandContext> CommandCheck<CommandContext> {
         findings
     }
 
-    /// Advances only running commands and retains recorded completion timestamps.
+    /// Advance only running commands and preserve their recorded finish times.
     pub fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
         let started_at_ms = self.started_at_ms?;
         let completed_at_ms = self
@@ -281,7 +281,8 @@ impl<CommandContext> CommandCheck<CommandContext> {
 pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Option<CheckCommand>> {
     pub id: String,
     /// Destination and source position captured before check execution begins.
-    pub owner: Box<crate::timeline::TimelineOwner>,
+    #[serde(rename = "owner")]
+    pub placement: Box<crate::timeline::TimelinePlacement>,
     pub revision: u32,
     #[serde(default)]
     pub context: RunContext,
@@ -316,7 +317,8 @@ pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Optio
 ))]
 struct RawCheckRun<RunContext, CommandContext> {
     id: String,
-    owner: Box<crate::timeline::TimelineOwner>,
+    #[serde(rename = "owner")]
+    placement: Box<crate::timeline::TimelinePlacement>,
     revision: u32,
     #[serde(default)]
     context: RunContext,
@@ -350,7 +352,7 @@ where
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let RawCheckRun {
             id,
-            owner,
+            placement,
             revision,
             context,
             lifecycle,
@@ -371,7 +373,7 @@ where
         } = RawCheckRun::<RunContext, CommandContext>::deserialize(deserializer)?;
         if let Some(planned) = &planned_tests {
             planned
-                .validate_context(context.clone().into().as_ref(), &owner, &workspace)
+                .validate_context(context.clone().into().as_ref(), &placement, &workspace)
                 .map_err(serde::de::Error::custom)?;
             planned
                 .validate_commands(&commands)
@@ -379,7 +381,7 @@ where
         }
         Ok(Self {
             id,
-            owner,
+            placement,
             revision,
             context,
             lifecycle,
@@ -412,7 +414,7 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
         findings
     }
 
-    /// Ends an interrupted run once, including cancellation during check preparation.
+    /// Ends an interrupted run once, including cancellation before a command starts.
     pub fn interrupt(&mut self) {
         if self.state == CheckState::Interrupted {
             return;
@@ -467,11 +469,12 @@ pub struct CheckCommand {
     /// Process outcome, absent while waiting or when no process outcome was established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<forge_protocol::checks::ProcessOutcome>,
-    /// Record whether this invocation verifies inputs or prepares changed source.
+    /// Record whether this invocation verifies inputs or edits source.
     pub purpose: super::CheckPurpose,
-    /// Retain source snapshots even when preparation fails or is interrupted.
+    /// Retain source snapshots when a source edit fails or is interrupted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation: Option<SetupCheckpoints>,
+    #[serde(rename = "preparation")]
+    pub edit_checkpoints: Option<CheckEditCheckpoints>,
     #[serde(default)]
     /// Configured operation before named inputs resolve.
     pub operation: Option<super::CheckOperation>,
@@ -493,10 +496,10 @@ pub struct CheckCommand {
     pub depends_on: Vec<String>,
 }
 
-/// Distinguish an unfinished preparation capture from known edits or capture failure.
+/// Record the checkpoint before a check edits files and the outcome of capturing its edits.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum SetupCheckpoints {
+pub enum CheckEditCheckpoints {
     /// The command may have started, but no after-snapshot was recorded yet.
     Started {
         before: Box<forge_checkpoint::CheckpointRecord>,
@@ -669,15 +672,15 @@ impl CommandCheck {
         if let Some(evidence) = &self.evidence {
             visit(&evidence.checkpoint)?;
         }
-        if let Some(preparation) = self
+        if let Some(edit_checkpoints) = self
             .context
             .as_ref()
-            .and_then(|context| context.preparation.as_ref())
+            .and_then(|context| context.edit_checkpoints.as_ref())
         {
-            match preparation {
-                SetupCheckpoints::Started { before }
-                | SetupCheckpoints::Unknown { before, error: _ } => visit(before)?,
-                SetupCheckpoints::Captured { before, after } => {
+            match edit_checkpoints {
+                CheckEditCheckpoints::Started { before }
+                | CheckEditCheckpoints::Unknown { before, error: _ } => visit(before)?,
+                CheckEditCheckpoints::Captured { before, after } => {
                     visit(before)?;
                     visit(after)?;
                 }
@@ -755,7 +758,8 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     }
 }
 
-pub type PreparedCheckRun = CheckRun<CheckRunContext, CheckCommand>;
+/// A queued or running check with the context required to execute its commands.
+pub type LiveCheckRun = CheckRun<CheckRunContext, CheckCommand>;
 
 impl<CommandContext> CommandCheck<CommandContext> {
     fn map_context<NextContext>(
@@ -790,7 +794,7 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     ) -> CheckRun<NextRun, NextCommand> {
         CheckRun {
             id: self.id,
-            owner: self.owner,
+            placement: self.placement,
             revision: self.revision,
             context: run_context(self.context),
             lifecycle: self.lifecycle,
@@ -815,48 +819,8 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
         }
     }
 }
-impl PreparedCheckRun {
+impl LiveCheckRun {
     pub fn into_record(self) -> CheckRun {
         self.map_context(Some, Some)
-    }
-}
-
-impl TryFrom<CheckRun> for PreparedCheckRun {
-    type Error = crate::ExchangeError;
-    fn try_from(mut run: CheckRun) -> crate::error::Result<Self> {
-        let context = run
-            .context
-            .take()
-            .ok_or_else(|| crate::error::rejected!("legacy check run has no execution context"))?;
-        let commands = std::mem::take(&mut run.commands)
-            .into_iter()
-            .map(|mut command| {
-                let context = command.context.take().ok_or_else(|| {
-                    crate::error::rejected!("legacy command has no execution context")
-                })?;
-                Ok(command.map_context(|_| context))
-            })
-            .collect::<crate::error::Result<Vec<_>>>()?;
-        Ok(CheckRun {
-            id: run.id,
-            owner: run.owner,
-            revision: run.revision,
-            context,
-            lifecycle: run.lifecycle,
-            shell: run.shell,
-            executable: run.executable,
-            workspace: run.workspace,
-            environment_digest: run.environment_digest,
-            started_at_ms: run.started_at_ms,
-            completed_at_ms: run.completed_at_ms,
-            cancelled_inputs: run.cancelled_inputs,
-            cancelled_run_id: run.cancelled_run_id,
-            state: run.state,
-            progress: run.progress,
-            planned_tests: run.planned_tests,
-            workspace_identity: run.workspace_identity,
-            workspace_digest: run.workspace_digest,
-            commands,
-        })
     }
 }

@@ -152,7 +152,7 @@ end
 ---@param kind GithubPickerKind
 local function open_picker(kind)
   local cwd = vim.fn.getcwd()
-  local repository = repo_cache.completion_repo(0, cwd)
+  local repository = repo_cache.active_repo(0, cwd)
   local view = require("github.picker_preview").attach(cwd)
   local pages = { repo = { entries = {} }, all = { entries = {} } }
   local by_id = {}
@@ -493,7 +493,7 @@ function M.issues(args)
   end
   if target then
     local cwd = vim.fn.getcwd()
-    local repo = target.repo or repo_cache.completion_repo(0, cwd)
+    local repo = target.repo or repo_cache.active_repo(0, cwd)
     if repo then
       open_issue_document(repo, target.number, cwd)
       return

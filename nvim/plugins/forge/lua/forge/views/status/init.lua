@@ -80,7 +80,7 @@ end
 ---@field request_queue? function[]
 ---@field request_active? string|false
 ---@field opening_failed? boolean Initial request failed before a usable snapshot arrived.
----@field stashes? ForgeStatusStashController
+---@field stashes? ForgeStatusStashes
 ---@field finish_open? fun(failure?: string) Completes startup timing on ready, failure, or close.
 ---@field fold_open? {window: table<integer, boolean>, command: string}
 ---@field navigation? ForgeStatusNavigation
@@ -157,10 +157,10 @@ local function request(state, params, callback, operation, prepare)
     else
       state.request_active = params.operation or method
     end
-    local delivered, dispatched = false, false
+    local received, request_returned = false, false
     local function receive(result, failure)
-      if delivered then return end
-      delivered = true
+      if received then return end
+      received = true
       local received_at = vim.uv.hrtime()
       require("forge.startup_log").write("status.response", { document = state.document, operation = params.operation,
         error = failure, elapsed_ms = math.floor((vim.uv.hrtime() - request_started) / 1e6) })
@@ -199,7 +199,7 @@ local function request(state, params, callback, operation, prepare)
             elapsed_us = math.floor((vim.uv.hrtime() - callback_started) / 1000) })
         end
       end
-      if dispatched and not vim.in_fast_event() then deliver() else vim.schedule(deliver) end
+      if request_returned and not vim.in_fast_event() then deliver() else vim.schedule(deliver) end
     end
     if not host_current(state) then receive(nil) return end
     local ok, failure = pcall(function()
@@ -210,7 +210,7 @@ local function request(state, params, callback, operation, prepare)
         })
       end)
     end)
-    dispatched = true
+    request_returned = true
     if not ok then receive(nil, tostring(failure)) end
   end
   local can_parallel = params.operation == "demand"
@@ -352,20 +352,20 @@ local function close_view(state, window, view)
 end
 
 
-local function log_apply(update, result, started, applying, batch_size, dispatched)
+local function log_apply(update, result, started, applying, batch_size, received_at)
   require("forge.startup_log").write("status.delivery.apply", { document = update.document,
     operation = update.operation_id, phase = update.phase, revision = update.delta.next,
-    callback_wait_us = dispatched and math.floor((started - dispatched) / 1000),
+    callback_wait_us = received_at and math.floor((started - received_at) / 1000),
     generations_us = math.floor((applying - started) / 1000), buffer_apply_us = math.floor((vim.uv.hrtime() - applying) / 1000),
     batch_size = batch_size, status = result.kind, text_edits = result.edits, metadata_edits = result.metadata_edits })
 end
 
-local function publish_updates(state, usable, dispatched)
+local function publish_updates(state, usable, received_at)
   local started = vim.uv.hrtime()
   local generations = demand_generations(state, usable)
   local applying = vim.uv.hrtime()
   local result = buffer.apply_updates(state.replica, usable)
-  if perf.enabled("diff") then log_apply(usable[#usable], result, started, applying, #usable, dispatched) end
+  if perf.enabled("diff") then log_apply(usable[#usable], result, started, applying, #usable, received_at) end
   if result.kind == "Desynchronized" then
     recover(state)
     for _, owner in pairs(state.replica.commit) do if owner.snapshot then recover_commit(state, owner) end end
@@ -377,8 +377,8 @@ local function publish_updates(state, usable, dispatched)
     local owner = history.owner(state.replica, update.document)
     if not owner and update.phase == "accepted" then accepted_visible(state, update.operation_id) end
     if update.phase == "settled" and state.applied_operation then state.applied_operation[update.operation_id] = nil end
-    for _, delivery in ipairs(update.body or {}) do
-      state.done[owner and history.file_key(owner, delivery.file) or delivery.file] = delivery.more ~= true
+    for _, body_page in ipairs(update.body or {}) do
+      state.done[owner and history.file_key(owner, body_page.file) or body_page.file] = body_page.more ~= true
     end
   end
   local last = usable[#usable]
@@ -389,7 +389,7 @@ local function publish_updates(state, usable, dispatched)
   M.demand(state)
 end
 
-apply_diff_updates = function(state, updates, dispatched)
+apply_diff_updates = function(state, updates, received_at)
   local queued = state.diff_update or {}
   state.diff_update = nil
   vim.list_extend(queued, updates)
@@ -405,7 +405,7 @@ apply_diff_updates = function(state, updates, dispatched)
     return left.document < right.document
   end)
   -- Only the newest generation of each file can still be demanded. Keep
-  -- each delivery on its owning delta for revision and origin validation.
+  -- each response on its owning delta for revision and origin validation.
   local latest = {}
   for _, update in ipairs(queued) do
     if update.document == state.document and update.delta.next > state.replica.revision then
@@ -427,10 +427,10 @@ apply_diff_updates = function(state, updates, dispatched)
     if state.deferred_updates then
       vim.list_extend(queued, state.deferred_updates)
       state.deferred_updates = nil
-      return apply_diff_updates(state, queued, dispatched)
+      return apply_diff_updates(state, queued, received_at)
     end
     local change = pending[index]
-    if not change then return publish_updates(state, queued, dispatched) end
+    if not change then return publish_updates(state, queued, received_at) end
     replacement.prepare(state, change, change.body,
       function(params, callback) request(state, params, callback) end,
       function(window) return view_for(state, window) end,
@@ -456,7 +456,7 @@ end
 ---@param action string
 ---@param gap? ForgeGapExpansion
 ---@param done? fun(success: boolean)
----@return boolean dispatched
+---@return boolean requested
 local function source_control(state, view, identity, action, gap, done)
   local replica = state.replica
   local file = replica.body_owner[identity]
@@ -482,13 +482,13 @@ local function source_control(state, view, identity, action, gap, done)
     location = { kind = "body", file = file, generation = model.record.generation,
       revision = model.body.revision, block = identity, position = { row = row, column = 0 }, target = target and target.id },
   })
-  request(state, { operation = gap and "expand_gap" or "source_section", input = captured, gap = gap }, function(delivery, failure)
+  request(state, { operation = gap and "expand_gap" or "source_section", input = captured, gap = gap }, function(body_page, failure)
     if not state.active then
       if done then done(false) end
       return
     end
-    if failure or not delivery then
-      notice(failure or "Missing source control delivery")
+    if failure or not body_page then
+      notice(failure or "Missing source control response")
       if done then done(false) end
       return
     end
@@ -506,9 +506,9 @@ local function source_control(state, view, identity, action, gap, done)
       end
       if type(link) == "table" and link.block == identity and current.metadata.source_anchor then destination = link end
     end
-    local result = buffer.apply_body(replica, delivery)
+    local result = buffer.apply_body(replica, body_page)
     if result.kind == "Applied" then
-      state.done[file] = delivery.more ~= true
+      state.done[file] = body_page.more ~= true
       if destination then
         buffer.reveal_line(replica, view.window, { file = file, generation = model.record.generation,
           revision = replica.file[file].body.revision, block = identity, position = destination.position }, 0)
@@ -557,7 +557,7 @@ function M.flush_diff_controls(state)
     } }, function(result, failure)
       state.diff_active = nil
       if failure or type(result) ~= "table" then
-        notice(failure or "Missing diff control delivery")
+        notice(failure or "Missing diff control response")
         apply_diff_updates(state, {})
         return
       end
@@ -712,7 +712,7 @@ local function expansion_during_refresh(state)
 end
 
 ---@param state ForgeNativeStatus
-local function can_dispatch_parallel_demand(state)
+local function can_load_pages_in_parallel(state)
   return state.request_active == "demand"
     and (state.demand_count or 0) < MAX_CONCURRENT_DEMANDS
     and #(state.request_queue or {}) == 0
@@ -724,7 +724,7 @@ function M.demand(state)
     local window = vim.fn.win_findbuf(state.replica.buffer)[1]
     if window then state.diff_questions.sync(window, function() M.demand(state) end) end
   end
-  local parallel = can_dispatch_parallel_demand(state)
+  local parallel = can_load_pages_in_parallel(state)
   local expanding = expansion_during_refresh(state)
   if not state.active or state.navigation or (state.request_active and not expanding and not parallel) or state.replacement
     or (state.demand_count or 0) >= MAX_CONCURRENT_DEMANDS or state.scheduled or state.replica.status ~= "Applied" then return end
@@ -733,12 +733,12 @@ function M.demand(state)
     state.scheduled = false
     if not host_current(state) then return end
     local expanding_now = expansion_during_refresh(state)
-    local parallel_now = can_dispatch_parallel_demand(state)
+    local parallel_now = can_load_pages_in_parallel(state)
     if not state.active or state.navigation or (state.request_active and not expanding_now and not parallel_now) or state.replacement
       or (state.demand_count or 0) >= MAX_CONCURRENT_DEMANDS or state.replica.status ~= "Applied" then return end
     if not expanding_now and not parallel_now then prune_commits(state) end
     if state.request_active and not expanding_now and not parallel_now then return end
-    if not expanding_now and not parallel_now and state.replica.projection then
+    if not expanding_now and not parallel_now and state.replica.block_view then
       if require("forge.views.status.filter_files").prepare(state, function(params, receive)
         request(state, params, receive)
       end, function() M.demand(state) end, notice) then return end
@@ -807,11 +807,11 @@ function M.demand(state)
         local key = demand_key or demand.location.id
         state.done[key] = true
         if state.pending_expansion then state.pending_expansion[key] = nil end
-        notice(failure or "Missing status body delivery")
+        notice(failure or "Missing status body response")
         return
       end
       local owner = history.owner(state.replica, result.document)
-      result = history.delivery(state.replica, result)
+      result = history.namespace_body(state.replica, result)
       local opening = state.pending_expansion and state.pending_expansion[result.file] == result.generation
       local applied = buffer.apply_body(state.replica, result, opening or nil)
       if applied.kind == "Desynchronized" or applied.kind == "Recovering" then return end
@@ -906,9 +906,9 @@ function M.refresh(state, callback)
       end
       if failure then complete(failure) return end
       if result and result ~= vim.NIL and not bodies and (snapshot or result.base == state.replica.revision) then
-        local deliveries = {}
-        return prepare_replacement(state, result, deliveries, function(prepared)
-          finish(result, nil, snapshot, deliveries, prepared)
+        local body_pages = {}
+        return prepare_replacement(state, result, body_pages, function(prepared)
+          finish(result, nil, snapshot, body_pages, prepared)
         end)
       end
       if snapshot then
@@ -1017,12 +1017,13 @@ function M.navigate_step(state)
       notice(request_failure or "Missing hunk navigation response")
       return
     end
-    if result.effect and result.effect ~= vim.NIL then
+    local cursor_move = result["effect"]
+    if cursor_move and cursor_move ~= vim.NIL then
       local current = vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_cursor(window)
       local position = current and buffer.locate(state.replica, current[1] - 1, current[2])
       if position and position.block == navigation.block and position.position.row == navigation.position.row
           and position.position.column == navigation.position.column then
-        buffer.apply_effect(state.replica, view, result.effect)
+        buffer.apply_action(state.replica, view, cursor_move)
       end
     end
     if not result.more then state.navigation = nil end
@@ -1073,8 +1074,8 @@ end
 ---@param stash_only? boolean
 ---@return boolean
 local function drop_stashes(state, window, visual, stash_only)
-  local controller = state.stashes
-  if not controller or not state.replica.stash or #state.replica.stash == 0 then return false end
+  local stashes = state.stashes
+  if not stashes or not state.replica.stash or #state.replica.stash == 0 then return false end
   local row = vim.api.nvim_win_get_cursor(window)[1] - 1
   local first, last = row, row
   if visual then first, last = require("forge.document_selection").visual_row_range(window) end
@@ -1093,7 +1094,7 @@ local function drop_stashes(state, window, visual, stash_only)
   end
   if #entries == 0 then return false end
   if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
-  controller.drop(entries)
+  stashes.drop(entries)
   return true
 end
 
@@ -1106,9 +1107,9 @@ function M.stash_action(state, action, visual)
   local window = vim.api.nvim_get_current_win()
   if action == "stash_drop" and not visual and state.diff_questions
     and state.diff_questions.archive_at_cursor(window) then return end
-  local controller = state.stashes
-  if not controller then return end
-  if action == "stash_new" then controller.new(window) return end
+  local stashes = state.stashes
+  if not stashes then return end
+  if action == "stash_new" then stashes.new(window) return end
   if action == "stash_drop" then
     if not drop_stashes(state, window, visual) then notice("Select one or more stash headings") end
     return
@@ -1119,8 +1120,8 @@ function M.stash_action(state, action, visual)
   if action == "stash_activate" or action == "stash_apply" or action == "stash_pop" then
     local entry = location and location.kind == "stash" and location.entry
     if not entry then notice("Place the cursor on a stash") return end
-    if action == "stash_activate" then controller.activate(entry)
-    else controller.apply(entry, action == "stash_pop") end
+    if action == "stash_activate" then stashes.activate(entry)
+    else stashes.apply(entry, action == "stash_pop") end
     return
   end
 
@@ -1138,7 +1139,7 @@ function M.stash_action(state, action, visual)
     local target = captured.location
     if target.kind ~= "file" and target.kind ~= "body" then notice("Select a file, hunk, or changed lines") return end
     if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
-    controller.save(window, { input = captured, selection = selection })
+    stashes.save(window, { input = captured, selection = selection })
     return
   end
 
@@ -1174,7 +1175,7 @@ function M.stash_action(state, action, visual)
     end
   else capture[1] = { input = captured } end
   if visual then vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false) end
-  controller.restore(entry, capture)
+  stashes.restore(entry, capture)
 end
 
 function M.action(state, action, visual)
@@ -1281,16 +1282,16 @@ function M.action(state, action, visual)
     if removed_offset then captured.action = "open_removed" end
     local file = captured.location.kind == "file" and state.replica.file[captured.location.id]
     local function open()
-      request(state, { operation = "open_target", input = captured }, function(effect, request_failure)
-        if request_failure or not effect then notice(request_failure or "Missing file target") return end
-        if effect.kind == "open_file" then
-          if removed_offset then effect.column = effect.column + removed_offset end
-          effect.layout = require("forge.infra.config").options.status_open_target == "buffer" and "current" or "tab"
+      request(state, { operation = "open_target", input = captured }, function(action, request_failure)
+        if request_failure or not action then notice(request_failure or "Missing file target") return end
+        if action.kind == "open_file" then
+          if removed_offset then action.column = action.column + removed_offset end
+          action.layout = require("forge.infra.config").options.status_open_target == "buffer" and "current" or "tab"
         end
-        buffer.apply_effect(state.replica, view, effect)
+        buffer.apply_action(state.replica, view, action)
       end, nil, function()
         -- File identities survive refresh. Keep the clicked file, but use the
-        -- revision committed by requests ahead of this read in the queue.
+        -- revision published by the requests ahead of this one.
         local current = file and state.replica.file[captured.location.id]
         if current and captured.document == state.document
           and current.record.path == file.record.path and current.record.section == file.record.section then
@@ -1471,7 +1472,7 @@ end
 
 ---@param state ForgeNativeStatus
 ---@param update table
-function M.apply_update(state, update, dispatched)
+function M.apply_update(state, update, received_at)
   if not state.active or not host_current(state) then return end
   if update.phase == "accepted" and type(update.origin) == "table" and state.move_input then
     local key = update.origin.view .. ":" .. update.origin.sequence
@@ -1498,7 +1499,7 @@ function M.apply_update(state, update, dispatched)
     if owner then recover_commit(state, owner) else recover(state) end
     return
   end
-  apply_diff_updates(state, { update }, dispatched)
+  apply_diff_updates(state, { update }, received_at)
 end
 
 ---Mount Status in the requested window, releasing any previous buffer pin.
@@ -1611,7 +1612,7 @@ function M.open(options)
   end
   state.group = vim.api.nvim_create_augroup("ForgeNativeStatus" .. next_document, { clear = true })
   state.unsubscribe_document = require("forge.client").document_events_subscribe(document, function(event, update, generation)
-    local dispatched = vim.uv.hrtime()
+    local received_at = vim.uv.hrtime()
     vim.schedule(function()
       if not state.active or (state.host_generation and generation ~= state.host_generation) then return end
       if event == "status.changed" then
@@ -1619,7 +1620,7 @@ function M.open(options)
         state.worktree_changed = true
         flush_worktree(state)
       elseif event == "status.resync" then recover(state)
-      elseif event == "status.update" then M.apply_update(state, update, dispatched) end
+      elseif event == "status.update" then M.apply_update(state, update, received_at) end
     end)
   end)
   local refresh_root = vim.fs.normalize(options.workspace or (options.filename and vim.fs.dirname(options.filename)) or vim.fn.getcwd())
@@ -1833,7 +1834,7 @@ function M.open(options)
     opening.operation, opening.filename, opening.workspace = "local", options.filename, nil
   end
   local function start_open()
-  require("forge.startup_log").write("status.open.dispatch", { document = document })
+  require("forge.startup_log").write("status.open.request", { document = document })
   if not state.active then return end
   local function fail_open(failure)
     state.finish_open(failure)

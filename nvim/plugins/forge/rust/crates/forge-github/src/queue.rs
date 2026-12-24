@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::error::{GithubError, Result, bail, ensure};
+use crate::error::{GithubError, Result, ensure};
 use tokio::sync::oneshot;
 
 use crate::model::GithubRepositoryId;
@@ -87,13 +87,11 @@ pub enum RemoteIntent {
     Reconcile,
 }
 
-/// Completion evidence supplied while retaining exclusive resource ownership.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RemoteCompletion {
-    Confirmed,
-    Unchanged,
-    Uncertain,
-    Reconciled,
+#[derive(Clone, Copy)]
+enum UncertaintyUpdate {
+    Keep,
+    Record,
+    Clear,
 }
 
 /// Owns process-local FIFO admission for at most 64 operations and 64 remote resources.
@@ -129,12 +127,12 @@ struct PendingOperation {
 
 /// Retains queued admission until FIFO ownership is granted or the waiter drops.
 ///
-/// Mutation and completion methods require the active owner returned by `ready`.
+/// Mutation and release methods require the active owner returned by `ready`.
 ///
 /// ```compile_fail
-/// use forge_github::queue::{QueuedRemoteOperation, RemoteCompletion};
-/// fn complete_queued(operation: QueuedRemoteOperation) {
-///     operation.complete(RemoteCompletion::Confirmed);
+/// use forge_github::queue::QueuedRemoteOperation;
+/// fn release_queued(operation: QueuedRemoteOperation) {
+///     operation.finish_known();
 /// }
 /// ```
 pub struct QueuedRemoteOperation {
@@ -142,7 +140,7 @@ pub struct QueuedRemoteOperation {
     receiver: oneshot::Receiver<Result<()>>,
 }
 
-/// Owns an admitted remote resource until completion or drop.
+/// Owns an admitted remote resource until its lease is released.
 /// Dropping after `begin_mutation` preserves uncertainty until reconciliation.
 pub struct RemoteOperation {
     lease: RemoteLease,
@@ -156,7 +154,7 @@ struct RemoteLease {
     scope: RemoteScope,
     id: u64,
     intent: RemoteIntent,
-    completion: RemoteCompletion,
+    uncertainty: UncertaintyUpdate,
 }
 
 impl RemoteQueue {
@@ -164,7 +162,7 @@ impl RemoteQueue {
     ///
     /// No remote work begins here. The returned owner must await ready before accessing the
     /// resource. Reconciliation remains admissible for an uncertain resource at capacity.
-    /// retained_bytes charges owned request allocation through completion or cancellation.
+    /// retained_bytes charges owned request allocation until the request ends or is cancelled.
     pub fn enqueue(
         &self,
         resource: RemoteResource,
@@ -237,7 +235,7 @@ impl RemoteQueue {
                 scope,
                 id,
                 intent,
-                completion: RemoteCompletion::Unchanged,
+                uncertainty: UncertaintyUpdate::Keep,
             },
         })
     }
@@ -262,12 +260,12 @@ impl RemoteQueue {
         state.admitted -= removed;
     }
 
-    fn complete(
+    fn release(
         &self,
         resource: &RemoteResource,
         scope: &RemoteScope,
         id: u64,
-        completion: RemoteCompletion,
+        uncertainty: UncertaintyUpdate,
     ) {
         let mut state = self.state.lock().expect("GitHub remote queue poisoned");
         let Some(entry) = state.resource.get_mut(resource) else {
@@ -281,13 +279,12 @@ impl RemoteQueue {
             return;
         }
         entry.active = None;
-        match completion {
-            RemoteCompletion::Uncertain => entry.uncertain = Some(scope.clone()),
-            RemoteCompletion::Reconciled if entry.uncertain.as_ref() == Some(scope) => {
+        match uncertainty {
+            UncertaintyUpdate::Record => entry.uncertain = Some(scope.clone()),
+            UncertaintyUpdate::Clear if entry.uncertain.as_ref() == Some(scope) => {
                 entry.uncertain = None
             }
-            RemoteCompletion::Reconciled => {}
-            RemoteCompletion::Confirmed | RemoteCompletion::Unchanged => {}
+            UncertaintyUpdate::Clear | UncertaintyUpdate::Keep => {}
         }
         let mut removed = 1;
         while let Some(pending) = entry.pending.pop_front() {
@@ -349,33 +346,42 @@ impl RemoteOperation {
     /// Release a write reservation known to have sent no request.
     pub(crate) fn mutation_not_sent(mut self) {
         self.lease.mutation_started.store(false, Ordering::Release);
-        self.lease.completion = RemoteCompletion::Unchanged;
+        self.lease.uncertainty = UncertaintyUpdate::Keep;
     }
 
-    /// Records possible remote effects before invoking a mutation implementation.
+    /// Record that a remote mutation may run before sending its request.
     pub fn begin_mutation(&mut self) -> Result<()> {
         ensure!(
             self.lease.intent == RemoteIntent::Mutation,
             "GitHub mutation has no active write admission"
         );
         self.lease.mutation_started.store(true, Ordering::Release);
-        self.lease.completion = RemoteCompletion::Uncertain;
+        self.lease.uncertainty = UncertaintyUpdate::Record;
         Ok(())
     }
 
-    /// Releases ownership using observed evidence, rejecting reconciliation from a write owner.
-    pub fn complete(mut self, completion: RemoteCompletion) -> Result<()> {
-        if completion == RemoteCompletion::Reconciled
-            && self.lease.intent != RemoteIntent::Reconcile
-        {
-            bail!("GitHub mutation cannot clear an uncertain resource");
-        }
+    /// Release the resource after confirming the write result or ruling out dispatch.
+    pub fn finish_known(mut self) {
+        self.lease.uncertainty = UncertaintyUpdate::Keep;
+    }
+
+    /// Release the resource while requiring reconciliation before another write.
+    pub fn finish_uncertain(mut self) -> Result<()> {
         ensure!(
-            completion != RemoteCompletion::Uncertain
-                || self.lease.intent == RemoteIntent::Mutation,
+            self.lease.intent == RemoteIntent::Mutation,
             "read-only reconciliation cannot create mutation uncertainty"
         );
-        self.lease.completion = completion;
+        self.lease.uncertainty = UncertaintyUpdate::Record;
+        Ok(())
+    }
+
+    /// Clear an uncertain outcome after reading the same remote resource and scope.
+    pub fn reconcile(mut self) -> Result<()> {
+        ensure!(
+            self.lease.intent == RemoteIntent::Reconcile,
+            "GitHub mutation cannot clear an uncertain resource"
+        );
+        self.lease.uncertainty = UncertaintyUpdate::Clear;
         Ok(())
     }
 }
@@ -386,6 +392,6 @@ impl Drop for RemoteLease {
             .input_bytes
             .fetch_sub(self.retained_bytes, Ordering::AcqRel);
         self.queue
-            .complete(&self.resource, &self.scope, self.id, self.completion);
+            .release(&self.resource, &self.scope, self.id, self.uncertainty);
     }
 }

@@ -5,7 +5,7 @@ local diagnostic = require("forge.views.harness.diagnostic")
 local keymap_setup = require("forge.shared.keymap_setup")
 local model_selection = require("forge.views.harness.model_selection")
 local perf = require("forge.infra.perf")
-local presentation = require("forge.views.harness.presentation")
+local transcript_view = require("forge.views.harness.transcript_view")
 local queue_editor = require("forge.views.harness.queue_editor")
 local session = require("forge.session")
 local tabline = require("forge.views.harness.tabline")
@@ -16,10 +16,10 @@ local M = {}
 
 function M.can_interrupt_steering(state)
   return not state.selected_agent_run_id and not state.stop_request_id
-    and state.presentation ~= nil and state.presentation.can_interrupt_steering == true
+    and state.transcript_view ~= nil and state.transcript_view.can_interrupt_steering == true
 end
 
----Interrupt the observed root turn and give its pending steering first delivery.
+---Interrupt the active root turn and send its pending steering first.
 
 local function selected_agent_run(state)
   if not state.selected_agent_run_id then return nil end
@@ -29,7 +29,7 @@ local function selected_agent_run(state)
   return nil
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function root_model_status(state)
   local active = assert(state.session)
   local catalog = state.model_provider == active.provider and state.model_list or nil
@@ -37,7 +37,7 @@ local function root_model_status(state)
 end
 
 ---Format the session's selected model, including pending effort changes.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return string model_status
 function M.session_model_status(state)
   local text, tier = root_model_status(state)
@@ -46,7 +46,7 @@ function M.session_model_status(state)
 end
 
 ---Set the destination for editor prompts from a bound Harness session.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.activate_for_editor(state)
   session.activate_session(assert(state.session).id, M.session_model_status(state))
 end
@@ -58,7 +58,7 @@ local function permission_highlight(code)
 end
 
 ---Track permission intents from the picker and composer until the owner replies.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return boolean
 local function permission_waiting(state)
   if task_control.permission_pending(state) then return true end
@@ -71,7 +71,7 @@ local function permission_waiting(state)
   return false
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return { text: string, group: string }[]
 local function status_text(state)
   if state.initial_snapshot_pending or not state.session then return {} end
@@ -106,7 +106,7 @@ local function status_text(state)
   local selected_run = selected_agent_run(state)
   local child_selection = selected_run and selected_run.selection
   if type(child_selection) == "table" and type(child_selection.provider) == "string" then
-    -- Display the execution settings observed for this child.
+    -- Display the execution settings reported for this child.
     local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
     local child_model = child_selection.model or "default"
     local description = require("forge.render.harness.model_status").describe(
@@ -140,7 +140,7 @@ local function write_winbar(state)
   local active_session = not state.initial_snapshot_pending and state.session or nil
   tabline.refresh()
   local right_status = context_status.segment(active_session and active_session.context_usage) or {}
-  local speed = active_session and state.presentation and state.presentation.exchange_speed
+  local speed = active_session and state.transcript_view and state.transcript_view.exchange_speed
   if speed then
     if #right_status > 0 then table.insert(right_status, 1, winbar.separator) end
     table.insert(right_status, 1, { text = speed, group = "ForgeStatusHint" })
@@ -160,7 +160,7 @@ local function write_winbar(state)
   end
   local window = {}
   if state.transcript_win then window[state.transcript_win] = true end
-  for attached in pairs(state.presentation and state.presentation.views or {}) do window[attached] = true end
+  for attached in pairs(state.transcript_view and state.transcript_view.views or {}) do window[attached] = true end
   local status = status_text(state)
   for attached in pairs(window) do
     winbar.apply(attached, "", status, right_status)
@@ -204,17 +204,17 @@ end
 ---@return boolean
 function M.retries(entry)
   if entry.local_only then return entry.draft_state ~= "pending" end
-  return entry.delivery == "failed"
+  return entry["delivery"] == "failed"
 end
 
 ---Get the hint for the queued follow-up heading while nothing sends the queue's messages.
 ---
 ---An interrupt or a failed message pauses the queue, and nothing sends its messages until the user
 ---resumes it, so every frame says so, also while the stop, a compaction, or a rollback runs. A
----failed message also holds the follow-ups behind it after a newer prompt resumed delivery. The
+---failed message also holds the follow-ups behind it after a newer prompt resumed sending. The
 ---heading names the retry key, which retries the first failed message and otherwise resumes.
 ---@param state table
----@return string? hint Absent while delivery runs; empty when the retry key is unbound.
+---@return string? hint Absent while the queue is sending; empty when the retry key is unbound.
 function M.paused_queue_hint(state)
   local queue = state.queue or {}
   local retry_index, held_by_failure
@@ -248,9 +248,9 @@ end
 
 function M.render_status_hint(state)
   if state.initial_snapshot_pending then return end
-  if state.presentation and state.presentation.transcript
+  if state.transcript_view and state.transcript_view.transcript
     and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-    state.presentation.status_view:render(status_context(state), state.command_set)
+    state.transcript_view.status_view:render(status_context(state), state.command_set)
   end
 end
 
@@ -258,7 +258,7 @@ function M.render(target_state)
   local started = perf.timing_enabled() and perf.now() or nil
   local state = target_state or session.harness
   if state.transcript_buf and state.session then perf.watch_view(state.transcript_buf, state.session.id) end
-  presentation.render(state, {
+  transcript_view.render(state, {
     refresh_winbar = M.refresh, render_status_hint = M.render_status_hint, write_winbar = write_winbar,
     status_context = function() return status_context(state), state.command_set end,
     render = M.render,

@@ -1,12 +1,25 @@
 use super::{PlanDocument, PlanReviewTarget};
 use crate::error::Result;
-use forge_plan::{
-    declaration::DeclarationResolver,
-    references::{PlanReferenceIndex, ReferenceSite},
-};
-use std::collections::BTreeSet;
+use forge_plan::references::{PlanReferenceIndex, ReferenceSite};
+use std::collections::{BTreeSet, HashMap};
+
+/// Reuse the index for the selected saved side of the review.
+pub(super) fn cached<'index>(
+    indexes: &'index mut HashMap<bool, PlanReferenceIndex>,
+    document: &PlanDocument,
+    workspace: &std::path::Path,
+    baseline: bool,
+) -> Result<&'index PlanReferenceIndex> {
+    use std::collections::hash_map::Entry;
+
+    Ok(match indexes.entry(baseline) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(build(document, workspace, baseline)?),
+    })
+}
+
 /// Resolve saved call and type references without reading uncaptured caller files.
-pub fn build(
+fn build(
     document: &PlanDocument,
     workspace: &std::path::Path,
     baseline: bool,
@@ -14,9 +27,7 @@ pub fn build(
     let Some(design) = &document.design else {
         return legacy(document, workspace);
     };
-    let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
-    resolver.discard_snapshot_originals();
-    PlanReferenceIndex::extract(design, baseline, resolver).map_err(Into::into)
+    PlanReferenceIndex::from_design(design, workspace, baseline).map_err(Into::into)
 }
 
 fn legacy(document: &PlanDocument, workspace: &std::path::Path) -> Result<PlanReferenceIndex> {

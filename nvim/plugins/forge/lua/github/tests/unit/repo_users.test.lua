@@ -23,14 +23,14 @@ T["metadata"] = function()
   local notifications = notify.capture()
   cache.set_data_dir_for_test(directory)
 
-  local pending, observed
-  users._set_runner_for_test(function(params, callback) observed, pending = params, callback end)
+  local pending, request_params
+  users._set_runner_for_test(function(params, callback) request_params, pending = params, callback end)
   local calls, result = 0, nil
   users.fetch_async({ repo = "Owner/Repo", ttl_seconds = 7, callback = function(value)
     calls, result = calls + 1, value
   end })
-  assert(observed.cache_directory == cache.repo_dir("Owner/Repo") and observed.directory == nil)
-  assert(observed.request.repository.hostname == cache.hostname() and observed.request.ttl_seconds == 7)
+  assert(request_params.cache_directory == cache.repo_dir("Owner/Repo") and request_params.directory == nil)
+  assert(request_params.request.repository.hostname == cache.hostname() and request_params.request.ttl_seconds == 7)
   local metadata = { repo = "owner/repo", hostname = cache.hostname(), fetched_at = os.time(), contributors = {} }
   pending(metadata, nil)
   pending(nil, "late failure")

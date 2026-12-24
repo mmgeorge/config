@@ -1,18 +1,14 @@
+//! Coordinate native sends and cancelled callbacks with the session.
+
 use crate::ProviderError;
 use async_trait::async_trait;
 
-/// Host-owned effects needed to decide whether a native turn may retry or finish.
-pub struct HostTurnStatus {
-    pub replay_safe: bool,
-    pub cancelled: bool,
-    pub error: Option<ProviderError>,
-}
-
-/// Keep tool reduction and workflow authority outside the native provider loop.
+/// Check the live invocation before a provider sends input or accepts a callback.
 #[async_trait]
 pub trait TurnControl: Send + Sync {
+    /// Wait for the session to admit this send and reject a stale or cancelled turn.
     async fn before_send(&self, scope: &crate::InvocationScope) -> Result<(), ProviderError>;
-    async fn receive(&self, scope: &crate::InvocationScope) -> Result<(), ProviderError>;
-    async fn status(&self, scope: &crate::InvocationScope)
-    -> Result<HostTurnStatus, ProviderError>;
+
+    /// Check cancellation without waiting, rejecting a different invocation.
+    fn is_cancelled(&self, scope: &crate::InvocationScope) -> Result<bool, ProviderError>;
 }

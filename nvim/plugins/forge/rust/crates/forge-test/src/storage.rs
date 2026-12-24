@@ -24,7 +24,7 @@ impl SessionFixture {
 /// Reject a specific statement on the host's real transaction without taking a lock.
 pub enum WriteFailure {
     Prompt,
-    GoalObservation,
+    GoalProgress,
     ClosingCheckpoint,
     ForkSession,
 }
@@ -35,12 +35,12 @@ impl WriteFailure {
             Self::Prompt => (
                 "refuse_prompt",
                 "INSERT ON prompt",
-                "authored prompt refused",
+                "prompt refused",
             ),
-            Self::GoalObservation => (
-                "refuse_goal_observation",
+            Self::GoalProgress => (
+                "refuse_goal_progress",
                 "UPDATE OF task ON session WHEN json_type(NEW.task,'$.observed_turn')='object'",
-                "goal observation refused",
+                "goal progress refused",
             ),
             Self::ClosingCheckpoint => (
                 "reject_closing_checkpoint",
@@ -116,10 +116,10 @@ pub fn seed_check_runs(data: &Path, runs: &[(CheckRun, CheckRun)]) -> Result<()>
              SELECT ?1, id, 1, 1, 0, workspace_path FROM session WHERE id = ?2",
             params![
                 admitted
-                    .owner
+                    .placement
                     .exchange_id()
                     .context("check missing exchange")?,
-                admitted.owner.session_id()
+                admitted.placement.session_id()
             ],
         )?;
         transaction.execute(

@@ -20,7 +20,7 @@ impl ClaudeProvider {
                 ProviderOperation::TerminalList,
                 binding.clone(),
                 async {
-                    Err(forge_provider_api::capability::UnsupportedCapability(
+                    Err(forge_provider_api::capability::UnsupportedCapabilityError(
                         forge_provider_api::capability::ProviderFeature::BackgroundTerminals,
                     )
                     .into())
@@ -47,7 +47,7 @@ impl ClaudeProvider {
                 ProviderOperation::TerminalTerminate,
                 (binding.clone(), terminal.clone()),
                 async {
-                    Err(forge_provider_api::capability::UnsupportedCapability(
+                    Err(forge_provider_api::capability::UnsupportedCapabilityError(
                         forge_provider_api::capability::ProviderFeature::BackgroundTermination,
                     )
                     .into())

@@ -5,7 +5,7 @@ use super::logs::{LogFilter, LogSnapshot};
 use super::page::InspectionPage;
 use crate::error::{Context, Result, ensure};
 use crate::history::inspection::SessionReader;
-use crate::session::HarnessSession;
+use crate::session::SessionInfo;
 use crate::session::approvals::{
     directory::DirectoryPolicy,
     document::PermissionDecision,
@@ -13,11 +13,11 @@ use crate::session::approvals::{
 };
 use crate::session::tools::ControlToolResult;
 use crate::session::{
-    ConversationSection, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
+    Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
     InputIntent,
 };
 use crate::settings::SettingsStore;
-use forge_exchange::turn::{MessageDelivery, MessageKind, MessageState};
+use forge_exchange::turn::{MessageDisplay, MessageKind, MessageState};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -156,7 +156,7 @@ struct InputTimeouts {
 struct Locations<'a> {
     config_directory: Option<PathBuf>,
     #[serde(flatten)]
-    source_locations: &'a crate::session::state::SourceLocations,
+    source_locations: &'a crate::session::SourceLocations,
     permissions: &'a str,
     sessions_database: PathBuf,
     project_checks: PathBuf,
@@ -166,8 +166,8 @@ struct Locations<'a> {
 #[derive(Serialize)]
 struct ExchangeSummary<'a> {
     session_id: &'a str,
-    exchange_id: Cow<'a, str>,
-    messages: Vec<ConversationMessage<'a>>,
+    exchange_id: &'a str,
+    messages: Vec<ExchangeMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<ExchangeState>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,32 +182,21 @@ fn removed_history(disposition: HistoryDisposition) -> Option<HistoryDisposition
 
 /// Owns authenticated history reads and immutable continuation files for one root turn.
 pub(crate) struct HarnessInspectionScope {
-    source_locations: crate::session::state::SourceLocations,
-    session: HarnessSession,
+    source_locations: crate::session::SourceLocations,
+    session: SessionInfo,
     data_root: PathBuf,
     permission_path: String,
     policy: Arc<CompiledPermissionDocument>,
     cancelled: Arc<AtomicBool>,
     active: AtomicBool,
-    authority: std::sync::RwLock<Option<crate::session::tasks::TaskAuthority>>,
+    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     pages: Mutex<HashMap<String, InspectionPage>>,
-    presentation: Option<Arc<Mutex<crate::session::presentation::session::SessionPresentation>>>,
+    timeline: Option<Arc<Mutex<crate::session::timeline::SessionTimeline>>>,
     trace: Arc<forge_trace::TraceStore>,
     enabled: bool,
 }
 
 pub(crate) struct InspectionLease(Arc<HarnessInspectionScope>);
-impl InspectionLease {
-    pub(crate) fn bind_authority(
-        &self,
-        authority: Option<crate::session::tasks::TaskAuthority>,
-    ) -> Result<()> {
-        *self.0.authority.write().map_err(|_| {
-            crate::error::HarnessError::Poisoned("inspection authority lock poisoned")
-        })? = authority;
-        Ok(())
-    }
-}
 impl Drop for InspectionLease {
     fn drop(&mut self) {
         self.0.active.store(false, Ordering::Release);
@@ -223,16 +212,17 @@ use forge_tools::session::Inspection;
 
 impl HarnessInspectionScope {
     pub(crate) fn open(
-        session: HarnessSession,
+        session: SessionInfo,
         data_root: PathBuf,
         permission_path: String,
         policy: Arc<CompiledPermissionDocument>,
         cancelled: Arc<AtomicBool>,
-        presentation: Option<
-            Arc<Mutex<crate::session::presentation::session::SessionPresentation>>,
+        timeline: Option<
+            Arc<Mutex<crate::session::timeline::SessionTimeline>>,
         >,
         trace: Arc<forge_trace::TraceStore>,
-        source_locations: crate::session::state::SourceLocations,
+        source_locations: crate::session::SourceLocations,
+        callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<(Arc<Self>, InspectionLease)> {
         let enabled = Self::session_tools_enabled(&session, &data_root)?;
         let scope = Arc::new(Self {
@@ -242,11 +232,11 @@ impl HarnessInspectionScope {
             permission_path,
             policy,
             cancelled,
-            presentation,
+            timeline,
             trace,
             enabled,
             active: AtomicBool::new(true),
-            authority: std::sync::RwLock::new(None),
+            callback_permit,
             pages: Mutex::default(),
         });
         Ok((scope.clone(), InspectionLease(scope)))
@@ -256,12 +246,12 @@ impl HarnessInspectionScope {
         &self,
         session_id: &str,
         exchange_id: &str,
-    ) -> Option<crate::session::Exchange> {
+    ) -> Option<Arc<crate::session::Exchange>> {
         if session_id != self.session.id {
             return None;
         }
-        let presentation = self.presentation.as_ref()?;
-        let guard = presentation.lock().ok()?;
+        let timeline = self.timeline.as_ref()?;
+        let guard = timeline.lock().ok()?;
         guard.live_exchange(exchange_id).cloned()
     }
 
@@ -273,7 +263,7 @@ impl HarnessInspectionScope {
     ///
     /// An aside exists to inspect its origin session, so its tools stay on whatever `/config`
     /// says. Every other session follows the setting.
-    fn session_tools_enabled(session: &HarnessSession, data_root: &Path) -> Result<bool> {
+    fn session_tools_enabled(session: &SessionInfo, data_root: &Path) -> Result<bool> {
         if session.aside.is_some() {
             return Ok(true);
         }
@@ -291,15 +281,8 @@ impl HarnessInspectionScope {
             self.active.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire),
             "Harness inspection belongs to an inactive interaction"
         );
-        if let Some(authority) = self
-            .authority
-            .read()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("inspection authority lock poisoned")
-            })?
-            .clone()
-        {
-            authority.validate_scope()?;
+        if let Some(callback_permit) = &self.callback_permit {
+            callback_permit.validate_scope()?;
         }
         Ok(())
     }
@@ -465,18 +448,17 @@ impl HarnessInspectionScope {
                             excerpt,
                         })?;
                     }
-                    reader.exchanges(&session, |section| {
+                    reader.exchanges(&session, |exchange| {
                         self.check(name)?;
-                        let section_id = section.id();
-                        let disposition = section.exchange.disposition();
+                        let disposition = exchange.disposition();
                         if search.iter().any(|field| field == "messages") {
-                            let (messages, _) = conversation(&section);
+                            let (messages, _) = exchange_messages(exchange);
                             for message in messages {
                                 if let Some(excerpt) = excerpt(message.text(), query) {
                                     page.push(SearchMatch::Messages {
                                         session_id: &session.id,
                                         workspace: &session.workspace,
-                                        exchange_id: &section_id,
+                                        exchange_id: &exchange.id,
                                         excerpt,
                                         history: removed_history(disposition),
                                     })?;
@@ -499,12 +481,12 @@ impl HarnessInspectionScope {
                 "harness_session_status" => page.push(self.status(&session))?,
                 // A rolled-back exchange left the conversation, so the list omits it; a direct
                 // read or a search still finds it, marked with its history disposition.
-                "harness_session_exchange_list" => reader.exchanges(&session, |section| {
+                "harness_session_exchange_list" => reader.exchanges(&session, |exchange| {
                     self.check(name)?;
-                    if section.exchange.disposition() != HistoryDisposition::Current {
+                    if exchange.disposition() != HistoryDisposition::Current {
                         return Ok(());
                     }
-                    page.push(exchange_summary(&section))
+                    page.push(exchange_summary(exchange))
                 })?,
                 "harness_session_exchange" => {
                     let exchange_id = input
@@ -513,17 +495,17 @@ impl HarnessInspectionScope {
                         .context("exchange_id is required")?;
                     let exchange = match self.live_exchange(&session.id, exchange_id) {
                         Some(live) => live,
-                        None => reader.exchange(&session.id, exchange_id)?,
+                        None => Arc::new(reader.exchange(&session.id, exchange_id)?),
                     };
-                    page.push(exchange_summary(&ConversationSection::whole(&exchange)))?;
+                    page.push(exchange_summary(&exchange))?;
                     let response = exchange.response().map(|(_, message)| message);
                     for turn in &exchange.turn {
                         for message in turn.messages() {
-                            let earlier_answer = message.delivery() == MessageDelivery::Final
+                            let earlier_answer = message.display() == MessageDisplay::Response
                                 && message.state() == MessageState::Completed
                                 && !response.is_some_and(|answer| std::ptr::eq(answer, message));
                             let live_commentary = !exchange.is_finished()
-                                && message.delivery() != MessageDelivery::Final
+                                && message.display() != MessageDisplay::Response
                                 && message.state() == MessageState::Completed;
                             if message.kind() == MessageKind::Assistant
                                 && (earlier_answer || live_commentary)
@@ -558,10 +540,10 @@ impl HarnessInspectionScope {
                     for node in &exchange.node_list {
                         match node {
                             ExchangeNode::TimelineEvent { event } => match event.as_ref() {
-                                crate::session::updates::TimelineEvent::Check { .. } => {
+                                crate::session::timeline::TimelineEvent::Check { .. } => {
                                     crate::error::bail!("exchange checks must belong to commentary")
                                 }
-                                crate::session::updates::TimelineEvent::Session { event } => {
+                                crate::session::timeline::TimelineEvent::Session { event } => {
                                     page.push(ExchangeActivity::SessionEvent {
                                         id: &event.id,
                                         detail: &event.detail,
@@ -588,7 +570,7 @@ impl HarnessInspectionScope {
                         .context("exchange_id is required")?;
                     let exchange = match self.live_exchange(&session.id, exchange_id) {
                         Some(live) => live,
-                        None => reader.exchange(&session.id, exchange_id)?,
+                        None => Arc::new(reader.exchange(&session.id, exchange_id)?),
                     };
                     let tool_id = input
                         .tool_call_id
@@ -678,7 +660,7 @@ impl HarnessInspectionScope {
         Ok(response)
     }
 
-    fn selected(&self, reader: &SessionReader, id: Option<&str>) -> Result<HarnessSession> {
+    fn selected(&self, reader: &SessionReader, id: Option<&str>) -> Result<SessionInfo> {
         let id = id.unwrap_or(&self.session.id);
         let session = if id == self.session.id {
             self.session.clone()
@@ -692,7 +674,7 @@ impl HarnessInspectionScope {
         Ok(session)
     }
 
-    fn status<'a>(&self, session: &'a HarnessSession) -> InspectionStatus<'a> {
+    fn status<'a>(&self, session: &'a SessionInfo) -> InspectionStatus<'a> {
         InspectionStatus {
             session_id: &session.id,
             workspace: &session.workspace,
@@ -712,7 +694,7 @@ impl HarnessInspectionScope {
         }
     }
 
-    fn config<'a>(&'a self, session: &'a HarnessSession) -> Result<SessionConfig<'a>> {
+    fn config<'a>(&'a self, session: &'a SessionInfo) -> Result<SessionConfig<'a>> {
         let settings = SettingsStore::read_only(&self.data_root)?;
         let snapshot = settings.get(&session.workspace, &session.id, &session.provider)?;
         let root = settings.catalog_root()?;
@@ -749,7 +731,7 @@ impl HarnessInspectionScope {
     fn logs(
         &self,
         reader: &SessionReader,
-        session: &HarnessSession,
+        session: &SessionInfo,
         page: &mut InspectionPage,
         input: Inspection,
     ) -> Result<()> {
@@ -787,7 +769,7 @@ fn repository_id(workspace: &str) -> Result<Option<String>> {
 /// Borrow one message for a list row or search match.
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
-enum ConversationMessage<'source> {
+enum ExchangeMessage<'source> {
     Harness {
         text: Cow<'source, str>,
     },
@@ -801,7 +783,7 @@ enum ConversationMessage<'source> {
     },
 }
 
-impl ConversationMessage<'_> {
+impl ExchangeMessage<'_> {
     fn text(&self) -> &str {
         match self {
             Self::Harness { text } => text,
@@ -810,38 +792,37 @@ impl ConversationMessage<'_> {
     }
 }
 
-/// Visit a conversation section's messages in order and report whether it has a response.
+/// Visit an exchange's messages in order and report whether it has a response.
 ///
 /// A task start or continuation opens with instructions Harness wrote, which the transcript shows
 /// only as their notice, so the opening is that notice under the `harness` role rather than a
 /// user message.
-fn conversation<'source>(
-    section: &'source ConversationSection<'source>,
-) -> (impl Iterator<Item = ConversationMessage<'source>>, bool) {
-    let exchange = section.exchange;
+fn exchange_messages<'source>(
+    exchange: &'source Exchange,
+) -> (impl Iterator<Item = ExchangeMessage<'source>>, bool) {
     let opening = match &exchange.opening {
-        ExchangeOpening::TaskStarted { start } => ConversationMessage::Harness {
+        ExchangeOpening::TaskStarted { start } => ExchangeMessage::Harness {
             text: Cow::Owned(start.heading()),
         },
-        ExchangeOpening::TaskContinuation { reason } => ConversationMessage::Harness {
+        ExchangeOpening::TaskContinuation { reason } => ExchangeMessage::Harness {
             text: Cow::Borrowed(reason.as_str()),
         },
-        _ => ConversationMessage::User {
-            text: section.prompt(),
+        _ => ExchangeMessage::User {
+            text: &exchange.prompt,
             intent: None,
         },
     };
-    let response = section.response();
-    let messages = section.nodes().filter_map(move |node| {
+    let response = exchange.response();
+    let messages = exchange.node_list.iter().filter_map(move |node| {
         if let ExchangeNode::ExchangeInput { prompt } = node {
-            Some(ConversationMessage::User {
+            Some(ExchangeMessage::User {
                 text: &prompt.text,
                 intent: Some(&prompt.intent),
             })
         } else if let Some((answer, message)) = response
             && answer.id() == node.id()
         {
-            Some(ConversationMessage::Assistant {
+            Some(ExchangeMessage::Assistant {
                 text: message.text(),
             })
         } else {
@@ -852,16 +833,16 @@ fn conversation<'source>(
 }
 
 fn exchange_summary<'source>(
-    section: &'source ConversationSection<'source>,
+    exchange: &'source Exchange,
 ) -> ExchangeSummary<'source> {
-    let (messages, has_response) = conversation(section);
+    let (messages, has_response) = exchange_messages(exchange);
     ExchangeSummary {
-        session_id: &section.exchange.session_id,
-        exchange_id: section.id(),
+        session_id: &exchange.session_id,
+        exchange_id: exchange.id.as_str(),
         messages: messages.collect(),
-        state: (section.state() != ExchangeState::Complete).then(|| section.state()),
+        state: (exchange.state() != ExchangeState::Complete).then(|| exchange.state()),
         final_answer_available: (!has_response).then_some(false),
-        history: removed_history(section.exchange.disposition()),
+        history: removed_history(exchange.disposition()),
     }
 }
 

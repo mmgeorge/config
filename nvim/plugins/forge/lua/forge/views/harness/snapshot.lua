@@ -15,19 +15,19 @@ local activity = require("forge.views.harness.activity")
 local function presentation_value(value)
   if value == vim.NIL then return nil end
   if type(value) ~= "table" then return value end
-  local projected = {}
-  for key, field in pairs(value) do projected[key] = presentation_value(field) end
-  return projected
+  local normalized = {}
+  for key, field in pairs(value) do normalized[key] = presentation_value(field) end
+  return normalized
 end
 
 ---Normalize session fields without copying the bundled native document and input.
 local function session_value(result)
   assert(type(result) == "table", "Harness snapshot is missing")
-  local projected = {}
+  local normalized = {}
   for key, field in pairs(result) do
-    if key ~= "attachment" then projected[key] = presentation_value(field) end
+    if key ~= "attachment" then normalized[key] = presentation_value(field) end
   end
-  return projected
+  return normalized
 end
 
 ---Retain the receipt for a page the transport delivered, even when its state snapshot is stale.
@@ -90,8 +90,8 @@ function HarnessSnapshot.apply(state, result)
     end
     state.restore_applying, state.activity = nil, nil
     state.stop_request_id, state.cleanup_notice = nil, nil
-    if state.presentation and state.presentation.transcript then
-      state.presentation.status_view:resize()
+    if state.transcript_view and state.transcript_view.transcript then
+      state.transcript_view.status_view:resize()
     end
   end
   state.runtime_epoch, state.snapshot_revision = result.runtime_epoch, result.snapshot_revision
@@ -126,14 +126,14 @@ function HarnessSnapshot.apply(state, result)
   state.show_exchange_timestamps = result.show_exchange_timestamps ~= false
   state.show_sticky_prompt = result.show_sticky_prompt ~= false
   state.auto_scroll_timeline = result.auto_scroll_timeline ~= false
-  if state.presentation and state.presentation.set_auto_scroll then
-    state.presentation.set_auto_scroll(state.auto_scroll_timeline)
+  if state.transcript_view and state.transcript_view.set_auto_scroll then
+    state.transcript_view.set_auto_scroll(state.auto_scroll_timeline)
   end
-  if state.presentation and state.presentation.sticky_prompt then
-    state.presentation.sticky_prompt.set_visible(state.show_sticky_prompt)
+  if state.transcript_view and state.transcript_view.sticky_prompt then
+    state.transcript_view.sticky_prompt.set_visible(state.show_sticky_prompt)
   end
-  if state.presentation and state.presentation.transcript then
-    require("forge.timestamps").set_visible(state.presentation.transcript, state.show_exchange_timestamps)
+  if state.transcript_view and state.transcript_view.transcript then
+    require("forge.timestamps").set_visible(state.transcript_view.transcript, state.show_exchange_timestamps)
   end
   local buffer = state.transcript_buf
   if buffer and vim.api.nvim_buf_is_valid(buffer)
@@ -165,7 +165,7 @@ function HarnessSnapshot.apply(state, result)
   end
   require("forge.views.harness.questions").receive(state, result.questions)
   if result.active_elicitation and result.active_elicitation ~= vim.NIL then
-    require("forge.views.harness.question_presentation").receive(state, result.active_elicitation, true)
+    require("forge.views.harness.plan_question.session").receive(state, result.active_elicitation, true)
   else
     state.active_elicitation = nil
   end
@@ -184,7 +184,7 @@ function HarnessSnapshot.apply(state, result)
       -- The composer now addresses Main, so the transcript must stop showing the vanished child.
       state.selected_agent_run_id = nil
       state.selected_agent_exchange_id = nil
-      if state.presentation and state.presentation.select_agent then state.presentation.select_agent(nil) end
+      if state.transcript_view and state.transcript_view.select_agent then state.transcript_view.select_agent(nil) end
     end
   end
   if result.input and state.input and state.input.session_id == state.session.id

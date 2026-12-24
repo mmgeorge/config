@@ -66,24 +66,25 @@ impl TokenUsage {
     }
 }
 
-/// Account quota exposed through an exact, open provider conversation.
+/// Account quota exposed through an exact, open provider thread.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ProviderUsage {
     /// Display name of the reported subscription tier or authentication mode.
     pub plan: Option<String>,
-    /// Amounts reported for the active native conversation.
+    /// Amounts reported for the active native thread.
     pub session_usage: Vec<SessionUsageAmount>,
     /// Origin of the values in this reading.
     pub source: UsageSource,
     /// Time of the newest known quota observation in Unix seconds.
-    pub observed_at: Option<i64>,
+    #[serde(rename = "observed_at")]
+    pub reported_at: Option<i64>,
     /// Provider quota groups and their windows in display order.
     pub groups: Vec<UsageGroup>,
     /// Available earned reset credits when the provider exposes them.
     pub earned_resets: Option<EarnedResets>,
 }
 
-/// Billing readings from one provider conversation, not from the account quota.
+/// Billing readings from one provider thread, not from the account quota.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct NativeUsageBreakdown {
     /// Session-wide reported AI credits.
@@ -119,7 +120,7 @@ pub enum SessionUsageUnit {
     PremiumRequests,
 }
 
-/// One provider-reported amount scoped to the active native conversation.
+/// One provider-reported amount scoped to the active native thread.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionUsageAmount {
     /// Decimal amount encoded in its original unit.
@@ -129,7 +130,8 @@ pub struct SessionUsageAmount {
     /// Whether the provider describes the amount as an estimate.
     pub estimated: bool,
     /// Time of the read or emitted observation in Unix seconds.
-    pub observed_at: Option<i64>,
+    #[serde(rename = "observed_at")]
+    pub reported_at: Option<i64>,
 }
 
 /// Distinguish provider reads from session observations and cache fallbacks.
@@ -138,9 +140,10 @@ pub struct SessionUsageAmount {
 pub enum UsageSource {
     /// Report values fetched by the current quota query.
     Queried,
-    /// Report the latest quota event seen by the active conversation.
+    /// Report the latest quota event seen by the active thread.
     #[default]
-    Observed,
+    #[serde(rename = "observed")]
+    Reported,
     /// Report runtime-cached data whose observation time may be unknown.
     Cached,
 }
@@ -176,7 +179,8 @@ pub struct UsageWindow {
     /// Whether the provider explicitly marks the reset as estimated.
     pub reset_estimated: bool,
     /// Observation time of this bucket in Unix seconds when known.
-    pub observed_at: Option<i64>,
+    #[serde(rename = "observed_at")]
+    pub reported_at: Option<i64>,
     /// Overage state and amount where applicable.
     pub additional_usage: Option<AdditionalUsage>,
 }

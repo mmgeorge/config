@@ -35,7 +35,7 @@ function M.annotation_id(index)
   return "walkthrough:" .. index
 end
 
----Identify the ordered generated walkthrough independently of projection and fold state.
+---Identify the ordered generated walkthrough independently of layout and fold state.
 ---@param authored ForgeReviewWalkthrough
 ---@return string
 function M.version(authored)

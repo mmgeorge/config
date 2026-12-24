@@ -1,7 +1,8 @@
 use super::*;
 use forge_buffer::patch::BufferSnapshot;
+use forge_harness::session::timeline::TranscriptSync;
 use forge_provider_api::{
-    ProviderFailureKind,
+    ProviderErrorKind,
     testing::{TestMessageContent, TestPromptStep, TestPromptTerminal},
 };
 use forge_test::provider::step;
@@ -14,7 +15,7 @@ async fn provider_failure_is_shown_once_and_does_not_leak_into_the_next_answer()
         .outcome(
             [],
             TestPromptTerminal::FailedWithMessage {
-                kind: ProviderFailureKind::Unknown,
+                kind: ProviderErrorKind::Unknown,
                 message: message.into(),
             },
         )
@@ -57,16 +58,12 @@ fn fenced_response() -> [TestPromptStep; 8] {
             text: " prose".into(),
         },
         step::barrier("prose"),
-        TestPromptStep::MessageCompletion {
+        TestPromptStep::MessageSnapshot {
             item: "answer".into(),
             content: TestMessageContent::Response,
         },
     ]
 }
-
-type TranscriptSync = forge_harness::session::presentation::session::PresentationSync<
-    forge_buffer::patch::BufferPatch,
->;
 
 async fn sync_transcript(
     test: &SessionFixture,
@@ -74,7 +71,7 @@ async fn sync_transcript(
 ) -> Result<TranscriptSync> {
     let reply = Box::pin(test.client.service.document(
         Some(test.session.clone()),
-        PresentationRequest::Sync {
+        ViewRequest::Sync {
             document: snapshot.document.clone(),
             revision: snapshot.revision,
         },

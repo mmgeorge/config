@@ -18,7 +18,7 @@ pub(super) async fn terminal_list(
             ProviderOperation::TerminalList,
             binding.clone(),
             async {
-                Err(forge_provider_api::capability::UnsupportedCapability(
+                Err(forge_provider_api::capability::UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::BackgroundTerminals,
                 )
                 .into())
@@ -46,7 +46,7 @@ pub(super) async fn terminal_terminate(
             ProviderOperation::TerminalTerminate,
             (binding.clone(), terminal.clone()),
             async {
-                Err(forge_provider_api::capability::UnsupportedCapability(
+                Err(forge_provider_api::capability::UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::BackgroundTermination,
                 )
                 .into())

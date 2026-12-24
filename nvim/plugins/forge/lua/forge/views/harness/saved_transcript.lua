@@ -5,7 +5,7 @@ local input = require("forge.input")
 local keymap_setup = require("forge.shared.keymap_setup")
 local winbar = require("forge.shared.winbar")
 local layout = require("forge.views.harness.layout")
-local replica = require("forge.buffer")
+local buffer_document = require("forge.buffer")
 local session_fork = require("forge.views.harness.session_fork")
 local session_open = require("forge.views.harness.session_open")
 
@@ -30,7 +30,7 @@ local session_open = require("forge.views.harness.session_open")
 ---@field transcript table
 ---@field details ForgeSavedTranscriptDetails
 ---@field destination? ForgeHarnessOpenDestination
----@field on_execution_settled? fun(ready: boolean, failure?: string) Runs when a retry's provider initialization settles.
+---@field on_provider_opened? fun(ready: boolean, failure?: string) Report the result of opening the provider after a retry.
 ---@field input? ForgeInputView
 ---@field commands? ForgeViewCommandSet
 ---@field group? integer
@@ -85,7 +85,7 @@ function M.render(view, block, current, done)
   if not current() then complete("Saved transcript render was superseded") return end
   view.render_pending = true
   view.revision = view.revision + 1
-  replica.apply_async(view.transcript, {
+  buffer_document.apply_async(view.transcript, {
     document = view.transcript.document, revision = view.revision, block = block,
   }, current, function(result)
     if result.kind == "Applied" then complete()
@@ -98,9 +98,9 @@ end
 ---@param done fun(view?: ForgeSavedTranscriptView, failure?: string)
 function M.prepare(result, current, done)
   local document = "harness:saved:" .. result.session.id .. ":" .. tostring(vim.uv.hrtime())
-  local transcript = replica.open(document, {
+  local transcript = buffer_document.open(document, {
     show_exchange_timestamps = result.show_exchange_timestamps,
-    filetype = "ForgeHarness", source_projected = true, preserve_screen_row = true, preserve_topline = true,
+    filetype = "ForgeHarness", source_layout = true, preserve_screen_row = true, preserve_topline = true,
   })
   layout.configure_transcript_buffer(transcript.buffer)
   vim.b[transcript.buffer].forge_transcript_guides = result.show_transcript_guides
@@ -179,7 +179,7 @@ local function commands(view, actions)
     if require("forge.shared.diff_jump").open_diff_line(view.transcript, view.session.workspace) then return end
     if not view.refreshing and M.is_displayed(view) then
       local cursor = vim.api.nvim_win_get_cursor(assert(view.destination).window)
-      local location = replica.locate(view.transcript, cursor[1] - 1, cursor[2])
+      local location = buffer_document.locate(view.transcript, cursor[1] - 1, cursor[2])
       local source = location and location.target and location.target:match("^fork%-source:(.+)$")
       if source and actions.open_parent then
         actions.open_parent(source)
@@ -308,7 +308,7 @@ function M.release(view, preserve_buffer)
   if view.selection then view.selection.close() end
   if view.input then input.close(view.input) end
   view.details.invalidate()
-  replica.close(view.transcript, { preserve_buffer = preserve_buffer })
+  buffer_document.close(view.transcript, { preserve_buffer = preserve_buffer })
   require("forge.views.harness.tabline").refresh()
 end
 

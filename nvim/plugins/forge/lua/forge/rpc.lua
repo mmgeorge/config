@@ -6,7 +6,7 @@ M.active = require("forge.rpc.active")
 M.session = require("forge.rpc.session")
 M.github = require("forge.rpc.github")
 
----Expose the registered method for request tracing and mock dispatch.
+---Expose the registered method for request tracing and mock request matching.
 ---@param operation function
 ---@return string
 function M.method_name(operation)

@@ -6,10 +6,10 @@ use super::session::CodexBinding;
 use super::turn::{collect_settled_execution, publish_event};
 use crate::error::{combine_primary, failure};
 use crate::transport::requests;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -29,13 +29,13 @@ impl CodexProvider {
         if *observation {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if request.scope.thread_id() != &session.owner {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         // A terminal event can arrive before its reader returns. Join only a
@@ -44,7 +44,7 @@ impl CodexProvider {
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         // Transfer exclusive notification consumption from the idle reader.
@@ -52,7 +52,7 @@ impl CodexProvider {
         stop_background_reader(&session).await?;
         let result = compact_session(&session, operation.context.id(), request).await;
         if matches!(&result, Err(ProviderError::Failure { failure, .. })
-            if matches!(failure.kind(), ProviderFailureKind::Timeout | ProviderFailureKind::Transport | ProviderFailureKind::Protocol | ProviderFailureKind::Cancelled)
+            if matches!(failure.kind(), ProviderErrorKind::Timeout | ProviderErrorKind::Transport | ProviderErrorKind::Protocol | ProviderErrorKind::Cancelled)
                 && failure.disposition() != forge_provider_api::FailureDisposition::Unchanged)
         {
             // Unknown native completion cannot authorize another prompt on this binding.
@@ -64,8 +64,8 @@ impl CodexProvider {
                     *cause = Some(error.clone());
                 }
             }
-            session.sink.fail(events::EventDeliveryError::Execution(
-                forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed.with_cause(
+            session.sink.fail(events::EventSendError::Execution(
+                forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed.with_cause(
                     "Codex compaction could not be collected",
                     result
                         .as_ref()
@@ -129,7 +129,7 @@ async fn compact_session(
     result
 }
 
-/// Dispatch native compaction and read its notifications until the thread reports a terminal state.
+/// Send the native compaction request and read its terminal state.
 async fn observe_compaction(
     session: &Arc<CodexBinding>,
     operation_id: &forge_provider_api::OperationId,
@@ -150,22 +150,20 @@ async fn observe_compaction(
     loop {
         let mut message = session.rpc.lock().await.receive().await?;
         session.mcp_context.lock().await.normalize(&mut message);
-        let mut output = crate::events::normalization::CodexOutput::default();
-        session
+        let output = session
             .normalization
             .lock()
             .await
-            .normalize(&message, &mut output, None, &session.workspace)
-            .await
+            .normalize(&message, &session.workspace)
             .map_err(|source| {
                 failure(
                     ProviderOperation::ThreadCompact,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
                 .with_source(source)
             })?;
         let mut completed = None;
-        for event in output.event {
+        for event in output {
             match &event {
                 AdapterActivity::Thread {
                     event:
@@ -173,7 +171,7 @@ async fn observe_compaction(
                             compaction: update, ..
                         },
                     ..
-                } if update.thread_id == session.owner.clone().as_str()
+                } if update.thread_id == session.owner.as_str()
                     && update.state != forge_provider_api::compaction::CompactionState::Running =>
                 {
                     completed = Some(update.as_ref().clone());
@@ -183,7 +181,7 @@ async fn observe_compaction(
                 AdapterActivity::Thread {
                     thread_id,
                     event: forge_provider_api::ThreadEvent::Error { error, .. },
-                } if thread_id == &session.owner.clone() => {
+                } if thread_id == &session.owner => {
                     completed = Some(failed_compaction(session, operation_id, error));
                 }
                 _ => {}
@@ -200,21 +198,22 @@ async fn observe_compaction(
 fn failed_compaction(
     session: &CodexBinding,
     operation_id: &forge_provider_api::OperationId,
-    error: &ProviderFailure,
+    error: &ProviderOperationError,
 ) -> forge_provider_api::Compaction {
     forge_provider_api::Compaction {
         id: operation_id.as_str().to_owned(),
-        thread_id: session.owner.clone().as_str().to_owned(),
+        thread_id: session.owner.as_str().to_owned(),
         state: forge_provider_api::compaction::CompactionState::Failed,
         manual: true,
         started_at_ms: None,
         completed_at_ms: None,
         result: forge_provider_api::compaction::CompactionResult {
-            error: Some(ProviderFailure::new(
+            error: Some(ProviderOperationError::new(
                 ProviderOperation::ThreadCompact,
                 error.kind(),
             )),
             ..Default::default()
         },
     }
+    .with_event_time(forge_provider_runtime::error::now_ms())
 }

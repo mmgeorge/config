@@ -14,7 +14,7 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use crate::{
-    generation::CancellationToken, session::provider::TextGeneration,
+    background::CancellationToken, session::provider::TextGeneration,
     settings::TextGenerationConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -209,7 +209,7 @@ impl HarnessHost {
     }
 
     /// Execute admitted work using shared repository and provider services.
-    pub async fn dispatch_generation(
+    pub async fn generate_commit_message(
         &self,
         admitted: AdmittedGeneration,
     ) -> Result<GenerationResponse> {
@@ -403,13 +403,13 @@ mod tests {
                 }),
             });
             let admitted = service.admit_generation(id, request)?;
-            let response = service.dispatch_generation(admitted).await?;
+            let response = service.generate_commit_message(admitted).await?;
             assert_eq!(response.state, "ready");
             assert!(response.message.is_some());
             assert!(response.session_id.is_none());
         }
         assert!(
-            crate::history::SqliteStore::open(&data)?
+            crate::history::HistoryStore::open(&data)?
                 .list_session(None)?
                 .is_empty()
         );

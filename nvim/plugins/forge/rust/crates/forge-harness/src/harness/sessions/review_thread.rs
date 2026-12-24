@@ -1,5 +1,5 @@
 use crate::error::{Context, Result, ensure};
-use crate::history::HistoryReader;
+use crate::history::ReadStore;
 use crate::protocol::review_thread::{
     ListReviewThreads, ReviewThread, ReviewThreadAction, ReviewThreadScope, UpdateReviewThread,
 };
@@ -153,7 +153,7 @@ fn read(path: &Path) -> Result<ThreadFile> {
 }
 
 fn verify_exchange(root: &Path, session: &str, input: &str, exchange: &str) -> Result<()> {
-    let saved = HistoryReader::current(root)?
+    let saved = ReadStore::current(root)?
         .load_input_exchange(session, input)?
         .context("no admitted exchange for review thread input")?;
     ensure!(

@@ -85,9 +85,9 @@ pub struct PromptRequestIdentity {
     tool_endpoint: Option<HostToolEndpoint>,
     resource_lease: Option<AuthorityIdentity<dyn ResourceLease>>,
     submission_id: SubmissionId,
-    attempt_id: DeliveryAttemptId,
+    attempt_id: SendAttemptId,
     input: crate::forge::TurnInput,
-    dispatch: submission::DispatchIdentity,
+    send: submission::SendIdentity,
     recovered_inputs: Vec<RecoveredInput>,
     context: crate::forge::TurnContext,
     attachments: Arc<[FileAttachment]>,
@@ -111,7 +111,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             submission_id,
             attempt_id,
             input,
-            dispatch,
+            send,
             recovered_inputs,
             context,
             attachments,
@@ -132,7 +132,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             submission_id: submission_id.clone(),
             attempt_id: attempt_id.clone(),
             input: input.clone(),
-            dispatch: dispatch.identity(),
+            send: send.identity(),
             recovered_inputs: recovered_inputs.clone(),
             context: context.clone(),
             attachments: Arc::clone(attachments),
@@ -145,7 +145,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-enum SteeringDeliveryIdentity {
+enum SteeringSourceIdentity {
     Tracked {
         submission_id: SubmissionId,
         receipt: AuthorityIdentity<dyn submission::InputReceipt>,
@@ -159,8 +159,8 @@ enum SteeringDeliveryIdentity {
 #[derive(Clone, Eq, PartialEq)]
 pub struct SteeringRequestIdentity {
     scope: InvocationScope,
-    delivery: SteeringDeliveryIdentity,
-    dispatch: Option<crate::submission::DispatchIdentity>,
+    source: SteeringSourceIdentity,
+    send: Option<crate::submission::SendIdentity>,
     input: crate::forge::TurnInput,
     attachments: Arc<[FileAttachment]>,
 }
@@ -169,24 +169,24 @@ impl From<&SteeringRequest> for SteeringRequestIdentity {
     fn from(request: &SteeringRequest) -> Self {
         let SteeringRequest {
             scope,
-            delivery,
-            dispatch,
+            source,
+            send,
             input,
             attachments,
         } = request;
-        let delivery = match delivery {
-            SteeringDelivery::Tracked { receipt } => SteeringDeliveryIdentity::Tracked {
+        let source = match source {
+            SteeringSource::Tracked { receipt } => SteeringSourceIdentity::Tracked {
                 submission_id: receipt.id().clone(),
                 receipt: AuthorityIdentity::new(receipt),
             },
-            SteeringDelivery::Context => SteeringDeliveryIdentity::Context,
+            SteeringSource::Context => SteeringSourceIdentity::Context,
         };
         Self {
             scope: scope.clone(),
-            delivery,
-            dispatch: dispatch
+            source,
+            send: send
                 .as_ref()
-                .map(crate::submission::DispatchReporter::identity),
+                .map(crate::submission::SendReporter::identity),
             input: input.clone(),
             attachments: Arc::clone(attachments),
         }
@@ -209,8 +209,8 @@ mod tests {
         let scope = InvocationScope::new(crate::testing::root_thread("owner"), "exchange");
         let request = |attachments| SteeringRequest {
             scope: scope.clone(),
-            delivery: SteeringDelivery::Context,
-            dispatch: None,
+            source: SteeringSource::Context,
+            send: None,
             input: crate::forge::TurnInput::user(PromptInput::Text("prompt".into())),
             attachments,
         };

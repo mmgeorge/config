@@ -1,7 +1,7 @@
 //! Host-wide order for checks sharing a workspace resource. Session owners keep the runs.
 mod target;
 
-use super::PreparedCheckRun;
+use super::LiveCheckRun;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -64,7 +64,7 @@ struct Waiter {
 impl Ticket {
     pub(super) fn register(
         workspace: &Path,
-        run: &PreparedCheckRun,
+        run: &LiveCheckRun,
         wake: Arc<Notify>,
     ) -> Option<Self> {
         let definitions = run.context.snapshot.explicit.as_ref()?;

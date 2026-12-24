@@ -17,12 +17,15 @@ mod service;
 mod source;
 pub mod stash;
 mod watcher;
+mod write_selection;
 
-pub use forge_buffer::delivery::BodyState;
+pub use forge_buffer::BodyState;
 pub use service::{
-    BodyDelivery, DiscussionPlacement, DiscussionSource, NavigationDelivery, NavigationEffect,
-    StatusAction, StatusOpenTarget, StatusService,
+    FileBodyUpdate, DiscussionPlacement, DiscussionSource, NavigationReply, CursorMove,
+    StatusOpenTarget, StatusService,
 };
+
+pub use write_selection::StatusAction;
 
 #[cfg(test)]
 mod tests;

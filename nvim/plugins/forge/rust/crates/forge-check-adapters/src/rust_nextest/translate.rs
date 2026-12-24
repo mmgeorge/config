@@ -157,7 +157,7 @@ impl PlanIndex {
         Ok(events)
     }
 
-    /// Prove every selected case received a terminal outcome before emitting completion.
+    /// Check whether every selected case has a final result.
     pub(super) fn complete(&self) -> bool {
         self.finished.len() == self.names.len()
     }

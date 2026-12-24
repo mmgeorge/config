@@ -33,7 +33,7 @@ vim.opt.rtp:prepend(lazypath)
 require("cursor_picker").setup()
 
 -- Capture the launch directory before plugins can change the working directory.
-require("forge.views.harness.completion.file_source")
+require("forge.views.harness.suggestions.file_paths")
 
 require("lazy").setup("plugins", {
   performance = {

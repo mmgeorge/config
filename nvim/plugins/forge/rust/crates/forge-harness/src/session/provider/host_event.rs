@@ -1,13 +1,13 @@
 //! Host policy notifications kept outside native provider observations.
 pub use forge_exchange::approval::{
     ApprovalCancellationReason, ApprovalChoiceError, ApprovalChoiceId, ApprovalDecisionSource,
-    ApprovalExecutionKind, ApprovalRequestId, ApprovalRuleCategory, ApprovalRulePattern,
+    ApprovalSource, ApprovalRequestId, ApprovalRuleCategory, ApprovalRulePattern,
     ApprovalScope, ApprovalTargetId, DirectoryAccessGrant, PermissionApprovalCancellation,
     PermissionApprovalChoice, PermissionApprovalEvent, PermissionApprovalRequest,
     PermissionApprovalResolution, PermissionApprovalTarget, PermissionDecision,
     PermissionRuleScope, ResolvedPermissionTarget,
 };
-use forge_provider_api::{ItemId, ProviderFailure, SanitizedMessage, ThreadId, TurnId};
+use forge_provider_api::{ItemId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
 /// Publish committed host state under the transport's original invocation scope.
@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 pub enum HostEvent {
     /// Present a host-owned permission lifecycle transition.
     PermissionApproval {
-        execution_kind: ApprovalExecutionKind,
+        #[serde(rename = "execution_kind")]
+        approval_source: ApprovalSource,
         event: PermissionApprovalEvent,
     },
     /// Announce a persisted directory grant and its origin.
@@ -37,7 +38,7 @@ pub enum HostEvent {
     ///
     /// Adapters report these manifests in operation results rather than as native stream
     /// events, so the bridge republishes each accepted result in binding order for the
-    /// session_state's monotonic capability adoption. The binding identity lets the session state refuse a
+    /// conversation's monotonic capability adoption. The binding identity lets the session state refuse a
     /// queued manifest from a generation that retired before the session state observed it.
     ///
     /// `history` carries the native history identity that a binding open reported in its
@@ -54,7 +55,7 @@ pub enum HostEvent {
     },
     /// Report a host failure independently of native turn completion.
     Failure {
-        failure: ProviderFailure,
+        failure: ProviderOperationError,
         message: SanitizedMessage,
     },
 }
@@ -64,8 +65,10 @@ pub enum HostEvent {
 pub struct ApprovalRequestPresentation {
     #[serde(flatten)]
     pub request: PermissionApprovalRequest,
-    pub execution_owner: crate::session::provider::ThreadOwner,
-    pub execution_kind: ApprovalExecutionKind,
+    #[serde(rename = "execution_owner")]
+    pub thread: crate::session::provider::ThreadIdentity,
+    #[serde(rename = "execution_kind")]
+    pub approval_source: ApprovalSource,
     pub exchange_id: Option<String>,
 }
 

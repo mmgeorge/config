@@ -484,7 +484,7 @@ function M.attach(options)
       local targets = type(outcome) == "table" and type(outcome.target) == "table" and outcome.target or {}
       local known = #targets > 0
       for _, target in ipairs(targets) do
-        if type(target) ~= "table" or not ({ completed = true, rejected = true, not_started = true })[target.completion] then known = false end
+        if type(target) ~= "table" or not ({ completed = true, rejected = true, not_started = true })[target["completion"]] then known = false end
       end
       if type(outcome) ~= "table" or not outcome.success then notifications.error("Issues save failed, repository refresh is required") end
       if known and outcome.operation_id then

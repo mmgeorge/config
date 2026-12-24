@@ -1,21 +1,23 @@
 pub(super) mod bootstrap;
+mod cancellation;
+mod check_results;
 mod compaction;
+mod input;
+mod live_history;
 pub(super) mod output;
-mod owner_cancel;
-mod owner_fixture;
-mod owner_storage_failure;
-mod owner_transition;
 mod plan_review_workflow;
-mod resident_history;
+mod question_replies;
 mod session_lifecycle;
 mod session_reopen;
+mod steering;
+mod storage_failure;
 mod task_state;
 
 use super::*;
 use bootstrap::{initialize, service};
 use output::response_for;
 
-/// Deliver direct request document changes through the idle session publisher.
+/// Publish direct document changes from an idle session.
 #[tokio::test]
 async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     let fixture = tempfile::tempdir()?;
@@ -28,17 +30,17 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
         .decode_result::<crate::protocol::session::SessionSnapshot>()?
         .context("session response missing")?;
     let session = opened.session.id.as_str();
-    let controller = service.registry().await?.resolve(session).await?;
+    let handle = service.registry().await?.resolve(session).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
-    controller
-        .executor
+    handle
+        .sender
         .attach_publications(sink.clone())
         .await?;
 
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     for revision in [4, 5] {
-        controller
+        handle
             .publish_request_event(
                 SessionEvent::new(
                     session.to_owned(),
@@ -109,7 +111,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         .await?;
     let registry = service.registry().await?;
     let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
+    let handle = registry.resolve(&session_id).await?;
     let detail_count = Arc::new(AtomicUsize::new(0));
     let reading = Arc::new(tokio::sync::Notify::new());
     let answer = Arc::new(tokio::sync::Notify::new());
@@ -165,21 +167,21 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         }
     });
     let provider =
-        host_fixture_provider(&controller.data_root, controller.permission.clone(), native);
-    controller.provider.replace(provider.clone());
-    controller
-        .session_state
+        host_fixture_provider(&handle.services.observer.data_root, handle.services.observer.approvals.clone(), native);
+    handle.services.provider.replace(provider.clone());
+    handle
+        .session
         .lock()
         .await
         .set_provider_for_test(provider.clone());
-    let request = controller.session_state.lock().await.provider_request(
+    let request = handle.session.lock().await.provider_request(
         crate::session::provider::ProviderInput::from_user_text(""),
         crate::session::provider::PromptMode::Chat,
     )?;
     assert!(provider.thread_open(request).await?.is_some());
     let (sink, mut output) = forge_protocol::outbound::channel();
     let query = |id, params| {
-        service.dispatch(
+        service.handle_request(
             Some(session_id.clone()),
             Request::new(id, "session.active.provider.context.get", params).unwrap(),
             &sink,
@@ -251,12 +253,12 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         .unwrap_err();
     assert!(stale.to_string().contains("changed"), "{stale}");
 
-    let catalog_request = controller.provider.catalog.read().await.clone();
-    let owner = catalog_request.inspection_owner()?;
+    let catalog_request = handle.services.provider.catalog.read().await.clone();
+    let inspection_thread = catalog_request.inspection_thread()?;
     assert_eq!(detail_count.load(Ordering::Acquire), 2);
     let retire = async {
         reading.notified().await;
-        let (closed, ()) = tokio::join!(provider.session_close_owner(&owner), async {
+        let (closed, ()) = tokio::join!(provider.close_thread(&inspection_thread), async {
             while matches!(
                 provider.query_context(&catalog_request).await,
                 Ok(forge_provider_api::QueryContext::Binding(_))

@@ -1,6 +1,8 @@
 use super::*;
 use forge_harness::error::{Context, HarnessError, Result};
-use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession, SetPermission};
+use forge_harness::protocol::configuration::{
+    ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
+};
 use forge_harness::protocol::session::{
     DeleteSession, NewSessionRequest, RenameSession, SessionPreviewRequest,
 };
@@ -9,7 +11,6 @@ use forge_harness::session::approvals::document::{
     PermissionDecision, default_permission_document, parse_permission_document,
     serialize_permission_document, set_permission_rule,
 };
-use forge_harness::session::tasks::PermissionChange;
 use forge_harness::session::{AccessPolicy, ApprovalMode};
 use forge_harness::settings::{PortableSettings, SettingScope, SettingsStore};
 use forge_protocol::RpcRequest;

@@ -7,7 +7,7 @@ local session = require("forge.session")
 local keymap_setup = require("forge.shared.keymap_setup")
 local attachment = require("forge.shared.prompt.attachment")
 
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 ---@param draft ForgePromptDraft
 local function replace_buffer(harness, draft)
   local text = draft.text
@@ -30,7 +30,7 @@ local function replay_native(key)
 end
 
 ---Discard navigation and pending writes when the view changes owners.
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 function M.clear(harness)
   harness.prompt_recall_browse, harness.prompt_recall_writes = nil, nil
 end
@@ -53,7 +53,7 @@ end
 ---@field pending? boolean
 ---@field exhausted? boolean
 
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 ---@param browse ForgePromptRecallBrowse
 ---@return boolean
 local function owns_recall(harness, browse)
@@ -66,7 +66,7 @@ local function owns_recall(harness, browse)
     and vim.api.nvim_buf_is_valid(browse.buffer) and vim.api.nvim_buf_get_changedtick(browse.buffer) == browse.changedtick
 end
 
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 ---@return ForgePromptRecallBrowse?
 local function current_recall(harness)
   local browse = harness.prompt_recall_browse
@@ -78,7 +78,7 @@ local function current_recall(harness)
 end
 
 ---Show all requested movement for which drafts are available, then fetch one older entry.
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 ---@param browse ForgePromptRecallBrowse
 local function advance_recall(harness, browse)
   if not owns_recall(harness, browse) then return end
@@ -119,7 +119,7 @@ local function advance_recall(harness, browse)
 end
 
 ---Wait for pending prompt writes before reading the newest durable recall entry.
----@param harness ForgeHarnessPresentationState
+---@param harness ForgeHarnessViewState
 ---@return fun(): boolean settle
 function M.track_admission(harness)
   harness.prompt_recall_browse = nil
@@ -143,7 +143,7 @@ end
 ---A string takes its attachments from the composer when the composer still shows that text. A
 ---draft, such as one saved outside the composer, is recorded as given.
 ---@param entry string|ForgePromptDraft
----@param target_state? ForgeHarnessPresentationState
+---@param target_state? ForgeHarnessViewState
 ---@return nil
 function M.record(entry, target_state)
   local harness = target_state or session.harness

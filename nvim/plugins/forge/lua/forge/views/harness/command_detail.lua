@@ -87,7 +87,7 @@ function CommandDetail.format(command)
   end
   flush()
   local spans, focus_offset = {}, nil
-  local function project(range, group, priority, focus)
+  local function add_display_span(range, group, priority, focus)
     local first, last = range.start + 1, range["end"]
     while first <= last and byte_map[first] == nil do first = first + 1 end
     while last >= first and byte_map[last] == nil do last = last - 1 end
@@ -96,8 +96,8 @@ function CommandDetail.format(command)
       if focus and not focus_offset then focus_offset = byte_map[first] end
     end
   end
-  for _, capture in ipairs(command.highlight_list) do project(capture.range, capture.group, 200 + capture.priority, false) end
-  for _, range in ipairs(command.focus_range_list) do project(range, "ForgePermissionTarget", 1000, true) end
+  for _, capture in ipairs(command.highlight_list) do add_display_span(capture.range, capture.group, 200 + capture.priority, false) end
+  for _, range in ipairs(command.focus_range_list) do add_display_span(range, "ForgePermissionTarget", 1000, true) end
   return { text = table.concat(output), group = "ForgePickerText", preformatted = true, spans = spans, focus_offset = focus_offset }
 end
 

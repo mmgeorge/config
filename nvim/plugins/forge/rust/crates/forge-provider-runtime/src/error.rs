@@ -1,5 +1,5 @@
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 
 /// Render a native cause chain only at the diagnostic boundary, without debug payloads.
 pub struct Diagnostic<'cause>(pub &'cause (dyn std::error::Error + 'static));
@@ -18,12 +18,12 @@ impl std::fmt::Display for Diagnostic<'_> {
 }
 
 /// Build a typed failure for `operation` at admission with unchanged effects.
-pub fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+pub fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     ProviderError::failure(operation, kind)
 }
 
 /// Build a typed failure attributed to starting a turn, the operation most adapter faults belong to.
-pub fn provider_failure(kind: ProviderFailureKind) -> ProviderError {
+pub fn provider_failure(kind: ProviderErrorKind) -> ProviderError {
     failure(ProviderOperation::TurnStart, kind)
 }
 
@@ -92,7 +92,7 @@ pub fn operation_failure(
 ) -> ProviderError {
     let failure = match error.outcome() {
         ProviderError::Failure { failure, .. } => failure.for_operation(operation),
-        ProviderError::Cancelled => ProviderFailure::new(operation, ProviderFailureKind::Cancelled),
+        ProviderError::Cancelled => ProviderOperationError::new(operation, ProviderErrorKind::Cancelled),
         ProviderError::Contract(_)
         | ProviderError::Combined { .. }
         | ProviderError::Cleanup(_)
@@ -105,9 +105,9 @@ pub fn operation_failure(
         | ProviderError::MutationUnconfirmed
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)
-        | ProviderError::Delivery(_)
+        | ProviderError::EventSend(_)
         | ProviderError::WithSource { .. } => {
-            ProviderFailure::new(operation, ProviderFailureKind::Unknown)
+            ProviderOperationError::new(operation, ProviderErrorKind::Unknown)
         }
     };
     ProviderError::from_failure(
@@ -118,7 +118,7 @@ pub fn operation_failure(
 }
 
 /// Record positive local no-send evidence while retaining an independent journal failure.
-pub async fn reject_before_dispatch(
+pub async fn reject_before_send(
     receipt: &std::sync::Arc<dyn forge_provider_api::submission::InputReceipt>,
     cause: ProviderError,
 ) -> ProviderError {

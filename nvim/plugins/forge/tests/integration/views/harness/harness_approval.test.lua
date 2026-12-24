@@ -378,7 +378,7 @@ T["background_approvals_follow_their_session"] = function()
   session.select_harness(second)
   require("forge.views.harness.session_sync").present_approval(false, first)
   eq(picker.is_open(), false)
-  eq(require("forge.views.harness.question_presentation").holds_question(first), true)
+  eq(require("forge.views.harness.plan_question.session").has_pending_decision(first), true)
   require("forge.views.harness.session_sync").present_approval(false, second)
   local previous = picker._state_for_test()
   local shown = second.approval_instance

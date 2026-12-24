@@ -1,6 +1,6 @@
 use crate::transport::connection::CodexConnectionError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 
 /// Preserve typed causes while retaining operation context inside the Codex adapter.
 #[derive(Debug, thiserror::Error)]
@@ -75,18 +75,18 @@ pub(crate) enum CodexError {
 pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -> ProviderError {
     if matches!(&error, CodexConnectionError::Overflow) {
         return ProviderError::Execution(
-            forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow
+            forge_provider_api::lifecycle::ExecutionError::EventStreamOverflow
                 .with_cause("Codex native event queue overflowed", error),
         );
     }
     let kind = match &error {
         CodexConnectionError::Overflow => unreachable!("overflow returned above"),
-        CodexConnectionError::Encoding(_) => ProviderFailureKind::Protocol,
+        CodexConnectionError::Encoding(_) => ProviderErrorKind::Protocol,
         CodexConnectionError::Transport { .. }
         | CodexConnectionError::Closed(_)
-        | CodexConnectionError::Released => ProviderFailureKind::Transport,
+        | CodexConnectionError::Released => ProviderErrorKind::Transport,
     };
-    ProviderError::from(ProviderFailure::new(operation, kind).at_phase(
+    ProviderError::from(ProviderOperationError::new(operation, kind).at_phase(
         forge_provider_api::ProviderPhase::Observation,
         forge_provider_api::FailureDisposition::Uncertain,
     ))
@@ -98,7 +98,7 @@ pub(crate) fn connection_failure(operation: ProviderOperation, error: CodexError
     match error {
         CodexError::Provider(error) => error.for_operation(operation),
         CodexError::Connection(error) => codex(error, operation),
-        error => failure(operation, ProviderFailureKind::Transport).with_source(error),
+        error => failure(operation, ProviderErrorKind::Transport).with_source(error),
     }
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn connection_failure(operation: ProviderOperation, error: CodexError
 pub(crate) fn shutdown_runtime_failure(
     error: CodexError,
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
 ) -> ProviderError {
     let reason = match &error {
         CodexError::TerminateServer(source) => {
@@ -122,7 +122,7 @@ pub(crate) fn shutdown_runtime_failure(
         _ => "collect the owned Codex runtime".into(),
     };
     ProviderError::from_failure(
-        ProviderFailure::new(operation, kind).at_phase(
+        ProviderOperationError::new(operation, kind).at_phase(
             forge_provider_api::ProviderPhase::Close,
             forge_provider_api::FailureDisposition::Invalidated,
         ),
@@ -154,20 +154,20 @@ pub(crate) fn combine_primary(primary: ProviderError, secondary: ProviderError) 
 }
 
 /// Classify a local failure using the operation’s established effects.
-pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+pub(crate) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     use forge_provider_api::error::{FailureDisposition as Disposition, ProviderPhase as Phase};
     let (phase, disposition) = match (operation, kind) {
         (
             _,
-            ProviderFailureKind::Rejected
-            | ProviderFailureKind::ExecutionActive
-            | ProviderFailureKind::WrongInvocation
-            | ProviderFailureKind::SessionMissing
-            | ProviderFailureKind::Policy
-            | ProviderFailureKind::HistoryConflict
-            | ProviderFailureKind::ResourceConflict,
+            ProviderErrorKind::Rejected
+            | ProviderErrorKind::ExecutionActive
+            | ProviderErrorKind::WrongInvocation
+            | ProviderErrorKind::SessionMissing
+            | ProviderErrorKind::Policy
+            | ProviderErrorKind::HistoryConflict
+            | ProviderErrorKind::ResourceConflict,
         ) => (Phase::Admission, Disposition::Unchanged),
-        (_, ProviderFailureKind::BindingClosed) => (Phase::Admission, Disposition::Closed),
+        (_, ProviderErrorKind::BindingClosed) => (Phase::Admission, Disposition::Closed),
         (ProviderOperation::ThreadClose | ProviderOperation::Shutdown, _) => {
             (Phase::Close, Disposition::Invalidated)
         }
@@ -197,7 +197,7 @@ pub(crate) fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -
             _,
         ) => (Phase::Observation, Disposition::Uncertain),
     };
-    ProviderFailure::new(operation, kind)
+    ProviderOperationError::new(operation, kind)
         .at_phase(phase, disposition)
         .into()
 }

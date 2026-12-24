@@ -73,7 +73,7 @@ function M.code_icon(capture, priority)
     virt_text_pos = "inline", hl_mode = "combine", priority = priority }, linked_language ~= nil
 end
 
----@class ForgeProjectedDecoration
+---@class ForgeRowMark
 ---@field column integer
 ---@field options vim.api.keyset.set_extmark
 ---@field background? string Full-row capture for virtual cells inside the row.
@@ -86,7 +86,7 @@ end
 ---@field fill_width? integer Unused cells within the content area.
 
 ---A native row extends to the window edge. An embedded row ends at its frame.
-local function project_background(capture, priority, row, prefix, fragment)
+local function background_mark(capture, priority, row, prefix, fragment)
   local options = { hl_group = capture, priority = priority, end_row = row }
   local fill
   if fragment then
@@ -104,7 +104,7 @@ local function project_background(capture, priority, row, prefix, fragment)
   return { column = prefix, options = options, background = capture }, fill
 end
 
----Project an intersecting source span onto one physical row, retaining full-row backgrounds.
+---Build the mark for the part of a source span visible on this row.
 ---@param decoration table
 ---@param relative integer Source row within the block.
 ---@param row integer Physical buffer row.
@@ -112,9 +112,9 @@ end
 ---@param prefix? integer Materialized presentation columns before the source text.
 ---@param fragment? ForgeRowFragment Physical bounds for a row embedded in another surface.
 ---@param capture_table? string[]
----@return ForgeProjectedDecoration? # Nil when the source row does not intersect the span or clipping removes it.
----@return ForgeProjectedDecoration? padding
-function M.project_row(decoration, relative, row, length, prefix, fragment, capture_table)
+---@return ForgeRowMark? # Nil when the source row does not intersect the span or clipping removes it.
+---@return ForgeRowMark? padding
+function M.build_row_mark(decoration, relative, row, length, prefix, fragment, capture_table)
   local start_row, start_col, end_row, end_col, capture, priority = M.span_fields(decoration, capture_table)
   if relative < start_row or relative > end_row or (relative == end_row and end_col == 0) then return nil end
   local column = relative == start_row and start_col or 0
@@ -124,7 +124,7 @@ function M.project_row(decoration, relative, row, length, prefix, fragment, capt
   if length then finish = math.min(finish, length) end
   if not continues and finish <= column then return nil end
   if M.full_width(capture) then
-    return project_background(capture, priority, row, prefix, fragment)
+    return background_mark(capture, priority, row, prefix, fragment)
   end
   if fragment then
     column = math.max(0, column - fragment.offset)
@@ -181,12 +181,12 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation, v
   emit(tree.left, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
   local span = tree.span
   if span_start_row(span) > relative then return end
-  local projected = M.project_row(span, relative, row, nil, prefix, nil, capture_table)
-  if projected then
-    projected.options.ephemeral = true
-    if projected.background and indent > 0 then
+  local mark = M.build_row_mark(span, relative, row, nil, prefix, nil, capture_table)
+  if mark then
+    mark.options.ephemeral = true
+    if mark.background and indent > 0 then
       -- Repeated wrap padding also overlays the first screen line.
-      local background = visual_start == 0 and "Visual" or projected.background
+      local background = visual_start == 0 and "Visual" or mark.background
       local chunks, column = {}, 0
       for _, marker in ipairs(continuation or {}) do
         if marker.column < indent then
@@ -202,12 +202,12 @@ local function emit(tree, buffer, row, relative, prefix, indent, continuation, v
         column = finish
       end
       chunks[#chunks + 1] = { string.rep(" ", indent - column), visual_start and "Visual" or background }
-      projected.options.virt_text = chunks
-      projected.options.virt_text_win_col = 0
-      projected.options.virt_text_repeat_linebreak = true
-      projected.options.hl_mode = visual_start and "replace" or "combine"
+      mark.options.virt_text = chunks
+      mark.options.virt_text_win_col = 0
+      mark.options.virt_text_repeat_linebreak = true
+      mark.options.hl_mode = visual_start and "replace" or "combine"
     end
-    vim.api.nvim_buf_set_extmark(buffer, namespace, row, projected.column, projected.options)
+    vim.api.nvim_buf_set_extmark(buffer, namespace, row, mark.column, mark.options)
   end
   emit(tree.right, buffer, row, relative, prefix, indent, continuation, visual_start, capture_table)
 end

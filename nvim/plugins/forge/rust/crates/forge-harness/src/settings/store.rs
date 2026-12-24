@@ -13,7 +13,7 @@ use super::receipt::SettingsRequest;
 use super::resolution::{
     FileDefaults, SessionOrigin, SessionOverrides, WriteRestriction, write_restricted,
 };
-use crate::history::configuration::event_settings;
+use crate::history::configuration::{self, ConfigurationIntent};
 use crate::session::ShellCommand;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
@@ -265,8 +265,6 @@ enum SettingLayerChange<'setting> {
     },
     Patch(&'setting PortableSettings),
 }
-
-type SessionLayerWriter = fn(&rusqlite::Transaction<'_>, &str, &PortableSettings) -> Result<()>;
 
 #[derive(Deserialize, Serialize)]
 struct SettingsRecord<Payload> {
@@ -679,7 +677,7 @@ impl PortableSettings {
     /// Keep the conversation's scopes while refreshing the workspace's directories and isolation.
     pub(crate) fn session_access(
         &self,
-        session: &crate::session::HarnessSession,
+        session: &crate::session::SessionInfo,
     ) -> crate::session::AccessPolicy {
         let mut access = self.initial_permissions().access;
         access.read_access = session.access.read_access;
@@ -690,7 +688,7 @@ impl PortableSettings {
     /// Apply the same override resolution on first open, resume and workspace changes.
     pub(crate) fn apply_session(
         &mut self,
-        session: &mut crate::session::HarnessSession,
+        session: &mut crate::session::SessionInfo,
         capability: &crate::session::provider::ProviderCapability,
         overrides: Option<Self>,
         origin: SessionOrigin,
@@ -781,7 +779,7 @@ impl SettingsSnapshot {
     /// Apply the optional plan executor without changing the remembered main model.
     pub fn apply_provider_defaults(
         &self,
-        session: &mut crate::session::HarnessSession,
+        session: &mut crate::session::SessionInfo,
         _preference: Option<&crate::session::HarnessPreference>,
     ) -> Result<()> {
         if let Some(executor) = self
@@ -1077,12 +1075,6 @@ pub(crate) struct SettingsMutation {
     pub(crate) revision: u64,
     /// Lists changed field names without recording preference values in the timeline.
     pub(crate) field: Vec<String>,
-}
-
-/// Carry a configuration's recovery intent and how long its settings half may retry contention.
-pub(crate) struct IntentCommit<'intent> {
-    pub(crate) intent: &'intent crate::history::configuration::ConfigurationIntent,
-    pub(crate) retry_until: Option<std::time::Instant>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1623,52 +1615,14 @@ impl SettingsStore {
             .revision)
     }
 
-    /// Commit the host's recovery intent before writing settings without holding a database lock during file writes.
-    ///
-    /// Only a command that applies an external settings revision passes `expected_revision`;
-    /// every other configuration merges its explicit fields at the current revision.
-    pub(crate) fn commit_configuration<T>(
-        &mut self,
-        expected_revision: Option<u64>,
-        target: SettingTarget<'_>,
-        portable: Option<&PortableSettings>,
-        provider: Option<(&str, &ProviderPreferences)>,
-        intent: Option<IntentCommit<'_>>,
-        apply: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        if let Some(expected_revision) = expected_revision {
-            let revision = Records::load(self.connection.data_root())?.revision;
-            ensure!(
-                revision == expected_revision,
-                "settings revision conflict: expected {expected_revision}, current {revision}"
-            );
-        }
-        let value = apply()?;
-        if let Some(IntentCommit {
-            intent,
-            retry_until,
-        }) = intent
-        {
-            // The host half has committed, and replaying an intent is idempotent, so contention
-            // retries without risking a second application.
-            crate::history::database::retry_while_busy(retry_until, || {
-                self.recover_configuration(intent)
-            })?;
-        } else {
-            let root = self.connection.data_root().to_owned();
-            let editor = Records::edit(&root)?;
-            Self::write_configuration(
-                &mut self.connection,
-                &root,
-                editor,
-                target,
-                portable,
-                provider,
-                None,
-                Some(event_settings::patch_overrides),
-            )?;
-        }
-        Ok(value)
+    /// Reject a configuration that applies an older external settings revision.
+    pub(crate) fn validate_revision(&self, expected_revision: u64) -> Result<()> {
+        let revision = Records::load(self.connection.data_root())?.revision;
+        ensure!(
+            revision == expected_revision,
+            "settings revision conflict: expected {expected_revision}, current {revision}"
+        );
+        Ok(())
     }
 
     /// Apply the settings half of a configuration whose session half already committed.
@@ -1679,24 +1633,19 @@ impl SettingsStore {
     /// rather than a whole document, so they are merged at the current revision instead of
     /// failing the captured-revision check on every reopen. A replay of an intent the settings
     /// store already recorded is a no-op, checked inside the same write transaction.
-    pub(crate) fn recover_configuration(
+    pub(crate) fn apply_saved_configuration(
         &mut self,
-        intent: &crate::history::configuration::ConfigurationIntent,
+        intent: &ConfigurationIntent,
     ) -> Result<()> {
         let root = self.connection.data_root().to_owned();
-        Self::recover_configuration_with_session_layer(
-            &mut self.connection,
-            &root,
-            intent,
-            Some(event_settings::patch_overrides),
-        )
+        Self::apply_configuration(&mut self.connection, &root, intent)
     }
 
-    pub(crate) fn recover_configuration_with_session_layer(
+    /// Apply a saved intent once using the supplied history connection for session overrides.
+    pub(crate) fn apply_configuration(
         connection: &mut rusqlite::Connection,
         root: &Path,
-        intent: &crate::history::configuration::ConfigurationIntent,
-        session_layer: Option<SessionLayerWriter>,
+        intent: &ConfigurationIntent,
     ) -> Result<()> {
         let editor = Records::edit(root)?;
         if let Some((owner, encoded_receipt)) = editor.records.operations.get(&intent.id) {
@@ -1704,57 +1653,32 @@ impl SettingsStore {
                 owner == &intent.session,
                 "settings operation belongs to another session"
             );
-            let receipt = SettingsRecord::<
-                SettingsReceipt<crate::history::configuration::ConfigurationIntent>,
-            >::decode(&encoded_receipt)?
-            .context("configuration operation has no saved receipt")?;
+            let receipt =
+                SettingsRecord::<SettingsReceipt<ConfigurationIntent>>::decode(encoded_receipt)?
+                    .context("configuration operation has no saved receipt")?;
             ensure!(
                 &receipt.request == intent,
                 "settings operation payload conflicts with the committed request"
             );
             return Ok(());
         }
-        Self::write_configuration(
-            connection,
-            root,
-            editor,
-            SettingTarget {
-                scope: intent.scope,
-                workspace: &intent.workspace,
-                session: &intent.session,
-            },
-            intent.portable.as_ref(),
-            intent
-                .provider_setting
-                .as_ref()
-                .map(|value| (intent.provider.as_str(), value)),
-            Some(intent),
-            session_layer,
-        )
+        Self::write_configuration(connection, root, editor, intent)
     }
 
     fn write_configuration(
         connection: &mut rusqlite::Connection,
         root: &Path,
         mut editor: Editor,
-        target: SettingTarget<'_>,
-        portable: Option<&PortableSettings>,
-        provider: Option<(&str, &ProviderPreferences)>,
-        intent: Option<&crate::history::configuration::ConfigurationIntent>,
-        session_layer: Option<SessionLayerWriter>,
+        intent: &ConfigurationIntent,
     ) -> Result<()> {
-        if let Some(patch) = portable {
-            if matches!(target.scope, SettingScope::Session) {
+        if let Some(patch) = &intent.portable {
+            if matches!(intent.scope, SettingScope::Session) {
                 let transaction = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                session_layer.context("missing session writer")?(
-                    &transaction,
-                    target.session,
-                    patch,
-                )?;
+                configuration::patch_overrides(&transaction, &intent.session, patch)?;
                 transaction.commit()?;
             } else {
-                let (scope, identity) = layer_key(target.scope, target.workspace, target.session);
+                let (scope, identity) = layer_key(intent.scope, &intent.workspace, &intent.session);
                 let previous = read_layer(root, scope, identity)?;
                 let mut setting = previous.clone();
                 setting.inherit(patch.clone());
@@ -1764,29 +1688,27 @@ impl SettingsStore {
             }
             editor.records.revision += 1;
         }
-        if let Some((provider, patch)) = provider {
+        if let Some(patch) = &intent.provider_setting {
             let mut setting = read_layer(root, "global", "")?;
             setting
                 .provider_settings
-                .entry(provider.into())
+                .entry(intent.provider.clone())
                 .or_default()
                 .patch(patch.clone(), None)?;
             write_file(root, "global", "", &setting, &mut editor)?;
             editor.records.revision += 1;
         }
-        if let Some(intent) = intent {
-            let receipt = SettingsReceipt {
-                request: intent,
-                mutation: SettingsMutation {
-                    revision: editor.records.revision,
-                    field: Vec::new(),
-                },
-            };
-            editor.records.operations.insert(
-                intent.id.clone(),
-                (intent.session.clone(), SettingsRecord::encode(&receipt)?),
-            );
-        }
+        let receipt = SettingsReceipt {
+            request: intent,
+            mutation: SettingsMutation {
+                revision: editor.records.revision,
+                field: Vec::new(),
+            },
+        };
+        editor.records.operations.insert(
+            intent.id.clone(),
+            (intent.session.clone(), SettingsRecord::encode(&receipt)?),
+        );
         editor.commit()?;
         Ok(())
     }
@@ -1982,7 +1904,7 @@ impl SettingsStore {
                 &self.connection,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            event_settings::set_settings_overrides(&transaction, identity, &setting)?;
+            configuration::set_settings_overrides(&transaction, identity, &setting)?;
             transaction.commit()?;
         } else {
             write_file(root, scope, identity, &setting, &mut editor)?;
@@ -2069,7 +1991,7 @@ impl SettingsStore {
     fn portable_layer(&self, scope: &str, identity: &str) -> Result<PortableSettings> {
         if scope == "session" {
             let layer =
-                event_settings::settings_overrides(&self.connection, identity)?.unwrap_or_default();
+                configuration::settings_overrides(&self.connection, identity)?.unwrap_or_default();
             return Ok(SessionOverrides::read(layer).into_settings());
         }
         read_layer(self.connection.data_root(), scope, identity)
@@ -2077,7 +1999,7 @@ impl SettingsStore {
 
     /// Read confirmed configuration without treating newly saved preferences as applied.
     pub fn application(&self, session: &str) -> Result<SettingsApplication> {
-        event_settings::application(&self.connection, session)
+        configuration::application(&self.connection, session)
     }
 
     /// Record an operation phase without clearing the previously confirmed configuration.
@@ -2086,7 +2008,7 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        event_settings::begin_application(&transaction, session, operation, revision)?;
+        configuration::begin_application(&transaction, session, operation, revision)?;
         transaction.commit()?;
         Ok(())
     }
@@ -2103,7 +2025,7 @@ impl SettingsStore {
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        event_settings::confirm_application(&transaction, session, operation, revision, effective)?;
+        configuration::confirm_application(&transaction, session, operation, revision, effective)?;
         transaction.commit()?;
         Ok(())
     }

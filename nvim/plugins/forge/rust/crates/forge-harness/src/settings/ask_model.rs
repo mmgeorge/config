@@ -1,7 +1,7 @@
 use crate::error::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::session::HarnessSession;
+use crate::session::SessionInfo;
 use crate::session::provider::{ProviderModel, ServiceTier};
 
 /// Overrides the planning model only for forked Plan Review answers.
@@ -20,7 +20,7 @@ impl AskModel {
     /// Resolve an override against the current provider without changing the source session.
     pub(crate) fn resolve(
         &self,
-        source: &HarnessSession,
+        source: &SessionInfo,
         catalog: &[ProviderModel],
     ) -> Result<Self, AskModelError> {
         if self.model.is_none() {

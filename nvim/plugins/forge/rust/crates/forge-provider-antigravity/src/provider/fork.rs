@@ -1,8 +1,8 @@
 use super::AcpProvider;
-use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
 use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::{
-    FailureDisposition, ForkSource, OperationContext, ProviderError, ProviderFailureKind,
+    FailureDisposition, ForkSource, OperationContext, ProviderError, ProviderErrorKind,
     ProviderForkResult, ProviderOperation, ProviderPhase, SessionForkRequest,
 };
 use forge_provider_runtime::error::failure;
@@ -17,15 +17,15 @@ impl AcpProvider {
         let operation = ProviderOperation::ThreadFork;
         context.check_admission(operation)?;
         let ForkSource::Binding(binding) = request.source else {
-            return Err(UnsupportedCapability(ProviderFeature::NativeFork).into());
+            return Err(UnsupportedCapabilityError(ProviderFeature::NativeFork).into());
         };
-        let session = self.binding(&binding, operation)?;
-        session.state.ensure_admission(operation)?;
-        session.sink.check()?;
-        if request.target.thread_id == session.owner {
-            return Err(failure(operation, ProviderFailureKind::WrongInvocation));
+        let thread = self.binding(&binding, operation)?;
+        thread.native.callbacks().ensure_admission(operation)?;
+        thread.sink.check()?;
+        if request.target.thread_id == thread.binding.thread_id {
+            return Err(failure(operation, ProviderErrorKind::WrongInvocation));
         }
-        session.conversation.fork(&request.target.workspace).await
+        thread.native.fork(&request.target.workspace).await
     }
 }
 

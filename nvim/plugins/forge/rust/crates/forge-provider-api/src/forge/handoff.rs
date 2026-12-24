@@ -1,4 +1,4 @@
-//! A continued chat's source conversation, rendered once as data for the receiving agent.
+//! A continued chat's source thread, rendered once as data for the receiving agent.
 //!
 //! The record is built by the host from saved history and handed to [`render`](super::render),
 //! which writes it after the turn's instructions. [`Handoff::fit`] keeps the rendered text under
@@ -23,7 +23,7 @@ pub enum HandoffRecipient {
     Child,
 }
 
-/// A source conversation rendered once for a new provider.
+/// A source thread rendered once for a new provider.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Handoff {
     /// Session that supplied the record.
@@ -302,7 +302,7 @@ fn entry_text_mut(entry: &mut HandoffEntry) -> Option<&mut String> {
     }
 }
 
-/// Framing text: the conversation continues from another chat, and the record lists what it omits.
+/// Framing text: the thread continues from another chat, and the record lists what it omits.
 fn handoff_framing(source_name: &str, from_provider: &str, source_session_id: &str) -> String {
     format!(
         "This conversation continues the chat \"{source_name}\" (session {source_session_id}), which ran on {from_provider}. The record below is that chat's conversation, rendered by Harness from saved history. It omits tool output and file contents, and the omitted exchanges are listed in <omitted>. Descriptions of file changes are the earlier agent's account, so check the workspace before relying on them. Use the harness_session_* tools to inspect the source session when a detail matters."

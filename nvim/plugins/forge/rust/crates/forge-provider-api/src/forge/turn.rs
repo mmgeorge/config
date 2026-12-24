@@ -31,13 +31,9 @@ pub struct TurnInput {
     /// Current open questions captured when this message is submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_questions: Option<PendingQuestions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    plan_completion_refusal: Option<Box<PlanCompletionRefusal>>,
+    #[serde(default, rename = "plan_completion_refusal", skip_serializing_if = "Option::is_none")]
+    plan_rejection: Option<String>,
 }
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-struct PlanCompletionRefusal(String);
 
 /// Why one turn happens.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -199,7 +195,8 @@ pub enum PendingScope {
     /// The questions belong to a Plan task, which must not continue during the discussion.
     Plan,
     /// The questions belong to an ordinary request, which must not continue during the discussion.
-    Conversation,
+    #[serde(rename = "conversation")]
+    Chat,
 }
 
 /// Open questions shown while the user discusses them instead of answering.
@@ -481,24 +478,23 @@ pub enum Notice {
     PermissionDenied { reason: String },
     /// The provider removed an interrupted tool-call suffix from its history.
     HistoryRepaired,
-    /// A saved conversation resumed in a different checkout.
+    /// A saved thread resumed in a different checkout.
     WorkspaceChanged { previous: String, current: String },
-    /// The user cancelled or rejected the previous plan in this conversation, so the new plan
+    /// The user cancelled or rejected the previous plan in this thread, so the new plan
     /// must not continue it.
     PlanAbandoned { title: String },
     /// Harness refused the goal completion the previous turn requested; the goal is still active.
-    GoalCompletionRefused { reason: String },
-    /// Harness stopped this turn before it finished, for example to compact the conversation or
+    #[serde(rename = "goal_completion_refused")]
+    GoalFinishRefused { reason: String },
+    /// Harness stopped this turn before it finished, for example to compact the thread or
     /// to apply a configuration change, and runs it again with the same input. `reason` says
     /// how to continue, such as which permissions changed.
     TurnRestarted { reason: String },
 }
 
 impl TurnInput {
-    pub fn plan_completion_refusal(&self) -> Option<&str> {
-        self.plan_completion_refusal
-            .as_deref()
-            .map(|refusal| refusal.0.as_str())
+    pub fn plan_rejection(&self) -> Option<&str> {
+        self.plan_rejection.as_deref()
     }
 
     /// Build input for one turn kind.
@@ -515,7 +511,7 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
-            plan_completion_refusal: None,
+            plan_rejection: None,
         }
     }
 
@@ -534,7 +530,7 @@ impl TurnInput {
             additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
-            plan_completion_refusal: None,
+            plan_rejection: None,
         })
     }
 
@@ -575,8 +571,8 @@ impl TurnInput {
     }
 
     /// Explain why the previous exchange did not complete the accepted plan.
-    pub fn plan_completion_refusal_record(&mut self, reason: String) {
-        self.plan_completion_refusal = Some(Box::new(PlanCompletionRefusal(reason)));
+    pub fn record_plan_rejection(&mut self, reason: String) {
+        self.plan_rejection = Some(reason);
     }
 
     /// Carry the review comments and edits still pending on the plan under review.
@@ -786,7 +782,7 @@ impl TurnInput {
         for notice in &self.notices {
             parts.push(instructions::for_notice(notice));
         }
-        if let Some(PlanCompletionRefusal(reason)) = self.plan_completion_refusal.as_deref() {
+        if let Some(reason) = self.plan_rejection.as_deref() {
             parts.push(format!(
                 "Harness refused the previous plan_complete request. Address the reason below before requesting completion again:\n{reason}"
             ));

@@ -112,8 +112,8 @@ pub(crate) struct StopArguments {
 pub(crate) struct ListArguments {}
 
 impl LaunchArguments {
-    /// Transfer the initial wait to the adapter before dispatching asynchronously.
-    pub(crate) fn prepare(&mut self) -> (String, f64) {
+    /// Switch to an asynchronous launch and get the shell ID and caller's initial wait.
+    pub(crate) fn use_async_launch(&mut self) -> (String, f64) {
         let delay = self.initial_wait.take().unwrap_or(30.);
         let wait = if matches!(self.mode, Some(LaunchMode::Async)) {
             0.
@@ -174,9 +174,9 @@ impl ShellTool {
         arguments: Value,
     ) -> Result<Arguments, forge_provider_api::ProviderError> {
         let invalid = || {
-            forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderError::from(forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Rejected,
+                forge_provider_api::ProviderErrorKind::Rejected,
             ))
         };
         Ok(match self {
@@ -368,9 +368,9 @@ impl ToolHandler for ShellHandler {
                     forge_provider_api::ProviderError::Failure { failure, .. }
                         if matches!(
                             failure.kind(),
-                            forge_provider_api::ProviderFailureKind::Authorization
-                                | forge_provider_api::ProviderFailureKind::Rejected
-                                | forge_provider_api::ProviderFailureKind::OperationConflict
+                            forge_provider_api::ProviderErrorKind::Authorization
+                                | forge_provider_api::ProviderErrorKind::Rejected
+                                | forge_provider_api::ProviderErrorKind::OperationConflict
                         ) =>
                     {
                         "Shell operation was not authorized or its identifier is already in use"

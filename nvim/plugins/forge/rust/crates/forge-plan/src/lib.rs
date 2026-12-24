@@ -14,6 +14,8 @@ mod state_machine;
 pub use state_machine::{PlanEvent, PlanState, PlanTransition};
 pub mod verification;
 pub use verification::*;
+mod plan_execution;
+pub use plan_execution::*;
 pub mod event;
 pub use event::*;
 pub mod audit;
@@ -23,9 +25,10 @@ pub mod symbols;
 pub mod design;
 pub use declaration::{calls, comment_lint, conformance, documentation};
 pub use design::{
-    artifact as design_artifact, document as design_document, flows as design_flows, source_edit,
+    artifact as design_artifact, document as design_document, flows as design_flows,
     test_selection,
 };
+pub(crate) use design::source_edit;
 
 pub mod deviation;
 pub mod document;
@@ -38,7 +41,7 @@ pub mod resolution;
 pub mod resolution_deadline;
 
 pub mod validation;
-pub use design::{CapturedSourceChanged, PlanSourceDrift};
+pub use design::{SourceChangedError, PlanSourceDrift};
 
 pub use audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use calls::{CallKind, FunctionBehavior, FunctionBody};

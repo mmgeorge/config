@@ -1,0 +1,960 @@
+use super::compaction::{CompactionMonitor, CompactionSubscription};
+use super::client::CopilotClient;
+use super::thread::CopilotThread;
+use super::history_repair::{self, HistoryRepair};
+use super::thread_open::ThreadOpenOptions;
+use super::terminal::CopilotTerminalMonitor;
+use super::turn::TurnLedger;
+use crate::failure::{Context, Result};
+use forge_provider_api::control::ControlToolDefinition;
+use forge_provider_api::session::{McpLaunch, ResourceLease};
+use forge_provider_api::terminal::TerminalInventory;
+use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Select a compatible binding or replace it before applying changed resources.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ThreadReuse {
+    /// Keep an existing session when its tool catalog still matches.
+    Compatible,
+    /// Prepare a replacement even when the catalog is unchanged.
+    Refresh,
+}
+
+/// Whether shutdown collected the owning SDK client generation.
+pub enum ClientShutdown {
+    Collected,
+    Uncertain,
+}
+
+/// Select native history and model settings independently of host workflow state.
+pub struct ThreadSelection {
+    /// Identify the Forge thread that owns callbacks before any event subscriber exists.
+    pub execution_owner: forge_provider_api::ThreadId,
+    /// Correlate diagnostics with the host session.
+    pub correlation_id: String,
+    /// Resume this native thread only when no binding is retained.
+    pub native_session_id: Option<String>,
+    /// Override the native model when explicitly selected.
+    pub model: Option<String>,
+    /// Override the native context tier for the selected model.
+    pub context_tier: Option<String>,
+    /// Require this tool catalog, or retain the catalog on inspection-only calls.
+    pub tools: Option<Vec<ControlToolDefinition>>,
+    /// Choose whether compatible native history may stay attached.
+    pub reuse: ThreadReuse,
+}
+
+/// Retain the host's resource lease for exactly the lifetime of its native binding.
+pub struct ThreadOpenResources {
+    /// Configure the replacement session.
+    pub options: ThreadOpenOptions,
+    /// Keep host resources alive until the binding is retired.
+    pub lease: Option<Arc<dyn ResourceLease>>,
+}
+
+type ThreadSlot = Arc<Mutex<Option<ThreadBinding>>>;
+type StartupTask =
+    Arc<Mutex<Option<tokio::task::JoinHandle<Result<Arc<CopilotThread>, ProviderError>>>>>;
+
+/// Own each Forge thread's SDK session, history boundary, and background readers.
+pub struct ThreadRegistry {
+    slots: Mutex<HashMap<ThreadId, ThreadSlot>>,
+    provisional: Arc<std::sync::Mutex<HashMap<ThreadId, Arc<CopilotThread>>>>,
+    leases: Arc<std::sync::Mutex<HashMap<ThreadId, Arc<dyn ResourceLease>>>>,
+    startups: std::sync::Mutex<HashMap<ThreadId, StartupTask>>,
+    failed_startups: std::sync::Mutex<HashMap<ThreadId, Arc<ProviderError>>>,
+    terminals: Mutex<HashMap<ThreadId, CopilotTerminalMonitor>>,
+    subscriptions: Mutex<HashMap<ThreadId, CompactionSubscription>>,
+    turns: Mutex<HashMap<ThreadId, Arc<TurnLedger>>>,
+}
+
+enum HistoryUse {
+    Prepared,
+    Submitted,
+}
+
+struct ThreadBinding {
+    thread: Arc<CopilotThread>,
+    history: HistoryUse,
+    repair: Option<HistoryRepair>,
+    tool_schema: Vec<ControlToolDefinition>,
+    compaction: Option<CompactionMonitor>,
+    _mcp_startup: McpStartup,
+    _lease: Option<Arc<dyn ResourceLease>>,
+}
+
+/// Own selected MCP server startup after the binding opens.
+///
+/// Native startup waits on each server's handshake, so it runs outside the open deadline and is
+/// aborted with the binding. Each server publishes failures to the session's status map.
+struct McpStartup {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl McpStartup {
+    /// Represent a binding that selected no MCP servers.
+    fn idle() -> Self {
+        Self { task: None }
+    }
+
+    /// Start the selected servers in the background and record their settled failures.
+    fn spawn(session: Arc<CopilotThread>, launch: Vec<McpLaunch>) -> Self {
+        if launch.is_empty() {
+            return Self::idle();
+        }
+        let task = tokio::spawn(super::mcp::start_selected(session, launch));
+        Self { task: Some(task) }
+    }
+}
+
+impl Drop for McpStartup {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl ThreadRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            provisional: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            leases: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            startups: std::sync::Mutex::new(HashMap::new()),
+            failed_startups: std::sync::Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
+            subscriptions: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Reuse or replace a native binding under the thread slot's lock.
+    pub async fn acquire<F, Fut, V>(
+        &self,
+        client: impl Future<Output = Result<(CopilotClient, Option<String>)>> + Send,
+        selection: ThreadSelection,
+        prepare: F,
+        validate: V,
+    ) -> Result<Arc<CopilotThread>>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<ThreadOpenResources>> + Send,
+        V: FnOnce(&CopilotThread) -> Result<()> + Send,
+    {
+        let slot = self.slot(&selection.execution_owner).await;
+        let mut active = slot.lock().await;
+        self.ensure_startup_collected(&selection.execution_owner)?;
+        let _ = self.collect_startup(&selection.execution_owner).await?;
+        let prior = self
+            .provisional
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
+            .get(&selection.execution_owner)
+            .cloned();
+        if let Some(previous) = prior {
+            previous.disconnect().await.map_err(|cleanup| {
+                ProviderError::OperationAndCleanupFailed {
+                    cause: Box::new(super::error::native_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderErrorKind::Runtime,
+                    )),
+                    cleanup: Box::new(cleanup),
+                }
+            })?;
+            self.provisional
+                .lock()
+                .map_err(|_| {
+                    crate::CopilotError::Rejected(
+                        "Copilot provisional session registry poisoned".into(),
+                    )
+                })?
+                .remove(&selection.execution_owner);
+            self.leases
+                .lock()
+                .map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+                })?
+                .remove(&selection.execution_owner);
+        }
+        if let Some(binding) = active.as_mut().filter(|binding| {
+            selection.reuse == ThreadReuse::Compatible
+                && !binding.thread.client_stopped()
+                && selection
+                    .tools
+                    .as_ref()
+                    .is_none_or(|tools| tools == &binding.tool_schema)
+        }) {
+            binding.thread.ensure_healthy()?;
+            if binding.compaction.is_none() {
+                binding.compaction = self.monitor_compaction(&selection, &binding.thread).await;
+            }
+            if let Some(model) = &selection.model {
+                let (_, reasoning_effort) = client.await?;
+                binding
+                    .thread
+                    .set_model(model, reasoning_effort, selection.context_tier.as_deref())
+                    .await
+                    .context("set Copilot session model")?;
+            }
+            return Ok(binding.thread.clone());
+        }
+
+        // Preserve the old binding until its replacement resources are ready; same-ID resume must
+        // unregister its SDK router before registering the replacement.
+        let previous_repair = active.as_ref().and_then(|binding| binding.repair.clone());
+        let retained_id = match active.as_ref() {
+            Some(binding) => match binding.history {
+                HistoryUse::Prepared => None,
+                HistoryUse::Submitted => Some(binding.thread.native_session_id()),
+            },
+            None => selection.native_session_id.clone(),
+        };
+        let (client, reasoning_effort) = client.await?;
+        client.ensure_healthy()?;
+        let mut prepared = prepare().await?;
+        prepared.options.reasoning_effort = reasoning_effort;
+        prepared.options.native_session_id = retained_id.clone();
+        let tool_schema = prepared.options.tools.clone();
+        if active.is_some() {
+            super::operation::start_mutation_for(forge_provider_api::ProviderOperation::ThreadConfigure)?;
+            self.disconnect(&selection.execution_owner, &mut active)
+                .await?;
+        }
+        let startup_key = selection.execution_owner.clone();
+        let provisional = self.provisional.clone();
+        let correlation_id = selection.correlation_id.clone();
+        let isolated_text = prepared.options.isolated_text;
+        let options = prepared.options;
+        let resources = options.resources.clone();
+        let lease = prepared.lease;
+        if let Some(lease) = &lease {
+            self.leases
+                .lock()
+                .map_err(|_| {
+                    crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+                })?
+                .insert(selection.execution_owner.clone(), lease.clone());
+        }
+        let worker_lease = lease.clone();
+        let native_operation = super::operation::current();
+        let task = tokio::spawn(super::operation::scope(native_operation, async move {
+            let _lease = worker_lease;
+            let session = Arc::new(super::thread_open::open(&client, options, &correlation_id).await?);
+            provisional
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .insert(startup_key, session.clone());
+            Ok(session)
+        }));
+        let startup = Arc::new(Mutex::new(Some(task)));
+        self.startups
+            .lock()
+            .map_err(|_| crate::CopilotError::Rejected("Copilot startup registry poisoned".into()))?
+            .insert(selection.execution_owner.clone(), startup);
+        let session = self
+            .collect_startup(&selection.execution_owner)
+            .await?
+            .context("Copilot startup task missing")?;
+        let configuration = async {
+            if isolated_text {
+                super::thread_open::confirm_isolated_instructions(&session).await?;
+            }
+            // Repair every resume of retained native history, including a replacement binding
+            // after an access change: a prompt the host interrupted before Copilot answered it
+            // stays the history's last request, and the next prompt's turn would carry it out.
+            let repair = if retained_id.is_some() {
+                history_repair::repair(&session).await?.or(previous_repair)
+            } else {
+                previous_repair
+            };
+            if !isolated_text && !resources.skill_overrides.is_empty() {
+                session.reconcile_skills(&resources.skill_overrides).await?;
+            }
+            if isolated_text || !resources.mcp_overrides.is_empty() {
+                super::mcp::apply_overrides(&session, &resources.mcp_overrides, isolated_text)
+                    .await?;
+            }
+            self.disconnect(&selection.execution_owner, &mut active)
+                .await?;
+            validate(&session)?;
+            Ok::<_, crate::CopilotError>(repair)
+        }
+        .await;
+        let repair = match configuration {
+            Ok(configured) => configured,
+            Err(error) => {
+                let cause = error.into_provider().unwrap_or_else(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderErrorKind::Runtime,
+                    )
+                });
+                if let Err(cleanup) = session.disconnect().await {
+                    return Err(ProviderError::OperationAndCleanupFailed {
+                        cause: Box::new(cause),
+                        cleanup: Box::new(cleanup),
+                    }
+                    .into());
+                }
+                self.provisional
+                    .lock()
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot provisional session registry poisoned".into(),
+                        )
+                    })?
+                    .remove(&selection.execution_owner);
+                self.leases
+                    .lock()
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot resource lease registry poisoned".into(),
+                        )
+                    })?
+                    .remove(&selection.execution_owner);
+                return Err(cause.into());
+            }
+        };
+        let compaction = self.monitor_compaction(&selection, &session).await;
+        *active = Some(ThreadBinding {
+            thread: session.clone(),
+            history: if retained_id.is_some() {
+                HistoryUse::Submitted
+            } else {
+                HistoryUse::Prepared
+            },
+            repair,
+            tool_schema,
+            compaction,
+            _mcp_startup: McpStartup::spawn(session.clone(), resources.mcp),
+            _lease: lease,
+        });
+        self.provisional
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
+            .remove(&selection.execution_owner);
+        self.leases
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+            })?
+            .remove(&selection.execution_owner);
+        Ok(session)
+    }
+
+    /// Get the currently published native binding without creating one.
+    pub async fn active(&self, key: &ThreadId) -> Option<Arc<CopilotThread>> {
+        let slot = self.slots.lock().await.get(key).cloned()?;
+        slot.lock()
+            .await
+            .as_ref()
+            .map(|binding| binding.thread.clone())
+    }
+
+    /// Record possible native input only against the binding that will receive it.
+    pub async fn mark_submitted(
+        &self,
+        key: &ThreadId,
+        session: &Arc<CopilotThread>,
+    ) -> Result<(), ProviderError> {
+        let slot = self.slot(key).await;
+        let mut active = slot.lock().await;
+        let binding = active
+            .as_mut()
+            .filter(|binding| Arc::ptr_eq(&binding.thread, session))
+            .ok_or_else(|| {
+                super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Protocol,
+                )
+            })?;
+        binding.history = HistoryUse::Submitted;
+        Ok(())
+    }
+
+    /// Get the repair caution associated with the published history.
+    pub async fn repair(&self, key: &ThreadId) -> Option<HistoryRepair> {
+        self.slot(key)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|binding| binding.repair.clone())
+    }
+
+    /// Get the control lane shared by native prompt and cancellation operations.
+    pub async fn turn(&self, key: &ThreadId) -> Arc<TurnLedger> {
+        self.turns
+            .lock()
+            .await
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    /// Bind background compaction observations before creating a native session.
+    pub async fn subscribe(&self, key: ThreadId, sink: ProviderEventSink) {
+        self.subscriptions
+            .lock()
+            .await
+            .insert(key.clone(), CompactionSubscription::new(sink));
+    }
+
+    /// Correlate one manual compaction with native notifications around its RPC.
+    pub async fn compact(&self, key: &ThreadId, id: String) -> Result<Compaction, ProviderError> {
+        let slot = self.slot(key).await;
+        let (session, manual) = {
+            let active = slot.lock().await;
+            let binding = active.as_ref().ok_or_else(|| {
+                super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Protocol,
+                )
+            })?;
+            (
+                binding.thread.clone(),
+                binding
+                    .compaction
+                    .as_ref()
+                    .map(|monitor| monitor.manual.clone()),
+            )
+        };
+        if let Some(manual) = &manual {
+            manual.lock().await.register(id.clone());
+        }
+        let result = session.compact(id.clone(), key).await;
+        // The CLI emits its start and completion notifications before it answers, but the
+        // monitor can read them after the answer arrives, so only an unanswered request gives
+        // its identity up.
+        if result.is_err()
+            && let Some(manual) = &manual
+        {
+            manual.lock().await.release_unanswered(&id);
+        }
+        result
+    }
+
+    /// Prove a refresh retains the submitted native identity before preserving its shell helper.
+    pub(super) async fn retains_identity_on_refresh(&self, key: &ThreadId) -> bool {
+        let slot = self.slot(key).await;
+        slot.lock()
+            .await
+            .as_ref()
+            .is_some_and(|binding| matches!(binding.history, HistoryUse::Submitted))
+    }
+
+    /// Attach native terminal notifications before publishing a new or configured binding.
+    pub async fn observe_terminals(
+        &self,
+        publication: super::terminal::TerminalPublication,
+    ) -> Result<()> {
+        let session = self
+            .active(&publication.owner)
+            .await
+            .context("terminal session is not attached")?;
+        session
+            .events
+            .bind(publication.sink.activity_writer())
+            .await?;
+        let mut monitors = self.terminals.lock().await;
+        if let Some(monitor) = monitors.get_mut(&publication.owner) {
+            if monitor.observes(&session) {
+                return Ok(());
+            }
+            monitor.shutdown().await?;
+            *publication.registry.lock().await = super::terminal::TerminalRegistry::default();
+        }
+        monitors.insert(
+            publication.owner.clone(),
+            CopilotTerminalMonitor::new(&session, publication),
+        );
+        Ok(())
+    }
+
+    /// Get the latest streamed inventory without issuing a native request.
+    pub async fn terminals(&self, key: &ThreadId) -> Result<TerminalInventory> {
+        match self
+            .terminals
+            .lock()
+            .await
+            .get(key)
+            .and_then(CopilotTerminalMonitor::snapshot)
+        {
+            Some(result) => result.map_err(crate::CopilotError::from),
+            None => Ok(TerminalInventory::opening()),
+        }
+    }
+
+    /// Stop one native command and invalidate its retained snapshot.
+    pub async fn terminate(&self, key: &ThreadId, id: &str) -> Result<()> {
+        self.active(key)
+            .await
+            .context("Copilot session is not attached")?
+            .terminate_terminal(id)
+            .await?;
+        Ok(())
+    }
+
+    /// Join every retained observation reader, preserving failed handles for a subsequent cleanup.
+    pub async fn close_observers(&self) -> Result<(), ProviderError> {
+        let mut failures = Vec::new();
+        {
+            let mut terminals = self.terminals.lock().await;
+            let mut collected = Vec::new();
+            for (key, monitor) in terminals.iter_mut() {
+                match monitor.shutdown().await {
+                    Ok(()) => collected.push(key.clone()),
+                    Err(error) => failures.push(error),
+                }
+            }
+            for key in collected {
+                terminals.remove(&key);
+            }
+        }
+        let slots = self
+            .slots
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut sessions = Vec::new();
+        for slot in slots {
+            if let Some(binding) = slot.lock().await.as_mut() {
+                if let Some(monitor) = binding.compaction.as_mut() {
+                    match monitor.shutdown().await {
+                        Ok(()) => {
+                            binding.compaction.take();
+                        }
+                        Err(error) => failures.push(error),
+                    }
+                }
+                sessions.push(binding.thread.clone());
+            }
+        }
+        sessions.extend(
+            self.provisional
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::Shutdown,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .values()
+                .cloned(),
+        );
+        for session in sessions {
+            if let Err(error) = session.events.close().await {
+                failures.push(error);
+            }
+        }
+        if failures.is_empty() {
+            self.subscriptions.lock().await.clear();
+            return Ok(());
+        }
+        let primary = failures.remove(0);
+        Err(if failures.is_empty() {
+            primary
+        } else {
+            ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary: failures,
+            }
+        })
+    }
+
+    /// Disconnect one collected owner before allowing its history to be resumed.
+    pub async fn retire(&self, key: &ThreadId) -> Result<()> {
+        self.ensure_startup_collected(key)?;
+        let slot = self.slots.lock().await.get(key).cloned();
+        if let Some(slot) = slot {
+            let mut binding = slot.lock().await;
+            self.disconnect(key, &mut binding).await?;
+        }
+        let _ = self.collect_startup(key).await?;
+        let provisional = self
+            .provisional
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected(
+                    "Copilot provisional session registry poisoned".into(),
+                )
+            })?
+            .get(key)
+            .cloned();
+        if let Some(session) = provisional {
+            session.disconnect().await?;
+            self.provisional
+                .lock()
+                .map_err(|_| {
+                    crate::CopilotError::Rejected(
+                        "Copilot provisional session registry poisoned".into(),
+                    )
+                })?
+                .remove(key);
+        }
+        self.leases
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot resource lease registry poisoned".into())
+            })?
+            .remove(key);
+        self.subscriptions.lock().await.remove(key);
+        self.turns.lock().await.remove(key);
+        Ok(())
+    }
+
+    /// Temporary owners release their slot permanently after native retirement.
+    pub(super) async fn clear_retired_temporary_slot(&self, key: &ThreadId) {
+        self.slots.lock().await.remove(key);
+    }
+
+    /// Release bindings after the owning SDK client has fully stopped.
+    pub async fn clear(&self, client_stopped: ClientShutdown) -> Result<(), ProviderError> {
+        let keys: Vec<_> = self
+            .startups
+            .lock()
+            .map_err(|_| {
+                super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Protocol,
+                )
+            })?
+            .keys()
+            .cloned()
+            .collect();
+        let mut failed_startups: Vec<_> = self
+            .failed_startups
+            .lock()
+            .map_err(|_| {
+                super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Protocol,
+                )
+            })?
+            .iter()
+            .map(|(key, error)| (key.clone(), error.as_ref().clone()))
+            .collect();
+        failed_startups.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut failures: Vec<_> = failed_startups
+            .into_iter()
+            .map(|(_, error)| error)
+            .collect();
+        if let Err(error) = self.close_observers().await {
+            failures.push(error);
+        }
+        for key in keys {
+            if let Err(error) = self.collect_startup(&key).await {
+                failures.push(error.into_provider().unwrap_or_else(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderErrorKind::Runtime,
+                    )
+                }));
+            }
+        }
+        let slots: Vec<_> = self
+            .slots
+            .lock()
+            .await
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.clone()))
+            .collect();
+        let provisional: Vec<_> = {
+            let pending = self.provisional.lock().map_err(|_| {
+                super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Protocol,
+                )
+            })?;
+            pending
+                .iter()
+                .map(|(key, session)| (key.clone(), session.clone()))
+                .collect()
+        };
+        for (key, session) in provisional {
+            if !matches!(client_stopped, ClientShutdown::Collected) {
+                failures.push(super::error::native_failure(
+                    forge_provider_api::ProviderOperation::Shutdown,
+                    forge_provider_api::ProviderErrorKind::ResourceConflict,
+                ));
+                continue;
+            }
+            match session.disconnect().await {
+                Err(error) => {
+                    failures.push(error);
+                }
+                Ok(()) => {
+                    self.provisional
+                        .lock()
+                        .map_err(|_| {
+                            super::error::native_failure(
+                                forge_provider_api::ProviderOperation::TurnStart,
+                                forge_provider_api::ProviderErrorKind::Protocol,
+                            )
+                        })?
+                        .remove(&key);
+                    self.leases
+                        .lock()
+                        .map_err(|_| {
+                            super::error::native_failure(
+                                forge_provider_api::ProviderOperation::TurnStart,
+                                forge_provider_api::ProviderErrorKind::Protocol,
+                            )
+                        })?
+                        .remove(&key);
+                }
+            }
+        }
+        for (key, slot) in slots {
+            let mut retained = slot.lock().await;
+            if !matches!(client_stopped, ClientShutdown::Collected) {
+                failures.push(super::error::native_failure(
+                    forge_provider_api::ProviderOperation::Shutdown,
+                    forge_provider_api::ProviderErrorKind::ResourceConflict,
+                ));
+                continue;
+            }
+            if let Some(binding) = retained.as_ref()
+                && let Err(error) = binding.thread.disconnect().await
+            {
+                failures.push(error);
+                continue;
+            }
+            retained.take();
+            self.slots.lock().await.remove(&key);
+        }
+        self.turns.lock().await.clear();
+        if matches!(client_stopped, ClientShutdown::Collected)
+            && self.slots.lock().await.is_empty()
+            && self
+                .startups
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .is_empty()
+            && self
+                .provisional
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .is_empty()
+        {
+            self.failed_startups
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .clear();
+            self.leases
+                .lock()
+                .map_err(|_| {
+                    super::error::native_failure(
+                        forge_provider_api::ProviderOperation::TurnStart,
+                        forge_provider_api::ProviderErrorKind::Protocol,
+                    )
+                })?
+                .clear();
+        }
+        let mut failures = failures.into_iter();
+        let Some(primary) = failures.next() else {
+            return Ok(());
+        };
+        let secondary: Vec<_> = failures.collect();
+        if secondary.is_empty() {
+            Err(primary)
+        } else {
+            Err(ProviderError::Combined {
+                primary: Box::new(primary),
+                secondary,
+            })
+        }
+    }
+
+    /// Get the slot lock for a Forge thread.
+    async fn slot(&self, key: &ThreadId) -> ThreadSlot {
+        self.slots
+            .lock()
+            .await
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    /// Join one owned startup without surrendering its handle when the waiter is cancelled.
+    async fn collect_startup(&self, key: &ThreadId) -> Result<Option<Arc<CopilotThread>>> {
+        let startup = self
+            .startups
+            .lock()
+            .map_err(|_| crate::CopilotError::Rejected("Copilot startup registry poisoned".into()))?
+            .get(key)
+            .cloned();
+        let Some(startup) = startup else {
+            return Ok(None);
+        };
+        let mut guard = startup.lock().await;
+        let task = guard
+            .as_mut()
+            .context("Copilot startup already collected")?;
+        let result = match super::operation::wait(task).await {
+            Ok(result) => result,
+            Err(_) => {
+                return Err(ProviderError::OperationAndCleanupFailed {
+                    cause: Box::new(super::error::native_failure(
+                        forge_provider_api::ProviderOperation::ThreadOpen,
+                        forge_provider_api::ProviderErrorKind::Runtime,
+                    )),
+                    cleanup: Box::new(ProviderError::Execution(
+                        forge_provider_api::ExecutionError::EventStreamClosed,
+                    )),
+                }
+                .into());
+            }
+        };
+        guard.take();
+        self.startups
+            .lock()
+            .map_err(|_| crate::CopilotError::Rejected("Copilot startup registry poisoned".into()))?
+            .remove(key);
+        match result {
+            Ok(Ok(session)) => Ok(Some(session)),
+            Ok(Err(error)) => {
+                if matches!(&error, ProviderError::OperationAndCleanupFailed { .. }) {
+                    self.failed_startups
+                        .lock()
+                        .map_err(|_| {
+                            crate::CopilotError::Rejected(
+                                "Copilot startup failure registry poisoned".into(),
+                            )
+                        })?
+                        .insert(key.to_owned(), Arc::new(error));
+                    self.ensure_startup_collected(key)?;
+                    unreachable!()
+                }
+                self.leases
+                    .lock()
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot resource lease registry poisoned".into(),
+                        )
+                    })?
+                    .remove(key);
+                Err(error.into())
+            }
+            Err(_error) => {
+                let error = Arc::new(super::error::native_failure(
+                    forge_provider_api::ProviderOperation::ThreadOpen,
+                    forge_provider_api::ProviderErrorKind::Runtime,
+                ));
+                self.failed_startups
+                    .lock()
+                    .map_err(|_| {
+                        crate::CopilotError::Rejected(
+                            "Copilot startup failure registry poisoned".into(),
+                        )
+                    })?
+                    .insert(key.to_owned(), error);
+                self.ensure_startup_collected(key)?;
+                unreachable!()
+            }
+        }
+    }
+
+    /// Fence reuse while a startup failed without proving its cleanup.
+    fn ensure_startup_collected(&self, key: &ThreadId) -> Result<()> {
+        if let Some(error) = self
+            .failed_startups
+            .lock()
+            .map_err(|_| {
+                crate::CopilotError::Rejected("Copilot startup failure registry poisoned".into())
+            })?
+            .get(key)
+        {
+            return Err(ProviderError::OperationAndCleanupFailed {
+                cause: Box::new(error.as_ref().clone()),
+                cleanup: Box::new(super::error::native_failure(
+                    forge_provider_api::ProviderOperation::TurnInterrupt,
+                    forge_provider_api::ProviderErrorKind::Runtime,
+                )),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Create an observer for the current native binding, if the host subscribed.
+    async fn monitor_compaction(
+        &self,
+        selection: &ThreadSelection,
+        session: &Arc<CopilotThread>,
+    ) -> Option<CompactionMonitor> {
+        self.subscriptions
+            .lock()
+            .await
+            .get(&selection.execution_owner)
+            .cloned()
+            .map(|subscription| {
+                CompactionMonitor::new(
+                    session,
+                    subscription,
+                    selection.correlation_id.clone(),
+                )
+            })
+    }
+
+    /// Join old observers and retire its native router while retaining every unfinished handle.
+    async fn disconnect(&self, key: &ThreadId, active: &mut Option<ThreadBinding>) -> Result<()> {
+        let Some(binding) = active.as_mut() else {
+            return Ok(());
+        };
+        {
+            let mut terminals = self.terminals.lock().await;
+            if let Some(monitor) = terminals.get_mut(key) {
+                monitor.shutdown().await?;
+            }
+            terminals.remove(key);
+        }
+        if let Some(monitor) = binding.compaction.as_mut() {
+            monitor.shutdown().await?;
+        }
+        binding.compaction.take();
+        binding
+            .thread
+            .disconnect()
+            .await
+            .context("disconnect Copilot session before refreshing tools")?;
+        active.take();
+        Ok(())
+    }
+}

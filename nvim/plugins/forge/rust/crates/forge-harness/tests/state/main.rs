@@ -1,12 +1,15 @@
 #![recursion_limit = "256"]
 
 mod activity_groups;
+mod deadline;
+mod fixtures;
 mod history;
+mod history_clear;
+mod history_pruning;
 mod permission;
-mod persistence;
 mod plan;
-mod presentation;
-mod projection;
+mod plan_history;
+mod settings;
 mod timeline;
 mod transcript;
 

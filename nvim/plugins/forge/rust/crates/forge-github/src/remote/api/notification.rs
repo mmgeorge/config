@@ -5,7 +5,7 @@ use crate::model::GithubRepositoryId;
 use crate::notification::{
     GithubNotificationRemote, NotificationPage, NotificationReadRequest, decode_page,
 };
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 
 #[derive(serde::Deserialize)]
 struct Conversation {
@@ -18,7 +18,7 @@ impl GithubNotificationRemote for GithubClient {
         &self,
         repository: GithubRepositoryId,
         number: NonZeroU64,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>> {
         Box::pin(async move {
             let request = ApiRequest::get(
                 repository.hostname(),
@@ -42,13 +42,13 @@ impl GithubNotificationRemote for GithubClient {
     fn notification_page(
         &self,
         request: NotificationReadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>> {
         Box::pin(async move {
             let api_request = ApiRequest::get(request.repository.hostname(), request.endpoint());
             remote_result(
                 self.send(api_request, move |response| {
                     decode_page(&response.into_success()?, &request).map_err(|failure| {
-                        RemoteFailure {
+                        RemoteError {
                             kind: RemoteFailureKind::InvalidResponse,
                             message: failure.to_string(),
                             source: Some(std::sync::Arc::new(failure)),

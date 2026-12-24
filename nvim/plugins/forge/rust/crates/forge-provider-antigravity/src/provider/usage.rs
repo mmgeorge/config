@@ -5,7 +5,7 @@ use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::session::{BindingId, PromptRequest};
 use forge_provider_api::usage::{ProviderUsage, UsageGroup, UsageSource, UsageWindow};
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
@@ -18,26 +18,26 @@ impl AcpProvider {
         binding: &BindingId,
     ) -> Result<Option<ProviderUsage>, ProviderError> {
         let operation = ProviderOperation::UsageRead;
-        let session = self.binding(binding, operation)?;
+        let thread = self.binding(binding, operation)?;
         context.check_admission(operation)?;
-        session.state.ensure_admission(operation)?;
-        let plan = session.conversation.usage_plan();
-        if let Some(launch) = session.conversation.cli_launch()
+        thread.native.callbacks().ensure_admission(operation)?;
+        let plan = thread.native.usage_plan();
+        if let Some(launch) = thread.native.cli_launch()
             && let Some(output) = launch
-                .query(operation, context, session.state.admission_closed(), &session.cleanup)
+                .query(operation, context, thread.native.callbacks().admission_closed(), &thread.cleanup)
                 .await?
         {
-            let catalog = session.state.catalog().await;
-            let models = crate::conversation::decode_model_catalog(&catalog, false);
+            let catalog = thread.native.callbacks().catalog().await;
+            let models = crate::models::decode_model_catalog(&catalog, false);
             let mut selected = models.iter().filter(|model| model.is_default);
             let model = match (selected.next(), selected.next()) {
                 (Some(model), None) => model.label.as_deref(),
                 _ => None,
             };
-            session.state.ensure_admission(operation)?;
+            thread.native.callbacks().ensure_admission(operation)?;
             return decode_antigravity_usage(&output, plan, model).map(Some);
         }
-        session.state.ensure_admission(operation)?;
+        thread.native.callbacks().ensure_admission(operation)?;
         Ok(plan.map(|name| ProviderUsage {
             plan: Some(name.to_owned()),
             ..ProviderUsage::default()
@@ -102,7 +102,7 @@ fn decode_antigravity_usage(
     plan: Option<&str>,
     model: Option<&str>,
 ) -> Result<ProviderUsage, ProviderError> {
-    let protocol_failure = || failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol);
+    let protocol_failure = || failure(ProviderOperation::UsageRead, ProviderErrorKind::Protocol);
     let reply: AntigravityUsageReply =
         serde_json::from_slice(output).map_err(|source| protocol_failure().with_source(source))?;
     if reply.status != "SUCCESS" || reply.command.name != "usage" {
@@ -116,7 +116,7 @@ pub(super) fn normalize_usage(
     plan: Option<&str>,
     model: Option<&str>,
 ) -> ProviderUsage {
-    let observed_at = std::time::SystemTime::now()
+    let reported_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
@@ -153,7 +153,7 @@ pub(super) fn normalize_usage(
                         .as_deref()
                         .and_then(antigravity_reset_time),
                     reset_estimated: false,
-                    observed_at,
+                    reported_at,
                     additional_usage: None,
                 })
                 .collect(),
@@ -167,7 +167,7 @@ pub(super) fn normalize_usage(
     ProviderUsage {
         plan: plan.map(str::to_owned),
         source: UsageSource::Queried,
-        observed_at,
+        reported_at,
         groups,
         session_usage: Vec::new(),
         earned_resets: None,
@@ -238,7 +238,7 @@ pub(super) fn turn_usage(
     native_end: &crate::transport::response::NativePromptEnd,
     completed_at_ms: i64,
 ) -> Result<Option<forge_provider_api::TurnUsageReport>, ProviderError> {
-    let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    let protocol = || failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
     native_end
         .usage()
         .map(|usage| {
@@ -255,9 +255,9 @@ pub(super) fn turn_usage(
             )
             .map_err(|source| {
                 ProviderError::from_failure(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Protocol,
+                        ProviderErrorKind::Protocol,
                     ),
                     Some("Antigravity turn accounting failed".into()),
                 )

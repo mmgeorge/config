@@ -1,7 +1,7 @@
 //! Validate executable model settings before a workflow can commit or dispatch them.
 
 use crate::session::provider::{ProviderCapability, ProviderModel, ServiceTier};
-use crate::session::{HarnessSession, PlanExecutor};
+use crate::session::{SessionInfo, PlanExecutor};
 
 /// Retain a complete catalog-validated selection for a tool-free or executor invocation.
 pub(crate) struct ValidatedModelSelection {
@@ -33,6 +33,8 @@ pub(crate) enum ModelSelectionError {
     #[error(transparent)]
     ServiceTier(#[from] forge_provider_api::service_tier::ServiceTierError),
 }
+
+crate::error::external_sources!(ModelSelectionError);
 
 enum TierSelection {
     Explicit(ServiceTier),
@@ -78,7 +80,7 @@ impl ValidatedModelSelection {
     }
 
     /// Commit a validated selection and remove observations tied to the previous model controls.
-    pub(crate) fn apply(&self, session: &mut HarnessSession) {
+    pub(crate) fn apply(&self, session: &mut SessionInfo) {
         if session.model != self.model
             || session.effort != self.effort
             || session.service_tier != self.service_tier

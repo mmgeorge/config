@@ -2,9 +2,9 @@ use super::super::descriptor;
 use forge_harness::error::Result;
 use forge_harness::session::ExchangeState;
 use forge_provider_api::{
-    ProviderFailure, ProviderFailureKind, ProviderOperation, TestMessageContent,
+    ProviderOperationError, ProviderErrorKind, ProviderOperation, TestMessageContent,
     forge::{TaskStep, TurnInput, TurnKind},
-    turn::{RetryDecision, TurnCompletionReason, TurnOutcome},
+    turn::{RetryDecision, TurnEndReason, TurnOutcome},
 };
 use forge_test::provider::{EventFixtureProvider, activity, address, message, native_result};
 use std::sync::{
@@ -35,7 +35,7 @@ async fn unknown_outcome_settles_without_retry_or_reopening() -> Result<()> {
     let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
         let first = invoked.fetch_add(1, Ordering::SeqCst) == 0;
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             if first {
                 return Ok(native_result(&request, TurnOutcome::Unknown));
             }
@@ -50,7 +50,7 @@ async fn unknown_outcome_settles_without_retry_or_reopening() -> Result<()> {
             Ok(native_result(
                 &request,
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
             ))
         }
@@ -97,7 +97,7 @@ async fn unknown_outcome_does_not_advance_a_goal() -> Result<()> {
     let native = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
         invoked.fetch_add(1, Ordering::SeqCst);
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             Ok(native_result(&request, TurnOutcome::Unknown))
         }
     });
@@ -131,7 +131,7 @@ async fn retry_until(terminal: ExchangeState) -> Result<()> {
         let attempt = invoked.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = sent.send(attempt);
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             if attempt > 1 {
                 assert_eq!(
                     request.input,
@@ -142,9 +142,9 @@ async fn retry_until(terminal: ExchangeState) -> Result<()> {
             }
             let outcome = if attempt == 1 {
                 TurnOutcome::Failed {
-                    error: ProviderFailure::new(
+                    error: ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Runtime,
+                        ProviderErrorKind::Runtime,
                     ),
                     retry: RetryDecision::Allowed { retry_after: None },
                 }
@@ -160,7 +160,7 @@ async fn retry_until(terminal: ExchangeState) -> Result<()> {
                     sink.send_wait(activity(event)?).await?;
                 }
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 }
             };
             Ok(native_result(&request, outcome)

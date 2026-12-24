@@ -78,7 +78,7 @@ fn at_turn(turn: &ForkTurn) -> ForkSession {
 
 async fn fork(
     client: &mut Client,
-    store: &SqliteStore,
+    store: &HistoryStore,
     source: &str,
     mut params: ForkSession,
 ) -> Result<String> {
@@ -183,20 +183,20 @@ async fn live_fork_adopts_its_binding_and_stops_without_interrupting_the_source(
 async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session() -> Result<()> {
     use forge_provider_api::{
         TurnResult,
-        turn::{TurnCompletionReason, TurnOutcome},
+        turn::{TurnEndReason, TurnOutcome},
     };
     use forge_test::{TestState, provider::EventFixtureProvider, storage::WriteFailure};
     let state = TestState::new()?;
     let native =
         EventFixtureProvider::new(crate::descriptor(), |request, _, start, _| async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as i64;
             Ok(TurnResult::new(
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
                 now,
                 None,
@@ -346,20 +346,20 @@ async fn cold_attached_fork_pages_the_pinned_parent_while_the_copy_is_pending() 
 async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
     use forge_provider_api::{
         TurnResult,
-        turn::{TurnCompletionReason, TurnOutcome},
+        turn::{TurnEndReason, TurnOutcome},
     };
     use forge_test::provider::EventFixtureProvider;
     use std::sync::Arc;
     let native =
         EventFixtureProvider::new(crate::descriptor(), |request, _, start, _| async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as i64;
             Ok(TurnResult::new(
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
                 now,
                 None,
@@ -434,7 +434,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             .any(|block| block.id.0 == marker)
     );
     if !warm {
-        use forge_harness::session::presentation::session::PresentationRequest;
+        use forge_harness::session::timeline::ViewRequest;
         let document = fork.attachment.document;
         assert!(document.history_pending);
         let rows = |snapshot: &forge_buffer::patch::BufferSnapshot, content: &str| {
@@ -450,7 +450,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             .service
             .document(
                 Some(child.clone()),
-                PresentationRequest::HistoryBefore {
+                ViewRequest::HistoryBefore {
                     document: id.clone(),
                     revision: document.transcript.revision,
                 },
@@ -461,7 +461,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             .service
             .document(
                 Some(child.clone()),
-                PresentationRequest::Snapshot { document: id },
+                ViewRequest::Snapshot { document: id },
             )
             .await?
             .into_snapshot()?;
@@ -607,7 +607,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         clippy::disallowed_methods,
         reason = "inspect the saved access policy before resuming"
     )]
-    let store = SqliteStore::read_only(&root.path().join("data"))?;
+    let store = HistoryStore::read_only(&root.path().join("data"))?;
     let saved = store.load_session(id)?.context("discussion not saved")?;
     assert_eq!(saved.access.write_access, WriteScope::Off);
     assert_eq!(saved.purpose, SessionPurpose::InlineDiscussion);
@@ -706,7 +706,7 @@ async fn inline_discussion() -> Result<InlineDiscussion> {
         InputIntent::Auto,
         expanded,
         Some(original),
-    );
+    )?;
     test.client.rpc(Some(id), request).await?;
     settled(&test.store, id, 1).await?;
     Ok(InlineDiscussion {
@@ -811,7 +811,10 @@ async fn thread_archive_stops_the_discussion_and_leaves_its_origin_running() -> 
     test.shutdown().await
 }
 
-fn status_change(test: &SessionFixture, discussion_session_id: Option<String>) -> ApplyInput {
+fn status_change(
+    test: &SessionFixture,
+    discussion_session_id: Option<String>,
+) -> Result<ApplyInput> {
     let draft = PromptDraft {
         text: "Make the change.".into(),
         attachments: Vec::new(),
@@ -822,7 +825,7 @@ fn status_change(test: &SessionFixture, discussion_session_id: Option<String>) -
         InputIntent::Queue,
         draft.clone(),
         Some(draft),
-    );
+    )?;
     request.target = Some(InputSubmissionTarget::StatusDiff {
         action: StatusDiffAction::RequestChanges,
         context: Box::new(StatusDiffContext {
@@ -854,7 +857,7 @@ fn status_change(test: &SessionFixture, discussion_session_id: Option<String>) -
             }),
         }),
     });
-    request
+    Ok(request)
 }
 
 #[tokio::test]
@@ -865,7 +868,7 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
     test.provider()
         .turn([step::response("Updated the file."), step::barrier(hold)])
         .await?;
-    let request = status_change(&test, None);
+    let request = status_change(&test, None)?;
     test.client.rpc(Some(&test.session), request).await?;
     test.client.wait(&test.session, hold).await?;
     let requested = || ListThreadExchanges {
@@ -923,7 +926,7 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
 async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;
-    let request = status_change(&test, None);
+    let request = status_change(&test, None)?;
     test.client.rpc(Some(&test.session), request).await?;
     test.client.wait(&test.session, &hold).await?;
     let archive = |id: &str| ArchiveThread::ChangeRequest {
@@ -980,7 +983,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
         (1, "garden", "Check the soil"),
     ] {
         test.provider().respond("Reviewed").await?;
-        let input = ApplyInput::submit(id, prompt, InputIntent::Queue);
+        let input = ApplyInput::submit(id, prompt, InputIntent::Queue)?;
         test.client.rpc(Some(&test.session), input).await?;
         let exchanges = settled(&test.store, &test.session, index + 1).await?;
         let update = UpdateReviewThread {
@@ -1062,7 +1065,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
 #[tokio::test]
 async fn thread_archive_leaves_a_later_unrelated_turn_running() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    let request = status_change(&test, None);
+    let request = status_change(&test, None)?;
     test.client.rpc(Some(&test.session), request).await?;
     settled(&test.store, &test.session, 1).await?;
     let hold = test.client.hold_turn(&test.session).await?;
@@ -1080,14 +1083,14 @@ async fn thread_archive_leaves_a_later_unrelated_turn_running() -> Result<()> {
 }
 
 #[tokio::test]
-async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Result<()> {
+async fn queued_changes_link_the_discussion_to_the_resulting_exchange() -> Result<()> {
     let InlineDiscussion {
         mut test,
         hold,
         id,
         scope,
     } = inline_discussion().await?;
-    let request = status_change(&test, Some(id.clone()));
+    let request = status_change(&test, Some(id.clone()))?;
     test.client.rpc(Some(&test.session), request).await?;
     let queued = test
         .client
@@ -1196,8 +1199,8 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
         .provider(&aside)
         .turn([
             step::inspect_exchange(&test.session, &running),
-            step::origin_message("Check the cache.", step::OriginDelivery::Steer),
-            step::origin_message("Use the settled cache key.", step::OriginDelivery::Queue),
+            step::origin_message("Check the cache.", step::OriginMessageMode::Steer),
+            step::origin_message("Use the settled cache key.", step::OriginMessageMode::Queue),
         ])
         .await?;
     test.client
@@ -1240,5 +1243,60 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
         settled(&test.store, &test.session, 3).await?[1].turn.len(),
         1
     );
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn queued_aside_messages_wait_for_their_turn_and_stop_discards_them() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    test.chat("Catalog the seed packets.").await?;
+    let aside = fork(
+        &mut test.client,
+        &test.store,
+        &test.session,
+        ForkSession {
+            aside: true,
+            ..ForkSession::default()
+        },
+    )
+    .await?;
+
+    let held = test.client.hold_turn(&test.session).await?;
+    let first = "Sort the basil packets.";
+    let second = "Count the thyme packets.";
+    test.client
+        .provider(&aside)
+        .turn([
+            step::origin_message(first, step::OriginMessageMode::Queue),
+            step::origin_message(second, step::OriginMessageMode::Queue),
+        ])
+        .await?;
+    test.client
+        .submit(&aside, "seed-notes", "Send the sorting notes.")
+        .await?;
+    settled(&test.store, &aside, 1).await?;
+
+    test.client
+        .provider(&test.session)
+        .turn([step::barrier("sort-basil")])
+        .await?;
+    test.client.release(&test.session, &held).await?;
+    let prompt = test.client.wait(&test.session, "sort-basil").await?;
+    assert_eq!(prompt.matches(first).count(), 1, "{prompt}");
+    assert!(!prompt.contains(second), "{prompt}");
+
+    let stopped = test.client.stop(&test.session, "stop-sorting").await?;
+    assert!(stopped.input.messages.is_empty(), "{stopped:?}");
+    test.client
+        .provider(&test.session)
+        .turn([step::barrier("pack-tools")])
+        .await?;
+    test.client
+        .submit(&test.session, "pack-tools", "Put away the trowels.")
+        .await?;
+    let prompt = test.client.wait(&test.session, "pack-tools").await?;
+    assert_eq!(prompt, "Put away the trowels.");
+    test.client.release(&test.session, "pack-tools").await?;
+    settled(&test.store, &test.session, 4).await?;
     test.shutdown().await
 }

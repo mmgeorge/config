@@ -149,7 +149,7 @@ impl EditLedger {
         Arc::make_mut(&mut self.view).comparison = EditComparison::Incomplete;
     }
 
-    /// Share the current result across projections until another operation commits.
+    /// Share the current result across views until another operation commits.
     pub fn view(&self) -> Arc<ReportedEdits> {
         self.view.clone()
     }

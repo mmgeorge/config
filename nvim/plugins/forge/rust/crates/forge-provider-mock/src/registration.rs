@@ -28,7 +28,7 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
     mcp_launch_incompatibility: |_| None,
 };
 
-/// Construct the owner without starting a conversation.
+/// Construct the mock provider without opening a thread.
 fn create(
     _launch: ProviderLaunch,
     runtime_root: PathBuf,
@@ -80,7 +80,7 @@ fn capability() -> ProviderCapability {
         },
         native_steer: true,
         native_turn_rollback: true,
-        native_conversation_rewind: true,
+        native_thread_rewind: true,
         model_selection: true,
         effort_selection: true,
         fast_mode: true,

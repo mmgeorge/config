@@ -255,7 +255,7 @@ pub fn read_exchange(
             16 => {
                 if let Some(artifact) = artifact {
                     let changes =
-                        crate::exchange::host_effect::read_saved(connection, objects, artifact)?;
+                        crate::exchange::file_changes::read_saved(connection, objects, artifact)?;
                     changed.extend(forge_exchange::change::reported_paths(&changes));
                 }
             }
@@ -351,7 +351,7 @@ pub fn read_exchange(
 }
 
 /// Read opening and reply excerpts without loading steering messages or attachments.
-pub(crate) fn conversation_lines(
+pub(crate) fn transcript_lines(
     connection: &Connection,
     exchange_id: i64,
     append: &mut impl FnMut(crate::transcript::Role, &str),

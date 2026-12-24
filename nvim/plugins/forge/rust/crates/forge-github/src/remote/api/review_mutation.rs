@@ -8,7 +8,7 @@ use crate::review_mutation::{DiffSide, ReviewEvent};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};
-use crate::remote::{GithubRemote, RemoteFailure, RemoteFailureKind};
+use crate::remote::{GithubRemote, RemoteError, RemoteFailureKind};
 use crate::review_mutation::{
     GithubReviewWriteRemote, PendingReviewMember, ReviewMutation, ReviewMutationOutcome,
     ReviewMutationRequest, ReviewSubmissionComment, ReviewSubmissionReply,
@@ -396,20 +396,20 @@ impl GithubReviewWriteRemote for GithubClient {
     fn plan_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
         Box::pin(self.plan_review_write_at(request))
     }
     fn read_review_write_result(
         &self,
         request: ReviewMutationRequest,
         remote_id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteError>> + Send + '_>> {
         Box::pin(self.read_review_write_result_at(request, remote_id))
     }
     fn validate_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
         Box::pin(self.validate_review_write_at(request))
     }
     fn mutate_review(
@@ -424,7 +424,7 @@ impl GithubClient {
     async fn plan_review_write_at(
         &self,
         request: ReviewMutationRequest,
-    ) -> Result<Vec<ReviewMutation>, RemoteFailure> {
+    ) -> Result<Vec<ReviewMutation>, RemoteError> {
         use crate::pull_request::PullRequestTarget;
         if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
             return self.header_plan(&request, edit).await;
@@ -484,7 +484,7 @@ impl GithubClient {
         let ReviewMutation::PullRequestTransition { node_id, desired } = &request.mutation else {
             return Ok(vec![request.mutation]);
         };
-        let observed = self
+        let current = self
             .read_pr(
                 PullRequestTarget {
                     repository: request.resource.repository.clone(),
@@ -494,7 +494,7 @@ impl GithubClient {
                 false,
             )
             .await?;
-        let plan = lifecycle_actions(observed.state, observed.is_draft, *desired)?;
+        let plan = lifecycle_actions(current.state, current.is_draft, *desired)?;
         if plan.is_empty() {
             return Ok(vec![ReviewMutation::PullRequestObserve {
                 node_id: node_id.clone(),
@@ -513,7 +513,7 @@ impl GithubClient {
         &self,
         request: ReviewMutationRequest,
         remote_id: u64,
-    ) -> Result<ReviewReceipt, RemoteFailure> {
+    ) -> Result<ReviewReceipt, RemoteError> {
         request
             .validate()
             .map_err(|error| invalid(error.to_string()).with_source(error))?;
@@ -547,9 +547,9 @@ impl GithubClient {
                 number: remote_id,
                 node_id: node_id.clone(),
             };
-            let observed = self.read_pr(target, true).await?;
-            validate_pull_request(&observed, &request.mutation)?;
-            return Ok(ReviewReceipt::PullRequest(observed));
+            let current = self.read_pr(target, true).await?;
+            validate_pull_request(&current, &request.mutation)?;
+            return Ok(ReviewReceipt::PullRequest(current));
         }
         let prefix = format!("repos/{}", request.resource.repository.repository_name());
         let number = request.resource.number;
@@ -621,7 +621,7 @@ impl GithubClient {
         &self,
         request: &ReviewMutationRequest,
         review_id: Option<u64>,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<(), RemoteError> {
         if let ReviewMutation::ReviewSubmit {
             pending_comment: Some(captured),
             comment,
@@ -636,21 +636,21 @@ impl GithubClient {
                 return Ok(());
             }
             let review = review_id.ok_or_else(|| invalid("submitted review omitted identity"))?;
-            let observed = self
+            let members = self
                 .pending_members_at(
                     &request.resource.repository,
                     request.resource.number,
                     review,
                 )
                 .await?;
-            if pending_review_id.is_some() && &observed != captured {
+            if pending_review_id.is_some() && &members != captured {
                 return Err(invalid(
                     "submitted review membership or text differs from capture",
                 ));
             }
             if pending_review_id.is_none() {
                 let targets = self.review_reply_targets(request, reply, false).await?;
-                validate_review_members(&observed, comment, &targets)?;
+                validate_review_members(&members, comment, &targets)?;
             }
         }
         Ok(())
@@ -662,7 +662,7 @@ impl GithubClient {
         request: &ReviewMutationRequest,
         replies: &'capture [ReviewSubmissionReply],
         writing: bool,
-    ) -> Result<Vec<ReviewReplyTarget<'capture>>, RemoteFailure> {
+    ) -> Result<Vec<ReviewReplyTarget<'capture>>, RemoteError> {
         use crate::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
 
         if replies.is_empty() {
@@ -826,10 +826,10 @@ impl GithubClient {
                     return Err(invalid("GitHub pending reply differs from the captured reply"));
                 }
             }
-            let observed = remote_result(self.review_json_at(
+            let review = remote_result(self.review_json_at(
                 request, format!("{review_path}/{id}"), "GET", None,
             ).await)?;
-            validate_pending_review(&observed, request, id, node, commit, &marker)?;
+            validate_pending_review(&review, request, id, node, commit, &marker)?;
             let members = self.pending_members_at(repository, number, id).await?;
             validate_review_members(&members, comments, &targets)?;
             self.validate_review_write_at(request.clone()).await?;
@@ -863,7 +863,7 @@ impl GithubClient {
         &self,
         request: &ReviewMutationRequest,
         marker: &str,
-    ) -> Result<Option<RestReview>, RemoteFailure> {
+    ) -> Result<Option<RestReview>, RemoteError> {
         use crate::review_api::{GithubReviewRemote, ReviewReadRequest, ReviewSection};
 
         let mut cursor = None;
@@ -926,7 +926,7 @@ impl GithubClient {
         endpoint: String,
         method: &'static str,
         body: Option<ReviewBody<'_>>,
-    ) -> Result<Result<Response, RemoteFailure>> {
+    ) -> Result<Result<Response, RemoteError>> {
         let method =
             reqwest::Method::from_bytes(method.as_bytes()).map_err(GithubError::HttpMethod)?;
         let hostname = request.resource.repository.hostname();
@@ -952,7 +952,7 @@ impl GithubClient {
     async fn validate_review_write_at(
         &self,
         request: ReviewMutationRequest,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<(), RemoteError> {
         request
             .validate()
             .map_err(|error| invalid(error.to_string()).with_source(error))?;
@@ -979,16 +979,16 @@ impl GithubClient {
             }
             for (branch, expected) in [(base, None), (head, Some(head_commit))] {
                 let endpoint = format!("{prefix}/git/ref/heads/{}", encode_component(branch));
-                let observed: BranchRef =
+                let reference: BranchRef =
                     remote_result(self.review_json_at(&request, endpoint, "GET", None).await)?;
-                if observed.r#ref.as_deref() != Some(format!("refs/heads/{branch}").as_str())
-                    || observed
+                if reference.r#ref.as_deref() != Some(format!("refs/heads/{branch}").as_str())
+                    || reference
                         .object
                         .as_ref()
                         .and_then(|object| object.r#type.as_deref())
                         != Some("commit")
                     || expected.is_some_and(|expected| {
-                        observed
+                        reference
                             .object
                             .as_ref()
                             .and_then(|object| object.sha.as_ref())
@@ -1080,7 +1080,7 @@ impl GithubClient {
             _ => None,
         };
         if let Some((id, conversation, owned)) = comment {
-            let observed: RestReview = remote_result(
+            let review: RestReview = remote_result(
                 self.review_json_at(
                     &request,
                     format!(
@@ -1092,10 +1092,10 @@ impl GithubClient {
                 )
                 .await,
             )?;
-            if observed.id != Some(id) || !observed.belongs_to(&request, conversation) {
+            if review.id != Some(id) || !review.belongs_to(&request, conversation) {
                 return Err(invalid("comment identity or parent changed"));
             }
-            if owned && observed.actor() != Some(request.actor_node_id.as_str()) {
+            if owned && review.actor() != Some(request.actor_node_id.as_str()) {
                 return Err(invalid("comment is not authored by the captured actor"));
             }
         }
@@ -1104,7 +1104,7 @@ impl GithubClient {
             ..
         } = request.mutation
         {
-            let observed: RestReview = remote_result(
+            let review: RestReview = remote_result(
                 self.review_json_at(
                     &request,
                     format!("{prefix}/pulls/{number}/reviews/{id}"),
@@ -1113,9 +1113,9 @@ impl GithubClient {
                 )
                 .await,
             )?;
-            if observed.id != Some(id)
-                || observed.state.as_deref() != Some("PENDING")
-                || observed.actor() != Some(request.actor_node_id.as_str())
+            if review.id != Some(id)
+                || review.state.as_deref() != Some("PENDING")
+                || review.actor() != Some(request.actor_node_id.as_str())
             {
                 return Err(invalid("pending review identity, state, or actor changed"));
             }
@@ -1124,10 +1124,10 @@ impl GithubClient {
                 ..
             } = request.mutation
             {
-                let observed = self
+                let members = self
                     .pending_members_at(&request.resource.repository, number, id)
                     .await?;
-                if &observed != captured {
+                if &members != captured {
                     return Err(invalid(
                         "pending review membership or text changed after capture",
                     ));
@@ -1142,11 +1142,11 @@ impl GithubClient {
                 query: "query($id:ID!){node(id:$id){... on PullRequestReview{id state author{... on User{id}} pullRequest{number repository{nameWithOwner}}}}}",
                 variables: NodeVariables { id: review_node_id },
             });
-            let observed: ReviewGraph = remote_result(
+            let response: ReviewGraph = remote_result(
                 self.review_json_at(&request, "graphql".into(), "POST", Some(body))
                     .await,
             )?;
-            let review = observed
+            let review = response
                 .data
                 .and_then(|data| data.node)
                 .ok_or_else(|| invalid("pending review is missing"))?;
@@ -1492,7 +1492,7 @@ pub(super) fn lifecycle_actions(
     current: crate::pull_request::PullRequestLifecycle,
     draft: bool,
     desired: crate::pull_request::DesiredPullRequestState,
-) -> Result<Vec<crate::review_mutation::PullRequestAction>, RemoteFailure> {
+) -> Result<Vec<crate::review_mutation::PullRequestAction>, RemoteError> {
     use crate::pull_request::{DesiredPullRequestState, PullRequestLifecycle};
     use crate::review_mutation::PullRequestAction;
     if current == PullRequestLifecycle::Merged {
@@ -1524,7 +1524,7 @@ fn validate_pending_review(
     node: &str,
     commit: &str,
     marker: &str,
-) -> Result<(), RemoteFailure> {
+) -> Result<(), RemoteError> {
     if review.state.as_deref() != Some("PENDING")
         || review.id != Some(id)
         || review.node_id.as_deref() != Some(node)
@@ -1564,14 +1564,14 @@ fn side_name(side: DiffSide) -> &'static str {
 }
 
 fn validate_review_members(
-    observed: &[PendingReviewMember],
+    members: &[PendingReviewMember],
     comments: &[ReviewSubmissionComment],
     replies: &[ReviewReplyTarget<'_>],
-) -> Result<(), RemoteFailure> {
-    if observed.len() != comments.len() + replies.len() {
+) -> Result<(), RemoteError> {
+    if members.len() != comments.len() + replies.len() {
         return Err(invalid("GitHub review membership differs from capture"));
     }
-    let mut inline = observed.iter().filter(|item| item.in_reply_to.is_none());
+    let mut inline = members.iter().filter(|item| item.in_reply_to.is_none());
     for captured in comments {
         let matched = inline.next().is_some_and(|item| {
             item.body == captured.body
@@ -1586,7 +1586,7 @@ fn validate_review_members(
     if inline.next().is_some() {
         return Err(invalid("GitHub review has an uncaptured inline comment"));
     }
-    let mut actual: Vec<_> = observed
+    let mut actual: Vec<_> = members
         .iter()
         .filter_map(|item| item.in_reply_to.map(|parent| (parent, item.body.as_str())))
         .collect();
@@ -1603,31 +1603,31 @@ fn validate_review_members(
 }
 
 fn validate_pull_request(
-    observed: &crate::pull_request::PullRequestState,
+    current: &crate::pull_request::PullRequestState,
     mutation: &ReviewMutation,
-) -> Result<(), RemoteFailure> {
+) -> Result<(), RemoteError> {
     use crate::pull_request::{DesiredPullRequestState, PullRequestLifecycle};
     use crate::review_mutation::PullRequestAction;
-    let open = observed.state == PullRequestLifecycle::Open;
+    let open = current.state == PullRequestLifecycle::Open;
     let matches = match mutation {
         ReviewMutation::PullRequestTransition { desired, .. } => match desired {
-            DesiredPullRequestState::Closed => observed.state == PullRequestLifecycle::Closed,
-            DesiredPullRequestState::Open => open && !observed.is_draft,
-            DesiredPullRequestState::Draft => open && observed.is_draft,
+            DesiredPullRequestState::Closed => current.state == PullRequestLifecycle::Closed,
+            DesiredPullRequestState::Open => open && !current.is_draft,
+            DesiredPullRequestState::Draft => open && current.is_draft,
         },
         ReviewMutation::PullRequestStep { action, .. } => match action {
-            PullRequestAction::Close => observed.state == PullRequestLifecycle::Closed,
+            PullRequestAction::Close => current.state == PullRequestLifecycle::Closed,
             PullRequestAction::Reopen => open,
-            PullRequestAction::Ready => open && !observed.is_draft,
-            PullRequestAction::Draft => open && observed.is_draft,
+            PullRequestAction::Ready => open && !current.is_draft,
+            PullRequestAction::Draft => open && current.is_draft,
         },
         ReviewMutation::PullRequestEdit { title, body, .. } => {
             title
                 .as_ref()
-                .is_none_or(|title| observed.title.as_ref() == Some(title))
+                .is_none_or(|title| current.title.as_ref() == Some(title))
                 && body
                     .as_ref()
-                    .is_none_or(|body| observed.body.as_ref() == Some(body))
+                    .is_none_or(|body| current.body.as_ref() == Some(body))
         }
         _ => false,
     };
@@ -1670,7 +1670,7 @@ impl CreatedPullRequest {
 fn validate_confirmation(
     value: &ReviewReceipt,
     request: &ReviewMutationRequest,
-) -> Result<Option<u64>, RemoteFailure> {
+) -> Result<Option<u64>, RemoteError> {
     let mut review_id = None;
     let mismatch = || invalid("remote response does not confirm the captured mutation target");
     let matches = match &request.mutation {
@@ -1895,8 +1895,8 @@ pub(super) fn encode_component(value: &str) -> String {
 }
 
 /// Describe invalid input or a mismatched response from the GitHub API.
-pub(super) fn invalid(message: impl Into<String>) -> RemoteFailure {
-    RemoteFailure {
+pub(super) fn invalid(message: impl Into<String>) -> RemoteError {
+    RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),
@@ -2039,13 +2039,13 @@ mod tests {
             in_reply_to: Some(17),
             ..inline.clone()
         };
-        let mut observed = [inline, reply];
-        assert!(validate_review_members(&observed, &comments, &replies).is_ok());
-        assert!(validate_review_members(&observed[..1], &comments, &replies).is_err());
-        observed[1].in_reply_to = Some(18);
-        assert!(validate_review_members(&observed, &comments, &replies).is_err());
-        observed[1].in_reply_to = Some(17);
-        observed[1].body = "other reply".into();
-        assert!(validate_review_members(&observed, &comments, &replies).is_err());
+        let mut members = [inline, reply];
+        assert!(validate_review_members(&members, &comments, &replies).is_ok());
+        assert!(validate_review_members(&members[..1], &comments, &replies).is_err());
+        members[1].in_reply_to = Some(18);
+        assert!(validate_review_members(&members, &comments, &replies).is_err());
+        members[1].in_reply_to = Some(17);
+        members[1].body = "other reply".into();
+        assert!(validate_review_members(&members, &comments, &replies).is_err());
     }
 }

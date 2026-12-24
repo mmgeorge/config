@@ -4,7 +4,7 @@ use crate::session::provider::{McpDefinition, McpStatus, ResourceCatalogScope, S
 use forge_provider_api::capability::CapabilityId;
 use forge_provider_api::registry::ProviderCatalog;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceOverrides};
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -306,7 +306,7 @@ pub(crate) fn select_skills(
 /// Explain a conflicting selection without exposing either definition's contents.
 fn resource_collision(kind: &str, name: &str, first: &str, second: &str) -> ProviderError {
     ProviderError::from_failure(
-        ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected),
+        ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Rejected),
         Some(format!(
             "{kind} {name:?} is enabled in both \"{first}\" and \"{second}\". Disable one definition and reopen the session."
         )),

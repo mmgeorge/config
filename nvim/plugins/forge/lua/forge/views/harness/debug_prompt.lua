@@ -4,10 +4,10 @@ local health = require("forge.views.harness.health")
 
 ---Working status has no exchange ID. The last applied block can identify the exchange
 ---the user saw, even if the host has already moved on to another one.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return string?
 local function displayed_exchange(state)
-  local transcript = state.presentation and state.presentation.transcript
+  local transcript = state.transcript_view and state.transcript_view.transcript
   if not transcript or transcript.status ~= "Applied" then return end
   local sequence = transcript.sequence
   if sequence:count() == 0 then return end
@@ -16,7 +16,7 @@ end
 
 ---Capture the editor's diagnostics before opening another tab. A failed presentation can
 ---still supply its notice even when it can no longer synchronize or submit a prompt.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param description string
 ---@return string
 function M.build(state, description)

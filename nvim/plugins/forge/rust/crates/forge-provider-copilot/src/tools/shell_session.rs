@@ -9,7 +9,7 @@ use crate::tools::shell_tools::Arguments;
 use copilot_sdk::{CreateSessionOptions, SessionId};
 use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
 use forge_provider_api::{
-    ProviderError, ProviderEventSink, ProviderFailureKind, ProviderOperation, ThreadId,
+    ProviderError, ProviderEventSink, ProviderErrorKind, ProviderOperation, ThreadId,
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
-use crate::handle::CopilotClient;
+use crate::client::CopilotClient;
 use crate::provider::callbacks::NativeCallbackRouter;
 use forge_provider_runtime::error::failure;
 
@@ -76,7 +76,7 @@ struct RetainedCall {
 
 #[derive(Clone, Copy, PartialEq)]
 enum LaunchDisposition {
-    NotDispatched,
+    NotStarted,
     InFlight,
     Acknowledged,
     Uncertain,
@@ -146,7 +146,7 @@ impl NativeCallbackRouter for HelperCallbacks {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
             })?
             .call_native(call_id, call)
@@ -175,7 +175,7 @@ impl NativeCallbackRouter for HelperCallbacks {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
             })?
             .before_tool_native(tool)
@@ -189,7 +189,7 @@ impl NativeCallbackRouter for HelperCallbacks {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
             })?
             .before_shell_native(call_id)
@@ -318,7 +318,7 @@ impl ShellSession {
     }
 
     /// Retain the transport without allocating a helper until the first shell operation.
-    pub(crate) async fn prepare(
+    pub(crate) async fn set_connection(
         &self,
         client: CopilotClient,
         workspace: PathBuf,
@@ -328,7 +328,7 @@ impl ShellSession {
         if matches!(state.admission, Admission::Closed) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         let id = helper_identity(main_session_id);
@@ -337,7 +337,7 @@ impl ShellSession {
         } else if state.helper_id.as_ref() != Some(&id) {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         state.connection = Some(ShellConnection { client, workspace });
@@ -397,11 +397,11 @@ impl ShellSession {
     pub(crate) async fn snapshot(&self) -> Result<TerminalInventory, ProviderError> {
         let startup = self.state.lock().await.startup.clone();
         let Some(startup) = startup else {
-            return Ok(TerminalInventory::observed(Vec::new()));
+            return Ok(TerminalInventory::complete(Vec::new()));
         };
         let shell = tokio::time::timeout_at(startup.deadline, startup.result)
             .await
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Timeout))??;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
         shell.admitted.clone()?;
         let snapshot = shell.inventory.borrow().clone();
         Ok(snapshot)
@@ -422,7 +422,7 @@ impl ShellSession {
         {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         self.stop_task(
@@ -452,7 +452,7 @@ impl ShellSession {
         )
         .await
         .map(|_| ())
-        .map_err(|error| crate::error::sdk_failure(operation, ProviderFailureKind::Runtime, error));
+        .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Runtime, error));
         // The inventory is re-read even after a failed stop, so it reports what still runs.
         let refreshed = self.refresh(shell).await;
         stopped.and(refreshed)
@@ -483,7 +483,7 @@ impl ShellSession {
         let task = tokio::spawn(async move { owner.close_owned().await });
         let cleanup = async move {
             task.await.map_err(|_| {
-                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+                failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
             })?
         }
         .boxed()
@@ -554,7 +554,7 @@ impl ShellSession {
                             {
                                 task_failures.push(crate::error::sdk_failure(
                                     ProviderOperation::ThreadClose,
-                                    ProviderFailureKind::Runtime,
+                                    ProviderErrorKind::Runtime,
                                     error,
                                 ));
                             }
@@ -574,7 +574,7 @@ impl ShellSession {
                         failures.extend(task_failures);
                         failures.push(failure(
                             ProviderOperation::ThreadClose,
-                            ProviderFailureKind::ResourceConflict,
+                            ProviderErrorKind::ResourceConflict,
                         ));
                     }
                     Err(error) => {
@@ -591,7 +591,7 @@ impl ShellSession {
             {
                 failures.push(failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 ));
             }
             reader.take();
@@ -602,17 +602,17 @@ impl ShellSession {
                 loop {
                     let disposition = *call.launch.borrow_and_update();
                     match disposition {
-                        LaunchDisposition::NotDispatched | LaunchDisposition::Acknowledged => break,
+                        LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged => break,
                         LaunchDisposition::Uncertain => {
                             failures.push(ProviderError::Execution(
-                                forge_provider_api::ExecutionFault::EventStreamClosed,
+                                forge_provider_api::ExecutionError::EventStreamClosed,
                             ));
                             break;
                         }
                         LaunchDisposition::InFlight => {
                             if call.launch.changed().await.is_err() {
                                 failures.push(ProviderError::Execution(
-                                    forge_provider_api::ExecutionFault::EventStreamClosed,
+                                    forge_provider_api::ExecutionError::EventStreamClosed,
                                 ));
                                 break;
                             }
@@ -626,7 +626,7 @@ impl ShellSession {
                 !call.tool.is_command()
                     || matches!(
                         *call.launch.borrow(),
-                        LaunchDisposition::NotDispatched | LaunchDisposition::Acknowledged
+                        LaunchDisposition::NotStarted | LaunchDisposition::Acknowledged
                     )
             }) {
                 match collect_native_tasks(&shell).await {
@@ -646,7 +646,7 @@ impl ShellSession {
                     Ok(()) => cleanup.disconnect = CollectionPhase::Complete,
                     Err(error) => failures.push(crate::error::sdk_failure(
                         ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Transport,
+                        ProviderErrorKind::Transport,
                         error,
                     )),
                 }
@@ -685,7 +685,7 @@ impl ShellSession {
         } else if failures.is_empty() {
             failures.push(failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         match failures.len() {
@@ -715,7 +715,7 @@ impl ShellSession {
             if matches!(state.admission, Admission::Closed) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             // A launch whose delivery is uncertain stays retained for collection at close, but it
@@ -723,7 +723,7 @@ impl ShellSession {
             let owner = self.clone();
             let call_id = call_id.to_owned();
             let id = uuid::Uuid::new_v4();
-            let (launch, disposition) = watch::channel(LaunchDisposition::NotDispatched);
+            let (launch, disposition) = watch::channel(LaunchDisposition::NotStarted);
             let revocation = self.cancellation.subscribe();
             let revoked = revocation.clone();
             let task = tokio::spawn(async move {
@@ -743,7 +743,7 @@ impl ShellSession {
             let abort = task.abort_handle();
             let call = async move {
                 task.await.map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                 })?
             }
             .boxed()
@@ -773,7 +773,7 @@ impl ShellSession {
         let callbacks = self.callbacks.upgrade().ok_or_else(|| {
             failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             )
         })?;
         callbacks.before_shell_native(call_id).await?;
@@ -784,9 +784,9 @@ impl ShellSession {
         let command = tool.is_command();
         let mut wait = Duration::ZERO;
         if let Arguments::Launch(args) = &mut arguments {
-            let (id, seconds) = args.prepare();
+            let (id, seconds) = args.use_async_launch();
             wait = Duration::try_from_secs_f64(seconds).map_err(|_| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
             })?;
             let id = TerminalId::new(id)?;
             {
@@ -794,7 +794,7 @@ impl ShellSession {
                 if handles.contains_key(&id) {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::OperationConflict,
+                        ProviderErrorKind::OperationConflict,
                     ));
                 }
                 handles.insert(
@@ -815,7 +815,7 @@ impl ShellSession {
                 .await?;
             if let Some(delay) = arguments.delay() {
                 let delay = Duration::try_from_secs_f64(delay).map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
                 })?;
                 if target.output_epoch == target.read_epoch && !delay.is_zero() {
                     let mut activity = shell.activity.subscribe();
@@ -927,7 +927,7 @@ impl ShellSession {
             if matches!(state.admission, Admission::Closed) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             if let Some(startup) = &state.startup {
@@ -936,7 +936,7 @@ impl ShellSession {
                 let connection = state.connection.clone().ok_or_else(|| {
                     failure(
                         ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::Initialization,
+                        ProviderErrorKind::Initialization,
                     )
                 })?;
                 let owner = Arc::downgrade(self);
@@ -954,7 +954,7 @@ impl ShellSession {
                 });
                 let result = async move {
                     task.await.map_err(|_| {
-                        failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Runtime)
+                        failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime)
                     })?
                 }
                 .boxed()
@@ -972,12 +972,12 @@ impl ShellSession {
         };
         let shell = tokio::time::timeout_at(startup.deadline, startup.result)
             .await
-            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Timeout))??;
+            .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Timeout))??;
         shell.admitted.clone()?;
         if matches!(self.state.lock().await.admission, Admission::Closed) {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         shell.client.ensure_healthy()?;
@@ -997,7 +997,7 @@ impl ShellSession {
             .get(id)
             .filter(|target| target.session == shell.session.id())
             .cloned()
-            .ok_or_else(|| failure(operation, ProviderFailureKind::Rejected))
+            .ok_or_else(|| failure(operation, ProviderErrorKind::Rejected))
     }
 
     /// Invoke only the native shell tool set, preserving its structured permission pipeline.
@@ -1015,7 +1015,7 @@ impl ShellSession {
             if matches!(state.admission, Admission::Closed) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             if let Some(launch) = launch {
@@ -1053,11 +1053,11 @@ impl ShellSession {
         let value = reply.map_err(|error| {
             crate::error::sdk_failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
                 error,
             )
         })?;
-        value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
     }
 
     /// Publish binding-owned task changes without admitting a model execution.
@@ -1070,12 +1070,12 @@ impl ShellSession {
         let tasks_api = shell.session.rpc().tasks();
         let tasks = tokio::select! {
             _ = shutdown.changed() => return Ok(()),
-            result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, error))?,
+            result = crate::transport::request::typed("session.tasks.list", tasks_api.list()) => result.map_err(|error| crate::error::sdk_failure(ProviderOperation::TerminalList, ProviderErrorKind::Transport, error))?,
         };
         let native =
             crate::task::parse_snapshot(tasks.tasks.iter().map(crate::transport::wire::fields))
                 .map_err(|error| {
-                    forge_provider_api::ProviderFailure::terminal_inventory(
+                    forge_provider_api::ProviderOperationError::terminal_inventory(
                         ProviderOperation::TerminalList,
                         error,
                     )
@@ -1098,7 +1098,7 @@ impl ShellSession {
             })
             .collect();
         drop(handles);
-        let snapshot = TerminalInventory::observed(terminal);
+        let snapshot = TerminalInventory::complete(terminal);
         if *shell.inventory.borrow() != snapshot {
             shell.inventory.send_replace(snapshot.clone());
             tokio::select! {
@@ -1121,7 +1121,7 @@ async fn open(
     if callbacks.upgrade().is_none() {
         return Err(failure(
             ProviderOperation::ThreadOpen,
-            ProviderFailureKind::BindingClosed,
+            ProviderErrorKind::BindingClosed,
         ));
     }
     let callbacks: Arc<dyn NativeCallbackRouter> = Arc::new(HelperCallbacks { target: callbacks });
@@ -1135,7 +1135,7 @@ async fn open(
     {
         return Err(crate::error::sdk_failure(
             ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Transport,
+            ProviderErrorKind::Transport,
             error,
         ));
     }
@@ -1190,7 +1190,7 @@ async fn open(
             .map_err(|error| {
                 crate::error::sdk_failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
+                    ProviderErrorKind::Initialization,
                     error,
                 )
             })?,
@@ -1206,13 +1206,13 @@ async fn open(
     .map_err(|error| {
         crate::error::sdk_failure(
             ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Protocol,
+            ProviderErrorKind::Protocol,
             error,
         )
     });
     let mut subscription = session.subscribe();
     let (shutdown, mut stopped) = watch::channel(false);
-    let (inventory, _) = watch::channel(TerminalInventory::observed(Vec::new()));
+    let (inventory, _) = watch::channel(TerminalInventory::complete(Vec::new()));
     let (activity, _) = watch::channel(0);
     let shell = Arc::new(PausedShell {
         session,
@@ -1239,7 +1239,7 @@ async fn open(
                 {
                     owner
                         .publisher
-                        .fail(forge_provider_api::ExecutionFault::EventStreamClosed);
+                        .fail(forge_provider_api::ExecutionError::EventStreamClosed);
                 }
                 break;
             };
@@ -1255,7 +1255,7 @@ async fn open(
                 if let Some(owner) = owner.upgrade() {
                     owner
                         .publisher
-                        .fail(forge_provider_api::ExecutionFault::UnexpectedExecution);
+                        .fail(forge_provider_api::ExecutionError::UnexpectedExecution);
                 }
                 break;
             }
@@ -1267,7 +1267,7 @@ async fn open(
                     if !shell.client.generation.disconnected() {
                         owner
                             .publisher
-                            .fail(forge_provider_api::ExecutionFault::InvalidRequiredEvent);
+                            .fail(forge_provider_api::ExecutionError::InvalidRequiredEvent);
                     }
                     break;
                 }
@@ -1307,13 +1307,13 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
             .map_err(|error| {
                 crate::error::sdk_failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                     error,
                 )
             })?;
     crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::transport::wire::fields))
         .map_err(|error| {
-            forge_provider_api::ProviderFailure::terminal_inventory(
+            forge_provider_api::ProviderOperationError::terminal_inventory(
                 ProviderOperation::ThreadClose,
                 error,
             )
@@ -1406,7 +1406,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
         {
             failures.push(crate::error::sdk_failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
                 error,
             ));
         }
@@ -1427,7 +1427,7 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
     }
     failures.push(failure(
         ProviderOperation::ThreadClose,
-        ProviderFailureKind::ResourceConflict,
+        ProviderErrorKind::ResourceConflict,
     ));
     let primary = failures.remove(0);
     if failures.is_empty() {

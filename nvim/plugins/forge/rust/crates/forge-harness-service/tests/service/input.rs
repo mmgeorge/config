@@ -1,11 +1,11 @@
-//! Exercise queue admission, authored history, and delivery through one service client.
+//! Exercise queued input and prompt history through the service.
 
 use forge_harness::error::{Context, Result};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::{
         input::{
-            ApplyInput, GetInput, InputAction, InputDelivery, InputIntent, InputMessage,
+            ApplyInput, GetInput, InputAction, InputStatus, InputIntent, InputMessage,
             InputSnapshot,
         },
         session::RecallPrompt,
@@ -14,6 +14,11 @@ use forge_harness::{
 use forge_protocol::RpcRequest;
 use forge_test::{SessionFixture, TestState};
 use serde::Deserialize;
+
+pub(crate) mod send;
+mod steering;
+mod steering_interrupt;
+mod turn_transitions;
 
 /// Match inline references to the native attachments and the saved timeline.
 #[tokio::test]
@@ -35,7 +40,7 @@ async fn attachment_prompt_keeps_its_labels() -> Result<()> {
         text: text.into(),
         attachments: vec![file, image],
     };
-    let request = ApplyInput::submit_draft("submit-file", "file", InputIntent::Auto, draft, None);
+    let request = ApplyInput::submit_draft("submit-file", "file", InputIntent::Auto, draft, None)?;
     let receipt = client.rpc(Some(&session), request).await?;
     assert!(receipt.error.is_none(), "{receipt:?}");
     let exchanges = forge_test::settled(&store, &session, 1).await?;
@@ -52,35 +57,35 @@ async fn attachment_prompt_keeps_its_labels() -> Result<()> {
 
 /// Replay the same submission after a lost response, then reject fresh operations on its removed ID.
 #[tokio::test]
-async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
+async fn removed_prompt_id_cannot_requeue_before_reopen() -> Result<()> {
     let mut test = held_opening(TestState::new()?).await?;
     let client = &mut test.client;
     let session = &test.session;
-    let owner = Some(session.as_str());
-    let submit = |operation: &str| {
+    let session_id = Some(session.as_str());
+    let submit = |operation: &str| -> Result<ApplyInput> {
         let mut request =
-            ApplyInput::submit("original-prompt", "Retain this draft", InputIntent::Queue);
+            ApplyInput::submit("original-prompt", "Retain this draft", InputIntent::Queue)?;
         request.operation.id = operation.into();
-        request
+        Ok(request)
     };
     let (sink, unread) = forge_protocol::outbound::channel();
     client
         .service
-        .dispatch(
+        .handle_request(
             Some(session.clone()),
             forge_harness::protocol::RuntimeMethod::SessionInputApply,
-            submit("first-send").into_request(1)?,
+            submit("first-send")?.into_request(1)?,
             &sink,
         )
         .await?;
     drop(unread);
-    let initial = client.rpc(owner, GetInput {}).await?;
-    let replay = client.rpc(owner, submit("first-send")).await?;
+    let initial = client.rpc(session_id, GetInput {}).await?;
+    let replay = client.rpc(session_id, submit("first-send")?).await?;
     let original = queued_drafts(&initial);
     let [draft] = original.as_slice() else {
         forge_harness::bail!("expected one queued draft: {initial:?}");
     };
-    assert_eq!(draft.id, "original-prompt");
+    assert_eq!(draft.id.as_str(), "original-prompt");
     let repeated = replay.snapshot.context("missing replay snapshot")?;
     let repeated = queued_drafts(&repeated);
     let [replayed] = repeated.as_slice() else {
@@ -89,7 +94,7 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     assert_eq!(replayed.id, draft.id);
     assert_eq!(replayed.revision, draft.revision);
     assert_eq!(replayed.text, draft.text);
-    assert_eq!(replayed.delivery(), draft.delivery());
+    assert_eq!(replayed.status(), draft.status());
     let remove = |operation: &str| {
         ApplyInput::new(
             operation,
@@ -99,23 +104,23 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
             },
         )
     };
-    let removed = client.rpc(owner, remove("first-remove")).await?;
+    let removed = client.rpc(session_id, remove("first-remove")).await?;
     assert!(queued_drafts(&removed.snapshot.context("missing removal")?).is_empty());
-    for operation in [submit("repeat-send"), remove("repeat-remove")] {
+    for operation in [submit("repeat-send")?, remove("repeat-remove")] {
         let id = operation.operation.id.clone();
-        let rejected = client.rpc(owner, operation).await?;
+        let rejected = client.rpc(session_id, operation).await?;
         assert!(rejected.error.is_some(), "{rejected:?}");
         assert_eq!(rejected.operation_id, Some(id));
         assert!(queued_drafts(&rejected.snapshot.context("missing rejection")?).is_empty());
     }
     let latest = client
-        .rpc(owner, RecallPrompt::default())
+        .rpc(session_id, RecallPrompt::default())
         .await?
         .entry
         .context("missing latest draft")?;
     let older = client
         .rpc(
-            owner,
+            session_id,
             RecallPrompt {
                 before: Some(latest.cursor),
             },
@@ -150,7 +155,7 @@ async fn queued_prompt_preserves_context_window_intent() -> Result<()> {
         let draft = queue
             .messages
             .iter()
-            .find(|message| message.id == receipt.input_id)
+            .find(|message| message.id.as_str() == receipt.input_id.as_str())
             .context("missing queued input")?;
         let config = draft.config.as_ref().context("missing queued settings")?;
         assert_eq!(config.model, InputChoice::Set("mock".into()));
@@ -159,7 +164,7 @@ async fn queued_prompt_preserves_context_window_intent() -> Result<()> {
     test.shutdown().await
 }
 
-/// Omit unavailable attachments and recover only the authored history after the owner exits.
+/// Recall draft attachments without requiring the original files after reopening.
 #[tokio::test]
 async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
     let root = TestState::new()?;
@@ -179,7 +184,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         let first = submit(
             "first",
             vec![root.path().join("missing.txt"), source.clone()],
-        );
+        )?;
         let receipt = client.rpc(Some(&session), first).await?;
         assert!(receipt.error.is_none(), "{receipt:?}");
         #[derive(Deserialize)]
@@ -201,7 +206,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
             .context("missing attachment diagnostic details")?;
         assert_eq!(details.severity.as_deref(), Some("warning"));
         let receipt = client
-            .rpc(Some(&session), submit("second", vec![source.clone()]))
+            .rpc(Some(&session), submit("second", vec![source.clone()])?)
             .await?;
         let snapshot = receipt.snapshot.context("missing queued drafts")?;
         let drafts = queued_drafts(&snapshot);
@@ -220,13 +225,13 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         .open()
         .await?;
     let client = &mut test.client;
-    let owner = Some(test.session.as_str());
-    let queue = client.rpc(owner, GetInput {}).await?;
+    let session_id = Some(test.session.as_str());
+    let queue = client.rpc(session_id, GetInput {}).await?;
     assert!(queue.messages.is_empty());
     let mut before = None;
     for id in ["second", "first"] {
         let entry = client
-            .rpc(owner, RecallPrompt { before })
+            .rpc(session_id, RecallPrompt { before })
             .await?
             .entry
             .context("missing historical draft")?;
@@ -237,7 +242,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
     test.shutdown().await
 }
 
-/// A failed entry remains available for explicit retry while a new prompt resumes delivery.
+/// A failed entry remains available for explicit retry while a new prompt starts.
 #[tokio::test]
 async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
@@ -248,7 +253,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
         .outcome(
             [],
             forge_provider_api::testing::TestPromptTerminal::RejectedBeforeDispatch(
-                forge_provider_api::ProviderFailureKind::Runtime,
+                forge_provider_api::ProviderErrorKind::Runtime,
             ),
         )
         .await?;
@@ -257,7 +262,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
         .await?;
     let failed_entry = |queue: &InputSnapshot| {
         queue.messages.iter().any(|message| {
-            message.id == "failed-prompt" && message.delivery() == InputDelivery::Failed
+            message.id.as_str() == "failed-prompt" && message.status() == InputStatus::Failed
         })
     };
     loop {
@@ -279,16 +284,16 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
     test.shutdown().await
 }
 
-/// Ignore the held opening turn, which can still be visible as a delivering input.
+/// Ignore the held opening turn, which can still be visible while it is being sent.
 fn queued_drafts(snapshot: &InputSnapshot) -> Vec<&InputMessage> {
     snapshot
         .messages
         .iter()
-        .filter(|draft| draft.id != "opening")
+        .filter(|draft| draft.id.as_str() != "opening")
         .collect()
 }
 
-/// Hold delivery at the mock provider so the queue remains available until owner shutdown.
+/// Hold the prompt at the mock provider so the queue stays available until shutdown.
 async fn held_opening(state: TestState) -> Result<SessionFixture> {
     let mut test = SessionFixture::builder().state(state).open().await?;
     let hold = test.client.hold(&test.session).await?;

@@ -14,7 +14,7 @@ use crate::session::approvals::{
     matcher::{PermissionRequest, PermissionTarget},
 };
 
-/// Carry a complete, unpaginated editor preparation into the filesystem owner.
+/// Carry a complete, unpaginated edit preview from the editor into the filesystem transaction.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Prepared {
@@ -309,10 +309,10 @@ impl Transaction {
         }
         // Acquire before exposing a committable transaction; the worker retains it through publication.
         let repository = match repository_scope {
-            Some(owner) => crate::session::checks::MutationReservation::acquire_scoped(
+            Some(parent_scope) => crate::session::checks::MutationReservation::acquire_scoped(
                 &scope.root,
                 &scope.workspace,
-                Some(owner),
+                Some(parent_scope),
             ),
             None => {
                 crate::session::checks::MutationReservation::acquire(&scope.root, &scope.workspace)
@@ -717,6 +717,7 @@ mod tests {
             root.into(),
             compiled,
             tokio::sync::watch::channel(false).1,
+            None,
         );
         let policy = DirectoryPolicy {
             amendment: None,

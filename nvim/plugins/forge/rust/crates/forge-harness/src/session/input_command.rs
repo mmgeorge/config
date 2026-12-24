@@ -1,82 +1,54 @@
-//! Prepare input I/O independently and apply its results only in the exchange owner.
+//! Check attachments off the session loop before applying an input action.
 
-use super::services::ExecutionServices;
+use super::SessionObserver;
 
-use super::command::{Command, CommandFailure, InputCommand};
-use super::queue::QueuedCommand;
-use crate::session::input::InputUpdate;
+use super::command::{Command, CommandError, InputSubmissionTarget};
+use super::command_queue::QueuedCommand;
+use crate::session::input::{InputAction, InputOperation, InputKind, InputMessage, InputUpdate};
 use std::collections::HashSet;
 
-/// Hold a command's active stage and resolver ownership in the persistent driver.
+/// Retain the queued command while its attachments are checked.
 pub(super) struct InputCommandRun {
-    /// Durable identity and all attached completion observers.
+    /// Original command and every caller awaiting its result.
     pub(super) command: QueuedCommand,
     stage: AttachmentScan,
 }
 
 impl InputCommandRun {
-    /// Prepare a command only after its active revision has committed.
+    /// Scan attachments after the command starts.
     pub(super) fn start(command: QueuedCommand, workspace: &std::path::Path) -> Self {
-        let input = match &command.record.request.command {
-            Command::Input(input) => input,
-            Command::ContinueWorkflow(_)
-            | Command::Rollback(_)
-            | Command::Task(_)
-            | Command::CancelExchange(_)
-            | Command::CompactContext(_)
-            | Command::ConfigureSession(_) => {
-                unreachable!("input stages only own input commands")
-            }
+        let Command::Input { action, .. } = &command.request.command else {
+            unreachable!("only input commands check attachments");
         };
-        let stage = scan_attachments(input, workspace);
+        let stage = scan_attachments(action, workspace);
         Self { command, stage }
     }
 
-    /// Await preparation while the owner continues reading commands and provider facts.
+    /// Wait while the session handles other commands and provider events.
     pub(super) async fn next(&mut self) -> AttachmentAvailability {
         self.stage.next().await
     }
 }
 
-fn scan_attachments(input: &InputCommand, workspace: &std::path::Path) -> AttachmentScan {
-    match input {
-        InputCommand::Submit(input)
-            if !input.attachments.is_empty()
-                || input
-                    .authored
-                    .as_ref()
-                    .is_some_and(|draft| !draft.attachments.is_empty()) =>
-        {
-            let mut drafts = vec![input.attachments.clone()];
-            if let Some(authored) = &input.authored
-                && authored.attachments != input.attachments
+fn scan_attachments(action: &InputAction, workspace: &std::path::Path) -> AttachmentScan {
+    let drafts = match action {
+        InputAction::Submit { message } => {
+            let mut drafts = vec![&message.attachments];
+            if let Some(authored) = message.authored_draft()
+                && authored.attachments != message.attachments
             {
-                drafts.push(authored.attachments.clone());
+                drafts.push(&authored.attachments);
             }
-            prepare_attachments(workspace.to_owned(), drafts)
+            drafts
         }
-        InputCommand::CommitEdit(edits)
-            if edits.edits.iter().any(|edit| !edit.attachments.is_empty()) =>
-        {
-            prepare_attachments(
-                workspace.to_owned(),
-                edits
-                    .edits
-                    .iter()
-                    .map(|edit| edit.attachments.clone())
-                    .collect(),
-            )
-        }
-        InputCommand::Retry(_)
-        | InputCommand::Submit(_)
-        | InputCommand::Compact(_)
-        | InputCommand::ResumeDelivery
-        | InputCommand::BeginEdit(_)
-        | InputCommand::CommitEdit(_)
-        | InputCommand::CancelEdit(_)
-        | InputCommand::ReleaseInput(_)
-        | InputCommand::Remove(_) => AttachmentScan::Ready,
+        InputAction::Commit { edits, .. } => edits.iter().map(|edit| &edit.attachments).collect(),
+        _ => return AttachmentScan::Ready,
+    };
+    let paths: Vec<_> = drafts.into_iter().flatten().cloned().collect();
+    if paths.is_empty() {
+        return AttachmentScan::Ready;
     }
+    spawn_attachment_scan(workspace.to_owned(), paths)
 }
 
 enum AttachmentScan {
@@ -93,7 +65,7 @@ impl AttachmentScan {
                 task.await.unwrap_or_else(|error| AttachmentAvailability {
                     omit_attachments: true,
                     warnings: vec![format!(
-                        "Attachments not attached because preparation did not finish: {error}"
+                        "Attachments not attached because the attachment scan did not finish: {error}"
                     )],
                     ..AttachmentAvailability::default()
                 })
@@ -105,7 +77,7 @@ impl AttachmentScan {
     }
 }
 
-/// Carry preparation evidence without giving a worker input/exchange mutation authority.
+/// Record unavailable paths and any warning to show alongside the input.
 #[derive(Default)]
 pub(super) struct AttachmentAvailability {
     unavailable: HashSet<crate::attachment::AttachmentSelection>,
@@ -114,25 +86,18 @@ pub(super) struct AttachmentAvailability {
 }
 
 impl AttachmentAvailability {
-    fn retain_available(&self, attachments: &mut Vec<crate::attachment::AttachmentSelection>) {
-        if self.omit_attachments {
-            attachments.clear();
-        } else {
-            attachments.retain(|path| !self.unavailable.contains(path));
+    fn apply_to(&self, action: &mut InputAction) {
+        if !self.omit_attachments && self.unavailable.is_empty() {
+            return;
         }
-    }
-
-    fn apply_to(&self, request: &mut super::command::CommandRequest) {
-        match &mut request.command {
-            Command::Input(InputCommand::Submit(input)) => {
-                self.retain_available(&mut input.attachments);
-                if let Some(authored) = &mut input.authored {
-                    self.retain_available(&mut authored.attachments);
-                }
-            }
-            Command::Input(InputCommand::CommitEdit(edit)) => {
-                for draft in &mut edit.edits {
-                    self.retain_available(&mut draft.attachments);
+        let keep = |path: &crate::attachment::AttachmentSelection| {
+            !self.omit_attachments && !self.unavailable.contains(path)
+        };
+        match action {
+            InputAction::Submit { message } => message.retain_attachments(keep),
+            InputAction::Commit { edits, .. } => {
+                for edit in edits {
+                    edit.attachments.retain(keep);
                 }
             }
             _ => {}
@@ -140,22 +105,15 @@ impl AttachmentAvailability {
     }
 }
 
-/// Prepare the same validated input before a provisional session has a command journal.
+/// Check draft attachments before the first prompt creates the session row.
 pub(crate) async fn prepare_provisional_input(
-    request: &super::command::CommandRequest,
+    operation: &mut InputOperation,
     workspace: &std::path::Path,
     session: &str,
-) -> crate::error::Result<(
-    super::command::CommandRequest,
-    Vec<forge_protocol::message::SessionEvent>,
-)> {
-    let Command::Input(input) = &request.command else {
-        unreachable!("provisional input accepts input commands");
-    };
-    let prepared = scan_attachments(input, workspace).next().await;
-    let mut request = request.clone();
-    prepared.apply_to(&mut request);
-    let events = prepared
+) -> crate::error::Result<Vec<forge_protocol::message::SessionEvent>> {
+    let prepared = scan_attachments(&operation.action, workspace).next().await;
+    prepared.apply_to(&mut operation.action);
+    prepared
         .warnings
         .iter()
         .map(|warning| {
@@ -169,19 +127,18 @@ pub(crate) async fn prepare_provisional_input(
                 },
             )?)
         })
-        .collect::<crate::error::Result<Vec<_>>>()?;
-    Ok((request, events))
+        .collect()
 }
 
-/// Validate the retained attachment sources without applying input or lifecycle changes.
-fn prepare_attachments(
+/// Scan retained attachment sources on a blocking worker.
+fn spawn_attachment_scan(
     workspace: std::path::PathBuf,
-    drafts: Vec<Vec<crate::attachment::AttachmentSelection>>,
+    paths: Vec<crate::attachment::AttachmentSelection>,
 ) -> AttachmentScan {
     AttachmentScan::Waiting(tokio::task::spawn_blocking(move || {
         let mut prepared = AttachmentAvailability::default();
         let mut checked = HashSet::new();
-        for path in drafts.into_iter().flatten() {
+        for path in paths {
             if !checked.insert(path.clone()) {
                 continue;
             }
@@ -190,7 +147,7 @@ fn prepare_attachments(
                 .and_then(|attachment| {
                     crate::attachment::prepare(
                         &attachment,
-                        forge_provider_api::input::ImageAttachmentDelivery::SourcePath,
+                        forge_provider_api::input::ImageInput::SourcePath,
                     )
                 });
             if let Err(error) = result {
@@ -204,47 +161,102 @@ fn prepare_attachments(
     }))
 }
 
-/// Revalidate preparation and commit input mutation in the owning update step.
+/// Apply scanned input to the queue or the selected question.
 pub(super) fn apply_input(
     run: &InputCommandRun,
     prepared: &AttachmentAvailability,
-    services: &ExecutionServices,
-) -> Result<InputUpdate, InputCommandFailure> {
-    let policy = services
-        .input
-        .snapshot()
-        .map_err(InputCommandFailure::Domain)?;
-    let mut request = run.command.record.request.clone();
-    prepared.apply_to(&mut request);
-    let mut operation = request.input_operation(&policy);
-    let target = match &run.command.record.request.command {
-        Command::Input(InputCommand::Submit(input)) => Some(&input.target),
-        _ => None,
-    };
-    let committed_question = target
-        .map(|target| super::input_target::prepare(services, &mut operation, target))
-        .transpose()?
-        .unwrap_or(false);
-    if committed_question {
-        return Ok(InputUpdate::question_committed(operation.id, policy));
+    observer: &SessionObserver,
+) -> Result<InputUpdate, InputCommandError> {
+    let mut operation = observer.input.command_input(&run.command.request)
+        .map_err(InputCommandError::Domain)?;
+    prepared.apply_to(&mut operation.action);
+    if let InputAction::Submit { message } = &mut operation.action
+        && matches!(message.kind, InputKind::Clarification { .. })
+    {
+        let snapshot = observer.input.snapshot().map_err(InputCommandError::Domain)?;
+        submit_clarification(observer, &operation.id, message)?;
+        return Ok(InputUpdate::question_committed(operation.id, snapshot));
     }
-    services
+    observer
         .input
         .apply(operation)
         .map_err(|error| match error.into_kind() {
-            crate::error::HarnessError::InputRejection(rejection) => {
-                InputCommandFailure::Rejected((*rejection).into())
+            crate::error::HarnessError::InputRejectedError(rejection) => {
+                InputCommandError::Rejected((*rejection).into())
             }
-            error => InputCommandFailure::Domain(error),
+            error => InputCommandError::Domain(error),
         })
+}
+
+fn submit_clarification(
+    observer: &SessionObserver,
+    operation_id: &str,
+    message: &mut InputMessage,
+) -> Result<(), InputCommandError> {
+    let InputKind::Clarification { target } = &message.kind else {
+        unreachable!("only clarification submissions target a question or plan")
+    };
+    let reject = || InputCommandError::Rejected(CommandError::ExchangeChanged);
+    match target {
+        InputSubmissionTarget::Chat | InputSubmissionTarget::StatusDiff { .. } => {
+            unreachable!("ordinary submissions use the input queue")
+        }
+        InputSubmissionTarget::Question {
+            question_id,
+            revision,
+        } => {
+            observer
+                .questions
+                .apply(crate::session::questions::QuestionCommand {
+                    operation_id: operation_id.to_owned(),
+                    attachments: std::mem::take(&mut message.attachments),
+                    question_id: question_id.clone(),
+                    revision: revision.get(),
+                    action: crate::session::questions::QuestionAction::Clarify {
+                        text: std::mem::take(&mut message.text),
+                    },
+                })
+                .map_err(|error| {
+                    if matches!(error.kind(), crate::error::HarnessError::Rejected(_)) {
+                        reject()
+                    } else {
+                        InputCommandError::Domain(error)
+                    }
+                })?;
+            Ok(())
+        }
+        InputSubmissionTarget::Plan { .. }
+        | InputSubmissionTarget::Interaction { .. }
+        | InputSubmissionTarget::PlanReview { .. } => {
+            let replay = observer
+                .questions
+                .has_clarification_operation(operation_id)
+                .map_err(InputCommandError::Domain)?;
+            if !replay
+                && !super::input_target::is_current(
+                    &observer.data_root,
+                    observer.session_id(),
+                    target,
+                    false,
+                )
+                .map_err(InputCommandError::Domain)?
+            {
+                return Err(reject());
+            }
+            observer
+                .questions
+                .submit_targeted_clarification(operation_id, message)
+                .map_err(InputCommandError::Domain)
+        }
+    }
 }
 
 /// Preserve typed rejections separately from storage/legacy-domain commit failures.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum InputCommandFailure {
+pub(super) enum InputCommandError {
     /// A durable caller failure can be recorded without pretending a domain write succeeded.
     #[error(transparent)]
-    Rejected(CommandFailure),
+    Rejected(CommandError),
     /// The existing domain API failed; the owner must treat its outcome as uncommitted.
     #[error("input domain commit failed: {0}")]
     Domain(#[source] crate::error::HarnessError),

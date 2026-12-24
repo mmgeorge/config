@@ -2,8 +2,8 @@
 
 use crate::error::LockUnpoisoned;
 use forge_provider_api::{
-    BindingId, FailureDisposition, InvocationScope, OperationId, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderOperation, ProviderPhase,
+    BindingId, FailureDisposition, InvocationScope, OperationContext, OperationId, PromptRequest,
+    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +21,17 @@ impl PendingInputs {
     /// Create an empty preparation namespace without admitting native work.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Validate the host turn identity and register before a retained worker can start.
+    pub fn register_prompt(
+        &self,
+        binding: &BindingId,
+        context: &OperationContext,
+        request: &PromptRequest,
+    ) -> Result<PendingInput, ProviderError> {
+        request.validate_turn_identity()?;
+        Ok(self.register(binding, &request.scope, context.id()))
     }
 
     /// Own one candidate work future before Store.observe can spawn it.
@@ -147,17 +158,30 @@ impl PendingInput {
             Prevention::Open => Ok(()),
             Prevention::InvocationCancelled => {
                 Err(ProviderError::InputNotConsumed(Some(Box::new(
-                    ProviderFailure::new(operation, ProviderFailureKind::Cancelled)
+                    ProviderOperationError::new(operation, ProviderErrorKind::Cancelled)
                         .at_phase(ProviderPhase::Admission, FailureDisposition::Unchanged)
                         .into(),
                 ))))
             }
-            Prevention::BindingClosed => Err(ProviderFailure::new(
+            Prevention::BindingClosed => Err(ProviderOperationError::new(
                 operation,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             )
             .at_phase(ProviderPhase::Admission, FailureDisposition::Invalidated)
             .into()),
+        }
+    }
+
+    /// Acquire the binding operation lock while its pending prompt is still eligible.
+    pub async fn lock_prompt<'binding>(
+        &self,
+        operation: &'binding tokio::sync::Mutex<()>,
+    ) -> Result<tokio::sync::MutexGuard<'binding, ()>, ProviderError> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(self.check_admission(ProviderOperation::TurnStart)
+                .expect_err("sticky pending prevention rejects admission")),
+            lock = operation.lock() => Ok(lock),
         }
     }
 

@@ -3,7 +3,7 @@
 use super::CodexProvider;
 use super::background::start_background_reader;
 use super::configure::{resolve_model, validate_model_selection};
-use super::history::{NativeHistory, lacks_saved_conversation};
+use super::history::{NativeHistory, lacks_saved_thread};
 use super::session::{CodexBinding, ThreadReply, native_model_confirmation};
 use super::terminal::start_terminal_observer;
 use crate::error::{combine_errors, combine_primary, connection_failure, failure};
@@ -13,7 +13,7 @@ use crate::security::CodexSecurity;
 use crate::transport::requests::{self, History, OpenThread};
 use crate::transport::rpc::{NativeRpc, RpcHandle};
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_runtime::error::LockUnpoisoned;
@@ -30,13 +30,13 @@ impl CodexProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if request.workspace.trim().is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         let isolated = matches!(
@@ -53,13 +53,13 @@ impl CodexProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         validate_model_selection(&request.configuration.model)?;
         let security = CodexSecurity::new(&request.configuration.access)?;
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
-            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(source)
+            failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Unknown).with_source(source)
         })?;
         let session_scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
@@ -67,7 +67,7 @@ impl CodexProvider {
         let (sink, stream) = events::channel(binding_id.clone(), session_scope);
 
         let operation_id = crate::operation::current()
-            .expect("open preparation has an operation owner")
+            .expect("thread open has an operation owner")
             .context
             .id()
             .clone();
@@ -95,7 +95,7 @@ impl CodexProvider {
             if self.closed.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             *opening_rpc = Some(rpc.clone());
@@ -110,9 +110,9 @@ impl CodexProvider {
         // Codex writes a thread's rollout with the thread's first turn. A thread whose first
         // turn a Stop ended before that write has an id and nothing to resume, and every later
         // open failed with "no rollout found", which left the session refusing each prompt.
-        // Codex holds no conversation for such an id, so the open starts a new thread.
+        // Codex holds no history for this thread ID, so the open starts a new thread.
         let mut resume = request.history.resume_id().cloned();
-        let candidates = rpc.route_candidates();
+        let early_events = rpc.buffer_thread_events();
         let (result, native_agents) = loop {
             let model = resolve_model(
                 &rpc,
@@ -142,14 +142,14 @@ impl CodexProvider {
                 .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadOpen)
                 .await
             {
-                Err(error) if resume.is_some() && lacks_saved_conversation(&error) => {
+                Err(error) if resume.is_some() && lacks_saved_thread(&error) => {
                     resume = None;
                 }
                 result => break (result?, resource_config.native_agents && model.supports_v2),
             }
         };
         let mut result = result.map_err(|source| {
-            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+            failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
                 .with_source(source)
         })?;
         let thread_id = result
@@ -160,15 +160,15 @@ impl CodexProvider {
             .or(result.legacy_id.as_deref())
             .map(str::to_owned)
             .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
-            .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
+            .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol))?;
         let session_id =
             forge_provider_api::ProviderSessionId::try_from(thread_id).map_err(|source| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
         if let Err(error) = rpc.bind_root(session_id.as_str(), ProviderOperation::ThreadOpen) {
             if matches!(&error, ProviderError::Failure { failure, .. }
-                if failure.kind() == ProviderFailureKind::HistoryConflict)
+                if failure.kind() == ProviderErrorKind::HistoryConflict)
             {
                 // Cleanup must not unsubscribe a different binding's confirmed writer.
                 *pending.history.lock().await = None;
@@ -178,7 +178,7 @@ impl CodexProvider {
             return Err(error);
         }
         *pending.history.lock().await = Some(session_id.clone());
-        drop(candidates);
+        drop(early_events);
         let binding = SessionBinding {
             thread_id: request.thread_id.clone(),
             id: binding_id.clone(),
@@ -257,7 +257,7 @@ impl CodexProvider {
             if self.closed.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             self.bindings
@@ -287,7 +287,7 @@ impl CodexProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if let Some(history) = request.history.resume_id() {
@@ -301,7 +301,7 @@ impl CodexProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         openings.insert(binding.clone(), pending);

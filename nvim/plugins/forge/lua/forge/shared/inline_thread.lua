@@ -45,11 +45,11 @@ local M = {}
 ---@field diagnostic? string
 ---@field active_state? "queued"|"running"|"finalizing"
 ---@field interrupted? boolean An exchange that ended or detached without an answer.
----@field progress? ForgeMarkdownPreviewBlock Resident status at the card's width.
+---@field progress? ForgeMarkdownPreviewBlock Live exchange status at the card's width.
 ---@field opening_context? string Exact context delivered with the first input, when requested.
 ---@field steers? { text: string, after_response: boolean }[] Submitted steers included in an explicit handoff.
 
----@class ForgeInlineMessageAddress
+---@class ForgeInlineMessageLink
 ---@field session_id string
 ---@field exchange_id string
 ---@field stream_id string
@@ -58,7 +58,7 @@ local M = {}
 local open_discussion
 
 ---Register the editor operation that opens a discussion from a card.
----@param open fun(message: ForgeInlineMessageAddress, window: integer)
+---@param open fun(message: ForgeInlineMessageLink, window: integer)
 function M.open_discussions_with(open)
   open_discussion = open
 end
@@ -154,7 +154,7 @@ local function keep_opening_context(snapshot, previous)
   end
 end
 
----Refresh an expanded card. Live status ticks use the resident owner alone.
+---Refresh an expanded card and request progress separately from history.
 ---@param session_id string
 ---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
 ---@param width fun(): table? Capture the card's current interior width.

@@ -18,7 +18,7 @@ local history = require("forge.status_history")
 ---@field notice fun(message: string)
 ---@field is_alive fun(): boolean
 
----@class ForgeStatusStashController
+---@class ForgeStatusStashes
 ---@field refresh fun()
 ---@field activate fun(entry: ForgeStashEntry)
 ---@field new fun(window: integer)
@@ -33,7 +33,7 @@ local active_by_workspace = {}
 ---Own the active stash and fallback picker for the mounted Status view.
 ---@param replica ForgeStatusReplica
 ---@param options ForgeStatusStashOptions
----@return ForgeStatusStashController
+---@return ForgeStatusStashes
 function M.attach(replica, options)
   local context = replica.inventory and replica.inventory.context
   local workspace = type(context) == "table" and context.workspace

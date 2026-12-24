@@ -1,7 +1,67 @@
-//! Recorded child assignments, messages and parent delivery facts.
+//! Recorded child assignments, messages and results.
 
+use forge_provider_api::agent::{AgentActiveState, AgentOutcome};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+
+/// Track a child agent's lifecycle through provider events.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum AgentState {
+    /// No lifecycle summary accompanied the registered conversation metadata.
+    #[serde(rename = "not_observed")]
+    Unknown,
+    /// Native evidence reports live work or a resumable wait.
+    Active(AgentActiveState),
+    /// Native evidence reports an end without certifying host-managed cleanup.
+    Finished(AgentOutcome),
+}
+
+impl AgentState {
+    /// Format the current lifecycle state.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "observed",
+            Self::Active(AgentActiveState::Starting) => "starting",
+            Self::Active(AgentActiveState::Running) => "running",
+            Self::Active(AgentActiveState::Waiting) => "waiting",
+            Self::Finished(AgentOutcome::Completed) => "completed",
+            Self::Finished(AgentOutcome::Failed(_)) => "failed",
+            Self::Finished(AgentOutcome::Interrupted) => "cancelled",
+            Self::Finished(AgentOutcome::Closed) => "closed",
+            Self::Finished(AgentOutcome::Unknown) => "unknown",
+        }
+    }
+}
+
+/// Identify a child in history independently of its native connection.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ChildHistoryKey(pub String);
+
+/// Summarize a child's identity, lifecycle and work.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildSummary {
+    pub key: String,
+    /// Live native identity used to match interaction targets.
+    #[serde(skip)]
+    pub native_id: Option<forge_provider_api::AgentId>,
+    pub name: String,
+    /// Native profile reported for the child.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Profile lookup still in progress for a live child.
+    #[serde(skip)]
+    pub profile_pending: bool,
+    pub model: Option<String>,
+    pub state: AgentState,
+    pub started: i64,
+    pub finished: Option<i64>,
+    pub totals: AgentTotals,
+    /// Cumulative workspace additions and deletions when both are known.
+    #[serde(default)]
+    pub line_counts: Option<(u64, u64)>,
+    #[serde(default)]
+    pub has_plan_edits: bool,
+}
 
 /// Persisted display totals for the latest finished child exchange of each agent.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -185,153 +245,57 @@ impl OptionSum {
     }
 }
 
-/// Identify the built-in prompt to prepare for each assignment of a saved child.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BuiltinAgentId {
-    PlanImplementor,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-/// Persists a child's resolved provider selection and inherited execution authority.
-pub struct AgentSelection {
-    /// Captures the selected profile so later edits cannot change this child.
-    pub profile: String,
-    pub instructions: String,
-    /// Retain the built-in identity for future assignments.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builtin: Option<BuiltinAgentId>,
-    /// Chooses the adapter independently of the root provider.
-    pub provider: forge_provider_api::ProviderId,
-    /// Keep the child's inherited-history instructions across follow-ups and reopen.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub forked: bool,
-    /// Retains the advertised model selected before task admission.
-    pub model: String,
-    /// Retains reasoning validated against that model's supported choices.
-    pub reasoning_effort: String,
-    /// Retains the selected provider context tier.
-    pub context_window: Option<String>,
-    /// Retains a compatible provider service tier.
-    pub service_tier: forge_provider_api::ServiceTier,
-    /// The root's access policy at spawn, with the child's resolved write scope.
-    ///
-    /// Every dispatch of this child uses this snapshot. Later changes to the root's access never
-    /// reach an existing child.
-    pub access: forge_provider_api::access::AccessPolicy,
-    /// The root's approval mode at spawn, applied to every dispatch of this child.
-    pub approval_mode: forge_provider_api::approval::ApprovalMode,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-/// Distinguishes root identity, model delegation, and explicit user admission.
-pub enum AgentSource {
-    /// Owns the visible session and its workflow controls.
-    Root,
-    /// Requires automatic delivery to the unfinished parent exchange.
-    Model,
-    /// Publishes results without independently scheduling the root.
-    User,
-}
-
-impl AgentSource {
-    /// Describe a child cancel this source requested, as the parent's report of the child states it.
-    pub fn cancellation_reason(self) -> &'static str {
-        match self {
-            Self::Model => "Interrupted by its parent agent before it finished.",
-            Self::User | Self::Root => "Cancelled by the user before it finished.",
+/// Count each child once regardless of how many turns its provider published.
+pub fn aggregate_child_summaries<'a>(
+    mut children: impl Iterator<Item = &'a ChildSummary> + Clone,
+) -> (AgentTotals, u64, u64, u64) {
+    let (mut completed, mut failed, mut interrupted) = (0, 0, 0);
+    let (mut running, mut closed, mut incomplete, mut unknown) = (0, 0, 0, 0);
+    for child in children.clone() {
+        match child.state {
+            AgentState::Finished(AgentOutcome::Completed) => completed += 1,
+            AgentState::Finished(AgentOutcome::Failed(_)) => failed += 1,
+            AgentState::Finished(AgentOutcome::Interrupted) => interrupted += 1,
+            AgentState::Finished(AgentOutcome::Closed) => closed += 1,
+            AgentState::Finished(AgentOutcome::Unknown) => unknown += 1,
+            AgentState::Active(_) => running += 1,
+            AgentState::Unknown => incomplete += 1,
         }
     }
+    let start = children.clone().map(|child| child.started).min();
+    let end = children.clone().map(|child| child.finished).max().flatten();
+    let sum = |field: fn(&AgentTotals) -> Option<u64>| {
+        children.clone().try_fold(0_u64, |total, child| {
+            total.checked_add(field(&child.totals)?)
+        })
+    };
+    let totals = AgentTotals {
+        agent_completed_count: Some(completed),
+        agent_failed_count: Some(failed),
+        agent_cancelled_count: Some(0),
+        agent_interrupted_count: Some(interrupted),
+        agent_elapsed_ms: start
+            .zip(end)
+            .filter(|_| running + incomplete == 0)
+            .and_then(|(start, end)| u64::try_from(end.saturating_sub(start)).ok()),
+        agent_tool_count: sum(|t| t.agent_tool_count),
+        agent_tool_success_count: sum(|t| t.agent_tool_success_count),
+        agent_tool_denial_count: sum(|t| t.agent_tool_denial_count),
+        agent_tool_duration_ms: sum(|t| t.agent_tool_duration_ms),
+        agent_token_input_count: sum(|t| t.agent_token_input_count),
+        agent_token_cached_input_count: sum(|t| t.agent_token_cached_input_count),
+        agent_token_output_count: sum(|t| t.agent_token_output_count),
+        // Counts from different children can refer to the same path.
+        agent_file_changed_count: match (children.next(), children.next()) {
+            (Some(only), None) => only.totals.agent_file_changed_count,
+            _ => None,
+        },
+    };
+    (totals, running, closed, incomplete + unknown)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-/// Records whether an informational message still needs a provider input boundary.
-pub enum MessageDelivery {
-    /// Retains information for the next explicit task.
-    Queued,
-    /// Confirms native steering accepted the information.
-    Steered,
-    /// Includes the information in an admitted task's provider input.
-    Attached,
-}
-
-/// Report the live attempt independently of the immutable queue admission.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageOutcome {
-    /// No live attempt occurred or the provider declined it.
-    Pending,
-    /// The active provider acknowledged this message.
-    Steered,
-    /// No definitive acknowledgement survived dispatch or recovery.
-    #[default]
-    Unconfirmed,
-}
-
-/// Preserve one ordered informational message independently of child assignment cancellation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct AgentMessage {
-    /// Identifies the message independently of its text.
-    pub id: String,
-    /// Preserves arrival order within one reusable agent inbox.
-    pub ordinal: u64,
-    /// Retains the caller's supplied information.
-    pub message: Arc<String>,
-    /// Reports the confirmed delivery boundary.
-    pub delivery: MessageDelivery,
-    /// Identify the latest unfinished assignment when the sender addressed the child.
-    pub task_id: Option<String>,
-    /// Keep live acknowledgement separate from the admission receipt on replay.
-    #[serde(default)]
-    pub outcome: MessageOutcome,
-    /// Identify the resident assignment offering this queued message to its provider.
-    #[serde(skip)]
-    pub attached_task_id: Option<String>,
-    /// Records durable admission time.
-    pub created_at_ms: i64,
-}
-
-impl PartialEq for AgentMessage {
-    /// Compare published fields independently of resident state.
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            id,
-            ordinal,
-            message,
-            delivery,
-            task_id,
-            outcome,
-            attached_task_id: _,
-            created_at_ms,
-        } = self;
-        *id == other.id
-            && *ordinal == other.ordinal
-            && *message == other.message
-            && *delivery == other.delivery
-            && *task_id == other.task_id
-            && *outcome == other.outcome
-            && *created_at_ms == other.created_at_ms
-    }
-}
-
-impl AgentMessage {
-    /// Preserve the original metadata on a live or queued send.
-    pub fn provider_message(&self) -> forge_provider_api::forge::AgentMessage {
-        forge_provider_api::forge::AgentMessage {
-            from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
-            text: Arc::clone(&self.message),
-            task_id: self.task_id.clone(),
-            sent_at_ms: Some(self.created_at_ms),
-        }
-    }
-
-    /// Address a managed send across all recipient inboxes.
-    pub fn pending_id(recipient: &str, operation_id: &str) -> String {
-        format!(
-            "managed-message:{}:{recipient}:{operation_id}",
-            recipient.chars().count()
-        )
-    }
+/// Trim a task label and strip the native root path prefix.
+pub fn task_label(label: &str) -> &str {
+    let label = label.trim();
+    label.strip_prefix("/root/").unwrap_or(label)
 }

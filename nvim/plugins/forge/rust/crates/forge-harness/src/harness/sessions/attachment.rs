@@ -1,4 +1,4 @@
-//! Attach one editor view to the live controller and its original provider startup.
+//! Attach one editor view to the live handle and its original provider startup.
 use super::*;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
@@ -28,12 +28,12 @@ struct Baseline {
     request_id: String,
     publication: crate::session::publication::LivePublication,
     input: crate::session::input::InputSnapshot,
-    document: crate::session::presentation::session::PresentationOpen,
+    document: crate::session::timeline::OpenedTranscript,
     execution_ready: bool,
 }
 
 impl HarnessHost {
-    /// Attach the first session after its controller has been registered.
+    /// Attach the first session after its handle has been registered.
     pub async fn attach_initial(
         &self,
         session: &str,
@@ -42,7 +42,7 @@ impl HarnessHost {
         sink: &MessageSender,
     ) -> Result<()> {
         let registry = self.registry().await?;
-        let controller = registry.owner(session).await?;
+        let handle = registry.open_session(session).await?;
         let mut snapshot = response
             .decode_result::<Value>()?
             .context("missing initial session")?;
@@ -52,13 +52,13 @@ impl HarnessHost {
                 .and_then(|fields| fields.remove("opening_publication"))
                 .context("missing session opening boundary")?,
         )?;
-        controller
+        handle
             .send_attached(response.id, publication, snapshot, Some(attachment), sink)
             .await
     }
 }
 
-impl SessionControl {
+impl SessionHandle {
     /// Start the provider before rendering. The response and watcher share one startup attempt,
     /// including when that attempt fails while the transcript is being prepared.
     pub(super) async fn send_attached(
@@ -81,7 +81,7 @@ impl SessionControl {
         let mut outcome = self
             .provider_startup_outcome(sink)
             .await
-            .context("provider startup owner is closing")?;
+            .context("session closed during provider startup")?;
         let request_id = request.request_id.clone();
         // The cursor must precede the earliest snapshot read. A later cursor can
         // acknowledge notifications that neither the snapshot nor the editor saw.
@@ -96,10 +96,10 @@ impl SessionControl {
         if ready {
             return Ok(());
         }
-        let session = self.observer.session_id().to_owned();
-        let runtime_epoch = self.observer.runtime_epoch().to_owned();
+        let session = self.services.observer.session_id().to_owned();
+        let runtime_epoch = self.services.observer.runtime_epoch().to_owned();
         let sink = sink.clone();
-        // The watch closes with the owner. Never start another provider on behalf of this view.
+        // The startup watch closes with the session. Never reopen it on behalf of this view.
         tokio::spawn(async move {
             let result = match outcome.wait_for(Option::is_some).await {
                 Ok(result) => result.clone(),
@@ -128,51 +128,51 @@ impl SessionControl {
         request: Attachment,
         publication: crate::session::publication::LivePublication,
     ) -> Result<Baseline> {
+        let observer = &self.services.observer;
         let mut prepared = None;
         // Ordinary streaming is merged at installation. Only saved-history changes require
-        // another read. Check owner admission before each attempt.
+        // another read. Confirm the session is open before each attempt.
         loop {
             ensure!(
                 !self.input_stopping.load(Ordering::Acquire),
-                "session owner is closing"
+                "session is closing"
             );
             let started = std::time::Instant::now();
-            let mut presentation = self
-                .presentation
+            let mut timeline = observer.timeline
                 .lock()
-                .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
+                .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
             let wait_ms = started.elapsed().as_secs_f64() * 1000.0;
             let held = std::time::Instant::now();
-            if let Some(capture) = presentation.history_to_load(
+            if let Some(capture) = timeline.history_to_load(
                 &request.width,
                 request.viewport_rows,
                 prepared.as_ref(),
             ) {
-                drop(presentation);
+                drop(timeline);
                 tracing::info!(
                     event_name = "startup.presentation_lock",
                     phase = "capture",
-                    session_id = self.observer.session_id(),
+                    session_id = observer.session_id(),
                     wait_ms,
                     hold_ms = held.elapsed().as_secs_f64() * 1000.0
                 );
-                let history = crate::history::HistoryReader::current(&self.data_root)?;
+                let history = crate::history::ReadStore::current(&observer.data_root)?;
                 prepared = Some(capture.read(&history)?);
                 continue;
             }
-            let input = self.project_input(&mut presentation)?;
-            let document = presentation.open_prepared_attachment(
+            let input = self.sync_pending_input(&mut timeline)?;
+            let document = timeline.open_prepared_attachment(
                 request.document_id,
                 request.view_id,
                 request.width,
                 request.viewport_rows,
                 prepared,
             )?;
-            drop(presentation);
+            drop(timeline);
             tracing::info!(
                 event_name = "startup.presentation_lock",
                 phase = "install",
-                session_id = self.observer.session_id(),
+                session_id = observer.session_id(),
                 wait_ms,
                 hold_ms = held.elapsed().as_secs_f64() * 1000.0
             );
@@ -187,12 +187,12 @@ impl SessionControl {
     }
 
     /// Call under the document lock so a concurrent sync cannot overwrite newer queue state.
-    pub(super) fn project_input(
+    pub(super) fn sync_pending_input(
         &self,
-        presentation: &mut crate::session::presentation::session::SessionPresentation,
+        timeline: &mut crate::session::timeline::SessionTimeline,
     ) -> Result<crate::session::input::InputSnapshot> {
-        let admitted = self.executor.admitted_prompts()?;
-        let input = self.input.snapshot()?;
+        let admitted = self.sender.admitted_prompts()?;
+        let input = self.services.observer.input.snapshot()?;
         let route = self.automatic_prompt_status_route()?;
         let steering = self
             .parent_input
@@ -202,7 +202,7 @@ impl SessionControl {
             .as_ref()
             .and_then(|target| target.exchange())
             .cloned();
-        presentation.replace_pending_input(admitted, &input, route, exchange)?;
+        timeline.replace_pending_input(admitted, &input, route, exchange)?;
         Ok(input)
     }
 }

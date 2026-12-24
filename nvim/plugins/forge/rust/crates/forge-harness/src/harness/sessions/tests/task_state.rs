@@ -1,6 +1,8 @@
+use super::super::GoalFixture;
 use super::bootstrap::{initialize, service};
+use super::input::InputSession;
 use crate::error::{Context, Result};
-use crate::history::SqliteStore;
+use crate::history::HistoryStore;
 use crate::session::planning::WorkspaceDesign;
 
 use std::time::Duration;
@@ -13,7 +15,7 @@ async fn plan_acceptance_is_recorded_before_planning_exchange_close() -> Result<
 
 /// Stop after approval prevents the accepted plan from starting early.
 #[tokio::test]
-async fn stop_after_plan_acceptance_does_not_start_execution() -> Result<()> {
+async fn stop_after_plan_acceptance_does_not_start_implementation() -> Result<()> {
     plan_acceptance_case(true).await
 }
 
@@ -23,9 +25,9 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     struct CompletePlan {}
 
     use crate::session::command::{
-        Command, CommandId, CommandRequest, InputControl, PlanExecutionSelection, TaskCommand,
+        Command, CommandId, CommandRequest, PlanExecutionSelection, TaskCommand,
     };
-    use crate::session::presentation::session::PresentationRequest;
+    use crate::session::timeline::ViewRequest;
     use crate::session::provider::mock_response::MockResponseCommand;
     use forge_provider_api::testing::{
         TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
@@ -36,15 +38,15 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     service.open_session(1, initialize(&root, "mock")).await?;
     let registry = service.registry().await?;
     let session_id = registry.initial_session_id().to_owned();
-    let controller = registry.resolve(&session_id).await?;
-    // The editor draws what the presentation publishes, so completion is read from an open
+    let handle = registry.resolve(&session_id).await?;
+    // The editor draws what the timeline publishes, so the final notice is read from an open
     // transcript rather than from a fresh snapshot of durable state.
     let transcript = forge_buffer::identity::DocumentId("transcript:plan-acceptance".into());
     let (sink, output) = forge_protocol::outbound::channel();
     let published = service
         .document(
             Some(session_id.clone()),
-            PresentationRequest::Open {
+            ViewRequest::Open {
                 document: transcript.clone(),
                 view: forge_buffer::identity::ViewId("view:plan-acceptance".into()),
                 width: forge_buffer::width::WidthProfile::default(),
@@ -53,16 +55,16 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         )
         .await?;
     let status_document = published.into_open()?.status.document;
-    let files = crate::session::planning::PlanFileStore::new(&controller.data_root, root.path())?;
+    let files = crate::session::planning::PlanFileStore::new(&handle.services.observer.data_root, root.path())?;
     let mut document =
-        crate::session::planning::test_fixture("acceptance-fixture", "Retain planning ownership");
+        crate::session::planning::test_fixture("acceptance-fixture", "Preserve plan state");
     let mut design = crate::session::planning::DeclarationDesign::open(root.path())?;
-    design.document.objective = "Retain planning ownership".into();
+    design.document.objective = "Preserve plan state".into();
     design.document.background = "A native turn is still responding.".into();
-    design.document.design = "Wait for native completion before execution.".into();
+    design.document.design = "Wait for the planning turn to finish before implementation.".into();
     design.proposed_source.insert(
-        "src/owner.rs".into(),
-        "/// Own state.\npub struct Owner;\n".into(),
+        "src/season.rs".into(),
+        "/// Represent the active season.\npub struct Season;\n".into(),
     );
     design.parsed =
         crate::session::planning::DeclarationDesign::scratch(design.proposed_source.clone())?
@@ -71,7 +73,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     let mut plan = files
         .prepare_entry(
             &session_id,
-            "Retain planning ownership".into(),
+            "Preserve plan state".into(),
             Some(document),
             1,
         )?
@@ -83,23 +85,19 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     plan.model_revision = 1;
     plan.review_digest = Some(digest);
     plan.state = crate::session::planning::PlanState::AwaitingReview;
-    let mut store = SqliteStore::open(&controller.data_root)?;
+    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
     store.save_plan(&plan)?;
-    let planning = crate::session::tasks::TaskSnapshot::plan(plan.clone(), 1);
-    controller.task_controller.change(
+    handle.services.tasks.start_test_task(
         &mut store,
-        None,
-        crate::session::tasks::TaskChange::Install(Box::new(
-            crate::session::tasks::Task::try_from(planning)?,
-        )),
+        crate::session::tasks::Task::plan(plan.clone(), 1)?,
         1,
     )?;
-    let provider = controller.provider_handle();
+    let provider = handle.provider_handle();
     let script = provider
         .mock_response_control()
         .context("mock controls missing")?;
     script
-        .dispatch(
+        .apply_command(
             &session_id,
             MockResponseCommand::Script {
                 script: TestPromptScript {
@@ -113,9 +111,9 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         )
         .await?;
     let reader = super::bootstrap::drain_output(output);
-    controller.attach_input(&sink).await?;
+    handle.attach_input(&sink).await?;
     service
-        .dispatch(
+        .handle_request(
             Some(session_id.clone()),
             forge_protocol::RpcRequest::into_request(
                 crate::protocol::input::SubmitPrompt::identified(
@@ -129,7 +127,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         .await?;
     tokio::time::timeout(
         Duration::from_secs(2),
-        script.dispatch(
+        script.apply_command(
             &session_id,
             MockResponseCommand::Wait {
                 id: "planning-response".into(),
@@ -137,7 +135,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         ),
     )
     .await??;
-    let current = controller.task_controller.current()?;
+    let current = handle.services.tasks.current()?;
     let selection = PlanExecutionSelection::capture(
         &plan,
         current.as_ref(),
@@ -150,15 +148,14 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     let command = CommandRequest {
         id: CommandId::new("accept-while-planning")?,
         command: Command::Task(TaskCommand::ExecutePlan(selection)),
-        input_control: InputControl::AtExecution,
     };
     let duplicate_command = command.clone();
-    let accepted_owner = controller.clone();
+    let accepting_session = handle.clone();
     let accepted_sink = sink.clone();
     let terminal_id = "plan_acceptance:accept-while-planning";
     let acceptance = tokio::spawn(async move {
-        accepted_owner
-            .executor
+        accepting_session
+            .sender
             .execute_identified(command, accepted_sink)
             .await?;
         Ok::<(), crate::error::HarnessError>(())
@@ -172,8 +169,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 break Ok::<(), crate::error::HarnessError>(());
             }
             if acceptance.is_finished() {
-                let decision = controller
-                    .executor
+                let decision = handle
+                    .sender
                     .command_status(CommandId::new(
                         terminal_id.strip_prefix("plan_acceptance:").unwrap(),
                     )?)
@@ -186,7 +183,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     .await
     .context("approval did not reach its pending boundary")??;
     assert_eq!(
-        controller.task_controller.current()?.unwrap().kind(),
+        handle.services.tasks.current()?.unwrap().kind(),
         crate::session::tasks::TaskKind::Plan
     );
     tokio::time::timeout(Duration::from_secs(2), acceptance)
@@ -195,13 +192,13 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     if cancel {
         tokio::time::timeout(
             Duration::from_secs(2),
-            controller
-                .executor
+            handle
+                .sender
                 .execute_command(Command::CancelExchange(Default::default())),
         )
         .await??;
         assert_eq!(
-            controller.task_controller.current()?.unwrap().kind(),
+            handle.services.tasks.current()?.unwrap().kind(),
             crate::session::tasks::TaskKind::Plan
         );
         assert!(matches!(
@@ -209,13 +206,13 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             Some(crate::history::TerminalDisposition::Rejected { .. })
         ));
         // Stop acknowledges before native collection releases the provider for shutdown.
-        let permit = tokio::time::timeout(Duration::from_secs(2), controller.execution.acquire())
+        let permit = tokio::time::timeout(Duration::from_secs(2), handle.services.provider_slot.acquire())
             .await
-            .context("the interrupted planning turn did not release execution")??;
+            .context("the interrupted planning turn did not release the provider slot")??;
         drop(permit);
     } else {
         script
-            .dispatch(
+            .apply_command(
                 &session_id,
                 MockResponseCommand::Script {
                     script: TestPromptScript {
@@ -245,17 +242,17 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         let mut repeated_command = duplicate_command.clone();
         repeated_command.id = CommandId::new("repeat-committed-revision")?;
         duplicate_command.id = CommandId::new("same-approved-revision")?;
-        let duplicate_owner = controller.clone();
+        let retrying_session = handle.clone();
         let duplicate_sink = sink.clone();
         let duplicate = tokio::spawn(async move {
-            duplicate_owner
-                .executor
+            retrying_session
+                .sender
                 .execute_identified(duplicate_command, duplicate_sink)
                 .await
         });
         tokio::time::timeout(Duration::from_secs(3), duplicate).await???;
         script
-            .dispatch(
+            .apply_command(
                 &session_id,
                 MockResponseCommand::Release {
                     id: "planning-response".into(),
@@ -264,7 +261,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             .await?;
         tokio::time::timeout(
             Duration::from_secs(2),
-            script.dispatch(
+            script.apply_command(
                 &session_id,
                 MockResponseCommand::Wait {
                     id: "implement-ready".into(),
@@ -272,7 +269,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             ),
         )
         .await??;
-        let before = controller.task_controller.current()?.unwrap();
+        let before = handle.services.tasks.current()?.unwrap();
         let crate::session::tasks::WorkflowSnapshot::Implement { execution } = &before.workflow
         else {
             crate::error::bail!("expected implementation");
@@ -281,7 +278,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             files
                 .report_directory(&session_id, &execution.record.id)
                 .join("implementation.md"),
-            "Added the owner",
+            "Added the season type",
         )?;
         let Command::Task(TaskCommand::ExecutePlan(original)) = &repeated_command.command else {
             unreachable!()
@@ -302,12 +299,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             );
         }
         repeated_command.command = Command::Task(TaskCommand::ExecutePlan(repeated_selection));
-        controller
-            .executor
+        handle
+            .sender
             .execute_identified(repeated_command, sink.clone())
             .await?;
         assert_eq!(
-            controller.task_controller.current()?.unwrap().revision,
+            handle.services.tasks.current()?.unwrap().revision,
             before.revision
         );
 
@@ -326,13 +323,13 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         ));
         std::fs::create_dir_all(root.path().join("src"))?;
         std::fs::write(
-            root.path().join("src/owner.rs"),
-            "/// Own state.\npub struct Owner;\n",
+            root.path().join("src/season.rs"),
+            "/// Represent the active season.\npub struct Season;\n",
         )?;
         {
             // Outside Verify a scan reports empty progress, so progress an earlier Verify scan
             // left behind is what the next scan changes.
-            let task = controller.task_controller.current()?.unwrap();
+            let task = handle.services.tasks.current()?.unwrap();
             let crate::session::tasks::WorkflowSnapshot::Implement { execution } = &task.workflow
             else {
                 crate::error::bail!("the Implement turn has no execution");
@@ -342,15 +339,15 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 .progress
                 .warning
                 .push("Progress from an earlier Verify scan".into());
-            controller.task_controller.apply(
-                &mut SqliteStore::open(&controller.data_root)?,
+            handle.services.tasks.apply(
+                &mut HistoryStore::open(&handle.services.observer.data_root)?,
                 &task.permit(),
                 crate::session::tasks::TaskEvent::ExecutionUpdated(Box::new(stale)),
                 1,
             )?;
         }
         script
-            .dispatch(
+            .apply_command(
                 &session_id,
                 MockResponseCommand::Release {
                     id: "implement-ready".into(),
@@ -361,14 +358,14 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         for barrier in ["implement-requested", "implement-collected"] {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                script.dispatch(
+                script.apply_command(
                     &session_id,
                     MockResponseCommand::Wait { id: barrier.into() },
                 ),
             )
             .await??;
             {
-                let task = controller.task_controller.current()?.unwrap();
+                let task = handle.services.tasks.current()?.unwrap();
                 let crate::session::tasks::WorkflowSnapshot::Implement { execution } =
                     &task.workflow
                 else {
@@ -387,18 +384,18 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                     tokio::time::advance(Duration::from_secs(6)).await;
                     tokio::time::resume();
                 } else {
-                    // Reaching native collection proves the owner processed the turn after
+                    // Reaching native collection proves the session processed the turn after
                     // the interval elapsed. No periodic scan may rewrite pending evidence.
                     assert_eq!(requested_progress, Some(progress.clone()));
                 }
             }
             assert_eq!(
-                controller.task_controller.current()?.unwrap().phase(),
+                handle.services.tasks.current()?.unwrap().phase(),
                 crate::session::tasks::TaskPhase::Implement
             );
-            assert_eq!(controller.execution.available_permits(), 0);
+            assert_eq!(handle.services.provider_slot.available_permits(), 0);
             script
-                .dispatch(
+                .apply_command(
                     &session_id,
                     MockResponseCommand::Release { id: barrier.into() },
                 )
@@ -406,8 +403,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         }
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if controller.task_controller.current()?.is_none()
-                    && controller.execution.available_permits() == 1
+                if handle.services.tasks.current()?.is_none()
+                    && handle.services.provider_slot.available_permits() == 1
                 {
                     break Ok::<(), crate::error::HarnessError>(());
                 }
@@ -416,12 +413,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         })
         .await
         .context("phase request did not finish through native collection and checking")??;
-        // The execution settlement must publish completion and close the status split.
+        // Settlement must publish the final notice and close the status split.
         // The bound only stops a hung test.
         let published_rows =
             |document: &forge_buffer::identity::DocumentId| -> Result<Vec<String>> {
-                Ok(controller
-                    .presentation
+                Ok(handle
+                    .services.observer.timeline
                     .lock()
                     .unwrap()
                     .snapshot(document)?
@@ -447,7 +444,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         let rows = match completed {
             Ok(rows) => rows?,
             Err(_) => crate::error::bail!(
-                "execution settlement published no completion; transcript: {:#?}; status: {:#?}",
+                "implementation settlement published no final notice; transcript: {:#?}; status: {:#?}",
                 published_rows(&transcript)?,
                 published_rows(&status_document)?
             ),
@@ -485,7 +482,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         );
         {
             let mut reopened =
-                crate::session::presentation::session::SessionPresentation::new(session_id.clone());
+                crate::session::timeline::SessionTimeline::new(session_id.clone());
             let document = forge_buffer::identity::DocumentId(
                 "transcript:reopened-implementation-report".into(),
             );
@@ -523,20 +520,22 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                     .any(|row| row.contains(&revision_provenance)),
                 "the unopened report should keep its body deferred"
             );
-            let mut request = crate::session::presentation::NodeRequest {
+            let mut request = forge_transcript::nodes::NodeRequest {
                 document: document.clone(),
                 view,
                 sequence: 1,
                 node: node.id.0.clone(),
                 generation: node.generation,
-                action: crate::session::presentation::NodeAction::SetExpansion { expanded: true },
+                action: forge_transcript::nodes::NodeAction::SetExpansion { expanded: true },
                 rows: 64,
                 width,
             };
-            reopened.dispatch(PresentationRequest::Node {
+            let reopened = std::sync::Mutex::new(reopened);
+            use crate::session::timeline::SessionTimeline;
+            SessionTimeline::apply_request(&reopened, ViewRequest::Node {
                 request: request.clone(),
             })?;
-            let expanded = reopened.snapshot(&document)?;
+            let expanded = reopened.lock().unwrap().snapshot(&document)?;
             let implementation = expanded
                 .block
                 .iter()
@@ -546,8 +545,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             request.sequence += 1;
             request.node = implementation.id.0.clone();
             request.generation = implementation.generation;
-            reopened.dispatch(PresentationRequest::Node { request })?;
-            let details = reopened
+            SessionTimeline::apply_request(&reopened, ViewRequest::Node { request })?;
+            let details = reopened.lock().unwrap()
                 .snapshot(&document)?
                 .block
                 .iter()
@@ -559,7 +558,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 "reopened implementation report lost its revision provenance: {details}"
             );
         }
-        assert!(controller.task_controller.current()?.is_none());
+        assert!(handle.services.tasks.current()?.is_none());
         assert!(
             store
                 .list_exchange(&session_id)?
@@ -571,4 +570,111 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     drop(sink);
     reader.await??;
     Ok(())
+}
+
+/// Charge the goal once after its opening turn and check response settle in one exchange.
+#[tokio::test]
+async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
+    use crate::session::provider::mock_response::MockResponseCommand;
+    use crate::session::tasks::WorkflowSnapshot;
+
+    let fixture = InputSession::start("goal-budget").await?;
+    let handle = &fixture.handle;
+    let session = &fixture.session;
+    let budget = || {
+        let task = handle
+            .services.tasks
+            .current()?
+            .context("missing goal task")?;
+        let WorkflowSnapshot::Goal { goal } = &task.workflow else {
+            crate::error::bail!("task is not a goal");
+        };
+        Ok::<_, crate::error::HarnessError>((goal.continuation.turn_count, task.turn.clone()))
+    };
+    let initial = fixture.hold().await?;
+    let request = forge_protocol::message::Request::new(
+        2,
+        "session.active.goal.set",
+        GoalFixture {
+            operation_id: "goal-budget",
+            objective: "Review the check result",
+        },
+    )?;
+    let command = crate::session::tasks::command::SessionCommand::parse_request(
+        &request,
+        crate::session::tasks::command::TaskRoute::Goal,
+    )?;
+    super::super::task_state::apply_command(handle, &command, Some(request.id), &fixture.sink)
+        .await?;
+    fixture.wait(&initial).await?;
+    let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
+    let original = fixture.started_exchange(&history).await?;
+    let check = "goal-budget-check";
+    let finish_check = crate::session::checks::hold_tool_check(
+        handle.services.observer.check_runner.clone(),
+        &original,
+        &original.turn[0].provider().scope,
+        check,
+    )?;
+
+    let answer = fixture.hold().await?;
+    let successor = fixture.hold().await?;
+    let permit = fixture.park_after_reply(&initial).await?;
+    let waiting = fixture
+        .live_exchange(&original.id)
+        .context("waiting goal exchange")?;
+    assert!(waiting.is_waiting());
+    let (charged, turn) = budget()?;
+    assert_eq!(charged, 0, "an open exchange spent goal allowance");
+    assert!(
+        turn.is_none_or(|turn| turn.continuation.is_none()),
+        "an open exchange reserved a task successor"
+    );
+    finish_check()?;
+    drop(permit);
+    handle
+        .sender
+        .schedule_next_message(fixture.sink.clone())
+        .await?;
+    fixture.wait(&answer).await?;
+    assert_eq!(
+        budget()?.0,
+        0,
+        "the check follow-up spent allowance before close"
+    );
+    assert_eq!(
+        history
+            .latest_exchange(session)?
+            .context("check exchange")?
+            .id,
+        original.id
+    );
+    fixture.release(&answer).await?;
+    fixture.wait(&successor).await?;
+    let closed = history
+        .load_exchange(&original.id)?
+        .context("closed goal exchange")?;
+    assert_eq!(closed.state(), crate::session::ExchangeState::Complete);
+    assert_eq!(closed.turn.len(), 2);
+    assert_eq!(
+        budget()?.0,
+        1,
+        "the two-turn exchange charged more than one allowance"
+    );
+    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
+    assert!(
+        store
+            .exchange_close_commit(&closed, None, None, None)?
+            .is_none()
+    );
+    assert_eq!(
+        budget()?.0,
+        1,
+        "replaying the same exchange close charged allowance again"
+    );
+    drop(store);
+    fixture
+        .control(MockResponseCommand::Cancel { id: successor })
+        .await?;
+    fixture.finish().await
 }

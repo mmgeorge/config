@@ -1,4 +1,4 @@
-//! The owner and source recorded with planned check inputs.
+//! The session, workspace and source recorded with planned check inputs.
 //!
 //! Preserve the existing record shape when reopening a plan. Historical mutation
 //! entries describe the old run and do not participate in check selection.
@@ -54,7 +54,8 @@ pub(super) struct ResolutionRequirements {
 }
 
 impl ResolutionRequirements {
-    /// Record the source owner without introducing follow-up verification work.
+    /// Create saved verification evidence for a fixture run.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn capture(session_id: &str, workspace: &Path, run_id: &str) -> Result<Self> {
         Ok(Self {
             record: RequirementsRecord {
@@ -69,13 +70,13 @@ impl ResolutionRequirements {
     }
 
     /// Require retained obligations to belong to the run's session and workspace.
-    pub(super) fn validate_owner(
+    pub(super) fn validate_placement(
         &self,
-        owner: &crate::timeline::TimelineOwner,
+        placement: &crate::timeline::TimelinePlacement,
         workspace: &str,
     ) -> Result<()> {
         ensure!(
-            self.record.session_id == owner.session_id()
+            self.record.session_id == placement.session_id()
                 && dunce::simplified(&self.record.workspace)
                     == dunce::simplified(Path::new(workspace)),
             "planned verification inputs belong to another session or workspace"
@@ -123,7 +124,7 @@ impl RequirementsRecord {
         );
         ensure!(
             !self.session_id.is_empty() && self.workspace.is_absolute(),
-            "verification ledger owner is invalid"
+            "verification session identity is invalid"
         );
         for (command, requirement) in &self.requirements {
             ensure!(

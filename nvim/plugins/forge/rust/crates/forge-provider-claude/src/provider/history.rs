@@ -1,15 +1,16 @@
 //! Repair interrupted sessions and rewind native history to a known checkpoint.
 
 use super::{ClaudeBinding, ClaudeProvider, LedgerTurn};
-use crate::process::SessionStart;
-use crate::recovery::{RepairJournal, RepairStatus};
-use crate::transport::conversation::{ClaudeConversation, wait_command};
+use crate::process::ThreadLaunch;
+use crate::stopped_input::{StoppedInputRepair, RepairStatus};
+use crate::thread_events::wait_for_command;
+use crate::transport::thread::ClaudeThread;
 use crate::transport::wire::control::{OutboundControl, RewindRefusal, RewindResponse};
 use crate::transport::wire::stdin::UserInput;
 use crate::transport::wire::stdout::CommandState;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, operation_failure, with_cleanup};
@@ -24,9 +25,9 @@ impl ClaudeProvider {
     ) -> Result<bool, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let session = self.binding(binding, OPERATION)?;
-        let _operation = session.operation.lock().await;
-        session
+        let bound = self.binding(binding, OPERATION)?;
+        let _operation = bound.operation.lock().await;
+        bound
             .contains_history_checkpoint(&context, history, checkpoint, OPERATION)
             .await
     }
@@ -41,7 +42,7 @@ impl ClaudeProvider {
         let cleanup_provider = self.clone();
         let binding = binding.clone();
         let cleanup_binding = binding.clone();
-        let payload = (binding.clone(), request.after.clone());
+        let payload = (binding.clone(), request.clone());
         let worker_context = context.clone();
         self.operations
             .rewind
@@ -74,27 +75,27 @@ impl ClaudeProvider {
         after: Option<forge_provider_api::CheckpointId>,
     ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::ThreadRewind)?;
-        let session = self.binding(binding, ProviderOperation::ThreadRewind)?;
-        session
-            .state
+        let bound = self.binding(binding, ProviderOperation::ThreadRewind)?;
+        bound
+            .events
             .ensure_admission(ProviderOperation::ThreadRewind)?;
         // The CLI resumes only at a transcript entry, so a rewind past every turn has no target.
         let Some(after) = after else {
-            return Err(forge_provider_api::capability::UnsupportedCapability(
-                forge_provider_api::capability::ProviderFeature::NativeConversationRewind,
+            return Err(forge_provider_api::capability::UnsupportedCapabilityError(
+                forge_provider_api::capability::ProviderFeature::NativeThreadRewind,
             )
             .into());
         };
-        session
+        bound
             .require_idle(ProviderOperation::ThreadRewind)
             .await?;
-        let _operation = session.operation.lock().await;
-        session.sink.check()?;
+        let _operation = bound.operation.lock().await;
+        bound.sink.check()?;
         context.check_admission(ProviderOperation::ThreadRewind)?;
-        session
+        bound
             .require_idle(ProviderOperation::ThreadRewind)
             .await?;
-        let mut ledger = session.ledger.lock().await;
+        let mut ledger = bound.ledger.lock().await;
         let kept = ledger
             .iter()
             .position(|turn| turn.checkpoint.as_deref() == Some(after.as_str()));
@@ -112,7 +113,7 @@ impl ClaudeProvider {
         let native = match (first_discarded, ledger.last()) {
             (Some(first), Some(last)) if first.follows.as_deref() == Some(resume_at) => {
                 let last_seen = last.rewind_note.as_deref().unwrap_or(&last.last_input);
-                rewind_live(&session, &first.prompt, last_seen).await?
+                rewind_live(&bound, &first.prompt, last_seen).await?
             }
             _ => LiveRewind::ResumeRequired,
         };
@@ -124,7 +125,7 @@ impl ClaudeProvider {
                     .filter(|turn| turn.rewind_note.is_none() && !turn.absorbed_steering)
                     .filter(|_| kept.is_some_and(|kept| kept + 2 == ledger.len()))
                     .map(|turn| turn.prompt.clone());
-                Some(rewind_by_resume(&session, resume_at.to_owned(), guarded_turn).await?)
+                Some(rewind_by_resume(&bound, resume_at.to_owned(), guarded_turn).await?)
             }
         };
         match kept {
@@ -136,7 +137,7 @@ impl ClaudeProvider {
             }
             None => ledger.clear(),
         }
-        *session.fork_point.lock_unpoisoned() =
+        *bound.fork_point.lock_unpoisoned() =
             Some(super::HistoryTip::Rewound(after.as_str().to_owned()));
         Ok(())
     }
@@ -153,16 +154,16 @@ enum LiveRewind {
 /// A failed proof once failed the interrupt and then every open of the session, because the
 /// journal persisted and each open re-ran the same check. A live binding cannot do better than
 /// the history Claude kept, so an unproven repair is released with a warning: at worst the
-/// conversation keeps an input the model never answered. Transport and other failures still fail.
+/// thread keeps an input the model never answered. Transport and other failures still fail.
 pub(super) async fn reconcile_or_release_stopped_input(
-    conversation: &ClaudeConversation,
-    journal: &RepairJournal,
+    thread: &ClaudeThread,
+    journal: &StoppedInputRepair,
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
-    match reconcile_stopped_input(conversation, journal, operation).await {
+    match reconcile_stopped_input(thread, journal, operation).await {
         Err(error) if repair_unproven(&error) => journal
             .clear()
-            .map_err(|cause| crate::recovery::failure(operation, cause)),
+            .map_err(|cause| crate::stopped_input::failure(operation, cause)),
         result => result,
     }
 }
@@ -171,7 +172,7 @@ pub(super) async fn reconcile_or_release_stopped_input(
 fn repair_unproven(error: &ProviderError) -> bool {
     match error {
         ProviderError::Failure { failure, .. } => {
-            failure.kind() == ProviderFailureKind::HistoryConflict
+            failure.kind() == ProviderErrorKind::HistoryConflict
         }
         _ => false,
     }
@@ -179,21 +180,21 @@ fn repair_unproven(error: &ProviderError) -> bool {
 
 /// Recover a stopped input and require its saved active branch to prove the cut.
 pub(super) async fn reconcile_stopped_input(
-    conversation: &ClaudeConversation,
-    journal: &RepairJournal,
+    thread: &ClaudeThread,
+    journal: &StoppedInputRepair,
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
-    let report = |error| crate::recovery::failure(operation, error);
+    let report = |error| crate::stopped_input::failure(operation, error);
     let Some(intent) = journal.load().map_err(report)? else {
         return Ok(());
     };
     let RepairStatus::Cut { target, last_input } = journal.status(&intent).map_err(report)? else {
         return journal.clear().map_err(report);
     };
-    let result = conversation
+    let result = thread
         .request(
             operation,
-            OutboundControl::RewindConversation {
+            OutboundControl::RewindThread {
                 target_message_uuid: target.to_string(),
                 last_seen_user_message_uuid: last_input.to_string(),
             },
@@ -203,7 +204,7 @@ pub(super) async fn reconcile_stopped_input(
     if !response.rewound
         || response.target_message_uuid.as_deref() != Some(target.to_string().as_str())
     {
-        return Err(report(crate::recovery::RecoveryError::RepairRefused(
+        return Err(report(crate::stopped_input::StoppedInputError::RepairRefused(
             response.error.unwrap_or_default(),
         )));
     }
@@ -217,7 +218,7 @@ pub(super) async fn reconcile_stopped_input(
                 }) if pending == target => {}
                 Ok(RepairStatus::Cut { .. }) => {
                     return Err(report(
-                        crate::recovery::RecoveryError::RepairBoundaryChanged,
+                        crate::stopped_input::StoppedInputError::RepairBoundaryChanged,
                     ));
                 }
                 Err(error) => return Err(report(error)),
@@ -227,22 +228,22 @@ pub(super) async fn reconcile_stopped_input(
     })
     .await;
     persisted.map_err(|error| {
-        report(crate::recovery::RecoveryError::RepairedBranchNotSaved).with_source(error)
+        report(crate::stopped_input::StoppedInputError::RepairedBranchNotSaved).with_source(error)
     })?
 }
 
 /// Apply an exclusive cut on the live CLI and require it to confirm the requested target.
 async fn rewind_live(
-    session: &ClaudeBinding,
+    bound: &ClaudeBinding,
     first_discarded: &str,
     last_seen: &str,
 ) -> Result<LiveRewind, ProviderError> {
     const OPERATION: ProviderOperation = ProviderOperation::ThreadRewind;
-    let confirmed = session
-        .conversation
+    let confirmed = bound
+        .thread
         .request::<RewindResponse>(
             OPERATION,
-            OutboundControl::RewindConversation {
+            OutboundControl::RewindThread {
                 target_message_uuid: first_discarded.to_owned(),
                 last_seen_user_message_uuid: last_seen.to_owned(),
             },
@@ -251,7 +252,7 @@ async fn rewind_live(
     let response = confirmed.and_then(|response| {
         response.map_err(|error| {
             ProviderError::from(
-                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
+                ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol)
                     .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
             )
             .with_source(error)
@@ -262,7 +263,7 @@ async fn rewind_live(
             if response.target_message_uuid.as_deref() == Some(first_discarded) {
                 return Ok(LiveRewind::Applied);
             }
-            ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
+            ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol)
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
                 .into()
         }
@@ -277,12 +278,12 @@ async fn rewind_live(
                 _ => FailureDisposition::Unchanged,
             };
             let cause = ProviderError::from_failure(
-                ProviderFailure::new(OPERATION, ProviderFailureKind::Rejected)
+                ProviderOperationError::new(OPERATION, ProviderErrorKind::Rejected)
                     .at_phase(ProviderPhase::Observation, disposition),
                 response.error,
             );
             if disposition == FailureDisposition::Invalidated {
-                session.invalidate(cause.clone()).await;
+                bound.invalidate(cause.clone()).await;
             }
             return Err(cause);
         }
@@ -298,32 +299,32 @@ async fn rewind_live(
         ProviderPhase::Observation,
         FailureDisposition::Invalidated,
     );
-    session.invalidate(cause.clone()).await;
+    bound.invalidate(cause.clone()).await;
     Err(cause)
 }
 
 /// Keep a named transcript entry by resuming at it, then persist and select the new branch.
 async fn rewind_by_resume(
-    session: &ClaudeBinding,
+    bound: &ClaudeBinding,
     resume_at: String,
     drops_turn: Option<String>,
 ) -> Result<String, ProviderError> {
     const OPERATION: ProviderOperation = ProviderOperation::ThreadRewind;
-    let session_id = session.conversation.id().to_owned();
-    let rewound = session
-        .conversation
+    let session_id = bound.thread.id().to_owned();
+    let rewound = bound
+        .thread
         .restart(
-            SessionStart::Resume {
+            ThreadLaunch::Resume {
                 session_id: session_id.clone(),
                 resume_at: Some(resume_at),
                 drops_turn,
             },
-            &session.cleanup,
+            &bound.cleanup,
         )
         .await;
     let persisted = match rewound {
         Ok(()) => append_note(
-            session,
+            bound,
             "[Forge: the user rolled the conversation back to this point; later turns were discarded]",
             OPERATION,
         )
@@ -334,20 +335,20 @@ async fn rewind_by_resume(
         Ok(note) => note,
         Err(error) => {
             // A refused or unpersisted rewind leaves the transcript unchanged; resume it plainly.
-            let restored = session
-                .conversation
+            let restored = bound
+                .thread
                 .restart(
-                    SessionStart::Resume {
+                    ThreadLaunch::Resume {
                         session_id,
                         resume_at: None,
                         drops_turn: None,
                     },
-                    &session.cleanup,
+                    &bound.cleanup,
                 )
                 .await;
             return Err(match restored {
                 Ok(()) => ProviderError::from_failure(
-                    ProviderFailure::new(OPERATION, ProviderFailureKind::Rejected)
+                    ProviderOperationError::new(OPERATION, ProviderErrorKind::Rejected)
                         .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
                     error.message().map(str::to_owned),
                 ),
@@ -361,13 +362,13 @@ async fn rewind_by_resume(
                         ),
                         vec![restore],
                     );
-                    session.invalidate(cause.clone()).await;
+                    bound.invalidate(cause.clone()).await;
                     cause
                 }
             });
         }
     };
-    commit_truncation(session, OPERATION).await?;
+    commit_truncation(bound, OPERATION).await?;
     Ok(note)
 }
 
@@ -385,18 +386,18 @@ async fn rewind_by_resume(
 /// The caller holds the binding's operation lock while the CLI is idle. A failed restart leaves
 /// the binding without a process, so it invalidates the binding.
 pub(super) async fn commit_truncation(
-    session: &ClaudeBinding,
+    bound: &ClaudeBinding,
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
-    let restarted = session
-        .conversation
+    let restarted = bound
+        .thread
         .restart(
-            SessionStart::Resume {
-                session_id: session.conversation.id().to_owned(),
+            ThreadLaunch::Resume {
+                session_id: bound.thread.id().to_owned(),
                 resume_at: None,
                 drops_turn: None,
             },
-            &session.cleanup,
+            &bound.cleanup,
         )
         .await;
     if let Err(error) = restarted {
@@ -406,7 +407,7 @@ pub(super) async fn commit_truncation(
             ProviderPhase::Observation,
             FailureDisposition::Invalidated,
         );
-        session.invalidate(cause.clone()).await;
+        bound.invalidate(cause.clone()).await;
         return Err(cause);
     }
     Ok(())
@@ -414,14 +415,14 @@ pub(super) async fn commit_truncation(
 
 /// Append a transcript entry that starts no model request, and return its chain entry uuid.
 pub(super) async fn append_note(
-    session: &ClaudeBinding,
+    bound: &ClaudeBinding,
     text: &str,
     operation: ProviderOperation,
 ) -> Result<String, ProviderError> {
     let note = UserInput::note(uuid::Uuid::new_v4().to_string(), text);
-    let mut observer = session.state.track_command(&note.uuid, false).await?;
-    session.conversation.write(&note).await?;
-    wait_command(
+    let mut observer = bound.events.track_command(&note.uuid, false).await?;
+    bound.thread.write(&note).await?;
+    wait_for_command(
         &mut observer,
         |state| state == CommandState::Completed,
         operation,
@@ -435,11 +436,11 @@ pub(super) async fn append_note(
 /// `fork_point` is cleared whenever the CLI appended entries the adapter cannot name, such as a
 /// compaction or a turn that reported no checkpoint; otherwise the newest ledger turn's resume
 /// point is the newest entry of the kept history.
-pub(super) async fn history_tip(session: &ClaudeBinding) -> Option<String> {
-    if session.fork_point.lock_unpoisoned().is_none() {
+pub(super) async fn history_tip(bound: &ClaudeBinding) -> Option<String> {
+    if bound.fork_point.lock_unpoisoned().is_none() {
         return None;
     }
-    session
+    bound
         .ledger
         .lock()
         .await

@@ -15,7 +15,7 @@ use forge_harness::{
 use forge_provider_api::{
     PromptRequest, TestMessageContent,
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
-    turn::{TurnCompletionReason, TurnOutcome},
+    turn::{TurnEndReason, TurnOutcome},
 };
 use forge_test::provider::{
     EventFixtureProvider, activity, address, call_tool, message, native_result,
@@ -46,7 +46,7 @@ fn capturing_provider() -> (
         move |request, sink, start, mut cancelled| {
             let started = started.clone();
             async move {
-                start.observed(1).await?;
+                start.publish_started(1).await?;
                 if !request.tools.is_empty() {
                     let (release, wait) = oneshot::channel();
                     let _ = started.send((request.clone(), sink.clone(), release));
@@ -66,7 +66,7 @@ fn capturing_provider() -> (
                 Ok(native_result(
                     &request,
                     TurnOutcome::Completed {
-                        stop_reason: TurnCompletionReason::Normal,
+                        stop_reason: TurnEndReason::Normal,
                     },
                 ))
             }
@@ -77,9 +77,9 @@ fn capturing_provider() -> (
 
 /// A fresh binding needs every section even when the previous attempt was rejected.
 #[tokio::test]
-async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result<()> {
+async fn accepted_turns_include_each_context_section_once_per_change() -> Result<()> {
     use forge_provider_api::{
-        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+        FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
         ProviderPhase, SessionHistory,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,9 +105,9 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
             async move {
                 if refused {
                     let error = ProviderError::from(
-                        ProviderFailure::new(
+                        ProviderOperationError::new(
                             ProviderOperation::TurnStart,
-                            ProviderFailureKind::BindingInvalidated,
+                            ProviderErrorKind::BindingInvalidated,
                         )
                         .at_phase(
                             ProviderPhase::TransportSetup,
@@ -165,14 +165,14 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     test.client
         .submit(&test.session, "changed", "Changed permissions")
         .await?;
-    let revision = loop {
+    let failed = loop {
         let state = test.client.state(&test.session).await?;
-        if let Some(failed) = state.input.messages.first()
-            && failed.id == "changed"
-            && failed.delivery() == forge_harness::protocol::input::InputDelivery::Failed
-            && state.status == SessionStatus::Idle
+        if state.status == SessionStatus::Idle
+            && let Some(failed) = state.input.messages.into_iter().next()
+            && failed.id.as_str() == "changed"
+            && failed.status() == forge_harness::protocol::input::InputStatus::Failed
         {
-            break failed.revision;
+            break failed;
         }
         tokio::task::yield_now().await;
     };
@@ -182,13 +182,13 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result
     let request = ApplyInput::new(
         "retry",
         InputAction::Retry {
-            id: "changed".into(),
-            revision,
+            id: failed.id,
+            revision: failed.revision,
         },
     );
     test.client.rpc(owner, request).await?;
     let (turn, _, release) = turns.recv().await.context("missing retry")?;
-    // Replacing the invalidated binding starts a new context delivery record.
+    // Replacing the invalidated binding starts a new record of the context sent to the provider.
     assert_ne!(turn.context.record, changed.record);
     assert_eq!(turn.context.permissions, changed.permissions);
     assert_eq!(sections(&turn.context), (true, true));
@@ -300,6 +300,45 @@ async fn inspect<T: serde::de::DeserializeOwned>(
     request: impl Serialize,
 ) -> Result<Page<T>> {
     forge_test::provider::query_tool(turn, tool, request).await
+}
+
+#[tokio::test]
+async fn session_status_reports_the_task_at_the_authenticated_turn_start() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Status {
+        observation: String,
+        task: Option<TaskSummary>,
+    }
+    #[derive(Deserialize)]
+    struct TaskSummary {
+        title: String,
+    }
+
+    let providers = crate::MockProvider::default();
+    let mut turns = capture(&providers)?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
+    let objective = "Calibrate the greenhouse sensors";
+    test.client
+        .rpc(Some(&test.session), SessionCommand::goal("calibrate", objective))
+        .await?;
+    let (turn, _, release) = turns.recv().await.context("goal turn never started")?;
+    let page = inspect::<Status>(
+        &turn,
+        "harness_session_status",
+        forge_test::provider::empty_arguments(),
+    )
+    .await?;
+    assert_eq!(page.items[0].observation, "authenticated_turn_start");
+    let task = page.items[0]
+        .task
+        .as_ref()
+        .context("turn snapshot omitted the task")?;
+    assert_eq!(task.title, objective);
+    drop(release);
+    test.shutdown().await
 }
 
 /// A cursor fixes both the filter and the set of retained records across a log rotation.
@@ -433,7 +472,7 @@ fn naming_provider(
     let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
         let submitted = submitted.clone();
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let _ = submitted.send(request.clone());
             for event in message(
                 &address(&request.scope),
@@ -446,7 +485,7 @@ fn naming_provider(
             Ok(native_result(
                 &request,
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
             ))
         }
@@ -458,7 +497,7 @@ fn naming_provider(
 #[tokio::test]
 async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() -> Result<()> {
     use forge_harness::{
-        harness::sessions::DocumentReply, session::presentation::session::PresentationRequest,
+        harness::sessions::SessionViewReply, session::timeline::ViewRequest,
     };
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let mut prompts = naming_provider(&test.providers)?;
@@ -472,7 +511,7 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
     test.chat(&format!("{question}prompt tail")).await?;
     for opening_exchange_id in [Some(first.id), None] {
         let rename = opening_exchange_id.is_none();
-        let request = PresentationRequest::SessionName {
+        let request = ViewRequest::SessionName {
             generation: Box::new(generation_config(&test.state, Some("low"))),
             opening_exchange_id,
         };
@@ -481,10 +520,10 @@ async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() 
             .service
             .document(Some(test.session.clone()), request)
             .await?;
-        assert!(matches!(reply, DocumentReply::Generated { text } if text == "TabLabels"));
+        assert!(matches!(reply, SessionViewReply::Generated { text } if text == "TabLabels"));
         let prompt = prompts.try_recv().context("missing Utility request")?;
         assert!(
-            matches!(prompt.configuration.model.reasoning, forge_provider_api::generation::ReasoningSelection::Level(level) if level == "low")
+            matches!(prompt.configuration.model.reasoning, forge_provider_api::ReasoningSelection::Level(level) if level == "low")
         );
         assert!(prompt.tools.is_empty() && prompt.tool_endpoint.is_none());
         assert!(prompt.attachments.is_empty());
@@ -516,7 +555,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
     let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
         let submitted = submitted.clone();
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let _ = submitted.send((
                 request.configuration.model.clone(),
                 request.tools.is_empty(),
@@ -542,7 +581,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
             Ok(native_result(
                 &request,
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
             ))
         }
@@ -573,7 +612,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{generation::CancellationToken, session::provider::TextGeneration};
+    use forge_harness::{background::CancellationToken, session::provider::TextGeneration};
 
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
@@ -604,7 +643,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
         prompts.recv().await.context("generation did not submit")?;
     assert_eq!(model.model.as_deref(), Some("fixture-model"));
     assert!(
-        matches!(model.reasoning, forge_provider_api::generation::ReasoningSelection::Level(ref level) if level == "low")
+        matches!(model.reasoning, forge_provider_api::ReasoningSelection::Level(ref level) if level == "low")
     );
     assert!(empty_tools && no_endpoint);
     closes
@@ -625,7 +664,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 #[tokio::test]
 async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{generation::CancellationToken, session::provider::TextGeneration};
+    use forge_harness::{background::CancellationToken, session::provider::TextGeneration};
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
     let (submitted, mut prompts) = mpsc::unbounded_channel();
@@ -633,7 +672,7 @@ async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> R
         EventFixtureProvider::new(descriptor(), move |request, _, start, mut cancelled| {
             let submitted = submitted.clone();
             async move {
-                start.observed(1).await?;
+                start.publish_started(1).await?;
                 let _ = submitted.send(());
                 cancelled
                     .wait_for(|flag| *flag)
@@ -1161,7 +1200,7 @@ async fn private_session(root: &tempfile::TempDir) -> Result<String> {
 }
 
 #[tokio::test]
-async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()> {
+async fn live_inspection_exposes_only_finished_commentary() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut turns = capture(&providers)?;
     let mut test = forge_test::SessionFixture::builder()
@@ -1176,7 +1215,7 @@ async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()
         Some(TestMessageContent::Commentary),
         "Reading the build log",
     );
-    let completion = commentary.pop().context("missing commentary completion")?;
+    let finished_commentary = commentary.pop().context("missing final commentary event")?;
     for event in commentary {
         sink.send_wait(activity(event)?).await?;
     }
@@ -1196,7 +1235,7 @@ async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()
         })
     };
     assert!(!has_commentary(&live().await?));
-    sink.send_wait(activity(completion)?).await?;
+    sink.send_wait(activity(finished_commentary)?).await?;
     while !has_commentary(&live().await?) {
         tokio::task::yield_now().await;
     }

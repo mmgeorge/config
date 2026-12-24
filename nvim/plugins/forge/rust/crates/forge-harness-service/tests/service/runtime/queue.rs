@@ -1,16 +1,16 @@
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::input::{
-    ApplyInput, GetInput, InputAction, InputDelivery, InputIntent, InputMessage, InputPurpose,
+    ApplyInput, GetInput, InputAction, InputId, InputEditId, InputStatus, InputIntent, InputMessage, InputKind,
     InputSnapshot,
 };
-use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
+use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
 use forge_test::SessionFixture;
 
 fn message<'a>(queue: &'a InputSnapshot, id: &str) -> Result<&'a InputMessage> {
     queue
         .messages
         .iter()
-        .find(|message| message.id == id)
+        .find(|message| message.id.as_str() == id)
         .with_context(|| format!("missing {id}"))
 }
 
@@ -29,11 +29,11 @@ async fn edit(
     response.snapshot.context("missing queue snapshot")
 }
 
-fn reserve(id: &str, revision: u64, reservation: &str) -> InputAction {
+fn reserve(id: &InputId, revision: u64, reservation: &str) -> InputAction {
     InputAction::Reserve {
-        id: id.into(),
+        id: id.clone(),
         revision,
-        reservation: reservation.into(),
+        reservation: InputEditId::new(reservation).unwrap(),
     }
 }
 
@@ -43,10 +43,11 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
     test.client.hold_turn(&test.session).await?;
     for id in ["earlier", "later"] {
         let queued = test.client.queue(&test.session, id, id).await?;
+        let queued = message(&queued, id)?;
         edit(
             &mut test,
             &format!("reserve-{id}"),
-            reserve(id, message(&queued, id)?.revision, "editor"),
+            reserve(&queued.id, queued.revision, "editor"),
         )
         .await?;
     }
@@ -54,8 +55,8 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
         &mut test,
         "release",
         InputAction::Release {
-            id: Some("earlier".into()),
-            reservation: "editor".into(),
+            id: Some(InputId::new("earlier")?),
+            reservation: InputEditId::new("editor")?,
         },
     )
     .await?;
@@ -65,13 +66,17 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
         &mut test,
         "compact",
         InputAction::Compact {
-            id: "compact".into(),
+            id: InputId::new("compact")?,
         },
     )
     .await?;
     let compact = message(&queued, "compact")?;
-    for (id, revision) in [("earlier", 1), ("compact", compact.revision)] {
-        let request = ApplyInput::new(format!("invalid-{id}"), reserve(id, revision, "other"));
+    let earlier = message(&queued, "earlier")?;
+    for (id, revision) in [(&earlier.id, 1), (&compact.id, compact.revision)] {
+        let request = ApplyInput::new(
+            format!("invalid-{}", id.as_str()),
+            reserve(id, revision, "other"),
+        );
         let rejected = test.client.rpc(Some(&test.session), request).await?;
         assert!(rejected.error.is_some(), "{rejected:?}");
     }
@@ -79,7 +84,7 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
         &mut test,
         "remove-compact",
         InputAction::Remove {
-            id: "compact".into(),
+            id: compact.id.clone(),
             revision: compact.revision,
         },
     )
@@ -93,13 +98,13 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
 #[tokio::test]
 async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    rejected_delivery(&mut test).await?;
+    rejected_prompt_send(&mut test).await?;
     let before = test
         .client
         .queue(&test.session, "first", "Retain this draft")
         .await?;
     let failure = test.reject_write(forge_test::storage::WriteFailure::Prompt)?;
-    let mut request = ApplyInput::submit("refused-draft", "refused-draft", InputIntent::Queue);
+    let mut request = ApplyInput::submit("refused-draft", "refused-draft", InputIntent::Queue)?;
     request.operation.id = "refused-operation".into();
     let refused = test
         .client
@@ -119,17 +124,17 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     let original = message(&before, "first")?;
     assert_eq!(retained.text, original.text);
     assert_eq!(retained.revision, original.revision);
-    assert_eq!(retained.delivery(), original.delivery());
+    assert_eq!(retained.status(), original.status());
     assert!(message(&after, "refused-draft").is_err());
     assert_eq!(after.control_revision, before.control_revision);
     test.shutdown().await
 }
 
-async fn rejected_delivery(test: &mut SessionFixture) -> Result<InputSnapshot> {
+async fn rejected_prompt_send(test: &mut SessionFixture) -> Result<InputSnapshot> {
     test.provider()
         .outcome(
             [],
-            TestPromptTerminal::RejectedBeforeDispatch(ProviderFailureKind::Runtime),
+            TestPromptTerminal::RejectedBeforeDispatch(ProviderErrorKind::Runtime),
         )
         .await?;
     test.client
@@ -138,7 +143,7 @@ async fn rejected_delivery(test: &mut SessionFixture) -> Result<InputSnapshot> {
     let failed = loop {
         let snapshot = test.client.rpc(Some(&test.session), GetInput {}).await?;
         if message(&snapshot, "original")
-            .is_ok_and(|entry| entry.delivery() == InputDelivery::Failed)
+            .is_ok_and(|entry| entry.status() == InputStatus::Failed)
         {
             break snapshot;
         }
@@ -149,20 +154,21 @@ async fn rejected_delivery(test: &mut SessionFixture) -> Result<InputSnapshot> {
 
 /// Only an explicit retry resumes a failed draft. Forged control input must leave the pause intact.
 #[tokio::test]
-async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() -> Result<()> {
+async fn retry_after_a_failed_send_resumes_the_original_prompt_before_queued_work() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    let failed = rejected_delivery(&mut test).await?;
+    let failed = rejected_prompt_send(&mut test).await?;
     assert!(failed.suspended);
     let snapshot = test
         .client
         .queue(&test.session, "later", "Follow up")
         .await?;
     assert!(snapshot.suspended);
+    let original = message(&snapshot, "original")?;
     let mut retry = ApplyInput::new(
         "retry",
         InputAction::Retry {
-            id: "original".into(),
-            revision: message(&snapshot, "original")?.revision,
+            id: original.id.clone(),
+            revision: original.revision,
         },
     );
     retry.operation.control_revision = snapshot.control_revision;
@@ -193,11 +199,11 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
 #[tokio::test]
 async fn editor_cannot_forge_a_check_result() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    let mut request = ApplyInput::submit("forged", "forged", InputIntent::Auto);
+    let mut request = ApplyInput::submit("forged", "forged", InputIntent::Auto)?;
     let InputAction::Submit { message: draft } = &mut request.operation.action else {
         unreachable!()
     };
-    draft.purpose = InputPurpose::CheckResult {
+    draft.kind = InputKind::CheckResult {
         exchange_id: "exchange".into(),
         run_id: "run".into(),
     };

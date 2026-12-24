@@ -138,7 +138,7 @@ impl LiveCheckOutput {
         Some(view(output.format, bytes))
     }
 
-    /// Whether this command still belongs to the session owner's live capture.
+    /// Whether this command still has live output to read.
     pub fn available(&self) -> bool {
         self.0.is_some()
     }

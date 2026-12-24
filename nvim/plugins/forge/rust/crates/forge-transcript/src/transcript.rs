@@ -1,1047 +1,1014 @@
-use std::collections::HashMap;
+mod blocks;
+mod layout;
+mod node;
 
-use crate::error::Result;
-use forge_buffer::block::{
-    BlockMetadata, BufferBlock, Conceal, ContentLayout, Decoration, FoldRange,
-    LiveClock, TargetRange, TextChunk, TextPosition, TextRange,
+pub use layout::OpenTimes;
+pub use node::{NodePage, SavedNode};
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Weak};
+
+use crate::error::{Context, Result, ensure};
+use forge_buffer::identity::{
+    BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId,
 };
-use forge_buffer::identity::{BlockId, FoldId, TargetId};
-use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
-use forge_buffer::text::BufferText;
-use forge_buffer::width::LayoutWidth;
-use forge_markdown::markdown::{MarkdownRenderer, RenderedMarkdown};
+use forge_buffer::input::DocumentInput;
+use forge_buffer::patch::{BufferPatch, BufferSnapshot};
+use forge_buffer::view::DocumentViews;
+use forge_buffer::width::WidthProfile;
 
-use super::duration::tool_duration;
-use super::tool::{ToolOutputPreview, ToolOutputView};
-
-/// Recognize source icons that occupy the shared transcript marker column.
-const HEADING_MARKERS: [&str; 4] = ["▸", "◇", "●", "≡"];
-
-pub struct TranscriptRenderer<'profile> {
-    profile: LayoutWidth<'profile>,
-    math: Option<&'profile HashMap<String, String>>,
+use crate::TranscriptError;
+use crate::action::TranscriptAction;
+use crate::entry_document::{TranscriptChange, EntryDocument, TranscriptEntry};
+use crate::identity::{DisplayId, DisplayRegistry};
+use crate::output_document::{OutputDocument, OutputPage};
+use crate::sections::VisibleSections;
+use crate::source_excerpt::MarkdownSyntax;
+use crate::input_rows::{InputRows, PendingInputRows};
+use crate::update::{TimelineOperation, TimelineView};
+const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+/// Identify the prompt document, when present, and the attempt whose state changed.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct SubmissionUpdate {
+    pub document: Option<String>,
+    pub token: u64,
+    pub state: SubmissionStatus,
 }
 
-/// Captures a tool heading's presentation independently of its output body.
-#[derive(Clone, Copy)]
-pub struct ToolHeading<'call> {
-    pub kind: &'call str,
-    pub shell: Option<&'call str>,
-    pub elapsed_ms: Option<u64>,
-    /// Live clock `(started_at_ms, base_elapsed_ms)` when the call ticks locally in the editor.
-    pub live_clock: Option<(i64, u64)>,
-    /// Typed lifecycle that selects the row marker; display strings never decide it.
-    pub state: forge_exchange::turn::ToolState,
-    pub title: &'call str,
-    pub expanded: bool,
+/// Describe how a submission changes the editor's pending draft.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionStatus {
+    Accepted,
+    Rejected,
+    #[serde(rename = "retracted")]
+    Withdrawn,
 }
 
-impl<'call> ToolHeading<'call> {
-    /// Describe a retained call at one instant on its own clock.
-    pub fn of(
-        call: &'call forge_exchange::turn::ToolCall,
-        now: forge_exchange::turn::ToolInstant,
-        expanded: bool,
-    ) -> Self {
-        Self {
-            kind: &call.kind,
-            shell: call.command_shell.as_deref(),
-            elapsed_ms: call.elapsed_ms(now),
-            live_clock: None,
-            state: call.state(),
-            title: &call.title,
-            expanded,
-        }
-    }
-
-    /// Attach a local live clock when this running call's exchange clock is ticking.
-    pub fn with_live_clock(mut self, now_ms: i64, ticking: bool) -> Self {
-        if ticking
-            && self.state == forge_exchange::turn::ToolState::Running
-            && let Some(elapsed_ms) = self.elapsed_ms
-        {
-            self.live_clock = Some((now_ms, elapsed_ms));
-        }
-        self
-    }
+/// Pair the original navigation input with the closest available prompt.
+#[derive(serde::Serialize)]
+pub struct PromptNavigation {
+    input: DocumentInput,
+    anchor: Option<forge_buffer::block::BlockAnchor>,
 }
 
-impl<'profile> TranscriptRenderer<'profile> {
-    /// Builds the independent command heading without retaining an output body.
-    pub fn tool_header(
-        &self,
-        id: BlockId,
-        target: TargetId,
-        heading: ToolHeading<'_>,
-    ) -> Result<BufferBlock> {
-        let empty = ToolOutputPreview {
-            row: Vec::new(),
-            hidden_rows: 0,
-            total_rows: 0,
-        };
-        let mut block = self.tool_preview(id, target, heading, &empty)?;
-        let rows = block
-            .metadata
-            .decoration
-            .iter()
-            .find(|span| span.capture == "ForgeHarnessOutput")
-            .map_or(block.text.row_count(), |span| span.range.start.row);
-        block.text = BufferText::from_rows(block.text.slice(0..rows)?)?;
-        block
-            .metadata
-            .decoration
-            .retain(|span| span.capture != "ForgeHarnessOutput");
-        block.metadata.target[0].range.end.row = rows;
-        Ok(block)
-    }
+/// Choose what part of the tool output must be rendered again.
+pub enum InlineOutputChange {
+    /// Reuse already loaded rows when expanding the same output.
+    Expansion(bool),
+    /// Replace the previous output rows.
+    Replacement,
+}
 
-    /// Project one stable output chunk only while its individual tool is expanded.
-    pub fn tool_body(
-        &self,
-        call_id: &super::identity::DisplayId,
-        output: &ToolOutputView,
-        expanded: bool,
-        chunk: usize,
-    ) -> Result<BufferBlock> {
-        let id = if chunk == 0 {
-            format!("{call_id}:preview")
-        } else {
-            format!("{call_id}:output:{chunk}")
-        };
-        if expanded && output.is_check_log() {
-            let source: Vec<_> = output
-                .inline_chunk(chunk)?
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let rows = if source.is_empty() {
-                vec!["└  no output".into()]
-            } else {
-                source
-                    .iter()
-                    .enumerate()
-                    .map(|(index, text)| {
-                        let prefix = if index == 0 { "└  " } else { "   " };
-                        format!("{prefix}{text}")
-                    })
-                    .collect()
-            };
-            let mut block = self.output_block(BlockId(id), rows)?;
-            let structured_rows = output.structured_rows().min(source.len());
-            if structured_rows > 0 {
-                let mut decorations =
-                    super::tool::json_decorations(&source[..structured_rows], 0, 3);
-                for decoration in &mut decorations {
-                    if decoration.range.start.row == 0 {
-                        decoration.range.start.column += "└".len() - 1;
-                    }
-                    if decoration.range.end.row == 0 {
-                        decoration.range.end.column += "└".len() - 1;
-                    }
-                }
-                block.metadata.decoration.extend(decorations);
-            }
-            return Ok(block);
-        }
-        let rows = if expanded {
-            let source = output.inline_chunk(chunk)?;
-            let mut rows = if chunk == 0 {
-                output.header().map_or(Ok(Vec::new()), |(header, _)| {
-                    tool_source_rows(self.profile, &header.kind, &header.title)
-                })?
-            } else {
-                Vec::new()
-            };
-            if source.is_empty() && chunk == 0 {
-                rows.extend(tool_body_rows(self.profile, "no output", rows.is_empty())?);
-            } else {
-                for (index, text) in source.into_iter().enumerate() {
-                    let branch = rows.is_empty() && chunk == 0 && index == 0;
-                    rows.extend(tool_body_rows(self.profile, text, branch)?);
-                }
-            }
-            rows
-        } else {
-            Vec::new()
-        };
-        self.output_block(BlockId(id), rows)
-    }
+/// Track whether a source has started analysis or received its highlights.
+#[derive(Eq, PartialEq)]
+pub(crate) enum HighlightState {
+    Running,
+    Ready,
+}
 
-    /// Retain the empty end anchor used to replace an individual tool's output chunks.
-    /// Close an expanded tool body with how the call ended, when it did not succeed.
-    pub fn tool_hidden(
-        &self,
-        call_id: &super::identity::DisplayId,
-        output: &ToolOutputView,
-        expanded: bool,
-    ) -> Result<BufferBlock> {
-        let rows = match output.outcome().filter(|_| expanded) {
-            Some(outcome) => tool_body_rows(self.profile, outcome, false)?,
-            None => Vec::new(),
-        };
-        self.output_block(BlockId(format!("{call_id}:hidden")), rows)
-    }
 
-    fn output_block(&self, id: BlockId, rows: Vec<String>) -> Result<BufferBlock> {
-        let text = BufferText::from_rows(rows)?;
-        let call =
-            id.0.strip_suffix(":preview")
-                .or_else(|| id.0.split_once(":output:").map(|(call, _)| call))
-                .or_else(|| id.0.strip_suffix(":hidden"));
-        let content_node = call.map(|call| forge_buffer::identity::FoldId(format!("{call}:tool")));
-        let mut block = BufferBlock {
-            id,
-            text,
-            metadata: BlockMetadata {
-                content_node,
-                ..Default::default()
-            },
-        };
-        if block.text.row_count() > 0 {
-            let range = TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            };
-            block.metadata.target.push(TargetRange {
-                id: TargetId(format!("{}:tool", block.id.0)),
-                range: range.clone(),
-            });
-            block.metadata.decoration.push(Decoration {
-                range,
-                capture: "ForgeHarnessOutput".into(),
-                priority: 100,
-            });
-        }
-        Ok(block)
-    }
-    /// Refresh an existing tool heading while preserving its presentation identity.
-    pub fn refresh_tool_heading(
-        &self,
-        previous: &BufferBlock,
-        heading: ToolHeading<'_>,
-    ) -> Result<BufferBlock> {
-        let mut block = self.tool_header(
-            previous.id.clone(),
-            previous.metadata.target[0].id.clone(),
-            heading,
-        )?;
-        block.metadata.layout = previous.metadata.layout.clone();
-        block.metadata.fold = previous.metadata.fold.clone();
-        block.metadata.node = previous.metadata.node.clone();
-        block.metadata.content_node = previous.metadata.content_node.clone();
-        block.metadata.transcript_exchange = previous.metadata.transcript_exchange.clone();
-        for fold in &mut block.metadata.fold {
-            if fold.end.block == block.id && fold.end.position.row == previous.text.row_count() {
-                fold.end.position.row = block.text.row_count();
-            }
-        }
-        Ok(block)
-    }
+/// State of one open transcript shared by its attached editor views.
+pub struct Transcript {
+    pub diff: crate::diff_view::TranscriptDiffs,
+    pub status: crate::status::StatusDocument,
+    pub(crate) input_rows: InputRows,
+    pub(crate) entry: HashMap<String, crate::entry::EntryState>,
+    pub(crate) unsettled_exchange: Vec<String>,
+    pub(crate) highlight_state: HashMap<TargetId, HighlightState>,
+    highlight_worker: Weak<()>,
+    pub excerpts: crate::source_excerpt::ExcerptCache,
+    pub syntax: HashMap<TargetId, crate::source_excerpt::MarkdownSyntax>,
+    pub selected_child: Option<crate::agent::SelectedChild>,
+    pub history: Option<crate::history::SavedHistory>,
+    pub action: HashMap<TargetId, crate::action::TranscriptAction>,
+    pub status_refresh_pending: bool,
+    published_status_revision: Option<DocumentRevision>,
+    pub display: DisplayRegistry,
+    views: DocumentViews,
+    last_width: WidthProfile,
+    pub transcript: EntryDocument,
+    pub sections: VisibleSections,
+    transcript_id: DocumentId,
+    output: HashMap<DocumentId, OutputDocument>,
+    batch_section_refresh: bool,
+    failure: Option<String>,
+    selection_sequence: u64,
+    section_refresh_pending: bool,
+    submission_sequence: u64,
+    pending_submission: Option<u64>,
+    accepted_submission: Option<u64>,
+    pending: VecDeque<(BufferPatch, usize)>,
+    pending_bytes: usize,
+    input: HashMap<ViewId, InputSequence>,
+}
 
-    pub fn new(profile: impl Into<LayoutWidth<'profile>>) -> Result<Self> {
-        let profile = profile.into();
-        profile.validate()?;
+impl Transcript {
+    /// Create a transcript with the first view's layout width.
+    pub fn new(
+        document: DocumentId,
+        view: ViewId,
+        width: WidthProfile,
+        transcript: EntryDocument,
+        display: DisplayRegistry,
+    ) -> Result<Self> {
+        let mut views = DocumentViews::default();
+        views.open(view.clone(), width.clone())?;
+        let mut transcript = transcript;
+        let mut sections = VisibleSections::new(&mut transcript, document.clone())?;
+        sections.register(view.clone());
         Ok(Self {
-            profile,
-            math: None,
+            diff: Default::default(),
+            input_rows: Default::default(),
+            status: crate::status::StatusDocument::new(&document)?,
+            entry: HashMap::new(),
+            unsettled_exchange: Vec::new(),
+            highlight_state: HashMap::new(),
+            highlight_worker: Weak::new(),
+            excerpts: Default::default(),
+            syntax: HashMap::new(),
+            selected_child: None,
+            history: None,
+            action: HashMap::new(),
+            status_refresh_pending: false,
+            published_status_revision: None,
+            display,
+            batch_section_refresh: false,
+            views,
+            last_width: width,
+            transcript,
+            sections,
+            transcript_id: document,
+            submission_sequence: 0,
+            selection_sequence: 0,
+            pending_submission: None,
+            accepted_submission: None,
+            output: HashMap::new(),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            section_refresh_pending: false,
+            input: HashMap::from([(view, InputSequence(0))]),
+            failure: None,
         })
     }
 
-    /// Get the available width after reserving the transcript marker.
-    pub fn content_width(&self) -> LayoutWidth<'profile> {
-        self.profile.inset(2)
+    /// Get the identity shared by the transcript's editor views.
+    pub fn id(&self) -> &DocumentId {
+        &self.transcript_id
     }
 
-    /// Use formula output already accepted by the document owner.
-    pub fn with_math(mut self, math: Option<&'profile HashMap<String, String>>) -> Self {
-        self.math = math;
-        self
+    /// Check whether the selected transcript can load an older saved page.
+    pub fn history_pending(&self) -> bool {
+        self.scoped_saved_history()
+            .is_some_and(|history| history.before.is_some())
     }
 
-    pub fn prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
-        self.prompt_with_access(id, source, None)
+    /// Get the width shared by the currently attached views.
+    pub fn width(&self) -> &WidthProfile {
+        self.views.profile().unwrap_or(&self.last_width)
     }
 
-    /// Style the prompt by its dispatch policy while keeping its navigation marker.
-    pub fn prompt_with_access(
-        &self,
-        id: BlockId,
-        source: &str,
-        access_label: Option<&str>,
-    ) -> Result<BufferBlock> {
-        self.input_row(id, source, "ForgeHarnessPrompt", access_label)
+    /// Get the width used to render the current rows.
+    pub fn rendered_width(&self) -> &WidthProfile {
+        &self.last_width
+    }
+    /// Update indexed input state before filtering the rendered timeline changes.
+    pub fn update_input_history(
+        &mut self,
+        timeline: &TimelineView<'_>,
+        operations: &[TimelineOperation],
+        settled: &HashSet<String>,
+    ) -> bool {
+        self.input_rows.update_history(timeline, operations, settled)
     }
 
-    /// Render user input that reached the provider without a report that the model read it.
-    ///
-    /// The row keeps prompt styling, but its marker uses `ForgeHarnessUnconfirmedPrompt`, which
-    /// links to the prompt highlight, because the editor's response reveal anchors on
-    /// `ForgeHarnessPrompt` markers as the input that started the reply being read.
-    pub fn unconfirmed_prompt(&self, id: BlockId, source: &str) -> Result<BufferBlock> {
-        self.unconfirmed_prompt_with_access(id, source, None)
+    /// Render changed pending input rows using the current timeline order.
+    pub fn replace_pending_inputs(
+        &mut self,
+        timeline: &TimelineView<'_>,
+        now: std::time::Instant,
+        pending: Option<PendingInputRows>,
+    ) -> Result<()> {
+        let width = self.views.profile().unwrap_or(&self.last_width);
+        self.input_rows.replace_pending(timeline, now, pending, width, &mut self.status)
     }
 
-    /// Apply the receiving turn's prompt color to an unconfirmed input.
-    pub fn unconfirmed_prompt_with_access(
-        &self,
-        id: BlockId,
-        source: &str,
-        access_label: Option<&str>,
-    ) -> Result<BufferBlock> {
-        self.input_row(id, source, "ForgeHarnessUnconfirmedPrompt", access_label)
+    /// Render current input rows after acceptance, consumption, resize or a timer wake.
+    pub fn refresh_pending_inputs(
+        &mut self,
+        timeline: &TimelineView<'_>,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        let width = self.views.profile().unwrap_or(&self.last_width);
+        self.input_rows.refresh(timeline, now, width, &mut self.status)
     }
 
-    fn input_row(
-        &self,
-        id: BlockId,
-        source: &str,
-        marker: &str,
-        access_label: Option<&str>,
-    ) -> Result<BufferBlock> {
-        // The concealed marker moves into the sign column, which indents every display row.
-        let line = format!("● {source}");
-        id.validate()?;
-        let mut block = BufferBlock {
-            id,
-            text: BufferText::from_rows(line.split('\n'))?,
-            metadata: BlockMetadata::default(),
-        };
-        let highlight = if matches!(access_label, Some("r" | "rx")) {
-            block.metadata.marker_highlight = Some("ForgeHarnessReadOnlyPrompt".into());
-            "ForgeHarnessReadOnlyPrompt"
+    /// Get the delay until a deferred steering row becomes visible.
+    pub fn activity_due_in_ms(&self, now: std::time::Instant) -> Option<u64> {
+        self.input_rows.due_in_ms(now)
+    }
+    /// Check whether a source has already received its highlights.
+    pub fn highlight_ready(&self, target: &TargetId) -> bool {
+        self.highlight_state.get(target) == Some(&HighlightState::Ready)
+    }
+
+    /// Check whether a source was selected before so new sources can run first.
+    pub fn highlight_running(&self, target: &TargetId) -> bool {
+        self.highlight_state.get(target) == Some(&HighlightState::Running)
+    }
+
+    /// Record selection of a source before analyzing it outside the transcript lock.
+    pub fn start_highlight(&mut self, target: TargetId) {
+        self.highlight_state.insert(target, HighlightState::Running);
+    }
+
+    /// Mark the matched source highlighted after installing its result.
+    pub fn complete_highlight(&mut self, target: TargetId) {
+        self.highlight_state.insert(target, HighlightState::Ready);
+    }
+
+    /// Retain an analyzed Markdown source if another suggestion or excerpt page can open.
+    pub fn complete_markdown_highlight(&mut self, source: MarkdownSyntax) {
+        let more = self.transcript.document.block(&source.block).is_some_and(|block| {
+            let suggestion_pages = self.excerpts.has_suggestion(&source.block)
+                && block.metadata.section.iter().any(|section| {
+                    section.more && section.id.0 != source.block.0
+                });
+            suggestion_pages || block.metadata.gaps.iter().any(|gap| gap.id.starts_with("excerpt:"))
+        });
+        if more {
+            self.complete_highlight(source.target);
         } else {
-            "ForgeHarnessPrompt"
-        };
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-            capture: highlight.into(),
-            priority: 100,
-        });
-        Self::heading_marker(&mut block, marker);
-        block.metadata.node = Some(forge_buffer::node::NodeState::new(
-            forge_buffer::identity::FoldId(block.id.0.clone()),
-            forge_buffer::node::NodeKind::Message,
-            forge_buffer::node::NodeDisplay::Preview,
-        ));
-        Ok(block)
+            self.syntax.remove(&source.target);
+            self.highlight_state.remove(&source.target);
+        }
     }
 
-    pub fn response(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
-        let mut rendered = self.render_markdown(id, source.trim_end_matches(['\r', '\n']))?;
-        forge_diff_view::view::illustration::project(&mut rendered)?;
-        rendered.block.metadata.preview_rows =
-            crate::message::signed_rows(&rendered, self.profile)?;
-        rendered.block.metadata.markdown = true;
-        rendered.block.metadata.layout = Some(ContentLayout {
-            indent: 2,
-            marker: Some(TextChunk {
-                text: "●".into(),
-                capture: "ForgeHarnessResponse".into(),
-            }),
-            source_indent: 0,
-        });
-        Ok(rendered)
-    }
-
-    pub fn commentary(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
-        let mut rendered = self.render_markdown(id, source.trim_end_matches(['\r', '\n']))?;
-        let block = &mut rendered.block;
-        block.metadata.markdown = true;
-        block.metadata.layout = Some(ContentLayout {
-            indent: 2,
-            source_indent: 0,
-            marker: Some(TextChunk {
-                text: "○".into(),
-                capture: "ForgeHarnessCommentary".into(),
-            }),
-        });
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-            capture: "ForgeHarnessCommentary".into(),
-            priority: 50,
-        });
-        Ok(rendered)
-    }
-
-    pub fn render_markdown(&self, id: BlockId, source: &str) -> Result<RenderedMarkdown> {
-        Ok(match self.math {
-            Some(math) => {
-                MarkdownRenderer::render_transcript_with_math(id, source, self.profile, math)?
+    /// Update suggestion sources for a file and invalidate any completed highlights.
+    pub fn refresh_suggestions(
+        &mut self,
+        path: &str,
+        source: Option<String>,
+        applied: Option<&TargetId>,
+    ) {
+        let buffer = source.map(Arc::<str>::from);
+        for job in self.syntax.values_mut() {
+            let Some(proposal) = &job.suggestion else {
+                continue;
+            };
+            if proposal.edit.path != path {
+                continue;
             }
-            None => MarkdownRenderer::render_transcript(id, source, self.profile)?,
-        })
-    }
-
-    pub fn literal(&self, id: BlockId, source: &str, indent: usize) -> Result<BufferBlock> {
-        id.validate()?;
-        let block = BufferBlock {
-            id,
-            text: BufferText::from_rows(
-                self.profile
-                    .wrap_plain(source, indent.min(self.profile.columns() - 1))?,
-            )?,
-            metadata: BlockMetadata::default(),
-        };
-        Ok(block)
-    }
-
-    /// Mark the boundary between inherited history and the fork's own messages.
-    pub fn fork_divider(&self, id: BlockId, parent: &str, age: &str) -> Result<BufferBlock> {
-        let width = self.profile;
-        let parent = parent.replace(['\t', '\r', '\n'], " ");
-        let suffix = format!(" · {age}");
-        let fixed = width.cells("─ Forked from  ─", 0)?;
-        let with_age = fixed + width.cells(&suffix, 0)?;
-        let label = if width.columns() > with_age {
-            let name = width.inset(with_age).clip_plain(&parent, "…")?;
-            format!("Forked from {name}{suffix}")
-        } else {
-            width.clip_plain(&format!("Forked from {parent}"), "…")?
-        };
-        let spare = width.columns() - width.cells(&label, 0)?;
-        let rule = width.cells("─", 0)?.max(1);
-        let line = if spare >= 2 * rule + 2 {
-            let count = (spare - 2) / rule;
-            let left = "─".repeat(count / 2);
-            let right = "─".repeat(count - count / 2);
-            format!("{left} {label} {right}")
-        } else {
-            label
-        };
-        let mut block = self.literal(id, &line, 0)?;
-        append_decoration(&mut block, 0, 0, line.len(), "ForgeMuted");
-        Ok(block)
-    }
-
-    /// Render the visible heading of a notice, with wrapped rows aligned under its label.
-    pub fn notice_heading(&self, id: BlockId, label: &str) -> Result<BufferBlock> {
-        let mut block = self.literal(id, &format!("◇ {label}"), 2)?;
-        Self::heading_marker(&mut block, "ForgeText");
-        Ok(block)
-    }
-
-    /// Present the action before the reason without changing the recorded continuation.
-    pub fn continuation_heading(reason: &str) -> &str {
-        match reason {
-            "The planning exchange ended without submitting a plan" => {
-                "Continuing plan: The previous exchange ended without submitting a plan"
+            job.refresh += 1;
+            job.buffer = buffer.clone();
+            job.applied = applied == Some(&proposal.target);
+            if self.highlight_state.get(&job.target) == Some(&HighlightState::Ready) {
+                self.highlight_state.remove(&job.target);
             }
-            "The active task requires another exchange" => "Continuing goal",
-            "The accepted plan requires another execution phase" => {
-                "Continuing execution: The accepted plan requires another phase"
+        }
+    }
+
+    /// Claim the current document's highlight queue until the caller drops the token.
+    pub fn reserve_highlight_worker(&mut self) -> Option<(DocumentId, Arc<()>)> {
+        if self.highlight_worker.upgrade().is_some() {
+            return None;
+        }
+        let token = Arc::new(());
+        self.highlight_worker = Arc::downgrade(&token);
+        Some((self.id().clone(), token))
+    }
+
+    /// Check whether the token still belongs to this document's highlight worker.
+    pub fn owns_highlight_worker(&self, token: &Arc<()>) -> bool {
+        self.highlight_worker.ptr_eq(&Arc::downgrade(token))
+    }
+
+    /// Check whether a scope selection follows the latest applied selection.
+    pub fn selection_is_newer(&self, sequence: u64) -> bool {
+        sequence > self.selection_sequence
+    }
+
+    /// Record the sequence of a scope selection that finished successfully.
+    pub fn record_selection(&mut self, sequence: u64) {
+        self.selection_sequence = sequence;
+    }
+
+    /// Defer visible section updates until the next flush.
+    pub fn enable_batching(&mut self) {
+        self.batch_section_refresh = true;
+    }
+
+    /// Check whether pending source changes can be combined before rendering.
+    pub fn batches_changes(&self) -> bool {
+        self.batch_section_refresh
+    }
+
+    /// Get the reason the transcript must be reopened.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Mark the transcript for reopening after an edit fails to produce a consistent view.
+    pub fn invalidate(&mut self, diagnostic: String) -> TranscriptError {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.failure = Some(diagnostic.clone());
+        TranscriptError::RequiresReopen(diagnostic)
+    }
+
+    /// Open a tool output document for a retained call within this transcript.
+    pub fn open_tool_output(
+        &mut self,
+        document: DocumentId,
+        call: DisplayId,
+    ) -> Result<BufferSnapshot> {
+        ensure!(
+            document != self.transcript_id && !self.output.contains_key(&document),
+            "tool document identity is already used"
+        );
+        let tool = self
+            .sections
+            .nodes
+            .tool
+            .get(&call)
+            .context("saved tool output is unavailable")?;
+        let output = OutputDocument::new(document.clone(), tool.complete_snapshot())?;
+        let snapshot = output.snapshot();
+        self.output.insert(document, output);
+        Ok(snapshot)
+    }
+
+    /// Get the current tool output frame if this document belongs to a retained call.
+    pub fn tool_output_snapshot(&self, document: &DocumentId) -> Option<BufferSnapshot> {
+        self.output.get(document).map(OutputDocument::snapshot)
+    }
+
+    /// Append the next available tool output page at the requested revision.
+    pub fn demand_tool_output(
+        &mut self,
+        document: &DocumentId,
+        revision: DocumentRevision,
+    ) -> Result<OutputPage> {
+        self.output
+            .get_mut(document)
+            .context("unknown tool output document")?
+            .demand(revision)
+    }
+
+    /// Export the retained output to a file owned by the tool document.
+    pub fn export_tool_output(&mut self, document: &DocumentId) -> Result<std::path::PathBuf> {
+        self.output
+            .get_mut(document)
+            .context("unknown tool output document")?
+            .export()
+    }
+
+    /// Release one tool document and its export if it belongs to this transcript.
+    pub fn close_tool_output(&mut self, document: &DocumentId) -> Result<bool> {
+        let Some(output) = self.output.get_mut(document) else {
+            return Ok(false);
+        };
+        output.close()?;
+        self.output.remove(document);
+        Ok(true)
+    }
+
+    /// Release owned tool documents and exports before closing the transcript.
+    pub fn close_tool_outputs(&mut self) -> Result<()> {
+        for output in self.output.values_mut() {
+            output.close()?;
+        }
+        self.output.clear();
+        Ok(())
+    }
+
+    /// Attach a view and report whether its width requires reflow.
+    pub fn open_view(&mut self, view: ViewId, width: WidthProfile) -> Result<bool> {
+        let reflow = self.views.open(view.clone(), width)?;
+        self.sections.register(view.clone());
+        self.input.entry(view).or_insert(InputSequence(0));
+        Ok(reflow)
+    }
+
+    /// Update a view's width and report whether it owns a changed layout width.
+    pub fn resize_view(&mut self, view: &ViewId, width: WidthProfile) -> Result<bool> {
+        Ok(self.views.resize(view, width)?)
+    }
+
+    /// Retire a view and report whether a remaining view takes over the layout.
+    pub fn close_view(&mut self, view: &ViewId) -> Result<bool> {
+        self.input.remove(view);
+        self.sections.close(&mut self.transcript, view);
+        self.update_sections()?;
+        Ok(self.views.close(view) && self.views.profile().is_some())
+    }
+
+    /// Resolve an input against the open document, preferring an expanded comparison's action.
+    pub fn activate(&mut self, input: &DocumentInput) -> Result<TranscriptAction> {
+        self.validate_input(input)?;
+        let target = input.target.as_ref().context("transcript input has no action")?;
+        let action = self
+            .diff
+            .action(target)
+            .or_else(|| self.action.get(target).cloned())
+            .context("transcript target is not actionable")?;
+        match action {
+            TranscriptAction::SourceLine { url, prefix } => {
+                let block = self
+                    .sections
+                    .document
+                    .document
+                    .block(&input.block)
+                    .context("source row is unavailable")?;
+                let padding = block
+                    .metadata
+                    .layout
+                    .as_ref()
+                    .map_or(0, |layout| layout.source_indent);
+                Ok(TranscriptAction::Url {
+                    url,
+                    column: Some(input.position.column.saturating_sub(padding + prefix)),
+                })
             }
-            "The task was resumed" => "Task resumed",
-            "The selected workflow was continued" => "Continuing selected workflow",
-            _ => reason,
+            file @ TranscriptAction::File { .. } => {
+                Ok(crate::diff_view::captured_file_action(self, &input.block).unwrap_or(file))
+            }
+            action => Ok(action),
         }
     }
 
-    pub fn heading_marker(block: &mut BufferBlock, capture: &str) {
-        if let Some(marker) = block.text.row(0).and_then(|row| {
-            HEADING_MARKERS
-                .iter()
-                .copied()
-                .find(|marker| row.starts_with(&format!("{marker} ")))
-        }) {
-            block.metadata.layout = Some(ContentLayout {
-                indent: 2,
-                source_indent: 0,
-                marker: Some(TextChunk {
-                    text: marker.into(),
-                    capture: capture.into(),
-                }),
-            });
-            block.metadata.conceal.push(Conceal {
-                range: TextRange {
-                    start: TextPosition { row: 0, column: 0 },
-                    end: TextPosition {
-                        row: 0,
-                        column: marker.len() + 1,
-                    },
-                },
-                replacement: String::new(),
-                line: false,
-                priority: 100,
-            });
-        }
-    }
-
-    /// Apply prompt styling to a saved question answer heading or discussion row.
-    pub fn question_prompt(block: &mut BufferBlock) {
-        Self::heading_marker(block, "ForgeHarnessPrompt");
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-            capture: "ForgeHarnessPrompt".into(),
-            priority: 100,
-        });
-    }
-
-    /// Preserve read icons, tool dots and diff hunk labels on expandable rows.
-    pub fn fold_marker(block: &mut BufferBlock) {
-        let layout = block.metadata.layout.get_or_insert(ContentLayout {
-            indent: 2,
-            source_indent: 0,
-            marker: None,
-        });
-        Self::fold_layout_marker(&block.text, layout);
-    }
-
-    pub fn fold_layout_marker(text: &forge_buffer::text::BufferText, layout: &mut ContentLayout) {
-        if layout
-            .marker
-            .as_ref()
-            .is_some_and(|marker| marker.text == "≡")
-        {
-            return;
-        }
-        let mut heading = text
-            .row_fragments(0)
-            .into_iter()
-            .flatten()
-            .flat_map(str::chars)
-            .skip_while(|character| character.is_whitespace());
-        let first = heading.next();
-        if first == Some('•') || (first == Some('@') && heading.next() == Some('@')) {
-            return;
-        }
-        let capture = layout
-            .marker
-            .as_ref()
-            .map_or("ForgeText", |marker| marker.capture.as_str())
-            .to_owned();
-        layout.marker = Some(TextChunk {
-            text: "▸".into(),
-            capture,
-        });
-    }
-
-    /// Gives wrapped events a closed fold while retaining their complete source and actions.
-    ///
-    /// The fold starts after `heading_rows`, which stay visible: one row for an event whose whole
-    /// text may fold behind its first line, or every wrapped row of a heading that must stay whole.
-    pub fn prepare_event(block: &mut BufferBlock, heading_rows: usize) {
-        if block.text.row_count() <= heading_rows.max(1)
-            || block.metadata.node.is_some()
-            || !block.metadata.fold.is_empty()
-            || block
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .is_none_or(|marker| !matches!(marker.text.as_str(), "◇" | "≡"))
-        {
-            return;
-        }
-        let identity = FoldId(block.id.0.clone());
-        block.metadata.fold.push(FoldRange::within_block(
-            block,
-            identity.clone(),
-            TextPosition { row: heading_rows.max(1), column: 0 },
-            true,
-        ));
-        block.metadata.node = Some(NodeState::new(
-            identity,
-            NodeKind::Group,
-            NodeDisplay::Heading,
-        ));
-        Self::fold_marker(block);
-    }
-
-    /// Synchronize the source glyph with the fold marker without shifting byte coordinates.
-    pub fn resolve_marker(block: &mut BufferBlock) -> Result<()> {
-        let Some(marker) = block
-            .metadata
-            .layout
-            .as_mut()
-            .and_then(|layout| layout.marker.as_mut())
-        else {
-            return Ok(());
-        };
-        if marker.text == "▸" && block.metadata.fold.is_empty() {
-            marker.text = "◇".into();
-        }
-        let Some(first) = block.text.row(0) else {
-            return Ok(());
-        };
-        if let Some(source_marker) = HEADING_MARKERS
-            .iter()
-            .find(|prefix| first.starts_with(&format!("{prefix} ")))
-            && !first.starts_with(&marker.text)
-        {
-            let mut rows = block
+    /// Admit a newer instruction from its view after checking the visible block and target.
+    pub fn validate_input(&mut self, input: &DocumentInput) -> Result<()> {
+        let document = &self.sections.document.document;
+        ensure!(
+            input.document == self.transcript_id && input.revision <= document.revision(),
+            "transcript input revision changed"
+        );
+        let sequence = self
+            .input
+            .get_mut(&input.view)
+            .context("unknown transcript view")?;
+        ensure!(
+            input.sequence > *sequence,
+            "stale transcript input sequence"
+        );
+        let block = document
+            .block(&input.block)
+            .context("transcript input block disappeared")?;
+        if input.revision == document.revision() {
+            let row = block
                 .text
-                .wire_rows()
+                .row(input.position.row)
+                .context("transcript input row disappeared")?;
+            ensure!(
+                row.is_char_boundary(input.position.column),
+                "transcript input column changed"
+            );
+            let target = block.target_at(input.position);
+            ensure!(
+                input.target.as_ref() == target,
+                "transcript input target changed"
+            );
+        } else {
+            ensure!(
+                can_activate_stale_target(input, block, &self.action),
+                "transcript input revision changed"
+            );
+        }
+        *sequence = input.sequence;
+        Ok(())
+    }
+
+    /// Find the nearest prompt and leave Previous unanchored when older history is needed.
+    pub fn navigate_prompt(
+        &self,
+        input: DocumentInput,
+        previous: bool,
+    ) -> Result<PromptNavigation> {
+        let current = self
+            .transcript
+            .document
+            .block_index(&input.block)
+            .context("transcript block disappeared")?;
+        let prompts = self
+            .entry
+            .values()
+            .flat_map(|entry| &entry.prompt)
+            .filter_map(|id| {
+                self.transcript
+                    .document
+                    .block_index(id)
+                    .map(|index| (index, id))
+            });
+        let selected = if previous {
+            let before = prompts
+                .clone()
+                .filter(|(index, _)| *index < current)
+                .max_by_key(|(index, _)| *index);
+            if before.is_some() || self.history_pending() {
+                before
+            } else {
+                prompts.min_by_key(|(index, _)| *index)
+            }
+        } else {
+            prompts
+                .clone()
+                .filter(|(index, _)| *index > current)
+                .min_by_key(|(index, _)| *index)
+                .or_else(|| prompts.max_by_key(|(index, _)| *index))
+        };
+        Ok(PromptNavigation {
+            input,
+            anchor: selected.map(|(_, id)| forge_buffer::block::BlockAnchor {
+                block: id.clone(),
+                position: forge_buffer::block::TextPosition { row: 0, column: 0 },
+            }),
+        })
+    }
+
+    pub fn begin_submission(&mut self, token: u64) -> Result<()> {
+        ensure!(
+            self.pending_submission.is_none(),
+            "prompt submission is already pending"
+        );
+        ensure!(
+            token > self.submission_sequence && token <= forge_buffer::MAX_COUNTER,
+            "prompt submission token is stale or invalid"
+        );
+        self.submission_sequence = token;
+        self.pending_submission = Some(token);
+        self.accepted_submission = None;
+        Ok(())
+    }
+    /// Record whether the queued request was admitted and release the pending attempt.
+    pub fn resolve_submission(
+        &mut self,
+        document: &DocumentId,
+        token: u64,
+        admitted: bool,
+    ) -> Result<Option<SubmissionUpdate>> {
+        if &self.transcript_id != document || self.pending_submission != Some(token) {
+            return Ok(None);
+        }
+        self.pending_submission = None;
+        if !admitted {
+            return Ok(None);
+        }
+        self.accepted_submission = Some(token);
+        Ok(Some(SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token,
+            state: SubmissionStatus::Accepted,
+        }))
+    }
+    /// Notify the composer that the accepted attempt should release its draft.
+    pub fn withdraw_submission(
+        &mut self,
+        document: &DocumentId,
+        token: u64,
+    ) -> Result<Option<SubmissionUpdate>> {
+        if &self.transcript_id != document || self.accepted_submission != Some(token) {
+            return Ok(None);
+        }
+        self.accepted_submission = None;
+        Ok(Some(SubmissionUpdate {
+            document: Some(document.0.clone()),
+            token,
+            state: SubmissionStatus::Withdrawn,
+        }))
+    }
+
+    /// Capture the first visible document and mark the accompanying status as published.
+    pub fn open_snapshots(&mut self) -> Result<(BufferSnapshot, BufferSnapshot)> {
+        let transcript = self.sections.document.snapshot()?;
+        let status = self.status.snapshot();
+        self.published_status_revision = Some(status.revision);
+        Ok((transcript, status))
+    }
+
+    /// Supply edits or a replacement snapshot and include status only when required.
+    pub fn sync(
+        &mut self,
+        revision: DocumentRevision,
+    ) -> Result<(Vec<&BufferPatch>, Option<BufferSnapshot>, Option<BufferSnapshot>)> {
+        let current = self.sections.document.document.revision();
+        ensure!(
+            revision <= current,
+            "transcript revision is ahead of the current buffer"
+        );
+        let mut cursor = revision;
+        let mut patch = Vec::new();
+        for (candidate, _) in &self.pending {
+            if candidate.next <= cursor {
+                continue;
+            }
+            if candidate.base != cursor {
+                break;
+            }
+            cursor = candidate.next;
+            patch.push(candidate);
+        }
+        let snapshot = if cursor == current {
+            None
+        } else {
+            patch.clear();
+            Some(self.sections.document.snapshot()?)
+        };
+        let revision = self.status.revision();
+        let status = (snapshot.is_some() || self.published_status_revision != Some(revision))
+            .then(|| self.status.snapshot());
+        self.published_status_revision = Some(revision);
+        Ok((patch, snapshot, status))
+    }
+
+    /// Reconcile a replacement scope with the canonical order of loaded history.
+    fn reflow(
+        &mut self,
+        mut entries: Vec<TranscriptEntry>,
+        revision: u64,
+        indexed: bool,
+    ) -> Result<()> {
+        if indexed {
+            entries.sort_by_key(|entry| {
+                self.transcript
+                    .entry_position(&entry.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        self.transcript.replace_scope(entries, revision)
+    }
+
+    /// Preserve the output cursor when a width change reuses the same captured tool.
+    fn reflow_tools(
+        &mut self,
+        mut tools: HashMap<crate::identity::DisplayId, crate::tool_output::ToolOutputView>,
+        width: WidthProfile,
+    ) -> bool {
+        for (id, output) in &mut tools {
+            if let Some(mut previous) = self.sections.nodes.tool.remove(id)
+                && previous.retain(output)
+            {
+                *output = previous;
+            }
+        }
+        self.sections.nodes.tool = tools;
+        let changed = self.last_width != width;
+        self.last_width = width;
+        changed
+    }
+
+    /// Update the rendered tool rows and their action targets together.
+    pub fn render_inline_output(
+        &mut self,
+        call_id: &DisplayId,
+        change: InlineOutputChange,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<()> {
+        let expanded = match change {
+            InlineOutputChange::Expansion(expanded) => expanded,
+            InlineOutputChange::Replacement => true,
+        };
+        let source = self
+            .sections
+            .nodes
+            .tool
+            .get_mut(call_id)
+            .context("inline tool source is missing")?;
+        let heading_id = BlockId(format!("{call_id}:tool"));
+        let previous_heading = self
+            .transcript
+            .document
+            .block(&heading_id)
+            .context("inline heading is missing")?;
+        let was_expanded = previous_heading
+            .metadata
+            .node
+            .as_ref()
+            .is_some_and(|node| node.expansion == Some(true));
+        if expanded {
+            source.load_check_log();
+        }
+        let entry_id = source.entry_id().to_owned();
+        let width = self.views.profile().unwrap_or(&self.last_width);
+        let output = crate::inline::InlineOutput::new(
+            width,
+            previous_heading,
+            *call_id,
+            source,
+            expanded,
+            limit,
+        )?;
+        let heading = output.heading(now_ms)?;
+        let chunks = output.chunks();
+        let identity = |chunk| output.identity(chunk);
+        let hidden_id = BlockId(format!("{call_id}:hidden"));
+        let removed_chunks = self
+            .transcript
+            .document
+            .block_index(&hidden_id)
+            .context("inline hidden anchor is missing")?
+            - self
+                .transcript
+                .document
+                .block_index(&identity(0))
+                .context("inline body anchor is missing")?;
+        let first_chunk =
+            if expanded && was_expanded && matches!(change, InlineOutputChange::Expansion(_)) {
+                removed_chunks.min(chunks)
+            } else {
+                0
+            };
+        let mut retired_target = HashSet::new();
+        for chunk in first_chunk..removed_chunks {
+            let block = self
+                .transcript
+                .document
+                .block(&identity(chunk))
+                .context("inline body is missing")?;
+            retired_target.extend(block.metadata.target.iter().map(|target| target.id.clone()));
+        }
+        let previous_hidden = self
+            .transcript
+            .document
+            .block(&hidden_id)
+            .context("inline hidden counter is missing")?;
+        retired_target.extend(
+            previous_hidden
+                .metadata
+                .target
                 .iter()
-                .map(|row| (*row).to_owned())
-                .collect::<Vec<_>>();
-            rows[0].replace_range(..source_marker.len(), &marker.text);
-            block.text = BufferText::from_rows(rows)?;
+                .map(|target| target.id.clone()),
+        );
+        let body = (first_chunk..chunks)
+            .map(|chunk| output.body(chunk))
+            .collect::<Result<Vec<_>>>()?;
+        let hidden = output.hidden()?;
+        let target = body
+            .iter()
+            .chain(std::iter::once(&hidden))
+            .flat_map(|block| block.metadata.target.iter().map(|target| target.id.clone()))
+            .collect::<Vec<_>>();
+        let mut changes = vec![TranscriptChange::Block {
+            block: heading.into(),
+        }];
+        if !body.is_empty() || first_chunk < removed_chunks {
+            changes.push(TranscriptChange::ToolBody {
+                entry_id: entry_id.clone(),
+                node: forge_buffer::identity::FoldId(format!("{call_id}:tool")),
+                anchor: if first_chunk < removed_chunks {
+                    identity(first_chunk)
+                } else {
+                    hidden_id
+                },
+                removed: removed_chunks - first_chunk,
+                block: body,
+            });
+        }
+        changes.push(TranscriptChange::Block {
+            block: hidden.into(),
+        });
+        if let Err(failure) = self.transcript.edit(changes) {
+            return Err(self.invalidate(format!("{failure:#}")));
+        }
+        let node = format!("{call_id}:tool");
+        if expanded {
+            self.sections.nodes.tool_limit.insert(node, limit);
+        } else {
+            self.sections.nodes.tool_limit.remove(&node);
+        }
+        let entry = self.entry.get_mut(&entry_id).context("inline output entry is missing")?;
+        for retired in retired_target {
+            self.action.remove(&retired);
+            entry.target.remove(&retired);
+        }
+        for added in target {
+            entry.target.insert(added.clone());
+            self.action.insert(added, crate::action::TranscriptAction::Tool { call_id: *call_id });
         }
         Ok(())
     }
 
-    /// Render a call's observed runtime and output without changing its saved title or output.
-    pub fn tool_preview(
-        &self,
-        id: BlockId,
-        target: TargetId,
-        heading: ToolHeading<'_>,
-        output: &ToolOutputPreview<'_>,
-    ) -> Result<BufferBlock> {
-        let ToolHeading {
-            shell,
-            kind,
-            elapsed_ms,
-            live_clock,
-            state,
-            title,
-            expanded,
-        } = heading;
-        id.validate()?;
-        target.validate()?;
-        let status = match state {
-            forge_exchange::turn::ToolState::Interrupted => " · Interrupted",
-            forge_exchange::turn::ToolState::Unknown => " · Unknown",
-            _ => "",
-        };
-        let mut row = vec![tool_heading(
-            self.profile,
-            kind,
-            title,
-            elapsed_ms,
-            live_clock.is_some(),
-            shell,
-            status,
-        )?];
-        let title_rows = row.len();
-        if expanded {
-            row.extend(tool_source_rows(self.profile, kind, title)?);
+    pub fn apply_activity(&mut self, blocks: Vec<forge_buffer::block::BufferBlock>) -> Result<()> {
+        for block in blocks {
+            self.transcript.replace_block(block)?;
         }
-        row.extend(tool_output_rows(self.profile, output, expanded)?);
-        let text = BufferText::from_rows(row)?;
-        let range = TextRange {
-            start: TextPosition { row: 0, column: 0 },
-            end: TextPosition {
-                row: text.row_count(),
-                column: 0,
-            },
-        };
-        range.validate(&text)?;
-        let mut clocks = Vec::new();
-        if let Some((started_at_ms, base_elapsed_ms)) = live_clock
-            && let Some(first_row) = text.row(0)
-        {
-            if kind == "check" {
-                clocks.push(LiveClock {
-                    row: 0,
-                    column: first_row.len(),
-                    started_at_ms: Some(started_at_ms),
-                    base_elapsed_ms,
-                    countdown_to_ms: None,
-                    prefix: " · ".into(),
-                    suffix: String::new(),
-                    width: None,
-                    capture: "ForgeText".into(),
-                });
-            } else if let Some(index) = first_row.find("• ") {
-                clocks.push(LiveClock {
-                    row: 0,
-                    column: index + "• ".len(),
-                    started_at_ms: Some(started_at_ms),
-                    base_elapsed_ms,
-                    countdown_to_ms: None,
-                    prefix: String::new(),
-                    suffix: " ".into(),
-                    width: Some(5),
-                    capture: "ForgeText".into(),
-                });
-            }
-        }
-        let mut block = BufferBlock {
-            id,
-            text,
-            metadata: BlockMetadata {
-                target: vec![TargetRange { id: target, range }],
-                clocks,
-                ..BlockMetadata::default()
-            },
-        };
-        decorate_tool_heading(&mut block, title_rows, kind, state, live_clock.is_some());
-        Self::heading_marker(&mut block, "ForgeText");
-        if block.text.row_count() > title_rows {
-            block.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition {
-                        row: title_rows,
-                        column: 0,
-                    },
-                    end: TextPosition {
-                        row: block.text.row_count(),
-                        column: 0,
-                    },
-                },
-                capture: "ForgeHarnessOutput".into(),
-                priority: 100,
-            });
-        }
-        Ok(block)
+        self.update_sections()
     }
-}
 
-fn tool_output_rows(
-    profile: LayoutWidth<'_>,
-    output: &ToolOutputPreview<'_>,
-    expanded: bool,
-) -> Result<Vec<String>> {
-    if expanded {
-        let mut row = Vec::new();
-        for (index, text) in output.row.iter().enumerate() {
-            row.extend(tool_body_rows(profile, text, index == 0)?);
+    pub fn flush(&mut self) -> Result<()> {
+        if self.section_refresh_pending {
+            self.transcript.combine_section_changes();
+            self.refresh_sections()?;
         }
-        if row.is_empty() {
-            row.extend(tool_body_rows(profile, "no output", true)?);
-        }
-        return Ok(row);
+        Ok(())
     }
-    Ok(Vec::new())
-}
-
-/// Wraps body content before adding its marker so long tokens cannot strand the marker.
-fn tool_body_rows(profile: LayoutWidth<'_>, text: &str, branch: bool) -> Result<Vec<String>> {
-    let margin = 3.min(profile.columns() - 1);
-    Ok(profile
-        .inset(margin)
-        .wrap_plain(text, 0)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, text)| {
-            let prefix = if branch && index == 0 && margin == 3 {
-                "└  ".into()
-            } else {
-                " ".repeat(margin)
+    fn retain_patch(&mut self, patch: BufferPatch) {
+        let bytes = estimate_patch_bytes(&patch);
+        while self.pending.len() >= 64 || self.pending_bytes + bytes > MAX_PENDING_BYTES {
+            let Some((_, removed)) = self.pending.pop_front() else {
+                break;
             };
-            format!("{prefix}{text}")
-        })
-        .collect())
-}
-
-/// Name a call as its row does: a command by its summary or unwrapped source, without the
-/// provider's shell wrapper, and any other call by its title, on one line.
-pub fn tool_display_title(kind: &str, title: &str, shell: Option<&str>) -> String {
-    let display = matches!(kind, "command" | "check").then(|| {
-        forge_shell::command::display_command(
-            title,
-            shell
-                .map(forge_shell::shell::CommandShell::from_executable)
-                .unwrap_or_default(),
-        )
-    });
-    let summary = if kind == "command" {
-        display.as_ref().and_then(|display| display.summary())
-    } else {
-        None
-    };
-    let title = summary.as_deref().unwrap_or_else(|| {
-        display
-            .as_ref()
-            .map_or(title, |display| display.source.as_str())
-    });
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Formats a bounded display title without changing the retained provider call.
-///
-/// A shell command's title is the command itself, so a command that never executed, such as a
-/// denied one, names its tool where the duration column shows `—`; without the name the column
-/// read as an empty gap before the dash.
-fn tool_heading(
-    profile: LayoutWidth<'_>,
-    kind: &str,
-    title: &str,
-    elapsed_ms: Option<u64>,
-    live_clock: bool,
-    shell: Option<&str>,
-    status: &str,
-) -> Result<String> {
-    let profile = if live_clock {
-        profile.inset(7.min(profile.columns().saturating_sub(4)))
-    } else {
-        profile
-    };
-    let status_width = profile.cells(status, 0)?;
-    let (profile, status) = if status_width <= profile.columns().saturating_sub(4) {
-        (profile.inset(status_width), status)
-    } else {
-        (profile, "")
-    };
-    let normalized = tool_display_title(kind, title, shell);
-    let full = if live_clock {
-        if kind == "check" {
-            format!("▸ {normalized}")
+            self.pending_bytes -= removed;
+        }
+        if bytes <= MAX_PENDING_BYTES {
+            self.pending_bytes += bytes;
+            self.pending.push_back((patch, bytes));
         } else {
-            format!("• {normalized}")
+            self.pending.clear();
+            self.pending_bytes = 0;
         }
-    } else {
-        let duration = tool_duration(elapsed_ms);
-        if kind == "check" && elapsed_ms.is_none() {
-            format!("▸ {normalized}")
-        } else if kind == "check" {
-            format!("▸ {normalized} · {}", duration.trim())
-        } else if kind == "command" && elapsed_ms.is_none() {
-            format!("• Shell {} {normalized}", duration.trim())
-        } else {
-            format!("• {duration} {normalized}")
-        }
-    };
-    if profile.cells(&full, 0)? <= profile.columns() {
-        return Ok(full + status);
     }
-    let mut prefix = String::new();
-    let mut closing = Vec::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut best = "…".to_owned();
-    for character in full.chars() {
-        prefix.push(character);
-        if kind == "tool_call" {
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if character == '\\' {
-                    escaped = true;
-                } else if character == '"' {
-                    quoted = false;
-                }
-            } else {
-                match character {
-                    '"' => quoted = true,
-                    '(' => closing.push(')'),
-                    '{' => closing.push('}'),
-                    '[' => closing.push(']'),
-                    ')' | '}' | ']' => {
-                        closing.pop();
-                    }
-                    _ => {}
-                }
+
+    /// Publish only visible section changes, coalescing source edits while batching.
+    pub fn update_sections(&mut self) -> Result<()> {
+        if self.batch_section_refresh {
+            self.section_refresh_pending = true;
+            return Ok(());
+        }
+        self.refresh_sections()
+    }
+
+    fn refresh_sections(&mut self) -> Result<()> {
+        self.section_refresh_pending = false;
+        if let Some(failure) = &self.failure {
+            return Err(TranscriptError::RequiresReopen(failure.clone()));
+        }
+        let patches = match self.sections.refresh(&mut self.transcript) {
+            Ok(patches) => patches,
+            Err(failure) => {
+                return Err(self
+                    .invalidate(format!("updating visible sections: {failure:#}"))
+                    .into());
             }
-        }
-        if escaped {
-            continue;
-        }
-        let suffix: String = closing.iter().rev().collect();
-        let candidate = format!("{prefix}…{}{suffix}", if quoted { "\"" } else { "" });
-        if profile.cells(&candidate, 0)? > profile.columns() {
-            break;
-        }
-        best = candidate;
-    }
-    Ok(best + status)
-}
-
-fn tool_source_rows(profile: LayoutWidth<'_>, kind: &str, title: &str) -> Result<Vec<String>> {
-    if kind == "tool_call" && title.contains('(') {
-        return tool_body_rows(profile, &format!("Call: {title}"), true);
-    }
-    if kind != "command" {
-        return Ok(Vec::new());
-    }
-    let display =
-        forge_shell::command::display_command(title, forge_shell::shell::CommandShell::default());
-    if display.summary().is_none() {
-        return Ok(Vec::new());
-    }
-    tool_body_rows(profile, &format!("Command: {title}"), true)
-}
-
-/// Color the row marker by the call's outcome; a stopped call is neither a success nor a failure.
-fn decorate_tool_heading(
-    block: &mut BufferBlock,
-    title_rows: usize,
-    kind: &str,
-    state: forge_exchange::turn::ToolState,
-    has_live_clock: bool,
-) {
-    use forge_exchange::turn::ToolState;
-    if let Some(column) = block.text.row(0).and_then(|text| text.find('•')) {
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column },
-                end: TextPosition {
-                    row: 0,
-                    column: column + '•'.len_utf8(),
-                },
-            },
-            capture: match state {
-                ToolState::Denied => "ForgeHarnessToolDenied",
-                ToolState::Failed => "ForgeHarnessToolFailure",
-                ToolState::Cancelled => "ForgeHarnessToolCancelled",
-                ToolState::Interrupted | ToolState::Unknown => "ForgeHarnessToolInterrupted",
-                ToolState::Running | ToolState::Completed => "ForgeHarnessToolSuccess",
-            }
-            .into(),
-            priority: 100,
-        });
-    }
-    match kind {
-        "command" => decorate_command(block, title_rows, has_live_clock),
-        "tool_call" => decorate_tool_call(block, title_rows, has_live_clock),
-        _ => {}
-    }
-}
-
-/// Skips the padded duration column so timing text never receives command or MCP styling.
-fn tool_content_start(text: &str, has_live_clock: bool) -> usize {
-    if has_live_clock {
-        return text.find("• ").map_or(0, |index| index + "• ".len());
-    }
-    let after_bullet = text.split_once("• ").map(|(_, tail)| tail).unwrap_or("");
-    let title = after_bullet
-        .trim_start()
-        .split_once(char::is_whitespace)
-        .map(|(_, title)| title.trim_start())
-        .unwrap_or("");
-    text.len() - title.len()
-}
-
-fn decorate_command(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
-    let mut expects_command = true;
-    for row in 0..title_rows {
-        let Some(text) = block.text.row(row).map(str::to_owned) else {
-            continue;
         };
-        let content_start = if row == 0 {
-            tool_content_start(&text, has_live_clock)
-        } else {
-            text.len() - text.trim_start().len()
-        };
-        for (start, token) in whitespace_tokens(&text[content_start..]) {
-            let capture = if expects_command {
-                "ForgeHarnessCommand"
-            } else if token.starts_with('-') {
-                "ForgeHarnessOption"
-            } else {
-                "ForgeHarnessArgument"
-            };
-            let start = content_start + start;
-            block.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition { row, column: start },
-                    end: TextPosition {
-                        row,
-                        column: start + token.len(),
-                    },
-                },
-                capture: capture.into(),
-                priority: 110,
-            });
-            expects_command = matches!(token, "|" | ";" | "&&");
+        for patch in patches {
+            self.retain_patch(patch);
         }
+        Ok(())
     }
 }
 
-fn decorate_tool_call(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
-    let mut in_arguments = false;
-    for row in 0..title_rows {
-        let Some(text) = block.text.row(row).map(str::to_owned) else {
-            continue;
-        };
-        let content_start = if row == 0 {
-            tool_content_start(&text, has_live_clock)
-        } else {
-            text.len() - text.trim_start().len()
-        };
-        let content = &text[content_start..];
-        let open = content.find('(');
-        let close = content.rfind(')');
-        if !in_arguments {
-            let name_end = open.unwrap_or(content.len());
-            if name_end > 0 {
-                append_decoration(
-                    block,
-                    row,
-                    content_start,
-                    content_start + name_end,
-                    "ForgeHarnessMcpName",
-                );
-            }
-            if let Some(open) = open {
-                in_arguments = true;
-                let argument_start = open + 1;
-                let argument_end = close.unwrap_or(content.len());
-                if argument_end > argument_start {
-                    append_decoration(
-                        block,
-                        row,
-                        content_start + argument_start,
-                        content_start + argument_end,
-                        "ForgeHarnessMcpArguments",
-                    );
-                }
-            }
-        } else {
-            let argument_end = close.unwrap_or(content.len());
-            if argument_end > 0 {
-                append_decoration(
-                    block,
-                    row,
-                    content_start,
-                    content_start + argument_end,
-                    "ForgeHarnessMcpArguments",
-                );
-            }
-        }
-        if close.is_some() {
-            in_arguments = false;
-        }
+/// Check whether the same target can be activated after its block has moved.
+fn can_activate_stale_target(
+    input: &DocumentInput,
+    block: &forge_buffer::block::BufferBlock,
+    actions: &HashMap<TargetId, TranscriptAction>,
+) -> bool {
+    if input.action != "activate" {
+        return false;
     }
+    let Some(target) = &input.target else {
+        return false;
+    };
+    let Some(action) = actions.get(target) else {
+        return false;
+    };
+    block.metadata.target.iter().any(|candidate| {
+        if &candidate.id != target {
+            return false;
+        }
+        match action {
+            TranscriptAction::SourceLine { .. } => block
+                .text
+                .row(candidate.range.start.row)
+                .is_some_and(|row| row.is_char_boundary(input.position.column)),
+            TranscriptAction::Tool { .. }
+            | TranscriptAction::Agent { .. }
+            | TranscriptAction::AgentExchange { .. }
+            | TranscriptAction::Url { .. } => true,
+            _ => false,
+        }
+    })
 }
 
-fn whitespace_tokens(text: &str) -> Vec<(usize, &str)> {
-    let mut token = Vec::new();
-    let mut start = None;
-    for (column, character) in text.char_indices() {
-        if character.is_whitespace() {
-            if let Some(start) = start.take() {
-                token.push((start, &text[start..column]));
-            }
-        } else if start.is_none() {
-            start = Some(column);
+/// Estimate wire byte size in O(1) per edit from patch field sizes without JSON serialization.
+fn estimate_patch_bytes(patch: &BufferPatch) -> usize {
+    const PATCH_BASE_OVERHEAD: usize = 160;
+    const TEXT_EDIT_OVERHEAD: usize = 80;
+    const ROW_JSON_OVERHEAD: usize = 4;
+    const BLOCK_EDIT_OVERHEAD: usize = 64;
+    const BLOCK_ID_OVERHEAD: usize = 3;
+    const METADATA_EDIT_OVERHEAD: usize = 128;
+    const METADATA_ITEM_OVERHEAD: usize = 96;
+    const FOLD_ITEM_OVERHEAD: usize = 128;
+
+    let mut bytes = PATCH_BASE_OVERHEAD.saturating_add(patch.document.0.len());
+    for edit in &patch.text_edit {
+        bytes = bytes
+            .saturating_add(TEXT_EDIT_OVERHEAD)
+            .saturating_add(edit.text.byte_count())
+            .saturating_add(edit.text.row_count().saturating_mul(ROW_JSON_OVERHEAD));
+    }
+    for edit in &patch.block_edit {
+        bytes = bytes.saturating_add(BLOCK_EDIT_OVERHEAD);
+        for id in &edit.inserted {
+            bytes = bytes
+                .saturating_add(id.0.len())
+                .saturating_add(BLOCK_ID_OVERHEAD);
         }
     }
-    if let Some(start) = start {
-        token.push((start, &text[start..]));
+    for id in &patch.removed_block {
+        bytes = bytes
+            .saturating_add(id.0.len())
+            .saturating_add(BLOCK_ID_OVERHEAD);
     }
-    token
+    for edit in &patch.metadata_edit {
+        let meta = &edit.metadata;
+        let item_count = meta
+            .decoration
+            .len()
+            .saturating_add(meta.visible_decoration.len())
+            .saturating_add(meta.source_highlight.len())
+            .saturating_add(meta.target.len())
+            .saturating_add(meta.markdown_segment.len())
+            .saturating_add(meta.thought.len())
+            .saturating_add(meta.conceal.len())
+            .saturating_add(meta.source_overlay.len())
+            .saturating_add(meta.editable_region.len())
+            .saturating_add(meta.gutter.len())
+            .saturating_add(meta.collapse.len())
+            .saturating_add(meta.section.len())
+            .saturating_add(meta.source_lines.len())
+            .saturating_add(meta.gaps.len());
+        bytes = bytes
+            .saturating_add(METADATA_EDIT_OVERHEAD)
+            .saturating_add(edit.block.0.len())
+            .saturating_add(item_count.saturating_mul(METADATA_ITEM_OVERHEAD))
+            .saturating_add(meta.fold.len().saturating_mul(FOLD_ITEM_OVERHEAD))
+            .saturating_add(meta.prompt_preview.as_ref().map_or(0, String::len));
+    }
+    bytes
 }
 
-fn append_decoration(block: &mut BufferBlock, row: usize, start: usize, end: usize, capture: &str) {
-    block.metadata.decoration.push(Decoration {
-        range: TextRange {
-            start: TextPosition { row, column: start },
-            end: TextPosition { row, column: end },
-        },
-        capture: capture.into(),
-        priority: 110,
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_buffer::block::BlockMetadata;
+    use forge_buffer::identity::BlockId;
+    use forge_buffer::patch::{BlockOrderEdit, MetadataEdit, TextEdit};
+    use forge_buffer::text::BufferText;
+
+    fn sample_patch(base: u64, text_len: usize) -> BufferPatch {
+        let text = BufferText::from_rows([&"x".repeat(text_len)]).unwrap();
+        BufferPatch {
+            document: DocumentId("doc".into()),
+            base: DocumentRevision(base),
+            next: DocumentRevision(base + 1),
+            base_rows: 1,
+            next_rows: 1,
+            base_blocks: 1,
+            next_blocks: 1,
+            text_edit: vec![TextEdit {
+                start_row: 0,
+                removed_rows: 1,
+                text,
+                append_column: None,
+            }],
+            metadata_edit: vec![MetadataEdit {
+                block: BlockId("block-1".into()),
+                row_count: 1,
+                metadata: BlockMetadata::default(),
+            }],
+            removed_block: Vec::new(),
+            block_edit: vec![BlockOrderEdit {
+                start_block: 0,
+                removed_blocks: 1,
+                inserted: vec![BlockId("block-1".into())],
+            }],
+        }
+    }
+
+    #[test]
+    fn estimate_patch_bytes_tracks_text_and_evicts_over_budget() -> Result<()> {
+        let small = sample_patch(0, 128);
+        let large = sample_patch(1, 512 * 1024);
+        assert!(estimate_patch_bytes(&large) > estimate_patch_bytes(&small));
+        assert!(estimate_patch_bytes(&large) >= 512 * 1024);
+
+        let transcript = EntryDocument::initialize(
+            DocumentId("doc".into()),
+            "session".into(),
+            0,
+            Vec::new(),
+        )?;
+        let mut presentation = Transcript::new(
+            DocumentId("doc".into()),
+            ViewId("view".into()),
+            WidthProfile::default(),
+            transcript,
+            DisplayRegistry::default(),
+        )?;
+
+        for index in 0..6u64 {
+            presentation.retain_patch(sample_patch(index, 512 * 1024));
+            assert!(presentation.pending_bytes <= MAX_PENDING_BYTES);
+        }
+        assert!(presentation.pending.len() < 6);
+
+        presentation.retain_patch(sample_patch(6, MAX_PENDING_BYTES + 1));
+        assert!(presentation.pending.is_empty());
+        assert_eq!(presentation.pending_bytes, 0);
+        Ok(())
+    }
 }

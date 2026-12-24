@@ -28,14 +28,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::InputRetract);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -55,7 +50,7 @@ impl MockProvider {
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         match request.authorization {
@@ -69,7 +64,7 @@ impl MockProvider {
                 if !matches!(settlement.result().outcome(), TurnOutcome::Interrupted) {
                     InputRetractOutcome::Unavailable(InputRetractUnavailable::NotCancelled)
                 } else if !session
-                    .receipts
+                    .accepted_inputs
                     .lock()
                     .await
                     .contains_key(&(request.submission_id.clone(), request.attempt_id.clone()))
@@ -93,7 +88,7 @@ impl MockProvider {
             }
         };
         if matches!(outcome, InputRetractOutcome::Retracted { .. }) {
-            operation.dispatch(ProviderOperation::InputRetract)?;
+            operation.start(ProviderOperation::InputRetract)?;
             session.history_boundary.lock().await.take();
         }
         Ok(outcome)

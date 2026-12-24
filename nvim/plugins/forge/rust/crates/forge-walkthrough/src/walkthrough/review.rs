@@ -4,7 +4,7 @@ use forge_diff::source::DocumentPair;
 use forge_diff::{DisplayState, engine::DiffEngine};
 use forge_diff_view::cursor::DisplayCursor;
 use forge_diff_view::{
-    source_projection::{SourceDiffElement, SourceDiffProjection, hunk_anchor, row_anchor},
+    source_diff::{SourceDiffElement, SourceDiffView, hunk_anchor, row_anchor},
     view::{DiffViewAction, DiffViewOptions},
 };
 use forge_git::{
@@ -22,7 +22,7 @@ pub(super) struct ReviewExcerpt {
     block: Vec<BufferBlock>,
     target: HashMap<TargetId, usize>,
     anchor: usize,
-    projection: Option<SourceDiffProjection>,
+    source_view: Option<SourceDiffView>,
     section: HashMap<FoldId, String>,
     side: SourceSide,
     original: Option<(Vec<BufferBlock>, HashMap<TargetId, usize>)>,
@@ -56,13 +56,13 @@ impl ReviewExcerpt {
             self.section.clear();
             return Ok(());
         }
-        let Some(projection) = &self.projection else {
+        let Some(source_view) = &self.source_view else {
             return Ok(());
         };
         let side = self.side;
         let mut target = HashMap::new();
         let mut section = HashMap::new();
-        let mut block = projection.render("walkthrough:review", |element, block| {
+        let mut block = source_view.render("walkthrough:review", |element, block| {
             let coordinate = match element {
                 SourceDiffElement::Row(row) => match side {
                     SourceSide::Old => row.old_coordinate().map(|coordinate| coordinate.line),
@@ -95,7 +95,7 @@ impl ReviewExcerpt {
             }
             Ok(())
         })?;
-        if projection.more() {
+        if source_view.more() {
             block.push(BufferBlock {
                 id: BlockId("walkthrough:review:more".into()),
                 text: BufferText::from_rows(["Additional diff rows are available"])?,
@@ -109,9 +109,9 @@ impl ReviewExcerpt {
     }
 }
 
+/// Review patch and the controls it reflects.
 #[derive(Serialize)]
-/// Publishes a prepared review patch and its controls as one native result.
-pub struct ReviewDelivery {
+pub struct WalkthroughReviewUpdate {
     pub patch: Option<BufferPatch>,
     pub diff_view: DiffViewOptions,
     pub more: bool,
@@ -148,19 +148,19 @@ impl WalkthroughService {
                 && annotation
                     .review
                     .as_ref()
-                    .and_then(|review| review.projection.as_ref())
-                    .is_some_and(|projection| projection.more()),
+                    .and_then(|review| review.source_view.as_ref())
+                    .is_some_and(|source_view| source_view.more()),
         })
     }
 
     /// Prepare controls or deferred source rows outside the document lock, then publish atomically.
-    /// Invalid inputs, closed annotations, and preparation failures preserve the usable projection.
+    /// Invalid inputs, closed annotations, and preparation failures preserve the current diff view.
     pub async fn review_input(
         &self,
         parent: &DocumentId,
         input: DocumentInput,
         syntax: &Arc<SourceAnalysis>,
-    ) -> Result<ReviewDelivery> {
+    ) -> Result<WalkthroughReviewUpdate> {
         let owner = self.get(parent)?;
         let (request, identity, operation, gap) = {
             let mut document = owner.lock().expect("walkthrough document");
@@ -229,7 +229,7 @@ impl WalkthroughService {
                         .get(&input.document)
                         .context("Walkthrough review was closed")?;
                     if request.is_some_and(|request| annotation.diff_view.requested() != request) {
-                        return Ok(review_delivery(annotation, None));
+                        return Ok(review_update(annotation, None));
                     }
                     ensure!(
                         request.is_some() || annotation.buffer.revision() == input.revision,
@@ -264,25 +264,25 @@ impl WalkthroughService {
                 let action = input.action.clone();
                 permit.submit(move |_| {
                     let prepared = (|| -> Result<_> {
-                        if let Some(projection) = &excerpt.projection {
-                            let mut projection = projection.reconfigure(options)?;
+                        if let Some(source_view) = &excerpt.source_view {
+                            let mut source_view = source_view.reconfigure(options)?;
 
                             let limits = forge_diff_view::view::page_limits();
                             if let Some(gap) = gap {
-                                projection.expand_gap(&gap)?;
+                                source_view.expand_gap(&gap)?;
                             } else if let Some(identity) = identity {
-                                projection.declaration(
+                                source_view.declaration(
                                     &identity,
                                     action != "source_collapse",
                                     limits,
                                 )?;
-                            } else if !projection.materialized() || action == "demand" {
-                                projection.prepare(limits)?;
+                            } else if !source_view.materialized() || action == "demand" {
+                                source_view.prepare(limits)?;
                             }
-                            excerpt.projection = Some(projection);
+                            excerpt.source_view = Some(source_view);
                         }
                         excerpt.render(options)?;
-                        let mut blocks = project_annotation(&content, &anchor, stale, &width)?;
+                        let mut blocks = render_annotation(&content, &anchor, stale, &width)?;
                         excerpt.prepend(&mut blocks)?;
                         let patch = buffer.splice(0..buffer.block_count(), blocks)?;
                         Ok((excerpt, buffer, patch))
@@ -291,7 +291,7 @@ impl WalkthroughService {
                 });
                 let prepared = prepared_receiver
                     .await
-                    .context("Walkthrough projection worker ended");
+                    .context("Walkthrough render worker ended");
                 ticket.completed().await;
                 let (excerpt, buffer, patch) = prepared??;
                 let mut document = owner.lock().expect("walkthrough document");
@@ -301,11 +301,11 @@ impl WalkthroughService {
                     .get_mut(&input.document)
                     .context("Walkthrough review was closed")?;
                 if request.is_some_and(|request| annotation.diff_view.requested() != request) {
-                    return Ok(review_delivery(annotation, None));
+                    return Ok(review_update(annotation, None));
                 }
                 ensure!(
                     annotation.buffer.revision() == base,
-                    "Walkthrough layout changed during projection preparation"
+                    "Walkthrough layout changed while preparing the diff view"
                 );
                 if let Some(request) = request {
                     ensure!(
@@ -315,7 +315,7 @@ impl WalkthroughService {
                 }
                 annotation.review = Some(excerpt);
                 annotation.buffer = buffer;
-                Ok(review_delivery(annotation, patch))
+                Ok(review_update(annotation, patch))
             }
             .await;
             if result.is_err()
@@ -330,10 +330,10 @@ impl WalkthroughService {
         });
         receiver
             .await
-            .context("Walkthrough projection task ended")?
+            .context("Walkthrough render task ended")?
     }
 
-    pub async fn project_review(
+    pub async fn render_review(
         &self,
         input: &DocumentInput,
         annotation_id: &DocumentId,
@@ -342,7 +342,7 @@ impl WalkthroughService {
         syntax: &Arc<SourceAnalysis>,
     ) -> Result<()> {
         let owner = self.get(&input.document)?;
-        let (repository, observed, old_side) = {
+        let (repository, snapshot, old_side) = {
             let document = owner.lock().expect("walkthrough document");
             document.admission.check()?;
             let &(task, subtask, item) = document
@@ -355,7 +355,7 @@ impl WalkthroughService {
                     .observation
                     .path
                     .iter()
-                    .find(|observed| observed.change.path == change.path)
+                    .find(|snapshot| snapshot.change.path == change.path)
                     .cloned(),
                 matches!(
                     document.artifact.tasks[task].subtasks[subtask].changes[item].action,
@@ -367,7 +367,7 @@ impl WalkthroughService {
             block: Vec::new(),
             target: HashMap::new(),
             anchor: change.row,
-            projection: None,
+            source_view: None,
             section: HashMap::new(),
             side: if old_side {
                 SourceSide::Old
@@ -379,8 +379,8 @@ impl WalkthroughService {
         };
         let width = WidthProfile::default();
         let pair = if !change.stale {
-            if let Some(observed) = observed {
-                let old = match &observed.change.state {
+            if let Some(snapshot) = snapshot {
+                let old = match &snapshot.change.state {
                     PathState::Tracked { head, .. } if !head.object.is_null() => {
                         acquired_source(
                             &repository,
@@ -395,7 +395,7 @@ impl WalkthroughService {
                     _ => crate::error::bail!("Walkthrough review requires a resolved file"),
                 };
                 let new = if old_side {
-                    if matches!(observed.worktree, WorktreeStamp::Missing) {
+                    if matches!(snapshot.worktree, WorktreeStamp::Missing) {
                         SourceVersion::new(Vec::new(), Representation::Raw)?
                     } else {
                         let content = repository
@@ -415,7 +415,7 @@ impl WalkthroughService {
                             crate::error::bail!("Walkthrough worktree is unavailable: {content:?}")
                         };
                         ensure!(
-                            matches!(&content.origin, ContentOrigin::Worktree { stamp, .. } if stamp == &observed.worktree),
+                            matches!(&content.origin, ContentOrigin::Worktree { stamp, .. } if stamp == &snapshot.worktree),
                             "Walkthrough source changed after opening; reopen the walkthrough before navigating"
                         );
                         content.source
@@ -439,7 +439,7 @@ impl WalkthroughService {
             let mut old_syntax = None;
             let mut new_syntax = None;
             if let Some(language) = SyntaxLanguage::for_path(&change.path.display_label()) {
-                let (old, new, diagnostic) = forge_diff_view::projection::optional_syntax_pair(
+                let (old, new, diagnostic) = forge_diff_view::blocks::optional_syntax_pair(
                     &syntax,
                     ParseRequest {
                         source: pair.old().clone(),
@@ -467,14 +467,14 @@ impl WalkthroughService {
                 .analyze_one(WorkPriority::Visible)
                 .await?;
             let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
-            excerpt.projection = Some(SourceDiffProjection::new(
+            excerpt.source_view = Some(SourceDiffView::new(
                 analysis.clone(),
                 old_syntax.clone(),
                 new_syntax.clone(),
                 Default::default(),
             ));
             let navigation_scope = excerpt
-                .projection
+                .source_view
                 .as_ref()
                 .expect("prepared review comparison")
                 .navigation_scope("walkthrough:review");
@@ -543,7 +543,7 @@ impl WalkthroughService {
                 if change.stale {
                     "Captured source from the artifact revision."
                 } else {
-                    "Captured source. No working-tree diff was observed for this file."
+                    "Captured source. This file had no working-tree diff."
                 },
                 &width,
             )?;
@@ -561,7 +561,7 @@ impl WalkthroughService {
             .get_mut(annotation_id)
             .context("Walkthrough review was closed")?;
         excerpt.original = Some((excerpt.block.clone(), excerpt.target.clone()));
-        let mut blocks = project_annotation(
+        let mut blocks = render_annotation(
             &annotation.content,
             &annotation.anchor,
             annotation.stale,
@@ -666,19 +666,20 @@ fn validate_review_input(annotation: &WalkthroughAnnotation, input: &DocumentInp
     Ok(())
 }
 
-fn review_delivery(
+fn review_update(
     annotation: &WalkthroughAnnotation,
     patch: Option<BufferPatch>,
-) -> ReviewDelivery {
-    ReviewDelivery {
+) -> WalkthroughReviewUpdate {
+    let diff_view = annotation.diff_view.committed();
+    WalkthroughReviewUpdate {
         patch,
-        diff_view: annotation.diff_view.committed(),
-        more: annotation.diff_view.committed() != DiffViewOptions::default()
+        diff_view,
+        more: diff_view != DiffViewOptions::default()
             && annotation
                 .review
                 .as_ref()
-                .and_then(|review| review.projection.as_ref())
-                .is_some_and(|projection| projection.more()),
+                .and_then(|review| review.source_view.as_ref())
+                .is_some_and(|source_view| source_view.more()),
     }
 }
 

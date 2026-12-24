@@ -7,17 +7,17 @@ use std::collections::HashSet;
 
 pub(crate) fn reconcile(
     document: &mut StatusDocument,
-    observed_head: &forge_git::snapshot::HeadState,
-    observed_path: &[forge_git::snapshot::ObservedPath],
+    displayed_head: &forge_git::snapshot::HeadState,
+    path_snapshots: &[forge_git::snapshot::PathSnapshot],
     context: Option<crate::context::StatusContext>,
     ignored: crate::ignored::IgnoredPathSet,
 ) -> Result<Option<StatusDelta>> {
     document._admission.check()?;
     let before = document.snapshot();
-    let selection = crate::mutation::SelectionVersion::capture(document);
+    let selection = crate::selection::SelectionVersion::capture(document);
     let mut sequence = document.sequence;
     let (order, mut file, mut retained_bytes) =
-        inventory(observed_path, &ignored, &document.file, &mut sequence)?;
+        inventory(path_snapshots, &ignored, &document.file, &mut sequence)?;
     retained_bytes += context_cost(context.as_ref())
         + document
             .local_path
@@ -58,7 +58,7 @@ pub(crate) fn reconcile(
     document
         .hunk
         .retain(|_, hunk| unchanged.contains(&hunk.file));
-    document.observed_head = observed_head.clone();
+    document.displayed_head = displayed_head.clone();
     document.context = context;
     document.ignored = ignored;
     document.retained_bytes = retained_bytes;
@@ -67,7 +67,7 @@ pub(crate) fn reconcile(
         return Ok(None);
     }
     document.revision = next_revision;
-    crate::mutation::remember(document, selection);
+    crate::selection::remember(document, selection);
     Ok(Some(delta(&before, &document.snapshot())))
 }
 
@@ -230,18 +230,18 @@ fn dense_order(
     (merged, edits)
 }
 
-/// Reconcile the observed sides of known paths. Positions in the emitted edits
+/// Reconcile the current snapshots of known paths. Positions in the emitted edits
 /// refer to the base order, even when several paths enter at the same offset.
 pub(crate) fn paths(
     doc: &mut StatusDocument,
     old: &[forge_buffer::identity::TargetId],
-    observed: &[forge_git::snapshot::ObservedPath],
+    path_snapshots: &[forge_git::snapshot::PathSnapshot],
 ) -> Result<(Vec<SectionEdit>, Vec<forge_buffer::identity::TargetId>)> {
     use crate::document::{inventory_for, section_rank};
     use std::collections::BTreeMap;
     let mut sequence = doc.sequence;
     let (order, mut files, _) = inventory_for(
-        observed,
+        path_snapshots,
         &doc.ignored,
         old.iter().map(|id| &doc.file[id]),
         &mut sequence,
@@ -361,8 +361,8 @@ fn same_source(previous: &FileTarget, next: &FileTarget) -> bool {
         return false;
     }
     if next.section != StatusSection::Staged
-        && (previous.stamp == forge_git::snapshot::WorktreeStamp::Unobserved
-            || next.stamp == forge_git::snapshot::WorktreeStamp::Unobserved)
+        && (previous.stamp == forge_git::snapshot::WorktreeStamp::Unchecked
+            || next.stamp == forge_git::snapshot::WorktreeStamp::Unchecked)
     {
         return false;
     }

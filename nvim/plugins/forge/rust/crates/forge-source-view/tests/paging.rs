@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use forge_buffer::{
     block::TextPosition,
-    delivery::BodyState,
+    BodyState,
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
 };
@@ -31,10 +31,10 @@ async fn source_paging_preserves_rows_and_retires_view_sequences() -> Result<()>
         position: TextPosition { row: 0, column: 0 },
         target: None,
     };
-    let delivery = service.demand(input.clone()).await?;
-    assert_eq!(delivery.state, BodyState::Ready);
-    assert!(!delivery.more);
-    let patch = delivery.patch.expect("the last row requires a patch");
+    let update = service.demand(input.clone()).await?;
+    assert_eq!(update.state, BodyState::Ready);
+    assert!(!update.more);
+    let patch = update.patch.expect("the last row requires a patch");
     patch.validate()?;
     assert_eq!(patch.base, input.revision);
     let snapshot = service.snapshot(&id).await?;

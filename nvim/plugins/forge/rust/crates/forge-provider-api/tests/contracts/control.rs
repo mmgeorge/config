@@ -4,7 +4,7 @@ use forge_provider_api::control::{ProviderTools, ToolCall, ToolCallId};
 
 /// Unsupported observed-child execution must not reuse the root tool authority.
 #[tokio::test]
-async fn observed_child_tools_deny_by_default_without_calling_root() {
+async fn child_tools_deny_by_default_without_calling_root() {
     struct RootTools;
     #[async_trait]
     impl ProviderTools for RootTools {
@@ -29,11 +29,11 @@ async fn observed_child_tools_deny_by_default_without_calling_root() {
     );
     let child = forge_provider_api::TurnAddress {
         thread_id: child_scope.thread_id.clone(),
-        turn_id: child_scope.turn_id().unwrap(),
+        turn_id: child_scope.turn_id.clone(),
         scope: child_scope,
     };
     let result = RootTools
-        .call_observed_child(
+        .call_child_tool(
             &parent,
             &child,
             ToolCall {
@@ -47,5 +47,5 @@ async fn observed_child_tools_deny_by_default_without_calling_root() {
         )
         .await;
     assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
-        if failure.kind() == forge_provider_api::ProviderFailureKind::Authorization));
+        if failure.kind() == forge_provider_api::ProviderErrorKind::Authorization));
 }

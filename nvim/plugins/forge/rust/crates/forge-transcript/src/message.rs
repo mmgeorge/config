@@ -1,11 +1,11 @@
+use crate::blocks;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::{Context, Result};
-use crate::transcript::TranscriptRenderer;
 use forge_buffer::block::{
-    BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
-    TextPosition, TextRange,
+    BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange, TextPosition,
+    TextRange,
 };
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle};
 use forge_buffer::text::BufferText;
@@ -18,8 +18,6 @@ use forge_buffer::{
 };
 use forge_markdown::markdown::{MarkdownLink, RenderedMarkdown};
 use forge_markdown::markdown::{MarkdownRenderer, MarkdownSourceTail, MarkdownSuffixReplacement};
-
-const RESPONSE_LINES: usize = 3;
 
 /// Choose the Markdown treatment before measuring the prose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +33,7 @@ impl MarkdownRole {
     /// Keep provisional and ungrouped final prose plain until the exchange places it.
     pub fn activity(message: &forge_exchange::turn::Message, grouped: bool) -> Self {
         if message.role().is_none()
-            || (!grouped && message.delivery() == forge_exchange::turn::MessageDelivery::Final)
+            || (!grouped && message.display() == forge_exchange::turn::MessageDisplay::Response)
         {
             Self::Message
         } else {
@@ -44,7 +42,7 @@ impl MarkdownRole {
     }
 }
 
-/// Render the authored message at its current margin before projecting source attachments.
+/// Render the authored message at its current margin before adding source attachments.
 pub fn render(
     block_id: BlockId,
     text: &str,
@@ -52,12 +50,12 @@ pub fn render(
     width: LayoutWidth<'_>,
     math: Option<&HashMap<String, String>>,
 ) -> Result<RenderedMarkdown> {
-    let renderer = TranscriptRenderer::new(width)?.with_math(math);
+    width.validate()?;
     let rendered = match role {
-        MarkdownRole::Response => renderer.response(block_id, text)?,
-        MarkdownRole::Commentary => renderer.commentary(block_id, text)?,
+        MarkdownRole::Response => blocks::response(width, block_id, text, math)?,
+        MarkdownRole::Commentary => blocks::commentary(width, block_id, text, math)?,
         MarkdownRole::Message => {
-            let mut rendered = renderer.render_markdown(block_id, text)?;
+            let mut rendered = blocks::render_markdown(width, block_id, text, math)?;
             rendered.block.metadata.markdown = true;
             rendered
         }
@@ -210,6 +208,72 @@ pub fn replace_suffix(
     Ok(Some((next, suffix.link)))
 }
 
+/// A Markdown continuation certified against the last block published at this width.
+pub struct RenderedTail {
+    id: BlockId,
+    layout: Option<ContentLayout>,
+    width: WidthProfile,
+    text: BufferText,
+    tail: MessageTail,
+}
+
+impl RenderedTail {
+    /// Bind the source boundary to the materialized block, including its role marker.
+    pub fn capture(
+        block: &BufferBlock,
+        width: &WidthProfile,
+        tail: MessageTail,
+    ) -> Self {
+        Self {
+            id: block.id.clone(),
+            layout: block.metadata.layout.clone(),
+            width: width.clone(),
+            text: block.text.clone(),
+            tail,
+        }
+    }
+
+    /// Advance the prefix only after a matching append. A mismatch requires a full redraw.
+    pub fn append(
+        &mut self,
+        previous: &BufferBlock,
+        source: &str,
+        append_from: usize,
+        width: &WidthProfile,
+    ) -> Result<TailEdit> {
+        if !self.matches(previous, width) {
+            return Ok(TailEdit::Reparse);
+        }
+        let change = self.tail.append(previous, source, append_from, width)?;
+        if let TailEdit::Replace(block) = &change {
+            self.text.clone_from(&block.text);
+        }
+        Ok(change)
+    }
+
+    /// Retain sealed Markdown rows while all display and source dependencies still match.
+    pub fn reparse(
+        &self,
+        previous: &BufferBlock,
+        source: &str,
+        append_from: usize,
+        width: &WidthProfile,
+    ) -> Result<Option<(MarkdownSuffixReplacement, MessageTail)>> {
+        if !self.matches(previous, width) {
+            return Ok(None);
+        }
+        Ok(self.tail.resolve_source(previous, source, append_from, width)?)
+    }
+
+    /// Check the visible predecessor independently of the timeline's source offset.
+    fn matches(&self, previous: &BufferBlock, width: &WidthProfile) -> bool {
+        self.id == previous.id
+            && self.layout == previous.metadata.layout
+            && self.width == *width
+            && self.text == previous.text
+    }
+}
+
 /// Certify a message's byte-identical append path or its last sealed Markdown boundary.
 pub struct MessageTail {
     offset: usize,
@@ -234,7 +298,7 @@ impl MessageTail {
     }
 
     /// Record the proof needed for a later append to reuse displayed text.
-    pub fn record_projection(
+    pub fn from_rendered(
         text: &str,
         trim_newlines: bool,
         source: Option<MarkdownSourceTail>,
@@ -256,14 +320,13 @@ impl MessageTail {
         &self,
         previous: &BufferBlock,
         source: &str,
-        append: &forge_exchange::MessageAppend,
+        append_from: usize,
         width: &WidthProfile,
     ) -> Result<Option<(MarkdownSuffixReplacement, Self)>> {
         let Some(tail) = self.source else {
             return Ok(None);
         };
-        if append.offset != self.offset || source.get(append.offset..) != Some(append.text.as_str())
-        {
+        if append_from != self.offset {
             return Ok(None);
         }
         let trimmed = if self.trim_newlines {
@@ -271,7 +334,7 @@ impl MessageTail {
         } else {
             source
         };
-        let Some((replacement, tail)) = tail.reparse_projected(
+        let Some((replacement, tail)) = tail.reparse_suffix(
             previous.id.clone(),
             trimmed,
             crate::heading::heading_width(width, previous),
@@ -280,55 +343,41 @@ impl MessageTail {
             return Ok(None);
         };
         Ok(
-            Self::record_projection(source, self.trim_newlines, Some(tail))
+            Self::from_rendered(source, self.trim_newlines, Some(tail))
                 .map(|next| (replacement, next)),
         )
     }
 
-    /// Append bytes directly when the full authored message still projects identically.
+    /// Extend the existing block when the new bytes preserve its Markdown layout.
     pub fn append(
         &mut self,
         previous: &BufferBlock,
-        append: &forge_exchange::MessageAppend,
+        source: &str,
+        append_from: usize,
         width: &WidthProfile,
     ) -> Result<TailEdit> {
-        self.append_at(previous, append, 0, width)
-    }
-
-    /// Extend an independent paragraph at its original message offset.
-    pub fn append_at(
-        &mut self,
-        previous: &BufferBlock,
-        append: &forge_exchange::MessageAppend,
-        start_offset: usize,
-        width: &WidthProfile,
-    ) -> Result<TailEdit> {
-        if !self.plain
-            || append.offset.checked_sub(start_offset) != Some(self.offset)
-            || previous.text.row_count() == 0
-        {
+        if !self.plain || append_from != self.offset || previous.text.row_count() == 0 {
             return Ok(TailEdit::Reparse);
         }
+        let appended = &source[append_from..];
         let continuation = self.offset != 0 && self.trailing_newlines == 0;
         let candidate = if continuation {
-            append.text.trim_start_matches([' ', '\t'])
+            appended.trim_start_matches([' ', '\t'])
         } else {
-            &append.text
+            appended
         };
         if !MarkdownRenderer::transcript_identity(candidate) {
             return Ok(TailEdit::Reparse);
         }
-        let Some(offset) = self.offset.checked_add(append.text.len()) else {
-            return Ok(TailEdit::Reparse);
-        };
+        let offset = source.len();
         let delta = if self.trim_newlines {
-            append.text.trim_end_matches('\n')
+            appended.trim_end_matches('\n')
         } else {
-            &append.text
+            appended
         };
         if delta.is_empty() {
             self.offset = offset;
-            self.trailing_newlines += append.text.len();
+            self.trailing_newlines += appended.len();
             return Ok(TailEdit::Unchanged);
         }
 
@@ -383,7 +432,7 @@ impl MessageTail {
                 decoration.range.end = end;
             }
         }
-        let printable_ascii = self.printable_ascii && always_printable_ascii(&append.text);
+        let printable_ascii = self.printable_ascii && always_printable_ascii(appended);
         let mut stable_preview = false;
         for fold in &mut block.metadata.fold {
             if fold.end.block == block.id && fold.end.position == old_end {
@@ -402,7 +451,7 @@ impl MessageTail {
         }
         self.offset = offset;
         self.printable_ascii = printable_ascii;
-        self.trailing_newlines = append.text.len() - append.text.trim_end_matches('\n').len();
+        self.trailing_newlines = appended.len() - appended.trim_end_matches('\n').len();
         Ok(TailEdit::Replace(Box::new(block)))
     }
 }
@@ -434,7 +483,7 @@ pub fn prepare(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
             },
             node.default_display == NodeDisplay::Preview,
         ));
-        super::transcript::TranscriptRenderer::fold_marker(block);
+        blocks::fold_marker(block);
     }
     Ok(())
 }
@@ -454,7 +503,7 @@ fn is_prompt(block: &BufferBlock) -> bool {
 }
 
 /// Yield one label per fenced block or run of quoted lines. Keep source rows
-/// so measurement and projection agree without changing expanded text.
+/// so measurement and rendering agree without changing expanded text.
 fn prompt_parts<'a>(
     rows: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = (usize, Cow<'a, str>)> {
@@ -582,73 +631,21 @@ fn prepare_preview(block: &mut BufferBlock, width: &WidthProfile) -> Result<Opti
             })
             .min()
             .unwrap_or(start);
-        block.metadata.fold.insert(
-            0,
-            FoldRange::within_block(block, identity, start, closed),
-        );
-        super::transcript::TranscriptRenderer::fold_marker(block);
+        block
+            .metadata
+            .fold
+            .insert(0, FoldRange::within_block(block, identity, start, closed));
+        blocks::fold_marker(block);
         return Ok(stable.then_some(start));
     }
     Ok(None)
-}
-
-/// Choose changes within a single parsed fence, ignoring unified diff file headers.
-pub fn signed_rows(rendered: &RenderedMarkdown, width: LayoutWidth<'_>) -> Result<Vec<usize>> {
-    for fence in &rendered.code {
-        if !matches!(fence.language.as_str(), "diff" | "text")
-            && !fence.language.starts_with("diff:")
-        {
-            continue;
-        }
-        let mut selected = Vec::new();
-        let mut remaining = RESPONSE_LINES;
-        let mut first_sign = None;
-        let mut in_hunk = false;
-        for row in &fence.row {
-            let text = if in_hunk {
-                row.text.as_str()
-            } else {
-                row.text.trim_start()
-            };
-            if text.starts_with("@@ ") {
-                in_hunk = true;
-                continue;
-            }
-            if !in_hunk && (text.starts_with("--- ") || text.starts_with("+++ ")) {
-                continue;
-            }
-            let Some(sign @ ('+' | '-' | '~')) = text.chars().next() else {
-                continue;
-            };
-            if sign == '~' && fence.language == "text" {
-                continue;
-            }
-            if first_sign == Some(sign) {
-                continue;
-            }
-            let index = row.position.row;
-            let measured = width.wrapped_row_preview(&rendered.block.text, index, 0, remaining)?;
-            if !measured.more {
-                selected.push(index);
-                remaining -= measured.rows;
-            }
-            if first_sign.is_some() || remaining == 0 {
-                break;
-            }
-            first_sign = Some(sign);
-        }
-        if !selected.is_empty() {
-            return Ok(selected);
-        }
-    }
-    Ok(Vec::new())
 }
 
 fn response_boundary(
     block: &BufferBlock,
     width: &WidthProfile,
 ) -> Result<Option<(TextPosition, bool)>> {
-    let mut remaining = RESPONSE_LINES;
+    let mut remaining = blocks::RESPONSE_LINES;
     for row in 0..block.text.row_count() {
         if remaining == 0 {
             return Ok(Some((TextPosition { row, column: 0 }, true)));
@@ -699,10 +696,10 @@ pub fn settle(block: &mut BufferBlock) {
     }
 }
 
-/// Project a message or event preview without changing the full source.
+/// Render a message or event preview without changing the full source.
 ///
 /// Response previews omit trailing blank rows but keep at least one row for the fold marker.
-pub fn project(
+pub fn preview(
     source: &BufferBlock,
     node: &forge_buffer::node::NodeState,
     expanded: Option<bool>,
@@ -735,7 +732,7 @@ pub fn project(
         _ => (source.text.clone(), None),
     };
 
-    // Build the projected metadata once, after the visible range is known.
+    // Build the rendered metadata once, after the visible range is known.
     let mut fold = metadata.fold.clone();
     if end.is_some() {
         fold.retain(|range| range.id == node.id);
@@ -806,17 +803,25 @@ pub fn project(
             diff_question_anchor: metadata.diff_question_anchor.clone(),
             diff_question_file: metadata.diff_question_file.clone(),
             source_anchor: metadata.source_anchor.clone(),
-            source_lines: metadata.source_lines.iter().filter_map(|line| {
-                let row = if selected {
-                    metadata.preview_rows.iter().position(|row| *row == line.row)?
-                } else {
-                    line.row
-                };
-                end.is_none_or(|end| row < end.row).then(|| forge_buffer::block::SourceLine {
-                    row,
-                    ..line.clone()
+            source_lines: metadata
+                .source_lines
+                .iter()
+                .filter_map(|line| {
+                    let row = if selected {
+                        metadata
+                            .preview_rows
+                            .iter()
+                            .position(|row| *row == line.row)?
+                    } else {
+                        line.row
+                    };
+                    end.is_none_or(|end| row < end.row)
+                        .then(|| forge_buffer::block::SourceLine {
+                            row,
+                            ..line.clone()
+                        })
                 })
-            }).collect(),
+                .collect(),
             extraction_target: metadata.extraction_target.clone(),
             replacement_target: metadata.replacement_target.clone(),
             status: metadata.status.clone(),

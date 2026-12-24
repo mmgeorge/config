@@ -298,7 +298,7 @@ mod tests {
     }
     use crate::{
         artifact::record::{artifact_get, artifact_put},
-        notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite},
+        notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite},
         retention::prune::prune_reachable,
     };
 
@@ -319,11 +319,11 @@ mod tests {
         )?;
         let first = artifact_put(&transaction, &objects, b"shared body")?;
         let second = artifact_put(&transaction, &objects, b"shared body")?;
-        for (owner, artifact_id) in [("dead", first.id), ("live", second.id)] {
+        for (session_id, artifact_id) in [("dead", first.id), ("live", second.id)] {
             notice::insert_row(
                 &transaction,
                 NoticeRowWrite {
-                    owner: NoticeOwner::Session(owner),
+                    location: NoticeLocation::Session(session_id),
                     item_id: None,
                     detail_json: None,
                     display_at_ms: 4,

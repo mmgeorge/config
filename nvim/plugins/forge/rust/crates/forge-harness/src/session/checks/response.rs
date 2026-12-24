@@ -343,7 +343,7 @@ pub(super) fn summary(run: &CheckRun) -> Summary {
         0
     } else {
         run.completed_at_ms
-            .unwrap_or_else(super::supervisor::now_ms)
+            .unwrap_or_else(forge_exchange::checks::now_ms)
             .saturating_sub(run.execution_started_at_ms())
             .max(0)
     };
@@ -563,7 +563,7 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
             state: command.state,
             exit_code: command.exit_code,
             error: command.error.clone(),
-            elapsed_ms: command.elapsed_ms(super::supervisor::now_ms()),
+            elapsed_ms: command.elapsed_ms(forge_exchange::checks::now_ms()),
             reused_from: command.reused_from.clone(),
             explicit,
             outcome: context.and_then(|context| context.outcome.clone()),

@@ -4,7 +4,7 @@ local buffer = require("forge.buffer")
 
 -- Changes to an expanded file can invalidate its body independently of its
 -- heading. Demand the replacement under its new handle while the committed
--- projection remains available for reading and movement.
+-- buffer remains available for reading and movement.
 local function visible(session, files, completed)
   for _, window in ipairs(vim.fn.win_findbuf(session.buffer)) do
     local first, limit = require("forge.shared.diff_view").viewport(window)
@@ -61,10 +61,10 @@ end
 
 -- A replacement can cover the viewport before it covers a previously
 -- displayed discussion. Follow only the pages needed to reach its coordinates.
-local function awaiting_source(target, delivery)
-  if not target or not delivery.more then return false end
-  local snapshot = delivery.snapshot ~= vim.NIL and delivery.snapshot
-  local patch = delivery.patch ~= vim.NIL and delivery.patch
+local function awaiting_source(target, body_page)
+  if not target or not body_page.more then return false end
+  local snapshot = body_page.snapshot ~= vim.NIL and body_page.snapshot
+  local patch = body_page.patch ~= vim.NIL and body_page.patch
   for _, block in ipairs(snapshot and snapshot.block or patch and patch.metadata_edit or {}) do
     local source = block.metadata.source_anchor
     if type(source) == "table" then
@@ -77,17 +77,17 @@ end
 
 ---@param state ForgeNativeStatus
 ---@param change table
----@param deliveries table[]
+---@param body_pages table[]
 ---@param request fun(params: table, callback: function)
 ---@param view_for fun(window: integer): ForgeStatusView
 ---@param publish fun(candidates?: table)
-function M.prepare(state, change, deliveries, request, view_for, publish)
+function M.prepare(state, change, body_pages, request, view_for, publish)
   local session, base = state.replica, state.replica.revision
   local completed, candidates = {}, {}
   local obsolete, targets
-  local delivery_index = {}
-  for index, delivery in ipairs(deliveries) do
-    completed[delivery.file], delivery_index[delivery.file] = true, index
+  local page_index = {}
+  for index, body_page in ipairs(body_pages) do
+    completed[body_page.file], page_index[body_page.file] = true, index
   end
   local function next_file()
     if session.revision ~= base then return publish() end
@@ -103,9 +103,9 @@ function M.prepare(state, change, deliveries, request, view_for, publish)
         if session.revision ~= base then return publish() end
         targets = placements
         local more = false
-        for index, delivery in ipairs(deliveries) do
-          if awaiting_source(targets[delivery.file], delivery) then
-            completed[delivery.file], delivery_index[delivery.file] = nil, index
+        for index, body_page in ipairs(body_pages) do
+          if awaiting_source(targets[body_page.file], body_page) then
+            completed[body_page.file], page_index[body_page.file] = nil, index
             more = true
           end
         end
@@ -116,16 +116,16 @@ function M.prepare(state, change, deliveries, request, view_for, publish)
     obsolete = obsolete or obsolete_files(session, change)
     local pending = { obsolete = obsolete }
     state.replacement = pending
-    local function finish(delivery, failure)
+    local function finish(body_page, failure)
       if state.replacement ~= pending then return end
       state.replacement = nil
       completed[file.id] = true
       if failure then session.notice(failure)
-      elseif delivery and delivery.snapshot and delivery.snapshot ~= vim.NIL then
-        local ok, candidate = pcall(render.candidate, session, delivery, file)
+      elseif body_page and body_page.snapshot and body_page.snapshot ~= vim.NIL then
+        local ok, candidate = pcall(render.candidate, session, body_page, file)
         if ok then
           candidates[file.id] = candidate
-          deliveries[delivery_index[file.id] or #deliveries + 1] = delivery
+          body_pages[page_index[file.id] or #body_pages + 1] = body_page
         else session.notice(candidate) end
       end
       next_file()
@@ -135,26 +135,26 @@ function M.prepare(state, change, deliveries, request, view_for, publish)
       view.sequence = view.sequence + 1
       request({ operation = "demand", input = { document = state.document, view = view.id,
         sequence = view.sequence, action = "demand", revision = change.next or change.revision,
-        location = { kind = "file", id = file.id } } }, function(delivery, failure)
-        if failure or not delivery or session.revision ~= base or delivery.generation ~= file.generation
-          or delivery.file ~= file.id or delivery.document ~= state.document then
+        location = { kind = "file", id = file.id } } }, function(body_page, failure)
+        if failure or not body_page or session.revision ~= base or body_page.generation ~= file.generation
+          or body_page.file ~= file.id or body_page.document ~= state.document then
           return finish(nil, failure)
         end
-        local snapshot = delivery.snapshot ~= vim.NIL and delivery.snapshot
-        local patch = delivery.patch ~= vim.NIL and delivery.patch
-        if delivery.more and (snapshot or patch) then
+        local snapshot = body_page.snapshot ~= vim.NIL and body_page.snapshot
+        local patch = body_page.patch ~= vim.NIL and body_page.patch
+        if body_page.more and (snapshot or patch) then
           local count = patch and patch.next_rows or 0
           if snapshot then
             for _, block in ipairs(snapshot.block) do count = count + #block.text end
           end
-          if awaiting_source(targets and targets[file.id], delivery) or count < needed then return demand() end
+          if awaiting_source(targets and targets[file.id], body_page) or count < needed then return demand() end
         end
-        if snapshot then return finish(delivery) end
-        if patch or delivery.state and delivery.state.state == "ready" then
+        if snapshot then return finish(body_page) end
+        if patch or body_page.state and body_page.state.state == "ready" then
           request({ operation = "body_snapshot", document = state.document,
             file = file.id, generation = file.generation }, finish)
         else
-          finish(nil, delivery.state and delivery.state.diagnostic)
+          finish(nil, body_page.state and body_page.state.diagnostic)
         end
       end)
     end

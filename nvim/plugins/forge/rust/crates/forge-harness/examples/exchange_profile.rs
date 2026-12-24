@@ -5,9 +5,9 @@
 use std::{hint::black_box, path::Path, time::Instant};
 
 use forge_harness::error::{Context, Result};
-use forge_harness::history::SqliteStore;
-use forge_harness::session::state_machine::SessionPhase;
-use forge_harness::session::updates::stream::TimelineStream;
+use forge_harness::history::HistoryStore;
+use forge_harness::session::phase::SessionPhase;
+use forge_harness::session::timeline::SessionTimeline;
 
 const SAMPLE_COUNT: usize = 5;
 
@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         "expected the current Forge history database at state/v{}/harness.sqlite3",
         forge_harness::history::state::VERSION,
     );
-    let source = SqliteStore::read_only(data_root)?;
+    let source = HistoryStore::read_only(data_root)?;
     let exchange = source
         .load_exchange(&arguments[1])?
         .context("diagnostic exchange is missing")?;
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
                 .context("diagnostic exchange is missing")?,
         ))
     })?;
-    let mut timeline = TimelineStream::new(exchange.session_id.clone());
+    let mut timeline = SessionTimeline::new(exchange.session_id.clone());
     let mut replacement = (0..SAMPLE_COUNT)
         .map(|index| {
             let mut incoming = source

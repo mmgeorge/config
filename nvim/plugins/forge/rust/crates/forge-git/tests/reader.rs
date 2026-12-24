@@ -26,23 +26,23 @@ async fn observation_adopts_unborn_then_born_head_and_distinct_sources() {
     std::fs::write(root.join("tracked"), "staged\n").unwrap();
     stage(root, &["tracked"]);
     std::fs::write(root.join("tracked"), "unstaged contents\n").unwrap();
-    let observed = repository.observe(&store).await.unwrap();
-    assert!(observed.id > unborn.id);
+    let snapshot = repository.observe(&store).await.unwrap();
+    assert!(snapshot.id > unborn.id);
     assert!(
-        matches!(&observed.head, HeadState::Attached { reference, .. } if reference == b"refs/heads/main")
+        matches!(&snapshot.head, HeadState::Attached { reference, .. } if reference == b"refs/heads/main")
     );
-    assert!(observed.index.index.is_some());
-    assert_eq!(observed.path.len(), 1);
-    let PathState::Tracked { head, index, .. } = &observed.path[0].change.state else {
+    assert!(snapshot.index.index.is_some());
+    assert_eq!(snapshot.path.len(), 1);
+    let PathState::Tracked { head, index, .. } = &snapshot.path[0].change.state else {
         panic!()
     };
     assert_ne!(head.object, index.object);
-    let WorktreeStamp::File(metadata) = &observed.path[0].worktree else {
+    let WorktreeStamp::File(metadata) = &snapshot.path[0].worktree else {
         panic!()
     };
     assert_eq!(metadata.length, 18);
     assert!(Arc::ptr_eq(
-        &observed,
+        &snapshot,
         &repository.current_observation().unwrap()
     ));
     repository.invalidate().unwrap();

@@ -8,345 +8,20 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 pub(crate) use forge_exchange::change::AUTHORING_ROOT;
-use forge_exchange::change::authoring_suffix;
 
-/// Get the display path of a file in the owning session's editable plan workspace.
-pub(crate) fn authoring_edit_label(path: &str, session_id: &str) -> Option<String> {
-    let normalized = path.replace('\\', "/");
-    let session = authoring_suffix(&normalized)?
-        .strip_prefix(session_id)?
-        .strip_prefix('/')?;
-    if let Some(report) = session.strip_prefix("executions/") {
-        let (id, name) = report.split_once('/')?;
-        return (!id.is_empty() && name == "implementation.md")
-            .then(|| format!("<session>/{name}"));
-    }
-    let plan = match session.strip_prefix("amendments/") {
-        Some(amendment) => amendment.split_once('/')?.1,
-        None => session,
-    };
-    let (plan_id, relative) = plan.split_once('/')?;
-    if plan_id.is_empty() || !(relative.starts_with("docs/") || relative.starts_with("files/")) {
-        return None;
-    }
-    Some(format!("<session>/{relative}"))
-}
-
-/// Bind ordinary planning tools to one authenticated plan and its version lease.
-#[derive(Clone)]
-pub(crate) struct PlanAuthoringScope {
-    files: Arc<PlanFileStore>,
-    report_directory: Option<PathBuf>,
-    capture_width: Option<usize>,
-    session_id: String,
-    plan_id: String,
-    write_scope: crate::session::WriteScope,
-    baseline: Option<
-        Arc<(
-            crate::session::checkpoints::CheckpointRecord,
-            crate::history::objects::ObjectStore,
-        )>,
-    >,
-}
-
-impl PlanAuthoringScope {
-    pub(crate) fn analysis(&self) -> Arc<super::analysis::PlanAnalysisCache> {
-        self.files.analysis.clone()
-    }
-
-    /// Get the data root for check selection during plan validation.
-    pub(crate) fn settings_root(&self) -> &Path {
-        self.files.settings_root()
-    }
-
-    /// Get the plan this scope authorizes.
-    pub(crate) fn plan_id(&self) -> &str {
-        &self.plan_id
-    }
-
-    /// Get read-only comparison resources without granting writes to host storage.
-    pub(crate) fn readable_directory(&self) -> PathBuf {
-        self.files.plan_dir(&self.session_id, &self.plan_id)
-    }
-
-    /// Create an invocation capability without granting access to another plan's files.
-    pub(crate) fn new(
-        files: Arc<PlanFileStore>,
-        session_id: String,
-        plan_id: String,
-        write_scope: crate::session::WriteScope,
-        capture_width: Option<usize>,
-    ) -> Self {
-        Self {
-            files,
-            capture_width,
-            report_directory: None,
-            session_id,
-            plan_id,
-            write_scope,
-            baseline: None,
-        }
-    }
-
-    /// Open the editable amendment and its private capture records for one accepted revision.
-    pub(crate) fn amendment(
-        files: Arc<PlanFileStore>,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        execution_id: &str,
-        baseline: Option<(
-            crate::session::checkpoints::CheckpointRecord,
-            crate::history::objects::ObjectStore,
-        )>,
-        write_scope: crate::session::WriteScope,
-    ) -> Result<Self> {
-        let document = files.read_submitted_document(session_id, plan_id, revision)?;
-        let namespace = format!("{session_id}/amendments/{revision}");
-        let gate = files.working_document_gate(&namespace, plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("amendment gate poisoned"))?;
-        if !files
-            .authoring_directory(&namespace, plan_id)
-            .try_exists()?
-        {
-            files.write_working_document_locked(&namespace, plan_id, &document)?;
-            files.authoring_create(&namespace, &document)?;
-        } else {
-            files.authoring_capture_recover(&namespace, plan_id)?;
-        }
-        let report = files.report_directory(session_id, execution_id);
-        fs::create_dir_all(&report)?;
-        let width = document.design.as_ref().map(|design| design.line_width);
-        let mut scope = Self::new(files, namespace, plan_id.into(), write_scope, width);
-        scope.report_directory = Some(report);
-        scope.baseline = baseline.map(Arc::new);
-        Ok(scope)
-    }
-
-    /// Get the sole planning authoring root.
-    pub(crate) fn directory(&self) -> PathBuf {
-        self.files
-            .authoring_directory(&self.session_id, &self.plan_id)
-    }
-
-    /// Locate the report independently of the revision's amendment draft.
-    pub(crate) fn report_directory(&self) -> Option<&Path> {
-        self.report_directory.as_deref()
-    }
-
-    /// Include this amendment in a resolved workspace policy without altering saved grants.
-    pub(crate) fn include_amendment(&self, access: &mut crate::session::AccessPolicy) {
-        if access.write_access == crate::session::WriteScope::Workspace
-            && access.effective_write_roots.is_none()
-        {
-            for path in std::iter::once(self.directory()).chain(self.report_directory.clone()) {
-                let directory = path.display().to_string();
-                if !access.writable_directory.contains(&directory) {
-                    access.writable_directory.push(directory);
-                }
-            }
-        }
-    }
-
-    /// Prepare declarations before the task authority fences publication.
-    pub(crate) fn prepare_capture<'a>(
-        &'a self,
-        path: &'a str,
-    ) -> Result<impl FnOnce() -> Result<PathBuf> + 'a> {
-        ensure!(
-            self.write_scope != crate::session::WriteScope::Off,
-            "planning file capture requires writes to be enabled"
-        );
-        self.files.prepare_capture(
-            &self.session_id,
-            &self.plan_id,
-            path,
-            self.baseline.as_deref(),
-            self.capture_width
-                .context("capture requires a declaration design")?,
-        )
-    }
-
-    /// Get the captured original text for read-only comparison and restoration.
-    pub(crate) fn baseline_path(&self, path: &str) -> PathBuf {
-        self.files
-            .plan_dir(&self.session_id, &self.plan_id)
-            .join("baseline")
-            .join(path)
-    }
-
-    /// Resolve a supported source for permission evaluation without reading its contents.
-    pub(crate) fn source_path(&self, path: &str) -> Result<PathBuf> {
-        super::design::validate_path(path)?;
-        checked_destination(&dunce::canonicalize(&self.files.workspace)?, path)
-    }
-
-    /// Import the current editable tree without modifying either the draft or saved revision.
-    pub(crate) fn snapshot(&self) -> Result<(PlanDocument, PlanDocument)> {
-        let original = self
-            .files
-            .read_working_document(&self.session_id, &self.plan_id)?;
-        let document =
-            self.files
-                .import_draft(&self.session_id, &original, Some(&self.files.analysis))?;
-        Ok((original, document))
-    }
-
-    /// Extract all changed captures from the workspace snapshot for a submission retry.
-    pub(crate) fn baseline_changes(
-        &self,
-        design: &super::DeclarationDesign,
-        paths: &[String],
-    ) -> Result<BaselineChanges> {
-        let mut changes = BaselineChanges::default();
-        for path in paths {
-            let previous = design
-                .baseline
-                .get(path)
-                .context("missing captured baseline")?;
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            self.source_path(path)?;
-            let source = super::workspace_source(&self.files.workspace, path)?;
-            if source
-                .as_ref()
-                .is_some_and(|source| super::digest(source.as_bytes()) == previous.source_digest)
-            {
-                continue;
-            }
-            let current = source
-                .map(|source| design.capture_baseline(path, &source).map(|(file, _)| file))
-                .transpose()?;
-            let text = current
-                .as_ref()
-                .map_or("", |file| file.editable_text.as_str());
-            let diff = similar::TextDiff::from_lines(&previous.editable_text, text)
-                .unified_diff()
-                .header("previous baseline", "current baseline")
-                .to_string();
-            changes.report.push_str(&format!("\n{path}\n"));
-            if current.is_none() {
-                changes
-                    .report
-                    .push_str("The captured file was removed from the workspace. Keeping its proposal will plan to create it again.\n");
-            }
-            if diff.is_empty() {
-                changes.report.push_str("Source changed. No changes to captured declarations or configuration values.\n");
-            } else {
-                changes.report.push_str(&diff);
-            }
-            changes.files.insert(path.clone(), current);
-        }
-        Ok(changes)
-    }
-
-    /// Publish the refreshed capture records while preserving every editable proposal.
-    pub(crate) fn baseline_refresh(
-        &self,
-        document: &PlanDocument,
-        changes: &BaselineChanges,
-    ) -> Result<()> {
-        let gate = self
-            .files
-            .working_document_gate(&self.session_id, &self.plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        self.files
-            .authoring_capture_recover(&self.session_id, &self.plan_id)?;
-        self.files
-            .authoring_require_current(&self.session_id, document)?;
-        self.files
-            .captures(&self.session_id, &self.plan_id)
-            .refresh(&changes.files)
-    }
-
-    /// Save a validated submission's exact authored inputs outside the editable directory.
-    pub(crate) fn snapshot_save(&self, document: &PlanDocument) -> Result<String> {
-        self.files
-            .authoring_snapshot_save(&self.session_id, document)
-    }
-
-    /// Describe draft identity and inventory without exposing host-owned storage.
-    pub(crate) fn status(&self) -> Result<String> {
-        let original = self
-            .files
-            .read_working_document(&self.session_id, &self.plan_id)?;
-        let snapshot = self.files.observe_draft(
-            &self.session_id,
-            &self.plan_id,
-            Some(&self.files.analysis),
-        )?;
-        let previous = original
-            .design
-            .as_ref()
-            .context("planning requires a declaration design")?;
-        let dirty = previous.authoring_fingerprint.as_ref() != Some(&snapshot.fingerprint()?);
-        let inputs = DraftInputs::parse(&snapshot.directory, snapshot.contents)?;
-        let baseline = snapshot.baseline;
-        let revision = if crate::history::state::database(&self.files.root).exists() {
-            crate::history::HistoryReader::current(&self.files.root)?
-                .load_plan(&self.plan_id)?
-                .filter(|plan| plan.session_id == self.session_id && plan.model_revision > 0)
-                .map(|plan| plan.model_revision.to_string())
-                .unwrap_or_else(|| "none".into())
-        } else {
-            "none".into()
-        };
-        let inventory = baseline
-            .keys()
-            .chain(inputs.proposals.keys())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|path| {
-                let state = match (baseline.get(path), inputs.proposals.get(path)) {
-                    (_, None) => "deletion",
-                    (None, Some(_)) => "addition",
-                    (Some(baseline), Some(proposed)) if &baseline.editable_text == proposed => {
-                        "unchanged"
-                    }
-                    (Some(_), Some(_)) => "modified",
-                };
-                format!("  files/{path} ({state})")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(format!(
-            "Plan {} | planning\nDirectory: {}\nSubmitted revision: {revision}\nDraft: {}\nProposal files:\n{inventory}",
-            self.plan_id,
-            self.directory().display(),
-            if dirty {
-                "changed since the saved snapshot"
-            } else {
-                "matches the saved snapshot"
-            },
-        ))
-    }
-}
-
-/// Hold replacement capture evidence and the corresponding old-to-new diff until publication.
-#[derive(Default)]
-pub(crate) struct BaselineChanges {
-    files: BTreeMap<String, Option<DeclarationFile>>,
-    pub(crate) report: String,
-}
+mod scope;
+pub(crate) use scope::PlanAuthoringScope;
 
 /// Carry one verified authored-file replacement into the recoverable artifact transaction.
 pub(super) struct AuthoringFileImage {
-    path: String,
-    prior: Vec<u8>,
-    target: Vec<u8>,
-}
-
-impl AuthoringFileImage {
-    /// Consume the image into its relative path and original/replacement bytes.
-    pub(super) fn into_parts(self) -> (String, Vec<u8>, Vec<u8>) {
-        (self.path, self.prior, self.target)
-    }
+    /// Relative authored file path.
+    pub(super) path: String,
+    /// Original contents.
+    pub(super) prior: Vec<u8>,
+    /// Replacement contents.
+    pub(super) target: Vec<u8>,
 }
 
 impl PlanFileStore {
@@ -658,10 +333,10 @@ impl PlanFileStore {
                     "{path}: an uncaptured proposal already exists; capture never overwrites it"
                 );
                 let file = candidate.context("missing prepared capture")?;
-                let journal = prepared.context("missing prepared capture record")?;
+                let record = prepared.context("missing prepared capture record")?;
                 let directory = self.plan_dir(session_id, plan_id);
-                super::write_json_atomically(&directory.join(CAPTURE), &journal)?;
-                self.publish_capture(session_id, plan_id, journal, &file.editable_text)?;
+                super::write_json_atomically(&directory.join(CAPTURE), &record)?;
+                self.publish_capture(session_id, plan_id, record, &file.editable_text)?;
             }
             Ok(destination)
         })
@@ -670,44 +345,44 @@ impl PlanFileStore {
     /// Finish only the identified capture, refusing to overwrite newer ordinary edits.
     fn authoring_capture_recover(&self, session_id: &str, plan_id: &str) -> Result<()> {
         let directory = self.plan_dir(session_id, plan_id);
-        let journal_path = directory.join(CAPTURE);
+        let pending_path = directory.join(CAPTURE);
         self.captures(session_id, plan_id).recover_refresh()?;
-        let journal: CaptureRecord = match fs::read(&journal_path) {
+        let pending: CaptureRecord = match fs::read(&pending_path) {
             Ok(bytes) => super::codec::from_slice(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error).context("read capture recovery"),
         };
-        if let Some(committed) = self.captures(session_id, plan_id).get(&journal.path)? {
+        if let Some(committed) = self.captures(session_id, plan_id).get(&pending.path)? {
             ensure!(
-                committed == journal,
+                committed == pending,
                 "conflicting committed capture for {}",
-                journal.path
+                pending.path
             );
             // Publication succeeded before cleanup. A later edit or deletion belongs to the user.
-            return Ok(fs::remove_file(journal_path)?);
+            return Ok(fs::remove_file(pending_path)?);
         }
-        let file = journal.load(&self.objects)?;
-        self.publish_capture(session_id, plan_id, journal, &file.editable_text)
+        let file = pending.load(&self.objects)?;
+        self.publish_capture(session_id, plan_id, pending, &file.editable_text)
     }
 
     fn publish_capture(
         &self,
         session_id: &str,
         plan_id: &str,
-        journal: CaptureRecord,
+        record: CaptureRecord,
         editable: &str,
     ) -> Result<()> {
         let directory = self.plan_dir(session_id, plan_id);
         let destination = checked_destination(
             &self.authoring_directory(session_id, plan_id).join("files"),
-            &journal.path,
+            &record.path,
         )?;
         fs::create_dir_all(destination.parent().context("proposal has no parent")?)?;
         if destination.try_exists()? {
             ensure!(
                 fs::read_to_string(&destination)? == editable,
                 "{}: interrupted capture conflicts with a newer proposal",
-                journal.path
+                record.path
             );
         } else {
             use std::io::Write;
@@ -720,7 +395,7 @@ impl PlanFileStore {
             self.analysis.remember_write(&destination, &file, editable);
         }
         self.captures(session_id, plan_id)
-            .publish(&journal, editable)?;
+            .publish(&record, editable)?;
         fs::remove_file(directory.join(CAPTURE))?;
         Ok(())
     }
@@ -1363,7 +1038,7 @@ mod tests {
         files.authoring_capture_recover("session", &plan_id)?;
         let source_root = files.authoring_directory("session", &plan_id);
         fs::write(source_root.join("files/source.rs"), "pub fn changed();\n")?;
-        // Simulate interruption after publication but before removing the journal.
+        // Interrupt after publication while the pending record still exists.
         let directory = files.plan_dir("session", &plan_id);
         fs::copy(
             directory.join("captures/source.rs.json"),

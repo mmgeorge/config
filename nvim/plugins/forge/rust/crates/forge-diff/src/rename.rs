@@ -90,7 +90,7 @@ pub(crate) fn publish(
 }
 
 /// Refine only source rows which contain a proven reference.
-pub(crate) fn project(
+pub(crate) fn refine_references(
     diff: &RawDiff,
     index: usize,
     references: &RenameReferences,

@@ -1,4 +1,4 @@
---- Blink.cmp completion source providing GitHub contributor and reviewer suggestions.
+--- Blink.cmp suggestion source providing GitHub contributor and reviewer suggestions.
 ---@module 'blink.cmp'
 ---@class ForgeBlinkReviewerSource
 ---@field opts? table
@@ -9,38 +9,38 @@
 ---@type ForgeBlinkReviewerSource
 local source = {}
 
---- Instantiates a new reviewer completion source.
+--- Instantiates a new reviewer suggestion source.
 ---@param opts table? Source configuration options.
----@return table source Constructed completion source instance.
+---@return table source Constructed suggestion source instance.
 function source.new(opts)
   local self = setmetatable({}, { __index = source })
   self.opts = opts or {}
   return self
 end
 
---- Determines whether reviewer completion is active at the current cursor column.
+--- Determines whether reviewer suggestion is active at the current cursor column.
 ---@return boolean enabled True if cursor is positioned after a reviewer trigger character.
 function source:enabled()
   local repo_cache = require("github.repo_cache")
-  if not repo_cache.user_completion_enabled(0) then return false end
+  if not repo_cache.user_suggestions_enabled(0) then return false end
   local line = vim.api.nvim_get_current_line()
   local cursor_col = vim.api.nvim_win_get_cursor(0)[2]
   local before_cursor = line:sub(1, cursor_col)
   return before_cursor:match(".*@[%w_-]*$") ~= nil
 end
 
---- Returns trigger character list for reviewer completions.
+--- Returns trigger character list for reviewer suggestions.
 ---@return string[] triggers Array of trigger characters.
 function source:get_trigger_characters()
   return { "@" }
 end
 
---- Generates completion items matching contributor logins for the repository.
----@param ctx table Completion context descriptor.
----@param callback fun(result: table) Completion response callback.
+--- Generates suggestion items matching contributor logins for the repository.
+---@param ctx table Cursor and buffer supplied by Blink.
+---@param callback fun(result: table) Send the matching reviewers to Blink.
 function source:get_completions(ctx, callback)
   local repo_cache = require("github.repo_cache")
-  local repo = repo_cache.completion_repo(0)
+  local repo = repo_cache.active_repo(0)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local cursor_col = vim.api.nvim_win_get_cursor(0)[2]
   local line = vim.api.nvim_get_current_line()
@@ -76,12 +76,12 @@ function source:get_completions(ctx, callback)
 end
 
 ---@param context { bufnr: integer }
----@param item { textEdit: ForgeCompletionEdit }
+---@param item { textEdit: ForgeSuggestionTextEdit }
 ---@param callback fun()
 ---@param default_implementation fun()
 function source:execute(context, item, callback, default_implementation)
   default_implementation()
-  require("forge.shared.accepted_completion").mark(context.bufnr, item.textEdit)
+  require("forge.shared.accepted_suggestion").mark(context.bufnr, item.textEdit)
   callback()
 end
 

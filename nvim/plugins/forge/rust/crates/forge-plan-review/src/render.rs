@@ -45,7 +45,7 @@ impl PlanNavigationIndex {
     }
 }
 
-/// Represents the deterministic human projection of one canonical plan.
+/// Deterministic markdown rendering of one canonical plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RenderedPlan {
     pub markdown: String,

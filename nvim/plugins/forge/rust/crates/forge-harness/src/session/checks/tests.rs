@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 /// Open a supervisor over disposable storage without starting a worker.
 fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<CheckSupervisor> {
-    let mut presentation =
-        crate::session::presentation::session::SessionPresentation::new("checks-test".into());
-    presentation.initialize(Vec::new()).unwrap();
+    let mut timeline =
+        crate::session::timeline::SessionTimeline::new("checks-test".into());
+    timeline.initialize(Vec::new()).unwrap();
     CheckSupervisor::open(
         super::CheckSupervisorContext {
             executor: Arc::new(super::LocalCheckCommands),
@@ -15,7 +15,8 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
             workspace: workspace.into(),
             root: data.into(),
         },
-        Arc::new(Mutex::new(presentation)),
+        Arc::new(Mutex::new(timeline)),
+        None,
     )
     .unwrap()
 }
@@ -51,10 +52,10 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     std::fs::write(other.path().join("checks.toml"), original)?;
     std::fs::remove_file(&link)?;
     std::os::unix::fs::symlink(other.path(), &link)?;
-    let owner = || crate::session::updates::TimelineOwner::session("checks-test");
+    let placement = || crate::session::timeline::TimelinePlacement::session("checks-test");
     let result = runner
-        .configure_with_authority(
-            owner(),
+        .replace_definitions(
+            placement(),
             request.clone(),
             directory.clone(),
             None,
@@ -77,7 +78,7 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     std::fs::remove_file(&link)?;
     std::os::unix::fs::symlink(shared.path(), &link)?;
     runner
-        .configure_with_authority(owner(), request, directory, None, None, None)
+        .replace_definitions(placement(), request, directory, None, None, None)
         .await?;
     assert!(
         super::explicit::definitions(&super::config::read_document(workspace.path())?)?.is_empty()

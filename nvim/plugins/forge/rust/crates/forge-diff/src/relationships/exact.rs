@@ -110,8 +110,8 @@ pub(super) fn sibling(state: &ComparisonState, side: usize, start: usize) -> Opt
     Some((old.bytes.start + (opening - range.start), unit))
 }
 
-/// Commit the entire block together so a closer cannot lose its opener.
-pub(super) fn project(
+/// Apply the entire block together so a closer cannot lose its opener.
+pub(super) fn apply_transfers(
     context: &ComparisonContext<'_>,
     state: &mut ComparisonState,
     pairs: Vec<Transfer>,

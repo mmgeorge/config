@@ -1,74 +1,48 @@
 //! Open the interactive provider binding through a weak service callback without starting a turn.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
 
 use crate::session::provider::Provider;
 
-/// Retain a provider initialization future in the exchange owner's active stage.
-pub(crate) type ProviderInitializationFuture =
-    Pin<Box<dyn Future<Output = Result<ProviderInitialization, ProviderLifecycleFailure>> + Send>>;
+/// Open a replacement thread without keeping the session alive between restarts.
+pub(crate) type OpenProviderThread = Box<
+    dyn Fn(Arc<Provider>) -> BoxFuture<'static, Result<ProviderInitialization, ProviderLifecycleError>>
+        + Send
+        + Sync,
+>;
 
-/// Bridge the service-owned observation listener without retaining the session controller.
-#[derive(Clone)]
-pub(crate) struct ProviderLifecycle {
-    prepare: Arc<dyn Fn(Arc<Provider>) -> ProviderInitializationFuture + Send + Sync>,
-}
-
-impl ProviderLifecycle {
-    /// Create a callback whose controller capture must remain weak.
-    pub(crate) fn new(
-        prepare: impl Fn(Arc<Provider>) -> ProviderInitializationFuture + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            prepare: Arc::new(prepare),
-        }
-    }
-
-    /// Prepare the already published provider generation without owning its domain commit.
-    pub(crate) fn prepare(&self, provider: Arc<Provider>) -> ProviderInitializationFuture {
-        (self.prepare)(provider)
-    }
-}
-
-/// Carry the prepared provider generation back to the owner for a guarded commit.
-pub(crate) enum ProviderInitialization {
-    /// This session purpose has no persistent interactive native conversation.
-    NotRequired { provider: Arc<Provider> },
-    /// Observation is attached and the native conversation opened or resumed.
-    Ready {
-        provider: Arc<Provider>,
-        identity: Option<forge_provider_api::ProviderSessionId>,
-    },
+/// Keep the provider and its resume ID together during startup.
+pub(crate) struct ProviderInitialization {
+    pub(crate) provider: Arc<Provider>,
+    pub(crate) identity: Option<forge_provider_api::ProviderSessionId>,
 }
 
 impl ProviderInitialization {
-    /// Accept the prepared generation only while it remains the session state's current provider.
-    pub(crate) fn commit(
+    /// Save the session only if it still uses this provider.
+    pub(crate) fn apply(
         self,
-        session_state: &mut crate::session::state::SessionState,
-    ) -> Result<(), ProviderLifecycleFailure> {
-        let (provider, identity) = match &self {
-            Self::NotRequired { provider } => (provider, None),
-            Self::Ready { provider, identity } => (provider, identity.as_ref()),
-        };
-        if !Arc::ptr_eq(provider, &session_state.provider_handle()) {
-            return Err(ProviderLifecycleFailure::GenerationChanged);
+        live: &mut crate::session::Session,
+    ) -> Result<(), ProviderLifecycleError> {
+        if !Arc::ptr_eq(&self.provider, &live.provider_handle()) {
+            return Err(ProviderLifecycleError::ProviderChanged);
         }
-        session_state
-            .commit_creation(identity)
-            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))
+        live
+            .commit_creation(self.identity.as_ref())
+            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))
     }
 }
 
-/// Preserve normalized lifecycle failure categories at the service-owner boundary.
+/// Describe a provider startup or restart failure.
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum ProviderLifecycleFailure {
-    /// The weak service owner disappeared while preparation was pending.
-    #[error("the session controller closed during provider initialization")]
-    ControllerClosed,
-    /// A different provider generation replaced the captured preparation.
+pub enum ProviderLifecycleError {
+    /// The session closed during startup.
+    #[error("the session closed during provider initialization")]
+    SessionClosed,
+    /// The session switched providers during startup.
     #[error("the provider changed during initialization")]
-    GenerationChanged,
+    ProviderChanged,
     /// The prior listener has not finished its original event stream.
     #[error("the prior provider observation stream is still live")]
     PreviousObservationLive,
@@ -78,13 +52,13 @@ pub enum ProviderLifecycleFailure {
     /// Persistent settings or initialized session metadata could not be read or committed.
     #[error("provider initialization state is unavailable")]
     StateUnavailable,
-    /// A normalized adapter failure prevented native preparation.
+    /// The provider failed to open its thread.
     #[error(transparent)]
     Provider(#[from] crate::session::provider::ProviderError),
     /// A provider restart outlived its deadline, in the named stage.
     #[error("the provider restart did not finish in time while {0}")]
     RestartOverdue(&'static str),
-    /// The session owner failed for its lifetime, so no recovery can start; carries the cause.
+    /// The session cannot recover from this failure.
     #[error("session unavailable: {0}")]
     SessionUnavailable(String),
 }

@@ -1,10 +1,10 @@
-use super::{reply, send_completed_result};
+use super::{reply, send_result};
 use crate::error::Result;
 use forge_buffer::{
     edit::RegionEdit,
     identity::{DocumentId, RegionId},
 };
-use forge_github_documents::review::ReviewCommentCommand;
+use forge_github_view::review::ReviewCommentCommand;
 use forge_protocol::{message::Request, outbound::MessageSender};
 use serde::Deserialize;
 use std::{path::PathBuf, sync::Arc};
@@ -40,7 +40,7 @@ pub(crate) enum Route {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewOpenParams {
-    initial: Option<forge_github_documents::service::PullRequestSnapshot>,
+    initial: Option<forge_github_view::service::PullRequestSnapshot>,
     directory: PathBuf,
     target: Option<forge_github::pull_request::PullRequestTarget>,
     repository: Option<forge_github::model::GithubRepositoryId>,
@@ -76,7 +76,7 @@ struct ReviewRenderParams {
 struct ReviewSectionParams {
     document: DocumentId,
     directory: PathBuf,
-    section: forge_github_documents::service::ReviewSectionKind,
+    section: forge_github_view::service::ReviewSectionKind,
     cursor: Option<String>,
 }
 
@@ -85,7 +85,7 @@ struct ReviewSectionParams {
 struct ReviewLoadParams {
     document: DocumentId,
     directory: PathBuf,
-    initial: Option<forge_github_documents::service::PullRequestSnapshot>,
+    initial: Option<forge_github_view::service::PullRequestSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +146,7 @@ struct ReviewLifecycleResolveParams {
 struct ReviewSetViewedParams {
     document: DocumentId,
     #[serde(flatten)]
-    selection: forge_github_documents::service::ReviewSelection,
+    selection: forge_github_view::service::ReviewSelection,
     viewed: bool,
 }
 
@@ -178,9 +178,9 @@ struct ReviewWalkthroughRevealParams {
 #[serde(deny_unknown_fields)]
 struct ReviewBatchSubmitParams {
     document: DocumentId,
-    verdict: forge_github_documents::review::ReviewVerdict,
-    /// Draft revision the editor last observed.
-    revision: forge_github_documents::review::ReviewDraftRevision,
+    verdict: forge_github_view::review::ReviewVerdict,
+    /// Draft revision last shown in the editor.
+    revision: forge_github_view::review::ReviewDraftRevision,
     /// Latest summary text from the editor, saved or not.
     summary: String,
 }
@@ -189,10 +189,10 @@ struct ReviewBatchSubmitParams {
 #[serde(deny_unknown_fields)]
 struct ReviewDraftApplyParams {
     document: DocumentId,
-    /// Draft revision the editor last observed.
-    revision: forge_github_documents::review::ReviewDraftRevision,
+    /// Draft revision last shown in the editor.
+    revision: forge_github_view::review::ReviewDraftRevision,
     /// One summary save, comment upsert, or comment deletion.
-    draft: forge_github_documents::review::ReviewDraftOperation,
+    draft: forge_github_view::review::ReviewDraftOperation,
 }
 
 #[derive(Deserialize)]
@@ -214,7 +214,7 @@ struct ReviewCommentParams {
 
 pub(super) async fn route(
     operation: Route,
-    review: &forge_github_documents::service::ReviewService,
+    review: &forge_github_view::service::ReviewService,
     github_remote: &Arc<forge_github::remote::GithubClient>,
     mut request: Request,
     sink: &MessageSender,
@@ -225,7 +225,7 @@ pub(super) async fn route(
             let result = review
                 .comment(&params.document, params.capture, params.command)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::Open => {
             let params: ReviewOpenParams = request.take_params()?;
@@ -251,19 +251,19 @@ pub(super) async fn route(
                     "review open requires exactly one captured target or repository and number"
                 ),
             };
-            send_completed_result(sink, request.id, snapshot).await?;
+            send_result(sink, request.id, snapshot).await?;
         }
         Route::FileGet => {
             let params: ReviewFileParams = request.take_params()?;
             let result = review
                 .read_file(&params.document, params.directory, params.path)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::FilePageGet => {
             let params: ReviewFilePageParams = request.take_params()?;
             let result = review.read_file_more(&params.document, params.path).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::ThreadGet => {
             let params: ReviewThreadParams = request.take_params()?;
@@ -277,48 +277,48 @@ pub(super) async fn route(
                     params.cursor,
                 )
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::ViewSet => {
             let params: ReviewViewParams = request.take_params()?;
             let result = review
                 .view(&params.document, params.view, params.width)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::InputApply => {
             let params: ReviewInputParams = request.take_params()?;
             let result = review.act(params.input, params.directory).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::Transition => {
             let params: ReviewTransitionParams = request.take_params()?;
             let result = review.transition(&params.document, params.desired).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::LifecycleReconcile => {
             let params: ReviewDocumentParams = request.take_params()?;
             let result = review.lifecycle_reconcile(&params.document).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::LifecycleResolve => {
             let params: ReviewLifecycleResolveParams = request.take_params()?;
             let result = review
                 .resolve_lifecycle(&params.document, params.operation_id, params.resolution)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BatchBegin => {
             let params: ReviewDocumentParams = request.take_params()?;
             let result = review.begin_batched(&params.document).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::FileViewedSet => {
             let params: ReviewSetViewedParams = request.take_params()?;
             let result = review
                 .set_viewed(&params.document, params.selection, params.viewed)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BatchSubmit => {
             let params: ReviewBatchSubmitParams = request.take_params()?;
@@ -330,14 +330,14 @@ pub(super) async fn route(
                     params.verdict,
                 )
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BatchDraftApply => {
             let params: ReviewDraftApplyParams = request.take_params()?;
             let result = review
                 .apply_draft(&params.document, params.revision, params.draft)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::BatchRecover => {
             let params: ReviewBatchRecoverParams = request.take_params()?;
@@ -348,26 +348,26 @@ pub(super) async fn route(
                     params.resolution,
                 )
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::WalkthroughPrompt => {
             let params: ReviewWalkthroughPromptParams = request.take_params()?;
             let result = review.walkthrough_prompt(&params.document, params.directory)?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::WalkthroughSet => {
             let params: ReviewWalkthroughSetParams = request.take_params()?;
             let result = review
                 .walkthrough_set(&params.document, params.directory, params.head, params.text)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::WalkthroughReveal => {
             let params: ReviewWalkthroughRevealParams = request.take_params()?;
             let result = review
                 .walkthrough_reveal(&params.document, params.directory, params.step)
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::HeaderLoad => {
             let params: ReviewLoadParams = request.take_params()?;
@@ -379,7 +379,7 @@ pub(super) async fn route(
                 .header(&params.document, params.directory, remote)
                 .await?;
             let timing = review.section_timings(&params.document)?;
-            send_completed_result(
+            send_result(
                 sink,
                 request.id,
                 reply::ReviewHeader {
@@ -400,7 +400,7 @@ pub(super) async fn route(
                 .map(|error| error.to_string())
                 .collect();
             let timing = review.section_timings(&params.document)?;
-            send_completed_result(sink, request.id, reply::ReviewLoad { diagnostic, timing })
+            send_result(sink, request.id, reply::ReviewLoad { diagnostic, timing })
                 .await?;
         }
         Route::SectionGet => {
@@ -415,7 +415,7 @@ pub(super) async fn route(
                     params.cursor,
                 )
                 .await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::Render => {
             let params: ReviewRenderParams = request.take_params()?;
@@ -423,11 +423,11 @@ pub(super) async fn route(
                 review.show_overview(&params.document).await?;
             }
             let result = review.materialize(&params.document, params.width).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::Save => {
             let params: ReviewSaveParams = request.take_params()?;
-            send_completed_result(
+            send_result(
                 sink,
                 request.id,
                 review
@@ -438,13 +438,13 @@ pub(super) async fn route(
         }
         Route::Reconcile => {
             let params: ReviewDocumentParams = request.take_params()?;
-            send_completed_result(sink, request.id, review.reconcile(&params.document).await?)
+            send_result(sink, request.id, review.reconcile(&params.document).await?)
                 .await?;
         }
         Route::Close => {
             let params: ReviewDocumentParams = request.take_params()?;
             review.close_document(&params.document)?;
-            send_completed_result(sink, request.id, reply::Closed { closed: true }).await?;
+            send_result(sink, request.id, reply::Closed { closed: true }).await?;
         }
     }
     Ok(())

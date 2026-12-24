@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::completion::snapshot_matches;
+use crate::issue_snapshot::snapshot_matches;
 use crate::error::{Context, Result, ensure};
 use crate::lease::RepositoryLease;
 use crate::model::*;
@@ -134,12 +134,12 @@ impl IssueStore {
         Ok(detail)
     }
 
-    /// Read the completion list without loading descriptions.
+    /// Read the issue snapshot without loading descriptions.
     pub fn snapshot(&self, state: SnapshotState) -> Result<SnapshotOutput> {
         self.read(|db| snapshot(db, &self.repo, state))
     }
 
-    /// Publish a completion file for one committed SQLite revision.
+    /// Publish an issue snapshot for one committed SQLite revision.
     pub fn publish_snapshot(&self, state: SnapshotState, output: &Path) -> Result<usize> {
         self.read(|db| {
             self.validate_output(output)?;
@@ -149,7 +149,7 @@ impl IssueStore {
         })
     }
 
-    /// Repair the completion file if a previous publication was interrupted.
+    /// Repair the issue snapshot if a previous publication was interrupted.
     pub fn reconcile_snapshot(&self, filter: SnapshotState, output: &Path) -> Result<SnapshotRecovery> {
         self.read(|db| {
             self.validate_output(output)?;

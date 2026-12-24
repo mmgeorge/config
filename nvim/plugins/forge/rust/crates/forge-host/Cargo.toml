@@ -17,7 +17,7 @@ forge-github = { workspace = true }
 forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-providers = { workspace = true }
-forge-github-documents = { workspace = true }
+forge-github-view = { workspace = true }
 forge-walkthrough = { workspace = true }
 forge-source-view = { workspace = true }
 forge-syntax = { workspace = true }

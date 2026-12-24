@@ -12,8 +12,8 @@
 //! [CopilotProvider::attach_streams] accepts a caller-owned SDK transport.
 //!
 //! `provider/open.rs` binds the Forge thread to a new or resumed Copilot
-//! session. Copilot discovers its native skills and MCP servers. `session.rs`
-//! supplies explicit exclusions before startup. `sessions.rs` verifies overrides
+//! session. Copilot discovers its native skills and MCP servers. `thread_open.rs`
+//! supplies explicit exclusions before startup. `thread_registry.rs` verifies overrides
 //! before admitting prompts and retains resource leases across turns.
 //! `events/intake.rs` keeps draining the SDK subscription between turns, while
 //! `provider/callbacks.rs` routes tool and permission requests to the invocation
@@ -71,7 +71,7 @@
 //!   selected model. Resetting to the default requires a catalog entry marked
 //!   as default.
 //! - `provider/compact.rs` and `provider/history.rs` require an idle session for
-//!   manual compaction and rewind. Rewind truncates native conversation history.
+//!   manual compaction and rewind. Rewind truncates native thread history.
 //!   `provider/fork.rs` can instead branch at a verified checkpoint.
 //! - `provider/retract.rs` can report an input as never consumed. Removing
 //!   consumed input requires an interrupted invocation and a matching history
@@ -87,16 +87,16 @@ pub use registration::REGISTRATION;
 
 mod agent_settings;
 mod catalog;
+mod client;
 mod client_generation;
 mod compaction;
+mod compaction_metrics;
+mod context;
 mod error;
-mod failure;
-use failure::CopilotError;
 mod events;
+mod failure;
 mod file_change;
-#[cfg(test)]
-mod fixture;
-mod handle;
+mod fork_cut;
 mod history_cleanup;
 mod history_repair;
 mod input;
@@ -105,18 +105,22 @@ mod mcp;
 mod operation;
 mod provider;
 mod runtime;
-mod session;
 mod session_directory;
-mod sessions;
 mod task;
 mod terminal;
+mod thread;
+mod thread_open;
+mod thread_registry;
 mod tools;
 mod transport;
 mod turn;
 mod usage;
-
-mod compaction_metrics;
 mod workspace_config;
+
+use failure::CopilotError;
+
+#[cfg(test)]
+mod fixture;
 
 #[cfg(test)]
 #[path = "../tests/adapter/test_peer.rs"]

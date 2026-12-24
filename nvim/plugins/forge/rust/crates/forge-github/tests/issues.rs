@@ -81,7 +81,7 @@ fn filters_require_the_same_project_membership() -> Result<()> {
 }
 
 #[test]
-fn completion_recovery_observes_committed_revisions_after_interrupted_publication() -> Result<()> {
+fn issue_snapshot_recovers_the_committed_revision_after_interrupted_publication() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("issues.sqlite");
     let output = root.path().join("open-snapshot.json");

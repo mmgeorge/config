@@ -6,7 +6,7 @@ use super::turn::{CollectedInvocation, NativeTurnId, collect_invocation};
 use crate::error::{combine_errors, failure};
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use std::{sync::atomic::Ordering, time::Instant};
 
@@ -71,7 +71,7 @@ impl CodexProvider {
                 done.changed().await.map_err(|source| {
                     failure(
                         ProviderOperation::TurnInterrupt,
-                        ProviderFailureKind::Transport,
+                        ProviderErrorKind::Transport,
                     )
                     .with_source(source)
                 })?;
@@ -93,20 +93,20 @@ impl CodexProvider {
                 }
                 return Err(failure(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             };
             let task = execution.task.clone().ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
             })?;
             if !task.is_finished() && execution.turn_updates.borrow().is_some() {
                 execution.cancel.send(()).map_err(|source| {
                     failure(
                         ProviderOperation::TurnInterrupt,
-                        ProviderFailureKind::Transport,
+                        ProviderErrorKind::Transport,
                     )
                     .with_source(source)
                 })?;
@@ -141,7 +141,7 @@ impl CodexProvider {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
             })?
     }
@@ -246,7 +246,7 @@ fn trace_native_interrupt(
 /// two windows: after acknowledging `turn/start` but before registering the turn, and after the
 /// turn finished natively. Neither window leaves native work for the interrupt to stop.
 pub(super) fn interrupt_found_no_active_turn(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+    matches!(error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
 }
 
 /// Record one root interrupt attempt for the turn driver.

@@ -1,14 +1,14 @@
 //! Discover models, agents, skills and MCP servers.
 
 use super::ClaudeProvider;
-use crate::process::SessionStart;
+use crate::process::ThreadLaunch;
 use crate::transport::wire::control::{AgentInfo, InitializeResponse, OutboundControl};
 use forge_provider_api::catalog::{
     AgentDefinition, McpDefinition, McpStatus, McpTransportKind, QueryContext, SkillDefinition,
 };
 use forge_provider_api::retained_operation::{Interruption, Store, without_cleanup};
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
@@ -67,13 +67,13 @@ impl ClaudeProvider {
             context,
             query,
             |provider, context, query, cleanup| async move {
-                let mut observed = BTreeMap::new();
+                let mut applied_settings = BTreeMap::new();
                 let agents = match query {
                     QueryContext::Binding(binding) => {
-                        let session = provider.binding(&binding, ProviderOperation::Inspect)?;
-                        session.state.ensure_admission(ProviderOperation::Inspect)?;
-                        observed = session.state.observed_agent_settings().await;
-                        session.conversation.agents().await
+                        let bound = provider.binding(&binding, ProviderOperation::Inspect)?;
+                        bound.events.ensure_admission(ProviderOperation::Inspect)?;
+                        applied_settings = bound.events.applied_agent_settings().await;
+                        bound.thread.agents().await
                     }
                     QueryContext::Workspace(workspace) => {
                         provider
@@ -81,7 +81,7 @@ impl ClaudeProvider {
                                 &context,
                                 &workspace.workspace,
                                 cleanup,
-                                SessionStart::AgentCatalog,
+                                ThreadLaunch::AgentCatalog,
                             )
                             .await?
                             .agents
@@ -98,7 +98,7 @@ impl ClaudeProvider {
                                 description: agent.description.clone(),
                                 model: agent.model.clone(),
                                 effort: agent.effort.clone(),
-                                applied: observed.remove(&agent.name).filter(|_| eligible),
+                                applied: applied_settings.remove(&agent.name).filter(|_| eligible),
                                 controls: forge_provider_api::catalog::AgentControls {
                                     model_ids: eligible.then_some(crate::AGENT_MODELS),
                                     enablement: eligible,
@@ -200,11 +200,11 @@ impl ClaudeProvider {
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
         match request {
             forge_provider_api::catalog::QueryContext::Binding(binding) => {
-                let session = self.binding(&binding, ProviderOperation::ModelList)?;
-                session
-                    .state
+                let bound = self.binding(&binding, ProviderOperation::ModelList)?;
+                bound
+                    .events
                     .ensure_admission(ProviderOperation::ModelList)?;
-                Ok(session.conversation.models().await)
+                Ok(bound.thread.models().await)
             }
             forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
                 self.model_catalog
@@ -214,10 +214,10 @@ impl ClaudeProvider {
                                 &context,
                                 &workspace.workspace,
                                 cleanup,
-                                SessionStart::Ephemeral,
+                                ThreadLaunch::Ephemeral,
                             )
                             .await?;
-                        Ok(crate::transport::conversation::provider_models(
+                        Ok(crate::transport::thread::provider_models(
                             &initialized,
                             "default",
                         ))
@@ -232,10 +232,10 @@ impl ClaudeProvider {
         context: &OperationContext,
         workspace: &str,
         cleanup: ResourceCleanup,
-        start: SessionStart,
+        start: ThreadLaunch,
     ) -> Result<InitializeResponse, ProviderError> {
         self.validate_runtime(context).await?;
-        let result = crate::transport::conversation::workspace_catalog(
+        let result = crate::transport::thread::workspace_catalog(
             &*self.launcher,
             workspace,
             &cleanup,
@@ -260,18 +260,18 @@ impl ClaudeProvider {
         let binding = match request {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapability(
+                return Err(forge_provider_api::capability::UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::SkillCatalog,
                 )
                 .into());
             }
         };
-        let session = self.binding(&binding, ProviderOperation::SkillList)?;
-        session
-            .state
+        let bound = self.binding(&binding, ProviderOperation::SkillList)?;
+        bound
+            .events
             .ensure_admission(ProviderOperation::SkillList)?;
-        let loaded = session.conversation.skills().await.ok_or_else(|| {
-            forge_provider_api::capability::UnsupportedCapability(
+        let loaded = bound.thread.skills().await.ok_or_else(|| {
+            forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::SkillCatalog,
             )
         })?;
@@ -300,24 +300,24 @@ impl ClaudeProvider {
         let binding = match query.context() {
             forge_provider_api::catalog::QueryContext::Binding(binding) => binding,
             forge_provider_api::catalog::QueryContext::Workspace(_) => {
-                return Err(forge_provider_api::capability::UnsupportedCapability(
+                return Err(forge_provider_api::capability::UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::McpCatalog,
                 )
                 .into());
             }
         };
-        let session = self.binding(binding, ProviderOperation::McpList)?;
-        session.state.ensure_admission(ProviderOperation::McpList)?;
+        let bound = self.binding(binding, ProviderOperation::McpList)?;
+        bound.events.ensure_admission(ProviderOperation::McpList)?;
         let details = match query {
-            McpQuery::Configured(_) | McpQuery::Observed(_) => None,
+            McpQuery::Configured(_) | McpQuery::Active(_) => None,
             McpQuery::Details { name, .. } => Some(name),
         };
-        let reply = session
-            .conversation
+        let reply = bound
+            .thread
             .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
             .await?;
         let reply: McpStatusResponse = reply.map_err(|error| {
-            failure(ProviderOperation::McpList, ProviderFailureKind::Protocol).with_source(error)
+            failure(ProviderOperation::McpList, ProviderErrorKind::Protocol).with_source(error)
         })?;
         let mut definitions = BTreeMap::new();
         for row in reply.mcp_servers {

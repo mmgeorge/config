@@ -150,7 +150,7 @@ fn declaration_consumers_match_recordings() {
     ] {
         let before = DeclarationOverview::extract(path, source).unwrap();
         let after = DeclarationOverview::extract(path, &changed).unwrap();
-        writeln!(output, "{path}\nprojection:\n{before}").unwrap();
+        writeln!(output, "{path}\noverview:\n{before}").unwrap();
         let filters = DeclarationVisibility::analyze_modes(path, &before).unwrap();
         for filter in DeclarationFilter::modes() {
             let visibility = &filters[filter.index()];
@@ -163,7 +163,7 @@ fn declaration_consumers_match_recordings() {
             writeln!(
                 output,
                 "contract: {:?} {:?} {:?} {:?}",
-                change.identity, change.message, change.expected, change.observed
+                change.identity, change.message, change.expected, change.actual
             )
             .unwrap();
         }

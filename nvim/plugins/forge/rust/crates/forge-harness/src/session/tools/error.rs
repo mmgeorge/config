@@ -29,6 +29,8 @@ pub enum ToolError {
     },
 }
 
+crate::error::external_sources!(ToolError);
+
 impl ToolError {
     /// Test the complete source chain without discarding a converted domain error.
     pub fn is<E: Error + 'static>(&self) -> bool {
@@ -121,8 +123,8 @@ impl From<crate::session::checkpoints::CheckpointGateError> for ToolError {
     }
 }
 
-impl From<crate::session::state::TurnCancelled> for ToolError {
-    fn from(error: crate::session::state::TurnCancelled) -> Self {
+impl From<crate::session::TurnCancelledError> for ToolError {
+    fn from(error: crate::session::TurnCancelledError) -> Self {
         Self::Operation(Box::new(error))
     }
 }
@@ -165,8 +167,8 @@ impl From<forge_exchange::ExchangeError> for ToolError {
     }
 }
 
-impl From<super::invocation::TaskReplaced> for crate::error::HarnessError {
-    fn from(error: super::invocation::TaskReplaced) -> Self {
+impl From<super::invocation::TaskReplacedError> for crate::error::HarnessError {
+    fn from(error: super::invocation::TaskReplacedError) -> Self {
         Self::External(Box::new(error))
     }
 }

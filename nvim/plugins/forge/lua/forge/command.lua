@@ -30,14 +30,14 @@ function M.input_request(queue, action, target, id)
   }
 end
 
----Await one command result; recover lost responses from completion events without polling.
+---Await one command result; recover lost responses from command result events without polling.
 ---@param client table
 ---@param transport function
 ---@param session_id? string
 ---@param method string
 ---@param params? table
 ---@param callback function
-function M.dispatch(client, transport, session_id, method, params, callback)
+function M.send(client, transport, session_id, method, params, callback)
   local state = require("forge.session").harness_by_id[session_id]
   local generation = client.host_get_generation()
   local request = vim.deepcopy(params or {})

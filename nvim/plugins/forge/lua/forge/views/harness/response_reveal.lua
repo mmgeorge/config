@@ -1,17 +1,17 @@
 local layout = require("forge.views.harness.layout")
 
 ---@class HarnessResponseReveal
----@field exchange? string Exchange whose progress or completion is being followed.
+---@field exchange? string Exchange whose progress or final reply is shown.
 ---@field newest? string Newest exchange seen in transcript order.
 ---@field settled boolean Whether that exchange had completed.
----@field revision? integer Last observed transcript revision.
----@field owner HarnessPresentation
+---@field revision? integer Latest transcript revision.
+---@field owner HarnessTranscriptView
 ---@field following? table<integer, true> Windows at the bottom before the first edit in a sync.
 ---@field deferred? table<integer, true> Windows awaiting a completed response in a hidden tab.
 local Reveal = {}
 Reveal.__index = Reveal
 
----@param owner HarnessPresentation
+---@param owner HarnessTranscriptView
 ---@return HarnessResponseReveal
 function Reveal.new(owner)
   return setmetatable({ settled = false, owner = owner }, Reveal)
@@ -103,7 +103,7 @@ local function exchange_range(sequence, reveal)
       if node.lifecycle == "live" then return finish, newest.id end
       if node.id == reveal.exchange and newest.id == reveal.newest then previous = finish end
     end
-    -- The projector puts a separator before each subsequent top-level exchange, including
+    -- The transcript renderer inserts a separator before each subsequent top-level exchange, including
     -- task continuations whose opening has no user prompt.
     if vim.endswith(block.id, ":separator") then finish = index - 1 end
   end

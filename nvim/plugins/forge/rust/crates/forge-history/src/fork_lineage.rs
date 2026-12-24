@@ -97,15 +97,15 @@ pub fn direct_parent(connection: &Connection, session_id: &str) -> Result<Option
 pub fn checkpoint_source<'a>(
     connection: &Connection,
     session: &'a str,
-    owner: &'a str,
+    source_session: &'a str,
 ) -> Result<&'a str> {
     let mut current = session.to_owned();
     let mut seen = HashSet::new();
-    while current != owner {
+    while current != source_session {
         let step = direct_parent(connection, &current)?.context("missing fork ancestor")?;
         ensure!(seen.insert(current), "fork lineage has a cycle");
         if step.changes_provider || step.source_turn_id.is_none() {
-            return Ok(owner);
+            return Ok(source_session);
         }
         current = step.parent_id;
     }
@@ -176,7 +176,7 @@ pub struct ForkLineage {
 }
 
 impl ForkLineage {
-    /// Read the same bounded projection the child will inherit after its row commits.
+    /// Read the history page the child will inherit after its row commits.
     pub fn exchange_window(
         &self,
         connection: &Connection,
@@ -284,10 +284,10 @@ fn segments(
 }
 
 fn apply_step(result: &mut Vec<Segment>, step: LineageStep) -> Result<()> {
-    if let Some((owner, time, id)) = &step.inherited_cut {
+    if let Some((ancestor_id, time, id)) = &step.inherited_cut {
         let index = result
             .iter()
-            .position(|segment| &segment.step.parent_id == owner)
+            .position(|segment| &segment.step.parent_id == ancestor_id)
             .context("fork checkpoint is outside the inherited transcript")?;
         result.truncate(index + 1);
         let bound = (*time, *id);

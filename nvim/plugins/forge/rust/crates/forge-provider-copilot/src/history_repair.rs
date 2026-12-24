@@ -1,6 +1,6 @@
 //! Validates resumed native history before admitting another model request.
 
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use copilot_sdk::SessionEvent;
 use copilot_sdk::rpc::{EventsCursorStatus, HistoryTruncateRequest};
 use copilot_sdk::session_events::{
@@ -17,8 +17,8 @@ type Result<T> = std::result::Result<T, ProviderError>;
 pub struct HistoryRepair;
 
 /// Remove a proven incomplete trailing suffix in one cut, then verify repair.
-pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<HistoryRepair>> {
-    let session = session.inner.as_ref();
+pub async fn repair(session: &super::thread::CopilotThread) -> Result<Option<HistoryRepair>> {
+    let session = session.sdk_session.as_ref();
     let history = read_history(session).await?;
     let Some(event_id) = repair_cut(&history)? else {
         return Ok(None);
@@ -39,19 +39,19 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
     .map_err(|error| {
         super::error::sdk_failure(
             ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Transport,
+            ProviderErrorKind::Transport,
             error,
         )
     })?;
     if result.events_removed == 0 {
-        return Err(failure(ProviderFailureKind::Protocol));
+        return Err(failure(ProviderErrorKind::Protocol));
     }
     let repaired = read_history(session).await?;
     if !repaired.iter().map(|event| event.id.as_str()).eq(preserved)
         || incomplete_suffix(&repaired)?.is_some()
         || unanswered_request(&repaired).is_some()
     {
-        return Err(failure(ProviderFailureKind::Protocol));
+        return Err(failure(ProviderErrorKind::Protocol));
     }
     Ok(Some(HistoryRepair))
 }
@@ -69,7 +69,7 @@ fn repair_cut(history: &[SessionEvent]) -> Result<Option<String>> {
     let index = history
         .iter()
         .position(|event| event.id == boundary)
-        .ok_or_else(|| failure(ProviderFailureKind::Protocol))?;
+        .ok_or_else(|| failure(ProviderErrorKind::Protocol))?;
     Ok(Some(
         unanswered_request(&history[..index]).unwrap_or(boundary),
     ))
@@ -97,12 +97,12 @@ async fn read_history(session: &copilot_sdk::session::Session) -> Result<Vec<Ses
         .map_err(|error| {
             super::error::sdk_failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
                 error,
             )
         })?;
         if page.cursor_status != EventsCursorStatus::Ok {
-            return Err(failure(ProviderFailureKind::Protocol));
+            return Err(failure(ProviderErrorKind::Protocol));
         }
         history.extend(
             page.events
@@ -114,7 +114,7 @@ async fn read_history(session: &copilot_sdk::session::Session) -> Result<Vec<Ses
             return Ok(history);
         }
         if !seen_cursor.insert(page.cursor.clone()) {
-            return Err(failure(ProviderFailureKind::Protocol));
+            return Err(failure(ProviderErrorKind::Protocol));
         }
         cursor = Some(page.cursor);
     }
@@ -123,7 +123,7 @@ async fn read_history(session: &copilot_sdk::session::Session) -> Result<Vec<Ses
 /// Find an unmatched declaration only when removing its suffix loses no later completed work.
 ///
 /// A suffix that holds later answers, results, or requests cannot be cut without losing them,
-/// so the history is refused as a [`ProviderFailureKind::HistoryConflict`]: the thread cannot
+/// so the history is refused as a [`ProviderErrorKind::HistoryConflict`]: the thread cannot
 /// be resumed as it is, and the user continues in a new session.
 fn incomplete_suffix(history: &[SessionEvent]) -> Result<Option<String>> {
     let mut declaration = HashMap::new();
@@ -137,22 +137,22 @@ fn incomplete_suffix(history: &[SessionEvent]) -> Result<Option<String>> {
             SessionEventType::AssistantMessage => {
                 let message = event
                     .typed_data::<AssistantMessageData>()
-                    .ok_or_else(|| failure(ProviderFailureKind::Protocol))?;
+                    .ok_or_else(|| failure(ProviderErrorKind::Protocol))?;
                 for request in message.tool_requests.unwrap_or_default() {
                     if declaration
                         .insert(request.tool_call_id.clone(), index)
                         .is_some()
                     {
-                        return Err(failure(ProviderFailureKind::Protocol));
+                        return Err(failure(ProviderErrorKind::Protocol));
                     }
                     pending.insert(request.tool_call_id, index);
                 }
             }
             SessionEventType::ToolExecutionComplete => {
-                let completion = event
+                let snapshot = event
                     .typed_data::<ToolExecutionCompleteData>()
-                    .ok_or_else(|| failure(ProviderFailureKind::Protocol))?;
-                pending.remove(&completion.tool_call_id);
+                    .ok_or_else(|| failure(ProviderErrorKind::Protocol))?;
+                pending.remove(&snapshot.tool_call_id);
             }
             _ => {}
         }
@@ -186,20 +186,20 @@ fn incomplete_suffix(history: &[SessionEvent]) -> Result<Option<String>> {
             SessionEventType::AssistantMessage => {
                 let message = event
                     .typed_data::<AssistantMessageData>()
-                    .ok_or_else(|| failure(ProviderFailureKind::Protocol))?;
+                    .ok_or_else(|| failure(ProviderErrorKind::Protocol))?;
                 if !message.content.is_empty() {
-                    return Err(failure(ProviderFailureKind::HistoryConflict));
+                    return Err(failure(ProviderErrorKind::HistoryConflict));
                 }
             }
             SessionEventType::ToolExecutionComplete => {
-                let completion = event
+                let snapshot = event
                     .typed_data::<ToolExecutionCompleteData>()
-                    .ok_or_else(|| failure(ProviderFailureKind::Protocol))?;
+                    .ok_or_else(|| failure(ProviderErrorKind::Protocol))?;
                 if !declaration
-                    .get(&completion.tool_call_id)
+                    .get(&snapshot.tool_call_id)
                     .is_some_and(|index| *index == boundary)
                 {
-                    return Err(failure(ProviderFailureKind::HistoryConflict));
+                    return Err(failure(ProviderErrorKind::HistoryConflict));
                 }
             }
             SessionEventType::AssistantTurnEnd => {
@@ -210,11 +210,11 @@ fn incomplete_suffix(history: &[SessionEvent]) -> Result<Option<String>> {
                         && candidate.parent_id.as_deref() == Some(event.id.as_str())
                 });
                 if !failed && !interrupted_turn(&ancestry, event, &history[boundary].id) {
-                    return Err(failure(ProviderFailureKind::HistoryConflict));
+                    return Err(failure(ProviderErrorKind::HistoryConflict));
                 }
             }
             SessionEventType::UserMessage => {
-                return Err(failure(ProviderFailureKind::HistoryConflict));
+                return Err(failure(ProviderErrorKind::HistoryConflict));
             }
             _ => {}
         }
@@ -281,7 +281,7 @@ fn interrupted_turn(
 }
 
 /// Classify a history recovery failure without exposing native history or SDK diagnostics.
-fn failure(kind: ProviderFailureKind) -> ProviderError {
+fn failure(kind: ProviderErrorKind) -> ProviderError {
     super::error::native_failure(ProviderOperation::ThreadOpen, kind)
 }
 
@@ -639,7 +639,7 @@ mod tests {
         assert!(
             matches!(incomplete_suffix(&history), Err(ProviderError::Failure { failure: error, .. })
             if error.operation() == ProviderOperation::ThreadOpen
-                && error.kind() == ProviderFailureKind::HistoryConflict)
+                && error.kind() == ProviderErrorKind::HistoryConflict)
         );
     }
 }

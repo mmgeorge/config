@@ -56,7 +56,7 @@ pub struct ParseRequest {
     pub deadline: Option<Instant>,
 }
 
-/// Resident storage by kind. Native trees are counted separately from source bytes.
+/// Cached storage by kind. Native trees are counted separately from source bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyntaxUsage {
     pub source_bytes: usize,
@@ -113,7 +113,7 @@ struct SyntaxInterest {
     pool: Arc<AnalysisPool>,
 }
 
-struct SyntaxCompletion {
+struct SyntaxJobGuard {
     engine: Arc<SourceAnalysis>,
     key: StageKey,
     job: Arc<ParseJob>,
@@ -173,7 +173,7 @@ impl SourceAnalysis {
         self.stage(request, Work::Declarations(root)).await
     }
 
-    /// Prepare rendering on the worker pool, reusing a resident structural parse.
+    /// Prepare rendering on the worker pool, reusing a cached structural parse.
     pub async fn analyze(
         self: &Arc<Self>,
         request: ParseRequest,
@@ -368,7 +368,7 @@ impl SourceAnalysis {
                     ticket: permit.ticket(),
                 });
                 state.job.insert(key, Arc::clone(&job));
-                let completion = SyntaxCompletion {
+                let guard = SyntaxJobGuard {
                     engine: Arc::clone(self),
                     key,
                     job: Arc::clone(&job),
@@ -381,11 +381,11 @@ impl SourceAnalysis {
                         pool: Arc::clone(&self.pool),
                     },
                     receiver,
-                    Some((permit, completion)),
+                    Some((permit, guard)),
                 )
             }
         };
-        if let Some((permit, mut completion)) = work {
+        if let Some((permit, mut guard)) = work {
             permit.submit(move |budget| {
                 let result = match operation {
                     Work::Declarations(root) => {
@@ -395,14 +395,14 @@ impl SourceAnalysis {
                         .highlights
                         .get_or_try_init(|| super::highlight::prepare(&root, &budget).map(Arc::new))
                         .map(|_| root.clone()),
-                    Work::Parse(previous) => completion.engine.parse_claim(
+                    Work::Parse(previous) => guard.engine.parse_claim(
                         request.source,
                         request.language,
                         &budget,
                         previous,
                     ),
                 };
-                completion.publish(result);
+                guard.publish(result);
             });
         }
         self.pool.promote(&interest.job.ticket, request.priority);
@@ -441,11 +441,8 @@ impl SourceAnalysis {
     }
 }
 
-impl SyntaxCompletion {
+impl SyntaxJobGuard {
     fn publish(&mut self, result: Result<Root, SyntaxError>) {
-        if self.published {
-            return;
-        }
         self.published = true;
         let mut state = self.engine.state.lock().expect("syntax state poisoned");
         let result = match (self.budget.check(), result) {
@@ -462,8 +459,11 @@ impl SyntaxCompletion {
     }
 }
 
-impl Drop for SyntaxCompletion {
+impl Drop for SyntaxJobGuard {
     fn drop(&mut self) {
+        if self.published {
+            return;
+        }
         self.publish(Err(self
             .budget
             .check()

@@ -4,7 +4,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum SourceViewError {
     #[error("{0}")]
-    SavedProjection(#[from] forge_diff_view::saved_projection::SavedDiffProjectionError),
+    SavedDiff(#[from] forge_diff_view::saved_diff::SavedDiffViewError),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -19,7 +19,7 @@ pub enum SourceViewError {
     Contract(#[from] forge_buffer::ContractError),
     #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
-    /// A source preparation worker ended before delivering a result.
+    /// A source preparation worker ended without a result.
     #[error("{0}")]
     Receive(#[from] tokio::sync::oneshot::error::RecvError),
     /// The requested text could not be represented as source.

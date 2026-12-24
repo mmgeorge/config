@@ -4,10 +4,11 @@ use super::{AcpBinding, AcpProvider};
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderFailureKind,
+    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, combine_errors, failure};
+use forge_provider_runtime::retained_task::RetainedTask;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -34,8 +35,8 @@ impl AcpProvider {
     }
 
     fn fence_bindings_for_termination(&self) {
-        for (binding, session) in self.bindings.lock_unpoisoned().iter() {
-            session.close_prompt_admission();
+        for (binding, thread) in self.bindings.lock_unpoisoned().iter() {
+            thread.close_prompt_admission();
             drop(self.pending_inputs.fence_binding(binding));
         }
     }
@@ -47,10 +48,10 @@ impl AcpProvider {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        for session in bindings {
-            session.state.revoke_authority().await;
-            session.state.mark_collected();
-            session.history_released.store(true, Ordering::Release);
+        for thread in bindings {
+            thread.native.callbacks().revoke_authority().await;
+            thread.native.callbacks().mark_collected();
+            thread.history_released.store(true, Ordering::Release);
         }
         self.owners.lock().await.clear();
     }
@@ -67,7 +68,7 @@ impl AcpProvider {
             .cloned()
             .collect::<Vec<_>>();
         for binding in bindings {
-            if let Err(error) = self.close_session(&binding).await {
+            if let Err(error) = self.close_thread(&binding).await {
                 errors.push(error);
             }
         }
@@ -84,7 +85,7 @@ impl AcpProvider {
             .cloned()
             .collect::<Vec<_>>();
         for binding in bindings {
-            if let Err(error) = self.close_session(&binding).await {
+            if let Err(error) = self.close_thread(&binding).await {
                 errors.push(error);
             }
         }
@@ -101,39 +102,24 @@ impl AcpProvider {
         }
     }
 
-    pub(super) async fn close_session(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let session = self.binding(binding, ProviderOperation::ThreadClose)?;
-        session.close_prompt_admission();
+    pub(super) async fn close_thread(&self, binding: &BindingId) -> Result<(), ProviderError> {
+        let thread = self.binding(binding, ProviderOperation::ThreadClose)?;
+        thread.close_prompt_admission();
         let pending = self.pending_inputs.fence_binding(binding);
-        session.state.revoke_authority().await;
+        thread.native.callbacks().revoke_authority().await;
         pending.await;
-        let mut retained = session.close_task.lock().await;
-        let previous = if let Some(task) = retained.as_ref()
-            && task.is_finished()
-        {
-            let failure = task.join().await.err();
-            if failure.is_some() {
-                retained.take();
-            }
-            failure
-        } else {
-            None
-        };
-        let task = retained
-            .get_or_insert_with(|| {
-                let session = session.clone();
-                Arc::new(forge_provider_runtime::retained_task::RetainedTask::new(
-                    ProviderOperation::ThreadClose,
-                    tokio::spawn(async move { close_binding(session).await }),
-                ))
-            })
-            .clone();
-        drop(retained);
+        let owned = thread.clone();
+        let (task, previous) = RetainedTask::acquire(
+            &thread.close_task,
+            ProviderOperation::ThreadClose,
+            async move { close_binding(owned).await },
+        )
+        .await;
         let result = task.join().await;
-        if session.history_released.load(Ordering::Acquire) {
+        if thread.history_released.load(Ordering::Acquire) {
             let mut owners = self.owners.lock().await;
-            if owners.get(&session.owner) == Some(binding) {
-                owners.remove(&session.owner);
+            if owners.get(&thread.binding.thread_id) == Some(binding) {
+                owners.remove(&thread.binding.thread_id);
             }
         }
         match (previous, result) {
@@ -142,30 +128,15 @@ impl AcpProvider {
         }
     }
 
-    async fn shutdown_sessions(&self, operation_id: OperationId) -> Result<(), ProviderError> {
+    async fn shutdown_bindings(&self, operation_id: OperationId) -> Result<(), ProviderError> {
         self.admission.store(false, Ordering::Release);
-        let mut retained = self.shutdown_task.lock().await;
-        let previous = if let Some(task) = retained.as_ref()
-            && task.is_finished()
-        {
-            let Err(error) = task.join().await else {
-                return Ok(());
-            };
-            retained.take();
-            Some(error)
-        } else {
-            None
-        };
-        let task = retained
-            .get_or_insert_with(|| {
-                let provider = self.clone();
-                Arc::new(forge_provider_runtime::retained_task::RetainedTask::new(
-                    ProviderOperation::Shutdown,
-                    tokio::spawn(async move { provider.shutdown_provider(operation_id).await }),
-                ))
-            })
-            .clone();
-        drop(retained);
+        let provider = self.clone();
+        let (task, previous) = RetainedTask::acquire(
+            &self.shutdown_task,
+            ProviderOperation::Shutdown,
+            async move { provider.shutdown_provider(operation_id).await },
+        )
+        .await;
         match (previous, task.join().await) {
             (Some(first), Err(retry)) => Err(combine_errors(vec![first, retry])),
             (_, result) => result,
@@ -174,17 +145,17 @@ impl AcpProvider {
 }
 
 /// Attempt every binding cleanup phase while preserving the first failure for retry.
-async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
+async fn close_binding(thread: Arc<AcpBinding>) -> Result<(), ProviderError> {
     let mut errors = Vec::new();
-    session.state.revoke_callbacks().await;
+    thread.native.callbacks().revoke_callbacks().await;
     let scope = {
-        let active = session.active.lock_unpoisoned();
+        let active = thread.active.lock_unpoisoned();
         active
             .as_ref()
             .map(|active| (active.scope.clone(), active.cancellation.clone()))
     };
     if let Some((_, cancellation)) = &scope
-        && let Err(error) = session.conversation.cancel(cancellation)
+        && let Err(error) = thread.native.cancel(cancellation)
     {
         errors.push(error);
     }
@@ -193,17 +164,17 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     // uncollected for a binding whose process is gone, and `session/close` sent there would
     // report the dead transport as this close's failure.
     if scope.is_none()
-        && !session.cleanup.natives_collected()
-        && session.state.binding_failure().await.is_none()
+        && !thread.cleanup.natives_collected()
+        && thread.native.callbacks().binding_failure().await.is_none()
     {
         // Configuration can hold the operation lock until transport cleanup unblocks its RPC.
         // Bound the entire graceful attempt so this close always reaches that cleanup.
         let graceful = tokio::time::timeout(NATIVE_CLOSE_GRACE, async {
-            let _operation = session.operation.lock().await;
-            if session.state.binding_failure().await.is_none()
-                && !session.cleanup.natives_collected()
+            let _operation = thread.operation.lock().await;
+            if thread.native.callbacks().binding_failure().await.is_none()
+                && !thread.cleanup.natives_collected()
             {
-                session.conversation.close_native().await?;
+                thread.native.close_native().await?;
             }
             Ok(())
         });
@@ -211,13 +182,13 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
             Ok(Ok(())) => {}
             Ok(Err(error)) => errors.push(error),
             Err(source) => errors.push(
-                failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout)
+                failure(ProviderOperation::ThreadClose, ProviderErrorKind::Timeout)
                     .with_source(source),
             ),
         }
     }
     // Close the dedicated transport before joining the prompt settlement.
-    let collected = match session.cleanup.shutdown().await {
+    let collected = match thread.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {
             errors.push(error.for_operation(ProviderOperation::ThreadClose));
@@ -226,7 +197,10 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     };
     let mut settled = true;
     if let Some((scope, _)) = scope {
-        match session.settlement_record(&scope) {
+        match thread
+            .settlements
+            .record(&scope, ProviderOperation::TurnInterrupt)
+        {
             Ok(record) => {
                 // The retained outcome still reports delivery uncertainty to invocation callers.
                 // Force collection can cause that outcome while proving the writer was reaped.
@@ -238,15 +212,15 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
             }
         }
     }
-    let _operation = session.operation.lock().await;
+    let _operation = thread.operation.lock().await;
     // A pending configuration may have registered more resources while native interruption ran.
-    if collected && let Err(error) = session.cleanup.shutdown().await {
+    if collected && let Err(error) = thread.cleanup.shutdown().await {
         errors.push(error.for_operation(ProviderOperation::ThreadClose));
     }
-    if settled && session.cleanup.is_collected() {
+    if settled && thread.cleanup.is_collected() {
         // Collection proves the previous writer stopped even when native close reported a failure.
-        session.state.mark_collected();
-        session.history_released.store(true, Ordering::Release);
+        thread.native.callbacks().mark_collected();
+        thread.history_released.store(true, Ordering::Release);
         if errors.is_empty() {
             return Ok(());
         }
@@ -254,11 +228,11 @@ async fn close_binding(session: Arc<AcpBinding>) -> Result<(), ProviderError> {
     if errors.is_empty() {
         errors.push(failure(
             ProviderOperation::ThreadClose,
-            ProviderFailureKind::ResourceConflict,
+            ProviderErrorKind::ResourceConflict,
         ));
     }
     let error = combine_errors(errors);
-    session.state.retain_failure(error.clone()).await;
+    thread.native.callbacks().retain_failure(error.clone()).await;
     Err(error)
 }
 
@@ -278,7 +252,7 @@ pub(super) async fn thread_close(
             context,
             ProviderOperation::ThreadClose,
             binding.clone(),
-            async move { provider.close_session(&binding).await },
+            async move { provider.close_thread(&binding).await },
             move |interruption| {
                 cleanup_provider.interrupt_binding(
                     cleanup_binding,
@@ -306,7 +280,7 @@ pub(super) async fn shutdown(
             context,
             ProviderOperation::Shutdown,
             (),
-            async move { provider.shutdown_sessions(operation).await },
+            async move { provider.shutdown_bindings(operation).await },
             move |interruption| {
                 cleanup_provider.admission.store(false, Ordering::Release);
                 cleanup_provider.operations.close_admission();
@@ -317,25 +291,9 @@ pub(super) async fn shutdown(
                         ProviderPhase::Close,
                         FailureDisposition::Invalidated,
                     ),
-                    async move { cleanup_provider.shutdown_sessions(cleanup_operation).await },
+                    async move { cleanup_provider.shutdown_bindings(cleanup_operation).await },
                 )
             },
         )
         .await
-}
-
-pub(super) async fn release_temporary_generation(
-    adapter: &AcpProvider,
-    operations: forge_provider_api::provider::TemporaryGenerationOperations,
-) -> Result<(), ProviderError> {
-    let records = &adapter.operations;
-    operations
-        .release(
-            &records.open,
-            &records.models,
-            &records.submit,
-            &records.close,
-        )
-        .await?;
-    Ok(())
 }

@@ -17,7 +17,7 @@ pub(crate) use catalog::ServerResource;
 pub(crate) use catalog::SkillResource;
 pub use import::ImportKind;
 pub(crate) use import::{ImportedResource, NativeImport};
-pub(crate) use model_selection::{ModelSelectionError, ValidatedModelSelection};
+pub(crate) use model_selection::ValidatedModelSelection;
 pub(crate) use provider_features::ProviderFeatures;
 pub(crate) use receipt::SettingsRequest;
 pub use resolution::WriteRestriction;
@@ -29,7 +29,7 @@ pub use store::{
     ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,
     ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
 };
-pub(crate) use store::{IntentCommit, SettingTarget, SettingsCache, WorkspaceSettings};
+pub(crate) use store::{SettingTarget, SettingsCache, WorkspaceSettings};
 
 /// Register the editor's global configuration directory before standalone or session reads.
 pub fn register_config_directory(

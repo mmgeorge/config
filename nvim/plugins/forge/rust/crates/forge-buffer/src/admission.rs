@@ -21,7 +21,7 @@ pub struct DocumentAdmission {
 }
 
 impl DocumentAdmissionStore {
-    /// Rejects duplicate identities and a ninth admission without replacing a live owner.
+    /// Rejects duplicate identities and a ninth admission without replacing a live admission.
     pub fn admit(self: &Arc<Self>, id: DocumentId) -> Result<DocumentAdmission, ContractError> {
         let mut document = self.document.lock().expect("document admission lock");
         if document.contains_key(&id) {
@@ -39,7 +39,7 @@ impl DocumentAdmissionStore {
         })
     }
 
-    /// Revokes adoption while retaining capacity until the admission owner drops.
+    /// Revokes adoption while retaining capacity until the admission drops.
     pub fn cancel(&self, id: &DocumentId) -> bool {
         let document = self.document.lock().expect("document admission lock");
         let Some(cancelled) = document.get(id) else {
@@ -61,7 +61,7 @@ impl DocumentAdmissionStore {
         }
     }
 
-    /// Waits for owner release, including when cancellation has already been requested.
+    /// Waits for admission release, including when cancellation has already been requested.
     pub async fn wait_closed(&self, id: &DocumentId) {
         loop {
             let released = self.released.notified();
@@ -81,7 +81,7 @@ impl DocumentAdmissionStore {
 }
 
 impl DocumentAdmission {
-    /// Rejects adoption after cancellation without releasing the retained owner.
+    /// Rejects adoption after cancellation without releasing the retained admission.
     pub fn check(&self) -> Result<(), ContractError> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(ContractError("document closed before adoption"));

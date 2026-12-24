@@ -1,5 +1,5 @@
 use forge_provider_api::events::{
-    EventDeliveryError, ProviderEventSink, ProviderEventStream, channel,
+    EventSendError, ProviderEventSink, ProviderEventStream, channel,
 };
 use forge_provider_api::{AdapterActivity, TurnAddress, TurnEvent};
 use forge_provider_api::{BindingId, BoundProviderEvent, InvocationScope, ProviderEvent};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
-    Delivery(#[from] EventDeliveryError),
+    EventSend(#[from] EventSendError),
     #[error(transparent)]
     Provider(#[from] forge_provider_api::ProviderError),
     #[error(transparent)]
@@ -16,7 +16,7 @@ enum TestError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("expected a collected terminal result")]
-    MissingCompletion,
+    MissingTurnResult,
 }
 
 /// Older notices have no severity and must remain warnings.
@@ -106,6 +106,30 @@ fn compaction_replay_preserves_confirmed_metrics() {
     assert_eq!((input, output), (Some(500), Some(7)));
 }
 
+/// Reject a wrong turn or thread without claiming the admitted publisher.
+#[test]
+fn mismatched_turn_addresses_leave_the_admitted_turn_available() -> Result<(), TestError> {
+    let (sink, _stream, address) = fixture();
+    let wrong_thread = TurnAddress {
+        thread_id: forge_provider_api::testing::root_thread("neighbor"),
+        ..address.clone()
+    };
+    let wrong_turn = TurnAddress {
+        turn_id: forge_provider_api::TurnId::new("other-turn").unwrap(),
+        ..address.clone()
+    };
+    for attempt in [wrong_thread, wrong_turn] {
+        assert!(matches!(
+            sink.turn_publisher(attempt),
+            Err(error) if error.primary_failure().is_some_and(
+                |failure| failure.kind() == forge_provider_api::ProviderErrorKind::WrongInvocation
+            )
+        ));
+    }
+    sink.turn_publisher(address)?;
+    Ok(())
+}
+
 /// Create one exact host registration before native dispatch.
 fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
     let scope = InvocationScope::new(
@@ -114,7 +138,7 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
     );
     let address = TurnAddress {
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope: scope.clone(),
     };
     let binding = BindingId::new("binding").unwrap();
@@ -124,10 +148,10 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
 
 /// Preserve each live explanation on its own event while keeping saved data facts-only.
 #[tokio::test]
-async fn provider_error_message_survives_only_live_delivery() -> Result<(), TestError> {
+async fn provider_error_message_survives_only_in_live_events() -> Result<(), TestError> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address.clone())?;
-    publisher.start_handle().observed(1).await?;
+    publisher.start_handle().publish_started(1).await?;
     let _started = stream.recv().await?.unwrap();
     let error = native_failure();
     let writer = sink.activity_writer();
@@ -163,10 +187,10 @@ async fn provider_error_message_survives_only_live_delivery() -> Result<(), Test
     Ok(())
 }
 
-fn native_failure() -> forge_provider_api::ProviderFailure {
-    forge_provider_api::ProviderFailure::new(
+fn native_failure() -> forge_provider_api::ProviderOperationError {
+    forge_provider_api::ProviderOperationError::new(
         forge_provider_api::ProviderOperation::TurnStart,
-        forge_provider_api::ProviderFailureKind::Unknown,
+        forge_provider_api::ProviderErrorKind::Unknown,
     )
 }
 
@@ -189,28 +213,28 @@ fn failed_turn() -> Result<forge_provider_api::TurnResult, TestError> {
 
 #[test]
 fn retry_display_prefers_the_native_message_over_the_fallback() -> Result<(), TestError> {
-    use forge_provider_api::retry::{RetryCategory, RetryableFailure};
+    use forge_provider_api::retry::{RetryCategory, RetryableError};
     let (_, _, address) = fixture();
     let result = failed_turn()?;
     let category = RetryCategory::TemporaryTransport;
-    let fallback = RetryableFailure::new(address.clone(), &result, category)?;
+    let fallback = RetryableError::new(address.clone(), &result, category)?;
     assert_eq!(
         fallback.to_string(),
         "provider failure is retryable (TemporaryTransport)"
     );
     let message = "  terminal Ω\nsecond line  ";
     let live = result.with_failure_message(Some(message.into()));
-    let retry = RetryableFailure::new(address, &live, category)?;
+    let retry = RetryableError::new(address, &live, category)?;
     assert_eq!(retry.to_string(), message);
     Ok(())
 }
 
 #[tokio::test]
-async fn saved_completion_retains_failure_category_without_live_detail() -> Result<(), TestError> {
+async fn saved_result_retains_failure_category_without_live_detail() -> Result<(), TestError> {
     let message = "  terminal Ω\nsecond line  ";
     let live = failed_turn()?.with_failure_message(Some(message.into()));
     let error = native_failure();
-    let completed = deliver_completion(live).await?;
+    let completed = deliver_result(live).await?;
     let retained = completed.without_input_coverage();
     let failure = retained.result().failure_error().unwrap();
     assert_eq!(failure.message(), Some(message));
@@ -229,10 +253,10 @@ async fn saved_completion_retains_failure_category_without_live_detail() -> Resu
 /// Ignore explanations without a failed outcome or meaningful text.
 #[test]
 fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
-    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+    use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
     for outcome in [
         TurnOutcome::Completed {
-            stop_reason: TurnCompletionReason::Normal,
+            stop_reason: TurnEndReason::Normal,
         },
         TurnOutcome::Interrupted,
         TurnOutcome::uncertain_failure(),
@@ -255,12 +279,12 @@ fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
     }
 }
 
-async fn deliver_completion(
+async fn deliver_result(
     result: forge_provider_api::TurnResult,
 ) -> Result<forge_provider_api::CompletedTurn, TestError> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address)?;
-    publisher.start_handle().observed(1).await?;
+    publisher.start_handle().publish_started(1).await?;
     publisher.completed(result, 3).await?;
     assert!(matches!(
         stream.recv().await?.unwrap().event,
@@ -274,18 +298,18 @@ async fn deliver_completion(
         ..
     } = stream.recv().await?.unwrap().event
     else {
-        return Err(TestError::MissingCompletion);
+        return Err(TestError::MissingTurnResult);
     };
     Ok(completed)
 }
 
 #[tokio::test]
-async fn native_wait_intervals_survive_terminal_delivery() -> Result<(), TestError> {
+async fn turn_result_keeps_native_wait_intervals() -> Result<(), TestError> {
     let finish = Instant::now();
     let waits = vec![(finish - Duration::from_millis(250), finish)];
     let result = forge_provider_api::TurnResult::new(
         forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
         },
         2,
         None,
@@ -294,7 +318,7 @@ async fn native_wait_intervals_survive_terminal_delivery() -> Result<(), TestErr
         None,
     )?
     .with_native_tool_waits(Some(waits.clone()));
-    let completed = deliver_completion(result).await?;
+    let completed = deliver_result(result).await?;
     assert_eq!(
         completed.result().native_tool_waits(),
         Some(waits.as_slice())
@@ -324,16 +348,16 @@ async fn identical_item_replay_is_acknowledged_without_republication() {
             },
         ))
     };
-    let completion = |text: &str| {
-        forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::Reasoning(
-            forge_provider_api::MessageCompletion {
+    let finish = |text: &str| {
+        forge_provider_api::ItemEvent::Completed(forge_provider_api::FinishedItem::Reasoning(
+            forge_provider_api::MessageSnapshot {
                 text: text.to_owned().into(),
                 outcome: forge_provider_api::MessageOutcome::Completed,
             },
         ))
     };
     let writer = sink.activity_writer();
-    for event in [start(), start(), completion("final"), completion("final")] {
+    for event in [start(), start(), finish("final"), finish("final")] {
         writer.send_wait(item(event)).await.unwrap();
     }
     assert_eq!(sink.identical_replay_count(), 2);
@@ -352,7 +376,7 @@ async fn identical_item_replay_is_acknowledged_without_republication() {
             ..
         }
     ));
-    assert!(writer.send_wait(item(completion("changed"))).await.is_err());
+    assert!(writer.send_wait(item(finish("changed"))).await.is_err());
 }
 
 /// The first delta of a burst leaves at once; later deltas merge for the rest of the window.
@@ -420,15 +444,15 @@ async fn output_deltas_emit_on_the_leading_edge_and_merge_within_a_window() {
 async fn unavailable_preserves_accepted_output_and_first_failure() {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address).unwrap();
-    publisher.start_handle().observed(1).await.unwrap();
-    sink.fail(EventDeliveryError::Execution(
-        forge_provider_api::ExecutionFault::EventStreamClosed,
+    publisher.start_handle().publish_started(1).await.unwrap();
+    sink.fail(EventSendError::Execution(
+        forge_provider_api::ExecutionError::EventStreamClosed,
     ));
     publisher
         .unavailable(
-            forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Runtime,
+                forge_provider_api::ProviderErrorKind::Runtime,
             ),
             None,
         )
@@ -440,12 +464,12 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
             ..
         }
     ));
-    let Err(EventDeliveryError::Execution(failure)) = stream.recv().await else {
+    let Err(EventSendError::Execution(failure)) = stream.recv().await else {
         panic!("the retained stream failure was not delivered");
     };
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ExecutionFaultKind::EventStreamClosed
+        forge_provider_api::ExecutionErrorKind::EventStreamClosed
     );
 }
 
@@ -454,7 +478,7 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
 fn event_transport_error_retains_source_without_rendering_it() {
     use std::error::Error;
 
-    let error = EventDeliveryError::transport(std::io::Error::other("private transport detail"));
+    let error = EventSendError::transport(std::io::Error::other("private transport detail"));
     assert_eq!(error.to_string(), "invalid provider event transport data");
     assert!(!format!("{error:?}").contains("private transport detail"));
     assert!(

@@ -1,87 +1,31 @@
-use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 use serde::{Deserialize, Serialize};
 
-mod active;
-mod authority;
-pub(crate) use authority::{TaskAuthority, TaskAuthorityProgress};
+mod task;
+mod callback_permit;
+pub(crate) use callback_permit::{TaskCallbackPermit, TaskCallbackState};
 mod close;
 pub(crate) mod command;
-mod controller;
+mod session_tasks;
 mod event;
-mod execution;
-mod installation;
-pub(crate) use execution::{
-    ExecutionRevisionApproval, ExecutionSettlement, ExecutionSettlementKind,
+mod plan_amendment;
+pub(crate) use plan_amendment::{
+    ExecutionAmendment, ExecutionRevisionApproval,
 };
-pub(crate) use installation::{TaskInstallation, TaskInstallationWork};
 mod state;
-pub use active::{
+pub use task::{
     ExecutionEntry, ExecutionSnapshot, GoalSnapshot, PlanExecutionChoice, PlanSnapshot, Task,
-    TaskContinuation, TaskEntry, TaskId, TaskInputDelivery, TaskInputId, TaskInputIdentityError,
-    TaskOutcome, TaskOutcomeState, TaskPermit, TaskRevision, TaskTurn, TaskTurnId, TaskWork,
+    TaskContinuation, TaskEntry, TaskId, TaskInputStatus, TaskInputId, TaskInputIdentityError,
+    TaskOutcome, TaskOutcomeState, TaskPermit, TaskRevision, TaskTurn, TaskTurnId,
     WorkflowSnapshot,
 };
-pub(crate) use active::{StaleTask, SubmittedApproval, TaskContinuationNotice};
-pub(crate) use active::{TaskReceiptInput, TaskReceiptPermit, TaskSnapshot};
+pub(crate) use task::{StaleTaskError, SubmittedApproval};
+pub(crate) use task::{TaskReceiptInput, TaskReceiptPermit, TaskSnapshot};
 pub(crate) use close::{ApprovedPlanClose, PreparedPhaseClose, task_outcome_apply};
-pub(crate) use controller::TaskChange;
-pub(crate) use controller::{
-    OwnerTaskCommit, SessionTaskController, latest_turn_completed_normally, turn_completed_normally,
+pub(crate) use session_tasks::{
+    TaskCommitContext, SessionTasks, latest_turn_completed_normally, turn_completed_normally,
 };
 pub(crate) use event::TaskEvent;
-pub(crate) use state::TaskNextAction;
 pub use state::{SuspensionReason, TaskPhase};
-
-impl PermissionChange {
-    /// Apply this intent to candidate state before validation and persistence.
-    pub fn apply(
-        self,
-        access: &mut AccessPolicy,
-        approval_mode: &mut ApprovalMode,
-        sandbox_supported: bool,
-    ) {
-        match self {
-            Self::ToggleReadScope => {
-                access.read_access = match access.read_access {
-                    DirectoryScope::Workspace => DirectoryScope::Full,
-                    DirectoryScope::Full => DirectoryScope::Workspace,
-                }
-            }
-            Self::ToggleWriteEnabled => {
-                access.write_access = match access.write_access {
-                    WriteScope::Off => WriteScope::Workspace,
-                    WriteScope::Workspace | WriteScope::Full => WriteScope::Off,
-                }
-            }
-            Self::EnableWorkspaceWrites => {
-                if access.write_access == WriteScope::Off {
-                    access.write_access = WriteScope::Workspace;
-                }
-            }
-            Self::ToggleWriteScope => {
-                access.write_access = match access.write_access {
-                    WriteScope::Off | WriteScope::Workspace => WriteScope::Full,
-                    WriteScope::Full => WriteScope::Workspace,
-                }
-            }
-            Self::SetApproval { mode } => *approval_mode = mode,
-            Self::ToggleYolo => {
-                let was_yolo = access.read_access == DirectoryScope::Full
-                    && access.write_access == WriteScope::Full
-                    && *approval_mode == ApprovalMode::Allow
-                    && !access.sandbox;
-                access.sandbox = was_yolo && sandbox_supported;
-                access.read_access = DirectoryScope::Full;
-                access.write_access = WriteScope::Full;
-                *approval_mode = if was_yolo {
-                    ApprovalMode::Ask
-                } else {
-                    ApprovalMode::Allow
-                };
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +52,11 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// Check whether the task status allows a request for another model turn.
+    pub(crate) fn can_request_turn(self) -> bool {
+        matches!(self, Self::Ready | Self::Running)
+    }
+
     /// Terminal tasks retain history but cannot admit new attempts.
     pub fn terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled)
@@ -116,29 +65,31 @@ impl TaskStatus {
 
 pub use forge_exchange::task::TaskKind;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-/// Captures a policy intent resolved once against authoritative session state.
-pub enum PermissionChange {
-    /// Toggle workspace and full reads without changing writes or approval.
-    ToggleReadScope,
-    /// Toggle writes between off and workspace without remembering full scope.
-    ToggleWriteEnabled,
-    /// Enable workspace writes without reducing an existing write scope or changing approvals.
-    EnableWorkspaceWrites,
-    /// Toggle enabled writes between workspace and full, enabling full from off.
-    ToggleWriteScope,
-    /// Change only the tool approval selection.
-    SetApproval { mode: ApprovalMode },
-    #[serde(rename = "enable_yolo")]
-    /// Toggle full unsandboxed Allow to full-access Ask with supported sandboxing.
-    ToggleYolo,
+/// Describe what a review decided about the selected task.
+pub(crate) enum ReviewTask {
+    /// The review concerns a saved plan outside the selected task.
+    KeepCurrent,
+    /// Cancel the current planning task.
+    CancelPlan,
+    /// Revise the selected plan or implementation while retaining its identity.
+    Revise(Task),
+    /// Start planning or implementation from the selected plan.
+    Start(Task),
 }
 
-/// A task transition and the effects committed with it.
-pub(crate) struct PreparedTaskChange {
-    /// Checked change to the current task.
-    pub change: TaskChange,
-    /// Effects retained until the transaction completes.
-    pub effects: crate::history::TaskEffects<'static>,
+impl ReviewTask {
+    /// Select the original task revision if the review leaves its identity and kind in place.
+    pub(crate) fn from_plan(current: Option<&Task>, next: Task) -> Self {
+        if current.is_some_and(|current| current.id == next.id && current.kind() == next.kind()) {
+            Self::Revise(next)
+        } else {
+            Self::Start(next)
+        }
+    }
+}
+
+/// Hold a review's task decision and the records saved alongside it.
+pub(crate) struct ReviewedPlan {
+    pub task: ReviewTask,
+    pub records: crate::history::TaskRecords<'static>,
 }

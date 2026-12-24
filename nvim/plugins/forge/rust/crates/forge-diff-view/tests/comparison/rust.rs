@@ -229,7 +229,7 @@ async fn lifetime_owner() {
     ]).await;
 }
 
-/// Keep the unrelated archive type untouched while renaming both projections.
+/// Rename the rendering associated type and retain the archive associated type.
 #[tokio::test]
 async fn sample_type() {
     review("rust/sample_type", &[

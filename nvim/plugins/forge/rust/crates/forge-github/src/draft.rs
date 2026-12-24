@@ -268,7 +268,7 @@ impl DraftStore {
     }
 }
 
-/// Merge a submitted draft while reserving the current operation's receipt for the journal.
+/// Merge a submitted draft while preserving the current operation's recorded receipt.
 pub(crate) fn merge_settlement<Review: ReviewPartition>(
     mut patch: DraftFields<Review>,
 ) -> impl FnOnce(&mut DraftFields<Review>, &RecoveryRecord) -> Result<()> {

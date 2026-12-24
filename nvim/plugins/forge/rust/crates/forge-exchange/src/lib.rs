@@ -25,42 +25,30 @@ pub mod metrics;
 pub mod tool_duration;
 pub mod turn;
 
-mod active;
+mod running_turn;
 mod change_result;
 pub mod content;
-mod history;
 mod message;
-mod observation;
-mod record;
+mod exchange_edit;
+mod exchange;
 mod thought;
 mod tool;
-mod turn_edit;
 
-pub use active::RunningTurn;
+pub use running_turn::RunningTurn;
 pub use change_result::{CheckpointComparison, ExchangeChangeResult};
-pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolUndo};
-pub use history::ConversationSection;
+pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry};
 pub use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolClock};
 pub use metrics::{
-    ExchangeMetrics, ThreadUsageBaseline, ToolTiming, UsageBreakdown, UsageCompletion,
-    UsageMutation, UserWait, WaitBlockerState,
+    ExchangeMetrics, ThreadUsageBaseline, ToolTiming, UsageBreakdown, TurnUsageUpdate,
+    UsageMutation, UserWait,
 };
-pub use observation::{ExchangeChange, ExchangeEdit, MessageChange, NativeInputChange, ToolEdit};
-pub use record::*;
-pub use task::{ExchangeOpening, TaskStart};
+pub use exchange_edit::{
+    ExchangeChange, ExchangeEdit, ToolEdit, ToolLifecycleUpdate, ToolOutputAppend,
+};
+pub use exchange::*;
+pub use task::TaskStart;
 pub use thought::{CommentaryView, EntryPart, ExchangeContentView, ThoughtCall, ThoughtGroup};
 use turn::ToolCall;
-
-/// Extend a resident message using its original native identity.
-#[derive(Debug)]
-pub struct MessageAppend {
-    pub turn: forge_provider_api::TurnAddress,
-    pub item: forge_provider_api::ItemId,
-    pub offset: usize,
-    pub sequence: u64,
-    pub text: String,
-    pub may_change_input_ownership: bool,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 /// In-memory totals derived from commentary-owned tool state transitions.

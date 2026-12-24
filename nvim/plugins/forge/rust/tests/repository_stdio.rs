@@ -20,7 +20,8 @@ use forge_harness::protocol::{
     input::{ComposerSubmission, GetState, SubmitPrompt},
     session::SessionSnapshot,
 };
-use forge_harness::session::presentation::{NodeAction, NodeRequest, session::PresentationRequest};
+use forge_harness::session::timeline::ViewRequest;
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_protocol::{
     RpcRequest,
@@ -287,7 +288,7 @@ impl SavedSession {
 
     async fn open(&mut self) -> (BufferSnapshot, usize) {
         let response = self
-            .request(PresentationRequest::Open {
+            .request(ViewRequest::Open {
                 document: DocumentId(self.document.into()),
                 view: ViewId(self.view.into()),
                 width: WidthProfile::default(),
@@ -311,7 +312,7 @@ impl SavedSession {
             NodeChange::LoadMore => NodeAction::LoadMore,
         };
         let document = DocumentId(self.document.into());
-        self.request(PresentationRequest::Node {
+        self.request(ViewRequest::Node {
             request: NodeRequest {
                 document: document.clone(),
                 view: ViewId(self.view.into()),
@@ -326,7 +327,7 @@ impl SavedSession {
         .await;
         result(
             &self
-                .request(PresentationRequest::Snapshot { document })
+                .request(ViewRequest::Snapshot { document })
                 .await,
         )
     }
@@ -416,7 +417,7 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
     }
     let sync: Synchronized = result(
         &session
-            .request(PresentationRequest::Sync {
+            .request(ViewRequest::Sync {
                 document: DocumentId("large-thought".into()),
                 revision: snapshot.revision,
             })
@@ -528,7 +529,7 @@ async fn reopening_large_harness_history_transfers_document_without_poisoning_ho
         .await;
     assert_eq!(
         subsequent.error().unwrap().message,
-        "revision completion requires a Git repository"
+        "revision lookup requires a Git repository"
     );
     session.host.stop().await;
 }
@@ -612,10 +613,11 @@ async fn commit_with_editor(
     }
     #[derive(Deserialize)]
     struct Outcome {
-        completion: String,
+        #[serde(rename = "completion")]
+        state: String,
     }
     assert_eq!(
-        result::<Commit>(&response).target[0].completion,
+        result::<Commit>(&response).target[0].state,
         "completed"
     );
     operation_id
@@ -759,7 +761,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
         .request(
             99,
             Some("uninitialized"),
-            PresentationRequest::Snapshot {
+            ViewRequest::Snapshot {
                 document: document.clone(),
             },
         )
@@ -774,7 +776,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
     let mut session = SavedSession::attach(host, "transcript", "view").await;
     let opened: OpenDocument = result(
         &session
-            .request(PresentationRequest::Open {
+            .request(ViewRequest::Open {
                 document: document.clone(),
                 view: ViewId("view".into()),
                 width: WidthProfile {
@@ -790,7 +792,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
     session.hold_first_draft(&complete_text).await;
     let sync: Synchronized = result(
         &session
-            .request(PresentationRequest::Sync {
+            .request(ViewRequest::Sync {
                 document: document.clone(),
                 revision: opened.transcript.revision,
             })
@@ -809,7 +811,7 @@ async fn harness_submits_complete_text_with_document_lifetime_admission() {
     assert!(duplicate.error().is_some(), "{duplicate:?}");
     let closed: Closed = result(
         &session
-            .request(PresentationRequest::Close { document })
+            .request(ViewRequest::Close { document })
             .await,
     );
     assert!(closed.closed);

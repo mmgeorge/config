@@ -72,7 +72,7 @@ pub enum CapabilityId {
     NativeFork,
     /// Copy the latest native history while the source may be executing.
     LiveFork,
-    /// Multiple isolated conversation bindings use one native instance.
+    /// Multiple isolated thread bindings use one native instance.
     ProviderMultiplexing,
     /// Retain a copied history as a configured binding with its own reader.
     LiveForkAdoption,
@@ -82,8 +82,9 @@ pub enum CapabilityId {
     NativeSteer,
     /// Checked cancelled-input history retraction.
     NativeTurnRollback,
-    /// Settled conversation history rewind to a recorded turn checkpoint.
-    NativeConversationRewind,
+    /// Settled thread history rewind to a recorded turn checkpoint.
+    #[serde(rename = "native_conversation_rewind")]
+    NativeThreadRewind,
     /// Native compaction lifecycle observations.
     CompactionLifecycle,
     /// Compaction observations outside active input execution.
@@ -116,7 +117,7 @@ pub enum CapabilityId {
     FileDiff,
     /// Independent binding-owned shell termination.
     BackgroundTermination,
-    /// Text generation in a separate conversation that never appends to main history.
+    /// Text generation in a separate thread that never appends to main history.
     IsolatedGeneration,
     /// Enforcement of host-owned delegation authority.
     NativeAgentSuppression,
@@ -176,7 +177,7 @@ pub enum CapabilityId {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilitySource {
-    /// Static registration before a conversation has opened.
+    /// Static registration before a thread has opened.
     #[default]
     Registration,
     /// State retained for the addressed binding.
@@ -382,8 +383,8 @@ impl CapabilityManifest {
                 Immediate,
             ),
             (
-                CapabilityId::NativeConversationRewind,
-                flags.native_conversation_rewind,
+                CapabilityId::NativeThreadRewind,
+                flags.native_thread_rewind,
                 Immediate,
             ),
             (
@@ -484,18 +485,18 @@ impl CapabilityManifest {
             },
             application: Idle,
         });
-        if flags.native_conversation_rewind
-            && (flags.conversation_rewind_requires_checkpoint
-                || flags.conversation_rewind_stops_at_compaction)
+        if flags.native_thread_rewind
+            && (flags.thread_rewind_requires_checkpoint
+                || flags.thread_rewind_stops_at_compaction)
             && let Some(rewind) = capability
                 .iter_mut()
-                .find(|entry| entry.id == CapabilityId::NativeConversationRewind)
+                .find(|entry| entry.id == CapabilityId::NativeThreadRewind)
         {
             let mut restrictions = Vec::new();
-            if flags.conversation_rewind_requires_checkpoint {
+            if flags.thread_rewind_requires_checkpoint {
                 restrictions.push(CapabilityRestriction::CheckpointRequired);
             }
-            if flags.conversation_rewind_stops_at_compaction {
+            if flags.thread_rewind_stops_at_compaction {
                 restrictions.push(CapabilityRestriction::AfterCompaction);
             }
             rewind.support = Support::Limited { restrictions };
@@ -589,22 +590,22 @@ impl CapabilityManifest {
     ///
     /// The caller fences the binding before this merge. Never expose an event ahead of its
     /// owner or let an older query replace a newer consumed decision.
-    pub fn apply_observation(&mut self, observed: &Self) -> Result<(), crate::ProviderError> {
+    pub fn apply_observation(&mut self, report: &Self) -> Result<(), crate::ProviderError> {
         if self.source != CapabilitySource::Binding
-            || self.provider != observed.provider
-            || self.revision != observed.revision
-            || self.effective_revision > observed.effective_revision
+            || self.provider != report.provider
+            || self.revision != report.revision
+            || self.effective_revision > report.effective_revision
         {
-            return Err(crate::ProviderFailure::new(
+            return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::Inspect,
-                crate::ProviderFailureKind::OperationConflict,
+                crate::ProviderErrorKind::OperationConflict,
             )
             .into());
         }
-        self.effective_revision = observed.effective_revision;
-        self.provider_version.clone_from(&observed.provider_version);
-        self.notice.clone_from(&observed.notice);
-        for entry in &observed.capability {
+        self.effective_revision = report.effective_revision;
+        self.provider_version.clone_from(&report.provider_version);
+        self.notice.clone_from(&report.notice);
+        for entry in &report.capability {
             if let Some(previous) = self.capability.iter_mut().find(|item| item.id == entry.id) {
                 previous.clone_from(entry);
             } else {
@@ -671,7 +672,7 @@ impl CapabilityManifest {
 
 /// Rejects an optional operation without reporting empty discovery as success.
 #[derive(Clone, Debug)]
-pub struct UnsupportedCapability(pub ProviderFeature);
+pub struct UnsupportedCapabilityError(pub ProviderFeature);
 
 /// Identify an unsupported normalized feature without interpreting arbitrary strings.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -691,7 +692,7 @@ pub enum ProviderFeature {
     BackgroundTerminals,
     /// Independent terminal termination.
     BackgroundTermination,
-    /// Text generation in a fresh temporary conversation.
+    /// Text generation in a fresh temporary thread.
     TextGeneration,
     /// Opaque normalized model selection.
     ModelSelection,
@@ -725,19 +726,20 @@ pub enum ProviderFeature {
     NativeSteer,
     /// Checked exact cancelled-input history retraction.
     NativeTurnRollback,
-    /// Idle conversation history rewind to a recorded turn checkpoint.
-    NativeConversationRewind,
+    /// Idle thread history rewind to a recorded turn checkpoint.
+    #[serde(rename = "native_conversation_rewind")]
+    NativeThreadRewind,
     /// Admitted image attachment input.
     ImageInput,
 }
 
-impl std::fmt::Display for UnsupportedCapability {
+impl std::fmt::Display for UnsupportedCapabilityError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "unsupported provider capability: {:?}", self.0)
     }
 }
 
-impl std::error::Error for UnsupportedCapability {}
+impl std::error::Error for UnsupportedCapabilityError {}
 
 /// Records a restriction supplied by the integration that owns the operation.
 ///

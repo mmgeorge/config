@@ -6,7 +6,7 @@ use super::session::CodexBinding;
 use crate::error::failure;
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
 use std::sync::atomic::Ordering;
@@ -63,7 +63,7 @@ impl CodexProvider {
         let history = history.map_err(|source| {
             failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             )
             .with_source(source)
         })?;
@@ -127,7 +127,7 @@ impl CodexProvider {
             Err(error) => {
                 let error = failure(
                     ProviderOperation::InputRetract,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
                 .with_source(error);
                 invalidate_retraction(&session, error).await;
@@ -143,7 +143,7 @@ impl CodexProvider {
                 &session,
                 failure(
                     ProviderOperation::InputRetract,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ),
             )
             .await;
@@ -168,8 +168,8 @@ impl CodexProvider {
 async fn invalidate_retraction(session: &CodexBinding, error: ProviderError) {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
-    session.sink.fail(events::EventDeliveryError::Execution(
-        forge_provider_api::ExecutionFault::CompletionUnconfirmed.with_cause(
+    session.sink.fail(events::EventSendError::Execution(
+        forge_provider_api::ExecutionError::ResultUnconfirmed.with_cause(
             "Codex input retraction could not be confirmed",
             error.clone(),
         ),

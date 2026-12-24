@@ -3,24 +3,23 @@
 use super::configure::{configure_model, validate_configuration};
 use super::{AcpBinding, AcpProvider, HistoryReservation, runtime_unavailable};
 use crate::AcpKind;
-use crate::conversation::{AcpConversation, ConversationOptions};
-use crate::session::AcpSessionState;
+use crate::thread::{AcpThread, ThreadOptions};
+use crate::callbacks::AcpCallbacks;
 use forge_provider_api::events;
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure, with_cleanup};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
 
 impl AcpProvider {
     /// Open native history under retained admission and publish one owned reader.
-    async fn open_session(
+    async fn open_thread(
         &self,
         context: OperationContext,
         mut request: SessionRequest,
@@ -30,7 +29,7 @@ impl AcpProvider {
         if !self.admission.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         validate_configuration(&request.configuration.model, &request.configuration.access)?;
@@ -52,7 +51,7 @@ impl AcpProvider {
         if !self.admission.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if let Some(resume) = request.history.resume_id() {
@@ -68,33 +67,25 @@ impl AcpProvider {
             }) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             let bindings = self.bindings.lock_unpoisoned();
             if bindings.values().any(|binding| {
-                binding.owner != request.thread_id
+                binding.binding.thread_id != request.thread_id
                     && binding.binding.provider_session_id.as_ref() == Some(resume)
                     && !binding.history_released.load(Ordering::Acquire)
             }) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
         }
-        let preparation = self
-            .preparation
-            .lock()
-            .await
-            .entry(request.thread_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _preparation = preparation.lock().await;
         let existing = self.owners.lock().await.get(&request.thread_id).cloned();
         if let Some(existing) = existing {
             let previous = self.binding(&existing, ProviderOperation::ThreadOpen)?;
-            if let Err(error) = self.close_session(&existing).await {
+            if let Err(error) = self.close_thread(&existing).await {
                 // Only release of this exact binding permits the replacement to write history.
                 if !previous.history_released.load(Ordering::Acquire) {
                     return Err(error);
@@ -127,7 +118,7 @@ impl AcpProvider {
         }
         context.check_admission(ProviderOperation::ThreadOpen)?;
         let binding_id = BindingId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
-            failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Unknown).with_source(source)
+            failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Unknown).with_source(source)
         })?;
         let scope = forge_provider_api::EventScope::Binding {
             thread_id: request.thread_id.clone(),
@@ -141,12 +132,12 @@ impl AcpProvider {
             .and_then(|lease| lease.process_owner());
         cleanup.retain_lease(request.resource_lease.take());
         let selection = request.configuration.resources.clone();
-        let state = Arc::new(AcpSessionState::new_binding(
+        let state = Arc::new(AcpCallbacks::new_binding(
             self.kind,
             self.admission.clone(),
             request.workspace.clone(),
         ));
-        let conversation = match AcpConversation::open(
+        let native = match AcpThread::open(
             crate::AcpLaunch {
                 connector: self.connector.as_deref(),
                 process_owner,
@@ -156,10 +147,9 @@ impl AcpProvider {
                 profile: (self.kind == AcpKind::Antigravity).then_some(profile.path()),
             },
             state.clone(),
-            ConversationOptions {
+            ThreadOptions {
                 kind: self.kind,
-                workspace: request.workspace.clone(),
-                session_id: request.history.resume_id().map(ToString::to_string),
+                resume_session: request.history.resume_id().cloned(),
                 control_endpoint: request.tool_endpoint.clone(),
                 mcp_servers,
                 native_servers,
@@ -169,7 +159,7 @@ impl AcpProvider {
         )
         .await
         {
-            Ok(conversation) => conversation,
+            Ok(native) => native,
             Err(cause) => {
                 // A failed open has no public binding whose close can release its profile and lease.
                 return Err(match cleanup.shutdown().await {
@@ -181,11 +171,7 @@ impl AcpProvider {
                 });
             }
         };
-        let session_id: forge_provider_api::ProviderSessionId =
-            conversation.id().to_owned().try_into().map_err(|source| {
-                failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
-                    .with_source(source)
-            })?;
+        let session_id = native.session_id().clone();
         let conflict = {
             let mut reservations = self.history_reservations.lock().await;
             let entries = reservations.entry(session_id.clone()).or_default();
@@ -209,7 +195,7 @@ impl AcpProvider {
         if conflict {
             let cause = failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::HistoryConflict,
+                ProviderErrorKind::HistoryConflict,
             );
             state.invalidate_binding(cause.clone()).await;
             let collected = cleanup.shutdown().await;
@@ -219,7 +205,7 @@ impl AcpProvider {
             });
         }
         if request.history.resume_id().is_none() {
-            let models = conversation.workspace_models().await;
+            let models = native.workspace_models().await;
             if !models.is_empty() {
                 self.model_catalog.seed(models);
             }
@@ -229,29 +215,24 @@ impl AcpProvider {
             id: binding_id.clone(),
             provider_session_id: Some(session_id),
         };
-        if selection.native_agents && conversation.reports_children() {
+        if selection.native_agents && native.reports_children() {
             state.enable_child_observation(profile.path());
         }
         let requested_model = request.configuration.model.clone();
         let retained = Arc::new(AcpBinding {
             binding: binding.clone(),
             name: forge_provider_runtime::thread_name::ThreadName::new(),
-            owner: request.thread_id.clone(),
-            conversation: Arc::new(conversation),
-            state,
+            native: Arc::new(native),
             sink,
             cleanup: cleanup.clone(),
             selection,
             native_model: Mutex::new(forge_provider_api::ModelSelection::default()),
             operation: Mutex::new(()),
             steering: RwLock::new(()),
-            covered_inputs: std::sync::Mutex::new(HashMap::new()),
             active: std::sync::Mutex::new(None),
-            settlements: std::sync::Mutex::new(HashMap::new()),
-            collection_watermarks: Default::default(),
+            settlements: Default::default(),
             close_task: Mutex::new(None),
             history_released: AtomicBool::new(false),
-            rejected_inputs: Mutex::new(Vec::new()),
         });
         self.bindings
             .lock_unpoisoned()
@@ -275,8 +256,8 @@ impl AcpProvider {
         };
         if let Err(error) = configured {
             let error = error.for_operation(ProviderOperation::ThreadOpen);
-            retained.state.retain_failure(error.clone()).await;
-            let cleanup = self.close_session(&binding_id).await;
+            retained.native.callbacks().retain_failure(error.clone()).await;
+            let cleanup = self.close_thread(&binding_id).await;
             return Err(match cleanup {
                 Ok(()) => error,
                 Err(cleanup) => with_cleanup(error, vec![cleanup]),
@@ -289,8 +270,8 @@ impl AcpProvider {
                 ProviderPhase::Observation,
                 FailureDisposition::Invalidated,
             );
-            retained.state.retain_failure(error.clone()).await;
-            let cleanup = self.close_session(&binding_id).await;
+            retained.native.callbacks().retain_failure(error.clone()).await;
+            let cleanup = self.close_thread(&binding_id).await;
             return Err(match cleanup {
                 Ok(()) => error,
                 Err(cleanup) => with_cleanup(error, vec![cleanup]),
@@ -299,17 +280,18 @@ impl AcpProvider {
         *retained.native_model.lock().await = requested_model;
         let capabilities = retained.capabilities().await;
         retained
-            .state
+            .native
+            .callbacks()
             .install_capabilities(
-                retained.conversation.id(),
+                retained.native.session_id().as_str(),
                 retained.sink.clone(),
                 capabilities.clone(),
             )
             .await;
         if let Err(cause) = retained.ensure_current_result(&context, ProviderOperation::ThreadOpen)
         {
-            retained.state.retain_failure(cause.clone()).await;
-            let cleanup = self.close_session(&binding_id).await;
+            retained.native.callbacks().retain_failure(cause.clone()).await;
+            let cleanup = self.close_thread(&binding_id).await;
             return Err(match cleanup {
                 Ok(()) => cause,
                 Err(cleanup) => with_cleanup(cause, vec![cleanup]),
@@ -343,7 +325,7 @@ pub(super) async fn thread_open(
             payload,
             async move {
                 provider
-                    .open_session(worker_context, request, cleanup)
+                    .open_thread(worker_context, request, cleanup)
                     .await
             },
             move |interruption| {

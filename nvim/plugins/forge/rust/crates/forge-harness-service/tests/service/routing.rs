@@ -22,9 +22,9 @@ use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Read saved projections and reports after reopening only workspace services.
+/// Read saved views and reports after reopening only workspace services.
 #[tokio::test]
-async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
+async fn saved_history_loads_without_an_open_session() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let opened = host.open_session(1, initialize(&fixture)?).await?;
@@ -108,7 +108,7 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
 /// Replaying a task alias after clearing its task preserves the original receipt.
 #[tokio::test]
 async fn task_alias_reuses_the_command_identity() -> Result<()> {
-    use forge_harness::protocol::{CommandCompletionState, SessionCommand, TaskReceipt};
+    use forge_harness::protocol::{TaskCommandStatus, SessionCommand, TaskReceipt};
 
     #[derive(Serialize)]
     struct PauseGoal {
@@ -138,14 +138,14 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
     };
     let receipt = test.client.rpc(session, pause()).await?;
     assert_eq!(receipt.id, "pause-task");
-    assert!(matches!(receipt.state, CommandCompletionState::Completed));
+    assert!(matches!(receipt.state, TaskCommandStatus::Completed));
 
     test.client
         .rpc(session, SessionCommand::clear("clear"))
         .await?;
     let replay = test.client.rpc(session, pause()).await?;
     assert_eq!(replay.id, receipt.id);
-    assert!(matches!(replay.state, CommandCompletionState::Completed));
+    assert!(matches!(replay.state, TaskCommandStatus::Completed));
     assert!(
         test.client
             .state(&test.session)
@@ -233,8 +233,8 @@ struct EditorCallback {
 
 /// Authorize and answer the real provider callback only for its owning session and request.
 #[tokio::test]
-async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
-    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+async fn lsp_callbacks_require_the_originating_session_and_request() -> Result<()> {
+    use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
     use forge_test::provider::{MockProvider, call_tool, held_provider};
 
     let providers = MockProvider::default();
@@ -318,7 +318,7 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
         result.text
     );
     turn.finish(TurnOutcome::Completed {
-        stop_reason: TurnCompletionReason::Normal,
+        stop_reason: TurnEndReason::Normal,
     })?;
     test.settled(&prompt).await?;
     test.shutdown().await
@@ -374,7 +374,7 @@ async fn retrying_an_abandoned_lsp_read_returns_a_failed_reply() -> Result<()> {
     }
     assert!(invoke().await?.is_failure());
     turn.finish(forge_provider_api::turn::TurnOutcome::Completed {
-        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
     })?;
     test.settled(&prompt).await?;
     test.shutdown().await
@@ -385,7 +385,7 @@ async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> 
     use forge_harness::protocol::input::InterruptTurn;
     use forge_provider_api::{
         ProviderError,
-        turn::{TurnCompletionReason, TurnOutcome},
+        turn::{TurnEndReason, TurnOutcome},
     };
 
     let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
@@ -440,7 +440,7 @@ async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> 
         ["audit-tax"]
     );
     successor.finish(TurnOutcome::Completed {
-        stop_reason: TurnCompletionReason::Normal,
+        stop_reason: TurnEndReason::Normal,
     })?;
     test.settled(&opening).await?;
     test.shutdown().await

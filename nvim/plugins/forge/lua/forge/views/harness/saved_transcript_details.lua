@@ -2,7 +2,7 @@ local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
-local replica = require("forge.buffer")
+local buffer_document = require("forge.buffer")
 local width = require("forge.width")
 
 ---@class ForgeSavedTranscriptTarget
@@ -159,7 +159,7 @@ function M.new(view, result, render)
     local window = assert(view.destination).window
     if view.refreshing or vim.api.nvim_get_current_win() ~= window or not displayed() then return end
     local cursor = vim.api.nvim_win_get_cursor(window)
-    local location = replica.locate(view.transcript, cursor[1] - 1, cursor[2])
+    local location = buffer_document.locate(view.transcript, cursor[1] - 1, cursor[2])
     return location and location.block, window
   end
   return {

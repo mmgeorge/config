@@ -1,10 +1,12 @@
-//! Admit normalized caller commands through the session's single owner boundary.
+//! Queue session commands and return their retained results.
 
 use super::*;
-use crate::protocol::CommandCompletionState;
-use crate::session::command::{CommandRequest, CommandResult, ExecuteCommandError};
+use crate::protocol::TaskCommandStatus;
+use crate::session::command::{
+    Command, CommandRequest, CommandResult, ExecuteCommandError, InputControl,
+};
 
-impl SessionControl {
+impl SessionHandle {
     /// Admit one immutable intent and await its finite committed outcome.
     /// Stop admission when session shutdown begins; dropping the waiter never cancels owned work.
     pub(super) async fn execute_command(
@@ -13,9 +15,15 @@ impl SessionControl {
         sink: &MessageSender,
     ) -> std::result::Result<CommandResult, ExecuteCommandError> {
         if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ExecuteCommandError::OwnerClosed);
+            return Err(ExecuteCommandError::SessionClosed);
         }
-        self.executor
+        if matches!(
+            &request.command,
+            Command::Input { control: InputControl::Current, .. }
+        ) {
+            self.services.observer.input.check_provisional_id(&request.id)?;
+        }
+        self.sender
             .execute_identified(request, sink.clone())
             .await
     }
@@ -34,7 +42,7 @@ struct RollbackPreview<'a> {
 #[serde(untagged)]
 pub(super) enum ReviewRefresh {
     Updated {
-        review: Box<forge_plan_review::review_document::ReviewDelivery>,
+        review: Box<forge_plan_review::review_document::ReviewResponse>,
     },
     Reload {
         review_reload_required: bool,
@@ -99,7 +107,7 @@ enum CommandAction {
     Permission,
 }
 
-impl CommandCompletionState {
+impl TaskCommandStatus {
     /// Report a committed configuration whose interrupted invocation failed to resume.
     fn for_outcome(outcome: &crate::session::command::CommandOutcome) -> Self {
         use crate::session::command::CommandOutcome;
@@ -118,7 +126,7 @@ impl CommandCompletionState {
 struct CommandReceipt<'a> {
     id: &'a str,
     #[serde(flatten)]
-    state: CommandCompletionState,
+    state: TaskCommandStatus,
     outcome: &'a crate::session::command::CommandOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<CommandAction>,
@@ -126,8 +134,8 @@ struct CommandReceipt<'a> {
     ask_model: Option<&'a Option<crate::settings::AskModel>>,
 }
 
-impl SessionControl {
-    /// Project immutable completion evidence using only retained outcomes and immutable input receipts.
+impl SessionHandle {
+    /// Build a command response from its retained outcome and input receipts.
     pub(super) fn command_response<'a>(
         &self,
         command: &crate::session::command::Command,
@@ -156,7 +164,7 @@ impl SessionControl {
         let receipt = |action, ask_model| {
             CommandReplyBody::Receipt(CommandReceipt {
                 id: result.id.as_str(),
-                state: CommandCompletionState::for_outcome(&result.outcome),
+                state: TaskCommandStatus::for_outcome(&result.outcome),
                 outcome: &result.outcome,
                 action,
                 ask_model,
@@ -172,7 +180,7 @@ impl SessionControl {
                     PreparedRollbackToken::Workspace { preview_id, .. } => {
                         Some(preview_id.as_str())
                     }
-                    PreparedRollbackToken::Conversation { .. } => None,
+                    PreparedRollbackToken::Thread { .. } => None,
                 };
                 CommandReplyBody::Rollback(RollbackPreview {
                     preview_id,
@@ -233,7 +241,7 @@ impl SessionControl {
                 receipt(Some(CommandAction::Permission), None)
             }
             CommandOutcome::Input { .. } => match command {
-                Command::Input(_) => match self.input.operation(result.id.as_str())? {
+                Command::Input { .. } => match self.services.observer.input.operation(result.id.as_str())? {
                     Some(receipt) => CommandReplyBody::Input(Box::new(receipt)),
                     None => CommandReplyBody::Result(result),
                 },
@@ -272,13 +280,13 @@ enum StatusProgress<'a> {
     Pending(PendingStatus<'a>),
     Finished {
         #[serde(flatten)]
-        state: CommandCompletionState,
+        state: TaskCommandStatus,
         outcome: &'a crate::session::command::CommandOutcome,
         response: StatusResult<'a>,
     },
     Rejected {
         #[serde(flatten)]
-        state: CommandCompletionState,
+        state: TaskCommandStatus,
         error: &'a str,
         error_code: &'static str,
         response: StatusFailure<'a>,
@@ -310,14 +318,14 @@ struct StatusError<'a> {
     message: &'a str,
 }
 
-/// Prefer durable owner history; only unknown identities consult the old transport receipt cache.
+/// Check the session's command records first, then its transport receipts.
 pub(super) async fn respond_status(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     sink: &MessageSender,
 ) -> Result<()> {
     use crate::session::command::CommandId;
-    use crate::session::journal::CommandState;
+    use crate::session::command_records::CommandState;
     #[derive(Deserialize)]
     struct StatusQuery<'a> {
         id: &'a str,
@@ -325,8 +333,8 @@ pub(super) async fn respond_status(
     let query =
         StatusQuery::deserialize(&request.params).context("command identity is required")?;
     let id = CommandId::new(query.id)?;
-    let response = match controller.executor.command_status(id.clone()).await? {
-        None => controller
+    let response = match handle.sender.command_status(id.clone()).await? {
+        None => handle
             .receipts
             .status_response(id.as_str(), request.id)?,
         Some(record) => {
@@ -334,9 +342,9 @@ pub(super) async fn respond_status(
             let result;
             let progress = match &record.state {
                 CommandState::Queued { .. } => StatusProgress::Pending(PendingStatus::Queued),
-                CommandState::Active { task_commit, .. } => {
+                CommandState::Active { task_checkpoint, .. } => {
                     StatusProgress::Pending(PendingStatus::Active {
-                        progress: task_commit,
+                        progress: task_checkpoint,
                     })
                 }
                 CommandState::Finished {
@@ -350,10 +358,10 @@ pub(super) async fn respond_status(
                         outcome: outcome.clone(),
                     };
                     StatusProgress::Finished {
-                        state: CommandCompletionState::for_outcome(outcome),
+                        state: TaskCommandStatus::for_outcome(outcome),
                         outcome,
                         response: StatusResult {
-                            result: controller
+                            result: handle
                                 .command_response(&record.request.command, &result)?,
                         },
                     }
@@ -364,7 +372,7 @@ pub(super) async fn respond_status(
                 } => {
                     message = error.to_string();
                     StatusProgress::Rejected {
-                        state: CommandCompletionState::Completed,
+                        state: TaskCommandStatus::Completed,
                         error: &message,
                         error_code: error.code(),
                         response: StatusFailure {
@@ -392,7 +400,7 @@ pub(super) async fn respond_status(
 }
 
 pub(super) async fn respond_operation(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
@@ -413,17 +421,17 @@ pub(super) async fn respond_operation(
         outcome: Option<&'a crate::session::command::CommandOutcome>,
         error: Option<String>,
         error_code: Option<&'static str>,
-        progress: &'a crate::session::journal::CommandState,
+        progress: &'a crate::session::command_records::CommandState,
     }
-    if let Some(record) = controller.executor.command_status(command_id).await? {
+    if let Some(record) = handle.sender.command_status(command_id).await? {
         let (state, outcome, error, error_code) = match &record.state {
-            crate::session::journal::CommandState::Queued { .. } => ("queued", None, None, None),
-            crate::session::journal::CommandState::Active { .. } => ("active", None, None, None),
-            crate::session::journal::CommandState::Finished {
+            crate::session::command_records::CommandState::Queued { .. } => ("queued", None, None, None),
+            crate::session::command_records::CommandState::Active { .. } => ("active", None, None, None),
+            crate::session::command_records::CommandState::Finished {
                 outcome: Ok(outcome),
                 ..
             } => ("completed", Some(outcome), None, None),
-            crate::session::journal::CommandState::Finished {
+            crate::session::command_records::CommandState::Finished {
                 outcome: Err(error),
                 ..
             } => ("failed", None, Some(error.to_string()), Some(error.code())),

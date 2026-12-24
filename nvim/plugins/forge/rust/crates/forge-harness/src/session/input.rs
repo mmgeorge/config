@@ -1,106 +1,45 @@
-use forge_exchange::input::{AttachmentSelection, InputConfig};
+use forge_exchange::input::{AttachmentSelection, InputConfig, InputEditId, InputId};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use forge_exchange::input::InputDraft;
 pub use forge_exchange::input::{
-    InputDelivery, InputIntent, InputMessage, InputPurpose, InputRoute, QuestionReplyContent,
+    InputStatus, InputIntent, InputMessage, InputKind, InputRoute, QuestionReplyContent,
     UserInputContent,
 };
 use forge_exchange::input::{STOP_DRAFT_PREFIX, STOP_DRAFT_RESTORED};
 
-mod authority;
-mod journal;
+pub(super) mod send;
 mod mutation;
-pub(crate) use authority::{InputAuthorityError, input_purpose_is_current};
 mod queue;
 mod readiness;
 #[cfg(test)]
 pub(crate) use queue::has_admitted_input;
-pub(crate) use queue::{SessionInputQueue, SteeringTransfer};
+pub(crate) use queue::{ProvisionalInput, ProvisionalInputUpdate, SessionInputQueue};
 pub(crate) use readiness::{
     InputQueuePolicy, InputReadiness, PendingInput, ScheduleError, ScheduleResult,
     questions_block_task_work, select_pending_input, successor_turn_pending,
     task_successor_pending,
 };
+pub(super) mod submissions;
 mod rejection;
 mod steering;
-pub(crate) use rejection::InputRejection;
+pub(crate) use rejection::InputRejectedError;
 pub(crate) use steering::{interrupt_available, interrupt_candidates, pending_for_restart};
 
-/// Delivery order within an active invocation. Check results have a separate inbox.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum SteeringInputKind {
-    User,
-    Question,
-    Deliverable,
-}
-
-/// Decide how a recorded input participates in the live queue.
-pub(crate) trait InputDeliveryPolicy {
-    fn steering_kind(&self) -> Option<SteeringInputKind>;
-    fn keeps_queue_place(&self) -> bool;
-    fn retracted_copy(&self, id: String) -> Self;
-}
-
-impl InputDeliveryPolicy for InputMessage {
-    /// Classify input that can target an invocation independently of queued follow-ups.
-    fn steering_kind(&self) -> Option<SteeringInputKind> {
-        if self.intent != InputIntent::Auto || self.config.is_some() || self.text.trim().is_empty()
-        {
-            return None;
-        }
-        match &self.purpose {
-            InputPurpose::User => Some(SteeringInputKind::User),
-            InputPurpose::Question { .. } => Some(SteeringInputKind::Question),
-            InputPurpose::CheckResult { .. } | InputPurpose::ChildResults { .. } => {
-                Some(SteeringInputKind::Deliverable)
-            }
-            _ => None,
-        }
-    }
-
-    /// Report whether a Stop that retracts this message leaves its unsent copy at its position.
-    ///
-    /// A follow-up, or the resend copy of a stopped prompt, runs in queue order, so the entries
-    /// behind it were submitted after it and its copy stays ahead of them. Like any failed
-    /// entry at the head, the copy holds them until the user retries, edits, or removes it. An
-    /// automatic prompt ran ahead of the queue instead, and holds no place among its entries.
-    fn keeps_queue_place(&self) -> bool {
-        self.intent == InputIntent::Queue
-    }
-
-    /// Create the unsent entry that keeps a retracted prompt's content under a new identity.
-    ///
-    /// The provider journal answers a later preparation of an identity it has seen with that
-    /// identity's record, and a retracted prompt's record can be `Accepted`, so a retry under the
-    /// old identity would never be sent. The entry stays failed, which no owner delivers, until
-    /// the user retries, edits, or removes it. It becomes a follow-up whatever the prompt's
-    /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
-    /// instead of steering active work, and a newer prompt must not wait behind it.
-    fn retracted_copy(&self, id: String) -> Self {
-        let reason = if matches!(self.purpose, InputPurpose::Compact) {
-            "Compaction was interrupted. Retry to compact again."
-        } else {
-            "Interrupted before the model replied. Retry to send it again."
-        };
-        self.recoverable_copy(id, reason)
-    }
-}
-
-/// Require the claimed revision or its bound receipt before updating delivery.
-pub(crate) enum InputDeliveryGuard<'a> {
+/// Match the claimed revision or bound receipt before updating an input.
+pub(crate) enum InputMatch<'a> {
     /// Bind a receipt only to the exact input revision claimed before preparation.
     Claimed(u64),
     /// Apply later evidence only to the input still bound to this receipt.
     Receipt(&'a forge_provider_api::SubmissionId),
 }
 
-impl InputDeliveryGuard<'_> {
-    /// Get whether the message still holds the authority this guard observed.
+impl InputMatch<'_> {
+    /// Check the exact claim or receipt before changing the message.
     fn admits(&self, message: &InputMessage) -> bool {
         match self {
             Self::Claimed(revision) => {
-                message.revision == *revision && message.delivery() == InputDelivery::Delivering
+                message.revision == *revision && message.status() == InputStatus::Sending
             }
             Self::Receipt(receipt) => message.submission_id() == Some(receipt.as_str()),
         }
@@ -127,29 +66,29 @@ pub(crate) enum StopDisposition {
 }
 
 impl StopDisposition {
-    /// Choose the disposition from the message's delivery and its receipt.
+    /// Determine where Stop leaves the message from its status and receipt.
     ///
     /// `receipt` is the record [`crate::session::provider::submission::Submission::retire_for_stop`]
     /// returned for the message's submission, or `None` for a message that has none.
     pub(crate) fn of(
-        delivery: InputDelivery,
+        status: InputStatus,
         receipt: Option<&crate::session::provider::submission::SubmissionRecord>,
     ) -> Self {
-        match delivery {
-            InputDelivery::Queued => Self::Held,
-            InputDelivery::Failed => Self::AwaitsRetry,
-            InputDelivery::Accepted => Self::KeptInExchange,
+        match status {
+            InputStatus::Queued => Self::Held,
+            InputStatus::Failed => Self::AwaitsRetry,
+            InputStatus::Accepted => Self::KeptInExchange,
             // Only a send stopped before handoff can return an unsent draft.
-            InputDelivery::Delivering => match receipt {
+            InputStatus::Sending => match receipt {
                 None => Self::KeptInExchange,
                 Some(record) => {
-                    use crate::session::provider::submission::SendAttemptState;
-                    match record.delivery {
-                        SendAttemptState::Accepted { .. } => Self::KeptInExchange,
-                        SendAttemptState::Sending { .. } | SendAttemptState::Discarded => {
+                    use crate::session::provider::submission::SubmissionStatus;
+                    match record.send_state {
+                        SubmissionStatus::Accepted { .. } => Self::KeptInExchange,
+                        SubmissionStatus::Sending { .. } | SubmissionStatus::Discarded => {
                             Self::KeptInExchange
                         }
-                        SendAttemptState::Prepared | SendAttemptState::Cancelled => {
+                        SubmissionStatus::Prepared | SubmissionStatus::Cancelled => {
                             Self::QueuedUnsent
                         }
                     }
@@ -160,12 +99,12 @@ impl StopDisposition {
 }
 
 /// Apply live admission and task receipt policies to a recorded input.
-pub(crate) trait InputPurposeExt {
+pub(crate) trait InputKindExt {
     fn runs_while_queue_paused(&self) -> bool;
 
     fn submission_policy(
         &self,
-        id: crate::session::command::InputId,
+        id: InputId,
     ) -> crate::session::provider::submission::SubmissionPolicy;
 
     fn task_receipt(
@@ -177,8 +116,8 @@ pub(crate) trait InputPurposeExt {
     )>;
 }
 
-impl InputPurposeExt for InputPurpose {
-    /// An independently authorized task input or reply can pass parked composer drafts.
+impl InputKindExt for InputKind {
+    /// A task input or reply can pass paused composer drafts.
     ///
     /// A task entry exists only while its task runs, and a Stop pauses the task itself, so the
     /// pause of the composer queue never has to hold one.
@@ -195,7 +134,7 @@ impl InputPurposeExt for InputPurpose {
     /// Bind a native send to its owner before any attempt can cross the provider boundary.
     fn submission_policy(
         &self,
-        id: crate::session::command::InputId,
+        id: InputId,
     ) -> crate::session::provider::submission::SubmissionPolicy {
         use crate::session::provider::submission::SubmissionPolicy;
         match self {
@@ -213,7 +152,7 @@ impl InputPurposeExt for InputPurpose {
         }
     }
 
-    /// Get the workflow input acknowledged by delivery, independently of its route.
+    /// Get the task input that provider acceptance acknowledges, independently of its route.
     fn task_receipt(
         &self,
     ) -> Option<(
@@ -240,9 +179,9 @@ impl InputPurposeExt for InputPurpose {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InputEdit {
-    pub id: String,
+    pub id: InputId,
     pub revision: u64,
     pub text: String,
     #[serde(default)]
@@ -250,11 +189,11 @@ pub struct InputEdit {
     pub config: Option<InputConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputAction {
     Retry {
-        id: String,
+        id: InputId,
         revision: u64,
     },
     Resume,
@@ -263,35 +202,35 @@ pub enum InputAction {
     },
     /// Append a compact operation with the given queue entry identity.
     Compact {
-        id: String,
+        id: InputId,
     },
     Reserve {
-        id: String,
+        id: InputId,
         revision: u64,
-        reservation: String,
+        reservation: InputEditId,
     },
     Commit {
-        reservation: String,
+        reservation: InputEditId,
         edits: Vec<InputEdit>,
     },
     /// Release the edit identity from every message it holds, or only from `id`.
     ///
     /// Queue navigation reserves each message it visits. A message the editor leaves
-    /// unchanged is released alone, so it can be delivered while the edit continues.
+    /// unchanged is released alone, so it can be sent while the edit continues.
     Release {
-        reservation: String,
+        reservation: InputEditId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<InputId>,
     },
     Remove {
-        id: String,
+        id: InputId,
         revision: u64,
     },
 }
 
 impl InputAction {
     /// Get the identity of a newly submitted queue entry.
-    fn submitted_id(&self) -> Option<&str> {
+    fn submitted_id(&self) -> Option<&InputId> {
         match self {
             Self::Submit { message } => Some(&message.id),
             Self::Compact { id } => Some(id),
@@ -305,7 +244,7 @@ impl InputAction {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InputOperation {
     pub id: String,
     #[serde(default)]
@@ -326,7 +265,7 @@ pub struct InputUpdate {
     pub error: Option<String>,
     /// Normalized rejection when the owner can classify the failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) error_code: Option<InputRejection>,
+    pub(crate) error_code: Option<InputRejectedError>,
     pub prepend: bool,
     /// Identity of the input this update retracted. A retracted user prompt's unsent copy is the
     /// update's only upsert, and it stays in the queue for the user to retry, edit, or remove.
@@ -374,7 +313,7 @@ impl InputSnapshot {
         let prefix = stop_draft_prefix(operation_id);
         self.messages
             .iter()
-            .filter(move |message| message.is_stop_return() && message.id.starts_with(&prefix))
+            .filter(move |message| message.is_stop_return() && message.id.as_str().starts_with(&prefix))
     }
 
     /// Pick the first eligible input in each class and preserve unresolved send evidence.
@@ -383,12 +322,12 @@ impl InputSnapshot {
             .iter()
             .enumerate()
             .filter_map(|(index, message)| {
-                let kind = message.steering_kind()?;
-                if self.suspended && !message.purpose.runs_while_queue_paused() {
+                let priority = message.steering_priority()?;
+                if self.suspended && !message.kind.runs_while_queue_paused() {
                     return None;
                 }
-                match message.delivery() {
-                    InputDelivery::Queued if message.reservation().is_none() => Some((kind, index)),
+                match message.status() {
+                    InputStatus::Queued if message.reservation().is_none() => Some((priority, index)),
                     _ => None,
                 }
             })
@@ -401,16 +340,12 @@ fn stop_draft_prefix(operation_id: &str) -> String {
     format!("{STOP_DRAFT_PREFIX}{}:{operation_id}:", operation_id.len())
 }
 
-#[cfg(test)]
-mod durability_test;
-
-/// Report whether task input sits outside native delivery, so retiring its task authority can
-/// remove it. Queued input never reached the provider, and failed input ended without acceptance;
+/// Check whether ending a task can remove its queued or failed input. Queued input never reached the provider, and failed input ended without acceptance;
 /// a failed task input whose revision is retired can never be retried under its own authority.
-/// Delivering, unknown, and accepted input stay owned by their delivery receipts.
+/// An active or accepted send retains its receipt.
 pub(crate) fn task_input_retirable(message: &InputMessage) -> bool {
     matches!(
-        message.delivery(),
-        InputDelivery::Queued | InputDelivery::Failed
+        message.status(),
+        InputStatus::Queued | InputStatus::Failed
     )
 }

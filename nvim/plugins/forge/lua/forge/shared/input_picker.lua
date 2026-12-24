@@ -74,7 +74,7 @@ function InputPicker.open(options)
     pin_directory = markers.path("input-picker", options.pin_scope), pinned = {},
     selection = {}, items = {}, matches = {}, index = 1, first = 1,
     capacity = height, above = flipped and above or nil }, InputPicker)
-  -- The picker owns Insert-mode Enter. A deferred completion fallback can
+  -- The picker owns Insert-mode Enter. A deferred suggestion menu fallback can
   -- otherwise run after the following Apply mapping has closed this buffer.
   vim.b[buffer].completion = false
   for _, value in ipairs(options.selected) do self.selection[value] = true end
@@ -129,7 +129,7 @@ end
 function InputPicker:set_items(items, message)
   if not vim.api.nvim_win_is_valid(self.window) then return end
   self.items, self.message, self.query = items, message, nil
-  -- Read the small set of pins once per delivery, without probing disk for each branch or user.
+  -- Read the small set of pins once per refresh, without probing disk for each branch or user.
   local files = vim.fn.isdirectory(self.pin_directory) == 1 and vim.fn.readdir(self.pin_directory) or {}
   self.pinned = {}
   if #files > 0 then

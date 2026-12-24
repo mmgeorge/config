@@ -58,7 +58,7 @@ pub enum CheckpointError {
     #[cfg(windows)]
     #[error("{0}")]
     WindowsFileIdentity(#[from] windows::core::Error),
-    /// A Git operation stopped after the checkpoint owner rejected further work.
+    /// A Git operation stopped after checkpoint capture stopped.
     #[error("{source}\nGit operation: {git}")]
     CaptureInterrupted {
         source: Box<Self>,

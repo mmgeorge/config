@@ -1,6 +1,6 @@
 use forge_provider_api::session::{ResourceOverrides, SessionMode, SessionRequest};
 use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SessionHistory,
+    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation, SessionHistory,
 };
 use std::path::{Path, PathBuf};
 
@@ -85,7 +85,7 @@ pub(crate) fn create(
         let overrides = &request.configuration.resources;
         customizations(profile.path(), native.as_deref(), overrides)
             .map_err(|error| error.into_provider_error(ProviderOperation::ThreadOpen))?;
-        mcp::prepare(&request.workspace, profile.path(), overrides)?
+        mcp::configure_servers(&request.workspace, profile.path(), overrides)?
     } else {
         Vec::new()
     };
@@ -131,7 +131,7 @@ fn native_directory() -> Option<PathBuf> {
     Some(root)
 }
 
-/// Write the permitted settings projection to the private CLI data directory.
+/// Write supported settings to the private CLI data directory.
 fn write_native_settings(
     profile: &Path,
     source: Option<&Path>,
@@ -161,7 +161,7 @@ fn write_native_settings(
     };
     let mut settings = serde_json::from_slice::<NativeSettings>(&settings).map_err(|source| {
         ProviderError::from_failure(
-            ProviderFailure::new(operation, ProviderFailureKind::Rejected),
+            ProviderOperationError::new(operation, ProviderErrorKind::Rejected),
             Some(format!(
                 "Antigravity CLI settings.json has invalid content at line {}, column {}",
                 source.line(),
@@ -179,7 +179,7 @@ fn write_native_settings(
         .map_err(|error| ProfileError::Io(error).into_provider_error(operation))?;
     serde_json::to_writer(file, &settings).map_err(|error| {
         ProviderError::from_failure(
-            ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+            ProviderOperationError::new(operation, ProviderErrorKind::Runtime),
             Some(format!(
                 "Could not write private Antigravity CLI settings.json: {:?}",
                 error.classify()

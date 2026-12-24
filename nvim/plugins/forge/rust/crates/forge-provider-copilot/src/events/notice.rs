@@ -1,6 +1,6 @@
 use copilot_sdk::{SessionEvent, session_events as native};
 use forge_provider_api::{
-    AdapterActivity, ProviderFailureKind as Category, ProviderNoticeSeverity as Severity,
+    AdapterActivity, ProviderErrorKind as Category, ProviderNoticeSeverity as Severity,
     ProviderWarning, ProviderWarningKind, SanitizedMessage, ThreadId, WarningScope,
 };
 

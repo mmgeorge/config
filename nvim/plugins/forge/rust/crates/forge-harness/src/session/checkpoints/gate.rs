@@ -4,7 +4,7 @@ pub enum CheckpointGateError {
     #[error("checkpoint baseline was not persisted")]
     Persistence,
     #[error("execution ended before checkpoint admission completed")]
-    OwnerEnded,
+    GateClosed,
     #[error("checkpoint barrier exceeded 25 seconds")]
     TimedOut,
 }
@@ -50,7 +50,7 @@ impl ToolGate {
                 state
                     .changed()
                     .await
-                    .map_err(|_| CheckpointGateError::OwnerEnded)?;
+                    .map_err(|_| CheckpointGateError::GateClosed)?;
             }
         })
         .await
@@ -61,7 +61,7 @@ impl ToolGate {
 /// Retain and cancel asynchronous baseline acquisition with its exchange.
 pub(crate) struct CheckpointTask(
     pub(crate)  tokio::task::JoinHandle<
-        std::result::Result<super::CheckpointRecord, super::CheckpointFailure>,
+        std::result::Result<super::CheckpointRecord, super::CheckpointCaptureError>,
     >,
 );
 

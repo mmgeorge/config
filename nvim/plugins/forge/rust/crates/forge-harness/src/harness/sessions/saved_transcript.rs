@@ -4,9 +4,9 @@ use super::{
     Arc, HarnessHost, MessageSender, PathBuf, Request, Response, Result, RwLockReadGuard,
     SessionRegistry,
 };
-use crate::error::SessionNotFound;
+use crate::error::SessionNotFoundError;
 
-use crate::history::{HistoryReader, SqliteStore};
+use crate::history::{HistoryStore, ReadStore};
 use crate::protocol::session::{SessionPreview, SessionPreviewRequest};
 use crate::settings::{SettingsSnapshot, SettingsStore};
 use forge_transcript::heading::HeadingDisplay;
@@ -19,7 +19,7 @@ pub struct SessionHistory<'runtime> {
 }
 
 impl HarnessHost {
-    /// Admit a history read without acquiring a live conversation owner.
+    /// Read saved transcript data without opening a live session.
     pub async fn history(&self, sink: &MessageSender) -> Result<SessionHistory<'_>> {
         let (activity, registry) = self.admit_initialized(sink).await?;
         Ok(SessionHistory {
@@ -110,8 +110,8 @@ impl SessionHistory<'_> {
     async fn render_saved<T>(
         &self,
         session_id: String,
-        read: impl FnOnce(&SqliteStore, &str, HeadingDisplay) -> Result<T> + Send + 'static,
-        render: impl FnOnce(crate::session::HarnessSession, SettingsSnapshot, T) -> Result<Response>
+        read: impl FnOnce(&HistoryStore, &str, HeadingDisplay) -> Result<T> + Send + 'static,
+        render: impl FnOnce(crate::session::SessionInfo, SettingsSnapshot, T) -> Result<Response>
         + Send
         + 'static,
     ) -> Result<Response> {
@@ -122,7 +122,7 @@ impl SessionHistory<'_> {
             | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
         };
         tokio::task::spawn_blocking(move || -> Result<Response> {
-            let store = HistoryReader::current(&root)?;
+            let store = ReadStore::current(&root)?;
             let (session, settings, source) = store.read_snapshot(|| {
                 let (session, settings) = saved_scope(&store, &root, &session_id, &workspace)?;
                 let source = read(&store, &session.id, settings.desired.heading_display())?;
@@ -136,12 +136,12 @@ impl SessionHistory<'_> {
 }
 
 fn saved_scope(
-    store: &SqliteStore,
+    store: &HistoryStore,
     root: &std::path::Path,
     session_id: &str,
     workspace: &std::path::Path,
-) -> Result<(crate::session::HarnessSession, SettingsSnapshot)> {
-    let session = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
+) -> Result<(crate::session::SessionInfo, SettingsSnapshot)> {
+    let session = SessionNotFoundError::require(store.load_session(session_id)?, session_id)?;
     crate::error::ensure!(
         !session.background,
         "source session is a Background conversation"
@@ -159,12 +159,12 @@ fn saved_scope(
 }
 
 impl SessionPreviewRequest {
-    /// Read a saved timeline without opening a session controller or acquiring its lease.
+    /// Read a saved timeline without opening a session handle or acquiring its lease.
     pub(crate) fn read(&self, data_root: &std::path::Path) -> Result<SessionPreview> {
         let session_id = self.session_id.as_str();
-        let store = HistoryReader::current(data_root)?;
+        let store = ReadStore::current(data_root)?;
         let (workspace, provider) =
-            SessionNotFound::require(store.indexed_preview_scope(session_id)?, session_id)?;
+            SessionNotFoundError::require(store.indexed_preview_scope(session_id)?, session_id)?;
         let settings = crate::settings::SettingsStore::read_only(data_root)?
             .get(&workspace, session_id, &provider)?;
         let entries = store
@@ -174,9 +174,12 @@ impl SessionPreviewRequest {
                 settings.desired.heading_display(),
                 self.viewport_rows,
             )?
-            .entries;
+            .entries
+            .into_iter()
+            .map(|row| row.entry)
+            .collect();
         let transcript =
-            crate::session::presentation::session::preview_snapshot(session_id, entries)?;
+            forge_transcript::history::preview_snapshot(session_id, entries)?;
         Ok(SessionPreview {
             transcript,
             show_transcript_guides: settings.desired.show_transcript_guides.unwrap_or(true),

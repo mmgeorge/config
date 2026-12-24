@@ -13,9 +13,7 @@ pub mod discovery;
 pub mod error;
 pub mod event;
 pub mod events;
-pub mod execution;
 pub mod forge;
-pub mod generation;
 pub mod identity;
 pub mod input;
 pub mod lifecycle;
@@ -24,7 +22,6 @@ pub mod model;
 pub mod operation_context;
 pub mod operations;
 pub mod permissions;
-pub mod progress;
 pub mod provider_session_id;
 pub mod registration;
 pub mod registry;
@@ -36,6 +33,7 @@ pub mod session;
 pub mod submission;
 pub mod terminal;
 pub mod testing;
+mod text_generation;
 mod todo;
 pub mod tool;
 pub mod turn;
@@ -46,7 +44,7 @@ pub mod usage;
 pub mod version;
 
 pub use agent::{
-    AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentInteraction,
+    AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId, AgentInteraction,
     AgentLifecycleEvent, AgentOutcome, AgentProfile,
 };
 pub use capability::{CapabilityManifest, CapabilityRestriction};
@@ -55,7 +53,7 @@ pub use change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 pub use compaction::{Compaction, CompactionState};
 pub use diagnostic::{SanitizedMessage, SanitizedMessageError};
 pub use error::{
-    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 pub use event::*;
@@ -63,16 +61,15 @@ pub use events::{
     AdapterActivityWriter, NativeTurnStart, ProviderEventSink, ProviderEventStream, TurnPublisher,
     TurnRegistrationReader,
 };
-pub use execution::*;
-pub use generation::{ReasoningSelection, TextGenerationRequest, TextValidator};
 pub use identity::{
-    HostThreadIdentityError, IdentityError, ItemId, ModelCallId, ThreadId, TurnId, UsageReportId,
+    ExchangeId, HostThreadIdentityError, IdentityError, ItemId, ModelCallId, TaskId, ThreadId,
+    TurnId, UsageReportId,
 };
 pub use input::{
     FileAttachment, MessageInput, PromptInput, QuestionReply, QuestionReplyOption,
     QuestionReplyResponse,
 };
-pub use lifecycle::{CompletionSnapshot, ExecutionFault, ExecutionFaultKind, SubmissionId};
+pub use lifecycle::{ExecutionError, ExecutionErrorKind, SubmissionId};
 pub use message::*;
 pub use model::*;
 pub use operation_context::*;
@@ -83,18 +80,18 @@ pub use request_identity::{
 };
 pub use service_tier::ServiceTier;
 pub use session::*;
+pub use text_generation::{ReasoningSelection, TextGenerationRequest, TextValidator};
 pub use todo::{Todo, TodoStatus};
 pub use tool::{
-    InspectableArguments, TextUpdate, ToolCompletion, ToolDescriptor, ToolDiagnostic,
+    InspectableArguments, TextUpdate, ToolSnapshot, ToolDescriptor, ToolDiagnostic,
     ToolInputUpdate, ToolItemEvent, ToolOutcome, ToolStatus,
 };
+pub use turn::{InvocationScope, TurnAddress};
 pub use turn_result::{CompletedTurn, CoveredInput, TurnResult, TurnResultError};
 pub use turn_usage::{TurnUsageReport, UsageReportError};
 
 pub use input::ExecutionMode;
 
-pub mod completion;
-pub use completion::TurnMetrics;
 
 pub mod capability;
 pub mod provider;

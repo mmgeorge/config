@@ -1,6 +1,6 @@
 //! Editor requests for creating a conversation and reading its initial settings.
 
-use crate::session::HarnessSession;
+use crate::session::SessionInfo;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -16,7 +16,7 @@ impl RpcRequest for StopSession {
 /// Identifies the retired owner, including when a stop is retried.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StoppedSession {
-    /// Saved session whose controller was unloaded.
+    /// ID of the saved session that stopped running.
     pub stopped: String,
     /// Epoch that the editor must retire.
     pub runtime_epoch: String,
@@ -92,7 +92,7 @@ pub struct PermissionStatus {
 #[derive(Debug, Deserialize)]
 pub struct SessionSnapshot {
     /// Persisted session created by the session state.
-    pub session: HarnessSession,
+    pub session: SessionInfo,
     /// Identity of the live session owner.
     pub runtime_epoch: String,
     /// Access choices before applying provider limits.
@@ -176,7 +176,7 @@ impl RenameSession {
 
 impl RpcRequest for RenameSession {
     const METHOD: &'static str = "session.active.rename";
-    type Response = HarnessSession;
+    type Response = SessionInfo;
 }
 
 /// Select which saved conversations the picker lists, independently of resume eligibility.

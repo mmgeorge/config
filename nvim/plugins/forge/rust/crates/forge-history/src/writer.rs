@@ -23,8 +23,8 @@ use std::{
 use crate::{Context, Result};
 use rusqlite::Connection;
 
-use super::pending_messages::{PendingInbox, PendingInboxes, PendingMessage, PendingPayload};
-use crate::owner::HistoryOwner;
+use super::pending_messages::{PendingInputs, PendingInputRegistry, PendingMessage, PendingView};
+use crate::backend::HistoryBackend;
 
 /// Name the state protected by a write fence.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,83 +43,43 @@ impl std::fmt::Display for WriteScope {
 /// Report that a scope's saved state stopped at an earlier write.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("history write failed for {scope}: {source}")]
-pub struct HistoryWriteFailure {
+pub struct HistoryWriteError {
     scope: WriteScope,
     #[source]
-    source: crate::error::SharedStorageFailure,
+    source: crate::error::SharedStorageError,
 }
 
 /// Lend the batch transaction to one command. The command runs inside its own savepoint.
 pub struct HistoryTransaction<'batch> {
     connection: &'batch Connection,
     pending_changes: RefCell<Vec<PendingChange>>,
-    pending_inboxes: &'batch PendingInboxes,
+    pending_inputs: &'batch PendingInputRegistry,
 }
 
 enum PendingChange {
-    Enqueued(Arc<PendingInbox>, PendingMessage),
-    View(Arc<PendingInbox>, PendingMessage),
-    Removed(Arc<PendingInbox>, String),
-    RemovedView(Arc<PendingInbox>, String),
+    Enqueued(Arc<PendingInputs>, PendingMessage),
+    View(Arc<PendingInputs>, PendingView),
+    Removed(Arc<PendingInputs>, String),
+    RemovedView(Arc<PendingInputs>, String),
 }
 
 impl HistoryTransaction<'_> {
-    /// Stage owed input for this recipient's live owner.
+    /// Queue input only after the surrounding transaction commits.
     pub fn enqueue_pending(&self, message: PendingMessage) -> Result<()> {
-        self.stage_pending(message, false, None)
-    }
-
-    /// Stage the exact prior input or a compatible steering claim.
-    pub fn ensure_pending(&self, message: PendingMessage) -> Result<()> {
-        self.stage_pending(message, true, None)
-    }
-
-    /// Require a delayed input to still address the originally captured owner.
-    pub fn ensure_pending_for(
-        &self,
-        owner: &Arc<PendingInbox>,
-        message: PendingMessage,
-    ) -> Result<()> {
-        self.stage_pending(message, true, Some(owner))
-    }
-
-    fn stage_pending(
-        &self,
-        message: PendingMessage,
-        retry: bool,
-        owner: Option<&Arc<PendingInbox>>,
-    ) -> Result<()> {
-        let inbox = self
-            .pending_inboxes
-            .owner(&message.recipient_session_id)
+        let pending = self
+            .pending_inputs
+            .get(&message.recipient_session_id)
             .context("pending input recipient is offline")?;
-        crate::ensure!(
-            owner.is_none_or(|owner| Arc::ptr_eq(owner, &inbox)),
-            "pending input recipient changed before commit"
-        );
         let mut changes = self.pending_changes.borrow_mut();
-        let staged = changes.iter().rev().find_map(|change| match change {
-            PendingChange::Enqueued(owner, pending)
-                if Arc::ptr_eq(owner, &inbox) && pending.id == message.id =>
-            {
-                Some(Some(pending))
-            }
-            PendingChange::Removed(owner, id)
-                if Arc::ptr_eq(owner, &inbox) && id == &message.id =>
-            {
-                Some(None)
-            }
+        let exists = changes.iter().rev().find_map(|change| match change {
+            PendingChange::Enqueued(target, existing)
+                if Arc::ptr_eq(target, &pending) && existing.id == message.id => Some(true),
+            PendingChange::Removed(target, id)
+                if Arc::ptr_eq(target, &pending) && id == &message.id => Some(false),
             _ => None,
-        });
-        let resident = staged.is_none().then(|| inbox.get(&message.id)).flatten();
-        if let Some(previous) = staged.unwrap_or(resident.as_deref()) {
-            crate::ensure!(
-                retry && message.replaces(previous)?,
-                "pending message ID {:?} is already in use",
-                message.id
-            );
-        }
-        changes.push(PendingChange::Enqueued(inbox, message));
+        }).unwrap_or_else(|| pending.contains(&message.id));
+        crate::ensure!(!exists, "pending message ID {:?} is already in use", message.id);
+        changes.push(PendingChange::Enqueued(pending, message));
         Ok(())
     }
 
@@ -128,36 +88,40 @@ impl HistoryTransaction<'_> {
         &self,
         session_id: &str,
         message: &forge_exchange::input::InputMessage,
-        prompt_id: Option<forge_exchange::input::PromptId>,
         discussion: bool,
     ) -> Result<()> {
-        let inbox = self
-            .pending_inboxes
-            .owner(session_id)
+        let pending = self
+            .pending_inputs
+            .get(session_id)
             .context("pending input recipient is offline")?;
-        let reservation = PendingMessage::view(session_id, message, prompt_id, discussion)?;
+        let message = Arc::new(message.clone());
+        let reservation = if discussion {
+            PendingView::DiscussionInput(message)
+        } else {
+            PendingView::StatusChange(message)
+        };
         self.pending_changes
             .borrow_mut()
-            .push(PendingChange::View(inbox, reservation));
+            .push(PendingChange::View(pending, reservation));
         Ok(())
     }
 
     /// Retire an accepted queue item and its view reservation after commit.
     pub fn remove_pending(&self, session_id: &str, id: &str) -> Result<()> {
-        if let Some(inbox) = self.pending_inboxes.owner(session_id) {
+        if let Some(pending) = self.pending_inputs.get(session_id) {
             self.pending_changes
                 .borrow_mut()
-                .push(PendingChange::Removed(inbox, id.to_owned()));
+                .push(PendingChange::Removed(pending, id.to_owned()));
         }
         Ok(())
     }
 
     /// Retire a view reservation when its live input leaves the queue.
     pub fn remove_pending_view(&self, session_id: &str, id: &str) {
-        if let Some(inbox) = self.pending_inboxes.owner(session_id) {
+        if let Some(pending) = self.pending_inputs.get(session_id) {
             self.pending_changes
                 .borrow_mut()
-                .push(PendingChange::RemovedView(inbox, id.to_owned()));
+                .push(PendingChange::RemovedView(pending, id.to_owned()));
         }
     }
 }
@@ -172,35 +136,35 @@ impl std::ops::Deref for HistoryTransaction<'_> {
 type TransactionCommand = Box<dyn FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send>;
 type CommandSettlement = Box<dyn FnOnce(Result<()>) + Send>;
 
-enum QueuedCommand<Owner: HistoryOwner> {
+enum QueuedCommand<Store> {
     Awaited {
         scope: Option<WriteScope>,
         run: TransactionCommand,
         settle: CommandSettlement,
     },
     /// A caller waiting to borrow the store between batches.
-    Lend(LendOffer<Owner>),
+    Lend(LendOffer<Store>),
 }
 
 /// Pass the writer's store to one caller thread and back.
-struct LendSlot<Owner: HistoryOwner> {
-    state: Mutex<LendState<Owner>>,
+struct LendSlot<Store> {
+    state: Mutex<LendState<Store>>,
     changed: Condvar,
 }
 
-enum LendState<Owner: HistoryOwner> {
+enum LendState<Store> {
     /// The caller waits for the writer to reach its place in the queue.
     Waiting,
-    Lent(Box<Owner::Store>),
+    Lent(Box<Store>),
     /// The caller holds the store.
     Held,
-    Returned(Box<Owner::Store>),
+    Returned(Box<Store>),
     /// The writer stopped before it reached this offer.
     Abandoned,
 }
 
-impl<Owner: HistoryOwner> LendSlot<Owner> {
-    fn lock(&self) -> MutexGuard<'_, LendState<Owner>> {
+impl<Store> LendSlot<Store> {
+    fn lock(&self) -> MutexGuard<'_, LendState<Store>> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -208,13 +172,13 @@ impl<Owner: HistoryOwner> LendSlot<Owner> {
 }
 
 /// The queued half of a lease. Dropping it unserved releases the waiting caller.
-struct LendOffer<Owner: HistoryOwner>(Arc<LendSlot<Owner>>);
+struct LendOffer<Store>(Arc<LendSlot<Store>>);
 
-impl<Owner: HistoryOwner> LendOffer<Owner> {
+impl<Store> LendOffer<Store> {
     /// Lend the store and wait on this thread until the caller returns it.
-    fn lend(self, store: Owner::Store) -> Owner::Store {
+    fn lend(self, store: Box<Store>) -> Box<Store> {
         let mut state = self.0.lock();
-        *state = LendState::Lent(Box::new(store));
+        *state = LendState::Lent(store);
         self.0.changed.notify_all();
         loop {
             if let LendState::Returned(_) = &*state {
@@ -222,7 +186,7 @@ impl<Owner: HistoryOwner> LendOffer<Owner> {
                 else {
                     unreachable!("the state was matched as returned");
                 };
-                return *store;
+                return store;
             }
             state = self
                 .0
@@ -233,7 +197,7 @@ impl<Owner: HistoryOwner> LendOffer<Owner> {
     }
 }
 
-impl<Owner: HistoryOwner> Drop for LendOffer<Owner> {
+impl<Store> Drop for LendOffer<Store> {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         if matches!(*state, LendState::Waiting) {
@@ -253,45 +217,70 @@ thread_local! {
 /// The writer thread waits while the lease lives, so every statement the holder runs is
 /// ordered after the commands queued before the lease and before those queued after it. The
 /// lease stays on the thread that took it.
-pub struct WriterLease<Owner: HistoryOwner> {
-    slot: Arc<LendSlot<Owner>>,
-    store: Option<Box<Owner::Store>>,
-    /// Keeps the writer thread alive until the store is back, so a lease taken from a
-    /// temporary handle never makes that handle's drop wait for the lease itself.
-    _writer: HistoryWriter<Owner>,
+pub struct WriterLease<Backend: HistoryBackend> {
+    slot: Arc<LendSlot<Backend::Store>>,
+    store: Option<Box<Backend::Store>>,
+    /// Keeps the writer alive until the borrowed store returns.
+    writer: HistoryWriter<Backend>,
     _thread_bound: std::marker::PhantomData<*const ()>,
 }
 
-impl<Owner: HistoryOwner> std::ops::Deref for WriterLease<Owner> {
-    type Target = Owner::Store;
-    fn deref(&self) -> &Owner::Store {
+impl<Backend: HistoryBackend> WriterLease<Backend> {
+    /// Retain a steer in queue order without starting a database transaction.
+    ///
+    /// The input must still belong to the session that accepted it. Only an
+    /// identical retry may reuse its ID.
+    pub fn claim_pending(&self, pending: &Arc<PendingInputs>, message: PendingMessage) -> Result<()> {
+        let session = &message.recipient_session_id;
+        if let Some(error) = self.writer.failure(&WriteScope::Session(session.clone())) {
+            return Err(error.into());
+        }
+        crate::ensure!(
+            self.writer.pending(session).is_some_and(|live| Arc::ptr_eq(&live, pending)),
+            "pending input recipient changed before send"
+        );
+        if let Some(previous) = pending.get(&message.id) {
+            crate::ensure!(
+                message == *previous,
+                "pending message ID {:?} is already in use",
+                message.id
+            );
+        }
+        pending.publish(message);
+        Ok(())
+    }
+}
+
+impl<Backend: HistoryBackend> std::ops::Deref for WriterLease<Backend> {
+    type Target = Backend::Store;
+    fn deref(&self) -> &Backend::Store {
         self.store.as_ref().expect("a live lease holds the store")
     }
 }
 
-impl<Owner: HistoryOwner> std::ops::DerefMut for WriterLease<Owner> {
-    fn deref_mut(&mut self) -> &mut Owner::Store {
+impl<Backend: HistoryBackend> std::ops::DerefMut for WriterLease<Backend> {
+    fn deref_mut(&mut self) -> &mut Backend::Store {
         self.store.as_mut().expect("a live lease holds the store")
     }
 }
 
-/// Borrow only the writer's SQLite connection, for an owner that keeps its own tables.
-pub struct ConnectionLease<Owner: HistoryOwner>(WriterLease<Owner>);
+/// Borrow just the writer's SQLite connection.
+pub struct ConnectionLease<Backend: HistoryBackend>(WriterLease<Backend>);
 
-impl<Owner: HistoryOwner> std::ops::Deref for ConnectionLease<Owner> {
+impl<Backend: HistoryBackend> std::ops::Deref for ConnectionLease<Backend> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        Owner::connection(&self.0)
+        Backend::connection(&self.0)
     }
 }
 
-impl<Owner: HistoryOwner> std::ops::DerefMut for ConnectionLease<Owner> {
+impl<Backend: HistoryBackend> std::ops::DerefMut for ConnectionLease<Backend> {
     fn deref_mut(&mut self) -> &mut Connection {
-        Owner::connection_mut(&mut self.0)
+        Backend::connection_mut(&mut self.0)
     }
 }
 
-impl<Owner: HistoryOwner> Drop for WriterLease<Owner> {
+impl<Backend: HistoryBackend> Drop for WriterLease<Backend> {
     fn drop(&mut self) {
         LEASE_HELD.with(|held| held.set(false));
         if let Some(store) = self.store.take() {
@@ -301,27 +290,26 @@ impl<Owner: HistoryOwner> Drop for WriterLease<Owner> {
     }
 }
 
-#[derive(Default)]
-struct WriterQueue<Owner: HistoryOwner> {
-    commands: VecDeque<QueuedCommand<Owner>>,
-    failure: HashMap<WriteScope, HistoryWriteFailure>,
+struct WriterQueue<Store> {
+    commands: VecDeque<QueuedCommand<Store>>,
+    failure: HashMap<WriteScope, HistoryWriteError>,
     closing: bool,
     stopped: bool,
 }
 
-struct WriterShared<Owner: HistoryOwner> {
-    queue: Mutex<WriterQueue<Owner>>,
+struct WriterShared<Store> {
+    queue: Mutex<WriterQueue<Store>>,
     /// Wakes the writer thread for new work or closing.
     work: Condvar,
     /// Counts failed scopes, so a watcher that subscribes late still observes a failure.
     failed: tokio::sync::watch::Sender<u64>,
     /// Advance after a batch changes durable history.
     committed: tokio::sync::watch::Sender<u64>,
-    pending_inboxes: PendingInboxes,
+    pending_inputs: PendingInputRegistry,
 }
 
-impl<Owner: HistoryOwner> WriterShared<Owner> {
-    fn lock(&self) -> MutexGuard<'_, WriterQueue<Owner>> {
+impl<Store> WriterShared<Store> {
+    fn lock(&self) -> MutexGuard<'_, WriterQueue<Store>> {
         self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -330,59 +318,59 @@ impl<Owner: HistoryOwner> WriterShared<Owner> {
 
 /// Stop and join the writer thread when the last handle drops, so the state lease and the
 /// database file are released before the owner continues.
-struct WriterThread<Owner: HistoryOwner> {
-    shared: Arc<WriterShared<Owner>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+struct WriterThread<Store> {
+    shared: Arc<WriterShared<Store>>,
+    thread: Option<JoinHandle<()>>,
     thread_id: ThreadId,
-    /// Idle read-only handles for this root. They live and die with the writer, so the state
-    /// lease they hold is released when the last writer handle drops.
-    readers: Arc<Mutex<Vec<Owner::Store>>>,
+    /// Idle read-only stores for this root, closed when the writer drops.
+    readers: Arc<Mutex<Vec<Store>>>,
 }
 
-/// Keep one live writer per canonical version directory for this history owner.
-#[derive(Default)]
-pub struct WriterRegistry<Owner: HistoryOwner> {
-    writers: Mutex<HashMap<PathBuf, Weak<WriterThread<Owner>>>>,
-}
-
-impl<Owner: HistoryOwner> WriterThread<Owner> {
-    fn stop(&self) {
+impl<Store> Drop for WriterThread<Store> {
+    fn drop(&mut self) {
         self.shared.lock().closing = true;
         self.shared.work.notify_all();
-        if std::thread::current().id() == self.thread_id {
-            return;
-        }
-        let thread = self
-            .thread
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(thread) = thread {
+        if std::thread::current().id() != self.thread_id
+            && let Some(thread) = self.thread.take()
+        {
             let _ = thread.join();
         }
     }
 }
 
-impl<Owner: HistoryOwner> Drop for WriterThread<Owner> {
-    fn drop(&mut self) {
-        self.stop();
+/// Keep one live writer per canonical state directory for this backend.
+pub struct WriterRegistry<Backend: HistoryBackend> {
+    writers: Mutex<HashMap<PathBuf, Weak<WriterThread<Backend::Store>>>>,
+}
+
+impl<Backend: HistoryBackend> Default for WriterRegistry<Backend> {
+    fn default() -> Self {
+        Self {
+            writers: Mutex::default(),
+        }
     }
 }
 
 /// Queue history writes for the one thread that commits them.
-#[derive(Clone)]
-pub struct HistoryWriter<Owner: HistoryOwner> {
-    thread: Arc<WriterThread<Owner>>,
+pub struct HistoryWriter<Backend: HistoryBackend> {
+    thread: Arc<WriterThread<Backend::Store>>,
 }
 
-impl<Owner: HistoryOwner> HistoryWriter<Owner> {
+impl<Backend: HistoryBackend> Clone for HistoryWriter<Backend> {
+    fn clone(&self) -> Self {
+        Self {
+            thread: self.thread.clone(),
+        }
+    }
+}
+
+impl<Backend: HistoryBackend> HistoryWriter<Backend> {
     /// Get the writer for a state root, starting its thread on first use.
     pub fn for_root(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root)
             .with_context(|| format!("create Harness data directory {}", root.display()))?;
-        let key =
-            super::state::version_directory(&std::fs::canonicalize(root)?, super::state::VERSION);
-        let mut registry = Owner::registry()
+        let key = super::state::directory(&std::fs::canonicalize(root)?);
+        let mut registry = Backend::registry()
             .writers
             .lock()
             .map_err(|_| crate::storage_error!("history writer registry lock poisoned"))?;
@@ -393,11 +381,16 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
             return Ok(Self { thread });
         }
         let shared = Arc::new(WriterShared {
-            queue: Mutex::new(WriterQueue::default()),
+            queue: Mutex::new(WriterQueue {
+                commands: VecDeque::new(),
+                failure: HashMap::new(),
+                closing: false,
+                stopped: false,
+            }),
             work: Condvar::new(),
             failed: tokio::sync::watch::Sender::new(0),
             committed: tokio::sync::watch::Sender::new(0),
-            pending_inboxes: PendingInboxes::default(),
+            pending_inputs: PendingInputRegistry::default(),
         });
         let (opened, open_result) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -406,7 +399,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
             .name("forge-history-writer".into())
             .spawn(move || {
                 let _stopped = StoppedOnExit(thread_shared.clone());
-                let opened_store = Owner::open(&thread_root);
+                let opened_store = Backend::open(&thread_root);
                 let store = match opened_store {
                     Ok(store) => {
                         let _ = opened.send(Ok(()));
@@ -417,13 +410,13 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                         return;
                     }
                 };
-                run(store, &thread_shared);
+                run::<Backend>(Box::new(store), &thread_shared);
             })
             .context("start history writer thread")?;
         let thread_id = thread.thread().id();
         let thread = Arc::new(WriterThread {
             shared,
-            thread: Mutex::new(Some(thread)),
+            thread: Some(thread),
             thread_id,
             readers: Arc::default(),
         });
@@ -434,10 +427,10 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         Ok(Self { thread })
     }
 
-    /// Get the writer for a root only if some owner has already started it.
+    /// Get an existing writer for the state root.
     pub fn started(root: &Path) -> Option<Self> {
         let key = super::state::directory(&std::fs::canonicalize(root).ok()?);
-        let thread = Owner::registry()
+        let thread = Backend::registry()
             .writers
             .lock()
             .ok()?
@@ -448,37 +441,33 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     }
 
     /// Get this root's pool of idle read-only handles.
-    pub(super) fn readers(&self) -> Arc<Mutex<Vec<Owner::Store>>> {
-        self.thread.readers.clone()
+    pub(super) fn reader_pool(&self) -> &Arc<Mutex<Vec<Backend::Store>>> {
+        &self.thread.readers
     }
 
-    fn shared(&self) -> &WriterShared<Owner> {
+    fn shared(&self) -> &WriterShared<Backend::Store> {
         &self.thread.shared
     }
 
-    /// Attach an empty inbox to the current owner under the writer lease.
+    /// Switch to the new session's inputs between history writes.
     pub fn attach_pending(
         &self,
         session_id: &str,
-        changed: Arc<tokio::sync::Notify>,
-    ) -> Result<Arc<PendingInbox>> {
+        pending: &Arc<PendingInputs>,
+    ) -> Result<()> {
         let _lease = self.lease()?;
-        Ok(self.shared().pending_inboxes.attach(session_id, changed))
+        self.shared().pending_inputs.attach(session_id, pending);
+        Ok(())
     }
 
     /// Get the currently attached recipient.
-    pub fn pending(&self, session_id: &str) -> Option<Arc<PendingInbox>> {
-        self.shared().pending_inboxes.owner(session_id)
-    }
-
-    /// Discard unsent input from the addressed owner generation.
-    pub fn retire_pending(&self, session_id: &str, inbox: &Arc<PendingInbox>) {
-        self.shared().pending_inboxes.retire(session_id, inbox);
+    pub fn pending(&self, session_id: &str) -> Option<Arc<PendingInputs>> {
+        self.shared().pending_inputs.get(session_id)
     }
 
     /// Read live view reservations for discussion and Status cards.
-    pub fn pending_view_inputs(&self) -> Vec<(String, PendingPayload)> {
-        self.shared().pending_inboxes.view_inputs()
+    pub fn pending_view_inputs(&self) -> Vec<(String, PendingView)> {
+        self.shared().pending_inputs.view_inputs()
     }
 
     /// Run one command in the next batch and return its output after that batch commits.
@@ -498,8 +487,8 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         self.commit_with_scope(Some(scope), command)
     }
 
-    /// Commit one transaction over borrowed resident facts in writer queue order.
-    /// Publish its inbox edits while the lease still excludes other writers.
+    /// Commit one transaction over borrowed cached facts in writer queue order.
+    /// Update the captured queues while the lease still excludes other writers.
     pub fn commit_borrowed<Output>(
         &self,
         scope: WriteScope,
@@ -508,7 +497,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         self.commit_borrowed_then(Some(scope), command, |_| {})
     }
 
-    /// Publish a prepared resident value after commit and before returning the writer lease.
+    /// Publish a prepared cached value after commit and before returning the writer lease.
     pub fn commit_borrowed_then<Output>(
         &self,
         scope: Option<WriteScope>,
@@ -527,7 +516,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
             let transaction = HistoryTransaction {
                 connection,
                 pending_changes: RefCell::new(Vec::new()),
-                pending_inboxes: &self.shared().pending_inboxes,
+                pending_inputs: &self.shared().pending_inputs,
             };
             let changed = connection.total_changes();
             let output = match command(&transaction) {
@@ -604,7 +593,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     }
 
     /// Borrow the store after every command queued before this call has settled.
-    pub fn lease(&self) -> Result<WriterLease<Owner>> {
+    pub fn lease(&self) -> Result<WriterLease<Backend>> {
         crate::ensure!(
             std::thread::current().id() != self.thread.thread_id,
             "the history writer thread cannot lease its own store"
@@ -641,20 +630,20 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         Ok(WriterLease {
             slot,
             store: Some(store),
-            _writer: self.clone(),
+            writer: self.clone(),
             _thread_bound: std::marker::PhantomData,
         })
     }
 
-    /// Borrow the store of a root's writer for one operation, starting the writer when no
-    /// owner has. The wait for the queue ahead moves off a runtime worker thread.
-    pub fn lease_for(root: &Path) -> Result<WriterLease<Owner>> {
+    /// Borrow the store for one operation, starting the writer when needed.
+    /// Move the wait for earlier work off a runtime worker thread.
+    pub fn lease_for(root: &Path) -> Result<WriterLease<Backend>> {
         let writer = Self::for_root(root)?;
         off_worker(|| writer.lease())
     }
 
     /// Borrow the writer's connection after every command queued before this call has settled.
-    pub fn connection(&self) -> Result<ConnectionLease<Owner>> {
+    pub fn connection(&self) -> Result<ConnectionLease<Backend>> {
         self.lease().map(ConnectionLease)
     }
 
@@ -666,12 +655,12 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     /// thread that wait moves off the worker first, so no other task queues behind it.
     pub fn exclusive<Output>(
         &self,
-        command: impl FnOnce(&mut Owner::Store) -> Output,
+        command: impl FnOnce(&mut Backend::Store) -> Output,
     ) -> Result<Output> {
         off_worker(|| Ok(command(&mut *self.lease()?)))
     }
 
-    fn push(&self, command: QueuedCommand<Owner>) -> Result<()> {
+    fn push(&self, command: QueuedCommand<Backend::Store>) -> Result<()> {
         let shared = self.shared();
         let mut queue = shared.lock();
         crate::ensure!(
@@ -685,7 +674,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     }
 
     /// Get the failure that ended a scope's saved prefix, if any.
-    pub fn failure(&self, scope: &WriteScope) -> Option<HistoryWriteFailure> {
+    pub fn failure(&self, scope: &WriteScope) -> Option<HistoryWriteError> {
         self.shared().lock().failure.get(scope).cloned()
     }
 
@@ -733,9 +722,9 @@ pub fn off_worker<Output>(work: impl FnOnce() -> Output) -> Output {
 }
 
 /// Release every waiter when the writer thread ends, including by panic.
-struct StoppedOnExit<Owner: HistoryOwner>(Arc<WriterShared<Owner>>);
+struct StoppedOnExit<Store>(Arc<WriterShared<Store>>);
 
-impl<Owner: HistoryOwner> Drop for StoppedOnExit<Owner> {
+impl<Store> Drop for StoppedOnExit<Store> {
     fn drop(&mut self) {
         let mut queue = self.0.lock();
         queue.stopped = true;
@@ -744,7 +733,10 @@ impl<Owner: HistoryOwner> Drop for StoppedOnExit<Owner> {
 }
 
 /// Drain the queue in batches until the last handle closes the writer.
-fn run<Owner: HistoryOwner>(mut store: Owner::Store, shared: &WriterShared<Owner>) {
+fn run<Backend: HistoryBackend>(
+    mut store: Box<Backend::Store>,
+    shared: &WriterShared<Backend::Store>,
+) {
     loop {
         let mut queue = shared.lock();
         while queue.commands.is_empty() && !queue.closing {
@@ -772,18 +764,17 @@ fn run<Owner: HistoryOwner>(mut store: Owner::Store, shared: &WriterShared<Owner
         let batch: Vec<_> = queue.commands.drain(..end).collect();
         let fenced: std::collections::HashSet<WriteScope> = queue.failure.keys().cloned().collect();
         drop(queue);
-        run_batch(&store, shared, batch, fenced);
+        run_batch(Backend::connection(&store), shared, batch, fenced);
     }
 }
 
-/// Run one batch in one transaction and publish its effects before acknowledging callers.
-fn run_batch<Owner: HistoryOwner>(
-    store: &Owner::Store,
-    shared: &WriterShared<Owner>,
-    batch: Vec<QueuedCommand<Owner>>,
+/// Commit one batch and update its queues before acknowledging callers.
+fn run_batch<Store>(
+    connection: &Connection,
+    shared: &WriterShared<Store>,
+    batch: Vec<QueuedCommand<Store>>,
     fenced: std::collections::HashSet<WriteScope>,
 ) {
-    let connection: &Connection = Owner::connection(store);
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
         let failure = std::sync::Arc::new(crate::StorageError::Context {
             message: "begin history batch".into(),
@@ -802,7 +793,7 @@ fn run_batch<Owner: HistoryOwner>(
     let transaction = HistoryTransaction {
         connection,
         pending_changes: RefCell::new(Vec::new()),
-        pending_inboxes: &shared.pending_inboxes,
+        pending_inputs: &shared.pending_inputs,
     };
     let mut awaiting = Vec::new();
     let mut unconfirmed_rollback: Option<(
@@ -908,13 +899,10 @@ fn run_batch<Owner: HistoryOwner>(
 fn publish_pending_changes(changes: Vec<PendingChange>) {
     for change in changes {
         match change {
-            PendingChange::Enqueued(owner, message) => owner.publish(message),
-            PendingChange::View(owner, message) => owner.publish_view(message),
-            PendingChange::Removed(owner, id) => {
-                owner.remove(&id);
-                owner.remove_view(&id);
-            }
-            PendingChange::RemovedView(owner, id) => owner.remove_view(&id),
+            PendingChange::Enqueued(pending, message) => pending.publish(message),
+            PendingChange::View(pending, view) => pending.publish_view(view),
+            PendingChange::Removed(pending, id) => pending.remove_with_view(&id),
+            PendingChange::RemovedView(pending, id) => pending.remove_view(&id),
         }
     }
 }
@@ -955,8 +943,8 @@ fn in_savepoint(connection: &Connection, command: impl FnOnce() -> Result<()>) -
 }
 
 /// Block later writes for scopes whose last result cannot be established.
-fn fence_scopes<Owner: HistoryOwner>(
-    shared: &WriterShared<Owner>,
+fn fence_scopes<Store>(
+    shared: &WriterShared<Store>,
     failures: Vec<(WriteScope, std::sync::Arc<crate::StorageError>)>,
 ) {
     if failures.is_empty() {
@@ -967,9 +955,9 @@ fn fence_scopes<Owner: HistoryOwner>(
         queue
             .failure
             .entry(scope.clone())
-            .or_insert(HistoryWriteFailure {
+            .or_insert(HistoryWriteError {
                 scope,
-                source: crate::error::SharedStorageFailure(source),
+                source: crate::error::SharedStorageError(source),
             });
     }
     drop(queue);
@@ -979,22 +967,22 @@ fn fence_scopes<Owner: HistoryOwner>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{FixtureOwner, seed_session};
-    type HistoryWriter = super::HistoryWriter<FixtureOwner>;
+    use crate::tests::{FixtureBackend, seed_session};
+    type HistoryWriter = super::HistoryWriter<FixtureBackend>;
 
-    /// Open two session owners and a second connection for observing committed batches.
+    /// Open two sessions and a separate read-only connection.
     fn fixture() -> Result<(
         tempfile::TempDir,
         HistoryWriter,
         crate::database::HistoryConnection,
     )> {
         let root = tempfile::tempdir()?;
-        let store = FixtureOwner::open(root.path())?;
+        let store = FixtureBackend::open(root.path())?;
         for id in ["session", "other"] {
             seed_session(&store, id)?;
         }
         drop(store);
-        let observer = FixtureOwner::read_only(root.path())?;
+        let observer = FixtureBackend::read_only(root.path())?;
         let writer = HistoryWriter::for_root(root.path())?;
         Ok((root, writer, observer))
     }
@@ -1009,9 +997,9 @@ mod tests {
         queue_length: usize,
         command: impl FnOnce(&HistoryTransaction<'_>) -> Result<()> + Send + 'static,
     ) -> std::thread::JoinHandle<Result<()>> {
-        let owner = writer.clone();
+        let background_writer = writer.clone();
         let scope = scope(session);
-        let pending = std::thread::spawn(move || owner.commit_scoped(scope, command));
+        let pending = std::thread::spawn(move || background_writer.commit_scoped(scope, command));
         while writer.shared().lock().commands.len() < queue_length {
             std::thread::yield_now();
         }
@@ -1039,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_delivery_requires_a_live_owner_and_publishes_after_commit() -> Result<()> {
+    fn pending_input_requires_an_open_session_and_appears_after_commit() -> Result<()> {
         fn prepare() -> Result<PendingMessage> {
             PendingMessage::prepare(
                 "format".into(),
@@ -1054,7 +1042,8 @@ mod tests {
                 .commit(|transaction| transaction.enqueue_pending(prepare()?))
                 .is_err()
         );
-        let first = writer.attach_pending("session", Default::default())?;
+        let first = Arc::default();
+        writer.attach_pending("session", &first)?;
         assert!(
             writer
                 .commit(|transaction| {
@@ -1066,11 +1055,10 @@ mod tests {
         assert!(first.is_empty());
         writer.commit(|transaction| transaction.enqueue_pending(prepare()?))?;
         assert!(first.contains("format"));
-        let replacement = writer.attach_pending("session", Default::default())?;
+        let replacement = Arc::default();
+        writer.attach_pending("session", &replacement)?;
         assert!(
-            writer
-                .commit(move |transaction| { transaction.ensure_pending_for(&first, prepare()?) })
-                .is_err()
+            writer.lease()?.claim_pending(&first, prepare()?).is_err()
         );
         assert!(replacement.is_empty());
         Ok(())
@@ -1102,11 +1090,11 @@ mod tests {
     /// Hold the writer inside an exclusive command so later commands queue deterministically.
     fn park(writer: &HistoryWriter) -> (mpsc::Sender<()>, std::thread::JoinHandle<Result<()>>) {
         let (release, released) = mpsc::channel::<()>();
-        let (parked, is_waiting) = mpsc::channel::<()>();
+        let (started, is_waiting) = mpsc::channel::<()>();
         let parking = writer.clone();
         let holder = std::thread::spawn(move || {
             parking.exclusive(move |_| {
-                let _ = parked.send(());
+                let _ = started.send(());
                 let _ = released.recv();
             })
         });

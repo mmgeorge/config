@@ -1,7 +1,6 @@
-//! Bind user clarification input to its explicitly selected question source.
+//! Check whether a selected clarification target still owns its question.
 
-use super::{command::InputSubmissionTarget, services::ExecutionServices};
-use crate::session::input::{InputAction, InputOperation, InputPurpose};
+use super::command::InputSubmissionTarget;
 
 /// Validate a persisted clarification source without selecting another current question.
 pub(crate) fn is_current(
@@ -10,7 +9,7 @@ pub(crate) fn is_current(
     target: &InputSubmissionTarget,
     allow_started: bool,
 ) -> crate::error::Result<bool> {
-    let store = crate::history::HistoryReader::current(root)?;
+    let store = crate::history::ReadStore::current(root)?;
     let valid = |questions: &crate::session::planning::PlanElicitation,
                  set: &str,
                  revision: u32,
@@ -98,69 +97,8 @@ pub(crate) fn is_current(
                         )
                 })
         }
-        InputSubmissionTarget::Conversation
+        InputSubmissionTarget::Chat
         | InputSubmissionTarget::StatusDiff { .. }
         | InputSubmissionTarget::Question { .. } => false,
     })
-}
-
-/// Bind a clarification to its source. Return whether the question outbox owns the submission.
-pub(super) fn prepare(
-    services: &ExecutionServices,
-    operation: &mut InputOperation,
-    target: &InputSubmissionTarget,
-) -> Result<bool, super::input_command::InputCommandFailure> {
-    use super::{command::CommandFailure, input_command::InputCommandFailure};
-    let reject = || InputCommandFailure::Rejected(CommandFailure::ExchangeChanged);
-    let InputAction::Submit { message } = &mut operation.action else {
-        return Err(reject());
-    };
-    match target {
-        InputSubmissionTarget::Conversation | InputSubmissionTarget::StatusDiff { .. } => Ok(false),
-        InputSubmissionTarget::Question {
-            question_id,
-            revision,
-        } => {
-            services
-                .questions
-                .apply(crate::session::questions::QuestionCommand {
-                    operation_id: operation.id.clone(),
-                    attachments: Vec::new(),
-                    question_id: question_id.clone(),
-                    revision: revision.get(),
-                    action: crate::session::questions::QuestionAction::Clarify {
-                        text: message.text.clone(),
-                    },
-                })
-                .map_err(|_| reject())?;
-            Ok(true)
-        }
-        InputSubmissionTarget::Plan { .. }
-        | InputSubmissionTarget::Interaction { .. }
-        | InputSubmissionTarget::PlanReview { .. } => {
-            let replay = services
-                .questions
-                .has_clarification_operation(&operation.id)
-                .map_err(InputCommandFailure::Domain)?;
-            if !replay
-                && !is_current(
-                    &services.root,
-                    services.observer.session_id(),
-                    target,
-                    false,
-                )
-                .map_err(InputCommandFailure::Domain)?
-            {
-                return Err(reject());
-            }
-            message.purpose = InputPurpose::Clarification {
-                target: target.clone(),
-            };
-            services
-                .questions
-                .submit_targeted_clarification(&operation.id, message)
-                .map_err(InputCommandFailure::Domain)?;
-            Ok(true)
-        }
-    }
 }

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn extracted_blank_runs_follow_the_presented_neighbors() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "function run(data) {\n  const values = data.map(item => {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n    const price = item.price * item.count\n    return format(price, item.id)\n  })\n  consume(values)\n}\n";
     let new = "function run(data) {\n  const values = prepare(data)\n  consume(values)\n}\nfunction prepare(data) {\n  if (!data) {\n    throw new Error('missing data')\n  }\n\n  const result = []\n  for (const item of data) {\n    if (!item.ready) {\n      throw new Error('not ready')\n    }\n\n   \n    const price = item.price * item.amount\n\n    result.push(format(price, item.id))\n  }\n  return result\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Javascript, old, new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
             tree_sitter_diff: true,
@@ -39,11 +39,11 @@ async fn extracted_blank_runs_follow_the_presented_neighbors() {
 
 #[tokio::test]
 async fn collapsed_comments_expand_with_their_owner_and_compare_at_the_helper() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "function run(data) {\n  // Validate all orders.\n  // Complete before dispatch.\n  const rows = data.map(item => {\n    const price = item.price * item.count\n    return format(price, item.id)\n  })\n  consume(rows)\n}\n";
     let new = "function run(data) {\n  const rows = prepare(data)\n  consume(rows)\n}\n\n/** Validate selected orders. */\n// Complete before dispatch.\nfunction prepare(data) {\n  const price = item.price * item.count\n  return format(price, item.id)\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
             tree_sitter_diff: true,
@@ -122,13 +122,13 @@ async fn comment_delimiters_preserve_the_new_spelling_but_only_emphasize_words()
 #[tokio::test]
 async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
     use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let commit = "  /** Publish a hold. */\n  commit<Result>(publish: () => Result): Result {\n    return publish()\n  }";
     let dispose = "  /** Release the hold. */\n  [Symbol.dispose](): void {\n    this.rollback()\n  }";
     let old = format!("export class WarehouseHold {{\n{commit}\n\n{dispose}\n}}\n\nconst count = 1\n");
     let new = format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements();
     while view.more() {
         view.demand(ChunkLimits {
@@ -238,17 +238,17 @@ async fn visible_deletions_keep_their_comments_and_modifications_compare_separat
 
 #[tokio::test]
 async fn extraction_is_optional_reversible_and_page_independent() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let before_text = "function run(input) {\n  const résumé = input.map(row => {\n    const label = row.label.trim()\n    return format(label, row.id)\n  })\n  consume(résumé)\n}\n";
     let after_text = "function run(input) {\n  const résumé = prepare(input)\n  consume(résumé)\n}\n\n/** Prepare labels. */\nfunction prepare(input) {\n  const label = row.label.trim()\n  return format(label, row.id)\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Javascript, before_text, after_text).await;
-    let projection = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let source_view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements();
     let options = DiffViewOptions {
         tree_sitter_diff: true,
         ..Default::default()
     };
-    let mut view = projection.reconfigure(options).unwrap();
+    let mut view = source_view.reconfigure(options).unwrap();
     let mut pages = Vec::new();
     while view.more() {
         let start = view.retained_source_rows();
@@ -292,7 +292,7 @@ async fn extraction_is_optional_reversible_and_page_independent() {
     assert_eq!(origin.position, marker.position);
     assert_eq!(marker.position.column, "  const résumé = ".len());
     assert_eq!(call.text.row(0), after_text.lines().nth(1));
-    let contains_original = |view: &SourceDiffProjection| {
+    let contains_original = |view: &SourceDiffView| {
         source_frame(view)
             .iter()
             .any(|b| b.text.row(0) == before_text.lines().nth(1))
@@ -317,7 +317,7 @@ async fn extraction_is_optional_reversible_and_page_independent() {
             .extraction_target
             .is_none()
     );
-    let mut restored = projection.reconfigure(options).unwrap();
+    let mut restored = source_view.reconfigure(options).unwrap();
     restored.restore_expansion(view.expansion_state());
     while restored.more() {
         restored.demand(Default::default()).unwrap();
@@ -342,7 +342,7 @@ async fn extraction_is_optional_reversible_and_page_independent() {
             assert!(contains_original(&off));
         } else {
             // Line matching may already coalesce the two declaration lines.
-            let mut ordinary = projection.reconfigure(options).unwrap();
+            let mut ordinary = source_view.reconfigure(options).unwrap();
             while ordinary.more() {
                 ordinary.demand(Default::default()).unwrap();
             }
@@ -359,11 +359,11 @@ async fn extraction_is_optional_reversible_and_page_independent() {
 
 #[tokio::test]
 async fn structural_collapse_separates_deleted_properties_from_the_separator() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "events.push({\n  id,\n  name,\n  trackingNumber,\n})\n";
     let new = "events.push({ id, name })\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
             tree_sitter_diff: true,
@@ -396,7 +396,7 @@ async fn structural_collapse_separates_deleted_properties_from_the_separator() {
 #[tokio::test]
 async fn structural_details_survive_semantic_visibility_and_context_changes() {
     use forge_diff::DiffVisibility;
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "export function dispatch() {\n  events.push({ id, name })\n}\nfunction privateHelper() {\n  hidden(1)\n}\n";
     let new = old
@@ -406,7 +406,7 @@ async fn structural_details_survive_semantic_visibility_and_context_changes() {
         )
         .replace("hidden(1)", "hidden(2)");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements();
     for compact_context in [false, true] {
         for visibility in [DiffVisibility::All, DiffVisibility::Public] {
@@ -464,7 +464,7 @@ async fn structural_details_survive_semantic_visibility_and_context_changes() {
 
 #[tokio::test]
 async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "events.push({ id })\n";
     for (enabled, new) in [
         (false, "events.push({\n  id,\n  trackingNumber,\n})\n"),
@@ -472,7 +472,7 @@ async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
         let mut view =
-            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
                 .with_inline_replacements()
                 .reconfigure(DiffViewOptions {
                     tree_sitter_diff: enabled,
@@ -663,9 +663,9 @@ async fn public_creation_and_deletion_preserve_unselected_private_declarations()
 }
 
 #[tokio::test]
-async fn source_projection_visibility_is_independent_and_unknown_changes_remain_available() {
+async fn source_diff_visibility_is_independent_and_unknown_changes_remain_available() {
     use forge_diff::DiffVisibility;
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let (diff, before, after) = analysis(
         SyntaxLanguage::Rust,
@@ -673,7 +673,7 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
         "pub fn visible() { updated(); }\nfn hidden() { new_private(); }\n",
     )
     .await;
-    let mut all = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    let mut all = SourceDiffView::new(diff, Some(before), Some(after), Default::default());
     all.demand(ChunkLimits::default()).unwrap();
     let original = source_frame(&all);
     let mut public = all
@@ -703,7 +703,7 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
     let (diff, before, after) =
         analysis(SyntaxLanguage::Json, "{\"value\":1}\n", "{\"value\":2}\n").await;
     let mut unknown =
-        SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        SourceDiffView::new(diff, Some(before), Some(after), Default::default())
             .reconfigure(DiffViewOptions {
                 visibility: DiffVisibility::Public,
                 presentation: DiffPresentation::Semantic,
@@ -727,11 +727,11 @@ async fn source_projection_visibility_is_independent_and_unknown_changes_remain_
 
 #[tokio::test]
 async fn semantic_class_opens_with_its_methods_collapsed() {
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let source = "export class Store {\n  load() {\n    run();\n  }\n  /** Stop. */\n  close() {\n    stop();\n  }\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, "", source).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -772,7 +772,7 @@ async fn semantic_class_opens_with_its_methods_collapsed() {
 
 #[tokio::test]
 async fn folded_siblings_keep_source_spacing_before_documentation() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "export class Store {\n  first() {\n    old();\n  }\n\n  /** Second. */\n  second() {\n    old();\n  }\n  third() {\n    old();\n  }\n}\n";
     let (diff, before, after) = analysis(
@@ -781,7 +781,7 @@ async fn folded_siblings_keep_source_spacing_before_documentation() {
         &old.replace("old();", "run();"),
     )
     .await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -806,7 +806,7 @@ async fn folded_siblings_keep_source_spacing_before_documentation() {
 async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
     use forge_diff_view::{
         source_filter::SourceFilters,
-        source_projection::{SourceDiffElement, SourceDiffProjection},
+        source_diff::{SourceDiffElement, SourceDiffView},
         view::{DiffPresentation, DiffViewOptions},
     };
     for (language, heading) in [
@@ -825,7 +825,7 @@ async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
                     let options = DiffViewOptions {
                         presentation, compact_context, filters: Some(filters), ..Default::default()
                     };
-                    let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+                    let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
                         .reconfigure(options).unwrap();
                     view.demand(ChunkLimits::default()).unwrap();
                     let mut headings = Vec::new();
@@ -848,12 +848,12 @@ async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
 
 #[tokio::test]
 async fn hiding_removals_keeps_the_context_of_surviving_method_edits() {
-    use forge_diff_view::{source_filter::SourceFilters, source_projection::{SourceDiffElement, SourceDiffProjection}, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{source_filter::SourceFilters, source_diff::{SourceDiffElement, SourceDiffView}, view::{DiffPresentation, DiffViewOptions}};
     let old = "export class Worker {\n  reload() {\n    watch(() => {\n      await this.load();\n    });\n  }\n  removed() {\n    discard();\n  }\n}\n";
     let new = "export class Worker {\n  reload() {\n    watch(() => {\n      return this.load();\n    });\n  }\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
             .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         if presentation == DiffPresentation::Semantic {
@@ -876,7 +876,7 @@ async fn hiding_removals_keeps_the_context_of_surviving_method_edits() {
 #[tokio::test]
 async fn public_and_expanded_semantic_changes_retain_callback_context() {
     use forge_diff::DiffVisibility;
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "export class Store {\n  load() {\n    watch(async (value) => {\n      prepare();\n      prepare();\n      prepare();\n      prepare();\n      consume(value);\n    });\n  }\n}\n";
     let (diff, before, after) = analysis(
@@ -886,7 +886,7 @@ async fn public_and_expanded_semantic_changes_retain_callback_context() {
     )
     .await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffProjection::new(
+        let mut view = SourceDiffView::new(
             diff.clone(),
             Some(before.clone()),
             Some(after.clone()),
@@ -949,7 +949,7 @@ async fn public_and_expanded_semantic_changes_retain_callback_context() {
 
 #[tokio::test]
 async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "import { x } from './old';\n\n@model()\nexport class Store {\n  load() {\n    old();\n  }\n}\n";
     let new = old
@@ -960,7 +960,7 @@ async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change
             "\n  /**\n   * Close it.\n   */\n  close() { stop(); }\n}\n",
         );
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1007,11 +1007,11 @@ async fn semantic_decorated_class_preserves_spacing_and_each_heading_rows_change
 
 #[tokio::test]
 async fn semantic_new_file_tags_import_rows_and_hides_banners_and_field_initializers() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let source = "// dependencies\nimport { run } from './run';\n\nexport class Store {\n  //----------\n  //\n  // Properties\n  //\n  //----------\n  readonly callbacks: Callbacks = {\n    run: run.bind(this),\n  };\n}\n";
     let (diff, old, new) = analysis(SyntaxLanguage::Typescript, "", source).await;
-    let mut view = SourceDiffProjection::new(diff, Some(old), Some(new), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(old), Some(new), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1037,13 +1037,13 @@ async fn semantic_new_file_tags_import_rows_and_hides_banners_and_field_initiali
 
 #[tokio::test]
 async fn expanded_method_shows_each_signature_once() {
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old =
         "export class Store {\n  load(): Promise<number> {\n    return this.fetch();\n  }\n}\n";
     let new = old.replace("Promise<number>", "Promise<StreamId>");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1080,12 +1080,12 @@ async fn expanded_method_shows_each_signature_once() {
 
 #[tokio::test]
 async fn deleted_declarations_precede_the_surviving_code_below_them() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "// imports\nexport interface Removed {\n  present: boolean;\n  optimization: string;\n}\n\nexport interface Other {\n  name: string;\n}\n\nexport function keep() {\n  return 1;\n}\n";
     let new = "// imports\nexport function keep() {\n  return 2;\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1117,7 +1117,7 @@ async fn deleted_declarations_precede_the_surviving_code_below_them() {
 
 #[tokio::test]
 async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_directions() {
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     use forge_diff_view::presentation::RowChange;
     let with = "export interface Chunk {\n  fileId: number;\n  value: string;\n}\n";
@@ -1129,7 +1129,7 @@ async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_dire
         (with, "", RowChange::Removed),
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-        let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+        let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
             .reconfigure(DiffViewOptions {
                 presentation: DiffPresentation::Semantic,
                 ..Default::default()
@@ -1154,12 +1154,12 @@ async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_dire
 
 #[tokio::test]
 async fn semantic_outline_omits_neighbors_but_keeps_field_comment_edits_and_module_edits() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "run(1);\ninterface Neighbor { keep: string }\nclass Store {\n  // Old units\n  size: number;\n  unrelated: boolean;\n}\n";
     let new = old.replace("run(1)", "run(2)").replace("Old units", "New units");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1177,11 +1177,11 @@ async fn semantic_outline_omits_neighbors_but_keeps_field_comment_edits_and_modu
 
 #[tokio::test]
 async fn semantic_outline_keeps_module_code_between_declarations() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let source = "// dependencies\nimport { run } from './run';\n\n/** Start work. */\nexport function first() {\n  run(1);\n}\n\nrun(2);\n\nexport function last() {\n  run(3);\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, "", source).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
             presentation: DiffPresentation::Semantic,
             ..Default::default()
@@ -1203,22 +1203,22 @@ async fn semantic_outline_keeps_module_code_between_declarations() {
 
 #[tokio::test]
 async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     let source = "call();\n".repeat(321);
     let (diff, _, _) = analysis(SyntaxLanguage::Rust, "", &source).await;
-    let mut projection = SourceDiffProjection::new(diff, None, None, Default::default());
+    let mut source_view = SourceDiffView::new(diff, None, None, Default::default());
     let mut blocks = Vec::new();
     let mut visited = 0;
     let mut baseline = 0;
     let mut page_bytes = 0;
     let mut baseline_bytes = 0;
     let mut extents = Vec::new();
-    while projection.more() {
-        let start = projection.append_start();
-        projection
+    while source_view.more() {
+        let start = source_view.append_start();
+        source_view
             .demand(forge_diff_view::view::page_limits())
             .unwrap();
-        let (overlap, page) = projection
+        let (overlap, page) = source_view
             .render_from("source", start, |element, _| {
                 if matches!(element, SourceDiffElement::Row(_)) {
                     visited += 1;
@@ -1227,7 +1227,7 @@ async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
             })
             .unwrap();
         page_bytes += serde_json::to_vec(&page).unwrap().len();
-        let reference = projection
+        let reference = source_view
             .render("source", |element, _| {
                 if matches!(element, SourceDiffElement::Row(_)) {
                     baseline += 1;
@@ -1240,7 +1240,7 @@ async fn continuation_visits_only_appended_source_rows_and_preserves_folds() {
         blocks.truncate(blocks.len() - overlap);
         blocks.extend(page);
         assert_eq!(blocks, reference);
-        assert_eq!(visited, projection.retained_source_rows());
+        assert_eq!(visited, source_view.retained_source_rows());
     }
     assert_eq!(extents, [128, 256, 321]);
     assert_eq!((visited, baseline), (321, 705));
@@ -1264,7 +1264,7 @@ fn reveal(gap: &DiffGap, direction: GapDirection) -> GapExpansion {
 
 #[tokio::test]
 async fn structural_gaps_follow_the_edit_on_either_source_and_keep_their_original_coordinates() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let before = (1..22)
         .map(|index| format!("    keep({index});\n"))
         .collect::<String>();
@@ -1277,7 +1277,7 @@ async fn structural_gaps_follow_the_edit_on_either_source_and_keep_their_origina
     for (old, new) in [(&original, &changed), (&changed, &original)] {
         let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
         let mut source =
-            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+            SourceDiffView::new(diff, Some(before), Some(after), Default::default());
         source.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&source);
         let gaps = controls(&frame);
@@ -1346,11 +1346,11 @@ async fn structural_gaps_follow_the_edit_on_either_source_and_keep_their_origina
 
 #[tokio::test]
 async fn one_paired_line_is_visible_without_expansion() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let old = "pub fn demo() {\n\n    old();\n\n}\n";
     let new = old.replace("old", "new");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
-    let mut source = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    let mut source = SourceDiffView::new(diff, Some(before), Some(after), Default::default());
     source.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&source);
     assert!(controls(&frame).is_empty());
@@ -1364,14 +1364,14 @@ async fn one_paired_line_is_visible_without_expansion() {
 
 #[tokio::test]
 async fn alternating_gap_expansion_preserves_hunks_and_appends_only_compact_pages() {
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     let middle = (1..=36)
         .map(|index| format!("line {index}\r\n"))
         .collect::<String>();
     let old = format!("{middle}remove\r\n{}old\r\n", "later\r\n".repeat(11));
     let new = format!("insert\r\n{middle}{}new\r\n", "later\r\n".repeat(11));
     let (diff, _, _) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-    let mut source = SourceDiffProjection::new(diff, None, None, Default::default());
+    let mut source = SourceDiffView::new(diff, None, None, Default::default());
     let groups = source.full_groups().cloned().collect::<Vec<_>>();
     assert_eq!(groups.len(), 3);
     let one = ChunkLimits {
@@ -1452,7 +1452,7 @@ async fn alternating_gap_expansion_preserves_hunks_and_appends_only_compact_page
 #[test]
 fn narrow_gap_controls_preserve_spacing_as_the_count_shrinks() {
     use forge_buffer::identity::BlockId;
-    use forge_diff_view::projection::gap_block;
+    use forge_diff_view::blocks::gap_block;
     for (remaining, up, down, expected) in [
         (19, true, true, "↑ 19 ↓"),
         (9, true, true, "↑ 9 ↓"),
@@ -1480,7 +1480,7 @@ fn narrow_gap_controls_preserve_spacing_as_the_count_shrinks() {
 #[tokio::test]
 async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
     use forge_diff::DiffVisibility;
-    use forge_diff_view::source_projection::{SourceDiffElement, SourceDiffProjection};
+    use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = format!(
         "pub fn demo() {{\n    first();\n{}    last();\n}}\n",
@@ -1488,7 +1488,7 @@ async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
     );
     let new = old.replace("first", "upper").replace("last", "lower");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-    let mut full = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    let mut full = SourceDiffView::new(diff, Some(before), Some(after), Default::default());
     let limits = ChunkLimits::default();
     full.demand(limits).unwrap();
     let full_gap = controls(&source_frame(&full))
@@ -1554,7 +1554,7 @@ async fn declaration_gap_is_scoped_to_the_open_body_and_the_exact_comparison() {
 
 #[tokio::test]
 async fn full_gap_excludes_an_unrelated_declaration_between_edits() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let old = format!(
         "pub fn first() {{ old(); }}\n{}pub fn unrelated() {{}}\n{}pub fn last() {{ old(); }}\n",
         "\n".repeat(14),
@@ -1562,7 +1562,7 @@ async fn full_gap_excludes_an_unrelated_declaration_between_edits() {
     );
     let new = old.replace("old", "new");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-    let mut full = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default());
+    let mut full = SourceDiffView::new(diff, Some(before), Some(after), Default::default());
     full.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&full);
     assert!(controls(&frame).is_empty());
@@ -1571,7 +1571,7 @@ async fn full_gap_excludes_an_unrelated_declaration_between_edits() {
 #[tokio::test]
 async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() {
     use forge_diff::DiffVisibility;
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = format!(
         "pub fn first() {{ old(); }}\n{}fn hidden() {{ secret(); }}\n{}pub fn last() {{ old(); }}\n",
@@ -1584,7 +1584,7 @@ async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() 
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
         let mut public =
-            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
                 .reconfigure(DiffViewOptions {
                     presentation: DiffPresentation::Full,
                     visibility: DiffVisibility::Public,
@@ -1606,21 +1606,21 @@ async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() 
 
 #[tokio::test]
 async fn paired_rows_keep_both_sides_of_the_multiline_assertion() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
 
     let old = "assert_eq!(\n    heading.metadata.fold[0].collapsed_suffix.as_deref(),\n    Some(\" … 1 change }\")\n);\n";
     let new = "assert!(heading.metadata.fold[0].closed);\nassert_eq!(heading.metadata.fold[0].collapsed_suffix, None);\n";
     let (diff, _, _) = analysis(SyntaxLanguage::Rust, old, new).await;
-    let mut projection = SourceDiffProjection::new(diff, None, None, Default::default());
-    while projection.more() {
-        projection
+    let mut source_view = SourceDiffView::new(diff, None, None, Default::default());
+    while source_view.more() {
+        source_view
             .demand(ChunkLimits {
                 rows: 1,
                 ..Default::default()
             })
             .unwrap();
     }
-    let frame = source_frame(&projection);
+    let frame = source_frame(&source_view);
     let signs: Vec<_> = frame
         .iter()
         .flat_map(|block| &block.metadata.gutter)
@@ -1647,21 +1647,21 @@ async fn paired_rows_keep_both_sides_of_the_multiline_assertion() {
 
 #[tokio::test]
 async fn inline_replacement_keeps_new_text_and_anchors_virtual_deletions() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let old = "const fingerprint = JSON.stringify(claims)\n";
     let new = "const requested = prepare()\nconst fingerprint = JSON.stringify(requested)\n";
     let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut projection =
-        SourceDiffProjection::new(diff, None, None, Default::default()).with_inline_replacements();
-    while projection.more() {
-        projection
+    let mut source_view =
+        SourceDiffView::new(diff, None, None, Default::default()).with_inline_replacements();
+    while source_view.more() {
+        source_view
             .demand(ChunkLimits {
                 rows: 1,
                 ..Default::default()
             })
             .unwrap();
     }
-    let frame = source_frame(&projection);
+    let frame = source_frame(&source_view);
     let rows: Vec<_> = frame
         .iter()
         .filter(|block| {
@@ -1691,7 +1691,7 @@ async fn inline_replacement_keeps_new_text_and_anchors_virtual_deletions() {
 
 #[tokio::test]
 async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_bands() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let source = " \t \n\n  })  ,\n  ;\n  !\n  +\n  // comment\n  trackingNumber,\n";
     for (old, new, number, emphasis, sign) in [
         ("", source, "ForgeInlineAddLineNr", "ForgeInlineAddBg", "+"),
@@ -1704,7 +1704,7 @@ async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_band
         ),
     ] {
         let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
-        let mut view = SourceDiffProjection::new(diff, None, None, Default::default())
+        let mut view = SourceDiffView::new(diff, None, None, Default::default())
             .with_inline_replacements();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
@@ -1737,27 +1737,27 @@ async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_band
 
 #[tokio::test]
 async fn structural_reflow_preserves_existing_properties_and_return() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let old = "events.push({ orderId: id, warehouse: shipment.warehouse })\nconst separator = true\nif (events.length === 0) return structuredClone(latest)\n";
     let new = "events.push({\n  orderId: id,\n  warehouse: shipment.warehouse,\n  trackingNumber,\n})\nconst separator = true\nif (events.length === 0) {\n  return structuredClone(latest)\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut projection =
-        SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut source_view =
+        SourceDiffView::new(diff, Some(before), Some(after), Default::default())
             .with_inline_replacements()
             .reconfigure(forge_diff_view::view::DiffViewOptions {
                 tree_sitter_diff: true,
                 ..Default::default()
             })
             .unwrap();
-    while projection.more() {
-        projection
+    while source_view.more() {
+        source_view
             .demand(ChunkLimits {
                 rows: 1,
                 ..Default::default()
             })
             .unwrap();
     }
-    let frame = source_frame(&projection);
+    let frame = source_frame(&source_view);
     let mut additions = Vec::new();
     let mut highlights = Vec::new();
     for block in &frame {
@@ -1812,12 +1812,12 @@ async fn structural_destructuring_preserves_identifiers_in_the_result() {
 
 #[tokio::test]
 async fn reflowed_named_fields_are_modified_even_without_an_old_line_number() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "fn tint() {\n    paint(red, blue, gold);\n}\n";
     let new = "fn tint() {\n    paint(Palette {\n        base: red,\n        accent: blue,\n        gold,\n    });\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
     for hide_delimiter_changes in [false, true] {
-        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
             .with_inline_replacements()
             .reconfigure(DiffViewOptions { tree_sitter_diff: true, hide_delimiter_changes, ..Default::default() }).unwrap();
         while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
@@ -1855,12 +1855,12 @@ async fn meaningful_one_sided_edits_mark_the_existing_row_modified() {
 
 #[tokio::test]
 async fn delimiter_substitutions_are_quiet_but_operator_substitutions_are_modified() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     let old = "const value = [item]\nconst ready = count > 1\n";
     let new = "const value = (item)\nconst ready = count < 1\n";
     let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
     let mut view =
-        SourceDiffProjection::new(diff, None, None, Default::default()).with_inline_replacements();
+        SourceDiffView::new(diff, None, None, Default::default()).with_inline_replacements();
     view.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&view);
     let row = |text| {
@@ -2036,11 +2036,11 @@ async fn rename_references_follow_the_reflowed_reducer_across_hunks() {
 
 #[tokio::test]
 async fn rename_references_are_optional_when_reconfiguring_a_retained_view() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let old = "function total(price: number) {\n  return price * 2\n}\n";
     let new = old.replace("price", "cost");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements();
     for hide_rename_references in [true, false, true] {
         view = view
@@ -2410,12 +2410,12 @@ async fn import_queries_select_only_literal_dependency_bindings() {
 
 #[tokio::test]
 async fn documented_exports_hide_as_complete_types_in_full_and_semantic_diffs() {
-    use forge_diff_view::source_projection::SourceDiffProjection;
+    use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let source = "/** Source variants. */\nexport type Source =\n  | 'direct'\n  | 'portal';\n/** Request fields. */\nexport interface Request {\n  id: number;\n}\nexport function run() {}\n";
     let (diff, old, new) = analysis(SyntaxLanguage::Typescript, "", source).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffProjection::new(diff.clone(), Some(old.clone()), Some(new.clone()), Default::default())
+        let mut view = SourceDiffView::new(diff.clone(), Some(old.clone()), Some(new.clone()), Default::default())
             .reconfigure(DiffViewOptions { presentation, ..Default::default() }).unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
@@ -2462,7 +2462,7 @@ async fn inline_view(
     language: SyntaxLanguage,
     old: &str,
     new: &str,
-) -> forge_diff_view::source_projection::SourceDiffProjection {
+) -> forge_diff_view::source_diff::SourceDiffView {
     configured_view(language, old, new, false).await
 }
 
@@ -2479,10 +2479,10 @@ async fn configured_view(
     old: &str,
     new: &str,
     hide_rename_references: bool,
-) -> forge_diff_view::source_projection::SourceDiffProjection {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+) -> forge_diff_view::source_diff::SourceDiffView {
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let (diff, before, after) = analysis(language, old, new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .reconfigure(DiffViewOptions {
             tree_sitter_diff: true,
@@ -2506,7 +2506,7 @@ async fn parameter_edit_keeps_method_header_and_marks_skipped_context() {
     let new = old.replace("loaf: Dough", "loaf: Rye").replace("    serve();", "    glaze();\n    serve();");
     let old = old.replace("bake(\n    loaf: Dough,\n    heat: Heat,\n  )", "bake(loaf: Dough, heat: Heat)");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
-    let mut view = forge_diff_view::source_projection::SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = forge_diff_view::source_diff::SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements().reconfigure(forge_diff_view::view::DiffViewOptions {
             tree_sitter_diff: true, filters: Some(forge_diff_view::source_filter::SourceFilters { imports: true, ..Default::default() }), ..Default::default()
         }).unwrap();
@@ -2544,10 +2544,10 @@ async fn expanded_strike_requires_only_a_verified_removed_wrapper() {
 async fn wrapping_a_parameter_type_highlights_only_the_added_wrapper() {
     let old = "fn play(\n    score: &Melody,\n) {}\n";
     let new = "fn play(\n    score: &Box<Melody>,\n) {}\n";
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
     for tree_sitter_diff in [false, true] {
-        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
             .with_inline_replacements()
             .reconfigure(DiffViewOptions { tree_sitter_diff, hide_delimiter_changes: true, ..Default::default() })
             .unwrap();
@@ -2846,12 +2846,12 @@ async fn mixed_replacement_closers_follow_their_actual_openers() {
 
 #[tokio::test]
 async fn removing_the_only_field_edit_hides_its_class_in_either_presentation() {
-    use forge_diff_view::{source_filter::SourceFilters, source_projection::SourceDiffProjection, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{source_filter::SourceFilters, source_diff::SourceDiffView, view::{DiffPresentation, DiffViewOptions}};
     let old = "export class Gone {\n  fileId: number;\n}\n\nexport class Kept {}\n";
     let new = "export class Gone {\n}\n\nexport class Kept {}\nexport const added = 1;\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffProjection::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
+        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
             .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
         while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
         let frame = source_frame(&view);
@@ -2863,14 +2863,14 @@ async fn removing_the_only_field_edit_hides_its_class_in_either_presentation() {
 
 #[tokio::test]
 async fn whole_callback_delimiters_follow_the_changed_body() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let callback = "const handoffs = waiting.map((shipment) => {\n  if (slot.date > CarrierCalendar.dateKey(now)) {\n    throw Error()\n  }\n  return shipment.id\n})\n";
     let call = "const handoffs = this.prepareHandoffs(current, waiting, now)\n";
     for other in [call, ""] {
         for (old, new, sign) in [(callback, other, "-"), (other, callback, "+")] {
             let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
             let mut view =
-                SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+                SourceDiffView::new(diff, Some(before), Some(after), Default::default())
                     .with_inline_replacements()
                     .reconfigure(DiffViewOptions {
                         tree_sitter_diff: true,
@@ -2922,7 +2922,7 @@ async fn whole_callback_delimiters_follow_the_changed_body() {
 
 #[tokio::test]
 async fn hidden_delimiter_emphasis_preserves_hunks_and_content_changes() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     for (old, new) in [
         ("send(item)\n", "send(item,)\n"),
         ("send(item,)\n", "send(item)\n"),
@@ -2931,7 +2931,7 @@ async fn hidden_delimiter_emphasis_preserves_hunks_and_content_changes() {
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
         let mut view =
-            SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
                 .with_inline_replacements()
                 .reconfigure(DiffViewOptions {
                     tree_sitter_diff: true,
@@ -2973,12 +2973,12 @@ async fn hidden_delimiter_emphasis_preserves_hunks_and_content_changes() {
 
 #[tokio::test]
 async fn blank_runs_inherit_only_enclosing_additions_or_deletions() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::DiffViewOptions};
+    use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let body = "\nif (ok) {\n  send()\n}\n\n  \t\nfinish()\n\n";
     for (old, new, sign) in [(body, "", "-"), ("", body, "+")] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
         for hide_delimiter_changes in [false, true] {
-            let mut view = SourceDiffProjection::new(
+            let mut view = SourceDiffView::new(
                 diff.clone(),
                 Some(before.clone()),
                 Some(after.clone()),
@@ -3018,9 +3018,9 @@ async fn blank_runs_inherit_only_enclosing_additions_or_deletions() {
 }
 
 fn source_frame(
-    projection: &forge_diff_view::source_projection::SourceDiffProjection,
+    source_view: &forge_diff_view::source_diff::SourceDiffView,
 ) -> Vec<forge_buffer::block::BufferBlock> {
-    let block = projection.render("source", |_, _| Ok(())).unwrap();
+    let block = source_view.render("source", |_, _| Ok(())).unwrap();
     forge_buffer::document::BufferDocument::new(
         forge_buffer::identity::DocumentId("source-contract".into()),
         block.clone(),
@@ -3312,7 +3312,7 @@ async fn forward_context_identifies_the_owner_of_a_modified_derive() {
 async fn forward_context_does_not_follow_filtered_edits() {
     use forge_diff_view::{
         source_filter::SourceFilters,
-        source_projection::SourceDiffProjection,
+        source_diff::SourceDiffView,
         view::{DiffPresentation, DiffViewOptions},
     };
     let old = "struct Pixel {}\n\nstruct Tint {}\n";
@@ -3324,7 +3324,7 @@ async fn forward_context_does_not_follow_filtered_edits() {
         filters: Some(SourceFilters { comments: true, ..Default::default() }),
         ..Default::default()
     };
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(options).unwrap();
     view.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&view);
@@ -3377,7 +3377,7 @@ async fn object_property_changes_keep_the_binding_as_context() {
 
 #[tokio::test]
 async fn semantic_alias_fields_preserve_existing_members() {
-    use forge_diff_view::{source_projection::SourceDiffProjection, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{source_diff::SourceDiffView, view::{DiffPresentation, DiffViewOptions}};
     for language in [SyntaxLanguage::Typescript, SyntaxLanguage::Tsx] {
         for (path, edits) in [
             ("tsx/generic_item", vec![(1, "T", "Row"), (2, "T", "Row"), (3, "T", "Row")]),
@@ -3394,7 +3394,7 @@ async fn semantic_alias_fields_preserve_existing_members() {
             let after = source(&input.after);
             for (old, new, reverse) in [(&before, &after, false), (&after, &before, true)] {
                 let (diff, left, right) = analysis(language, old, new).await;
-                let mut view = SourceDiffProjection::new(diff, Some(left), Some(right), Default::default())
+                let mut view = SourceDiffView::new(diff, Some(left), Some(right), Default::default())
                     .with_inline_replacements()
                     .reconfigure(DiffViewOptions {
                         presentation: DiffPresentation::Semantic,
@@ -3496,13 +3496,13 @@ async fn signature_and_body_edits_share_one_context_boundary_across_pages() {
 #[tokio::test]
 async fn hidden_later_edit_does_not_claim_the_visible_edits_closing_brace() {
     use forge_diff_view::{
-        source_filter::SourceFilters, source_projection::SourceDiffProjection, view::DiffViewOptions,
+        source_filter::SourceFilters, source_diff::SourceDiffView, view::DiffViewOptions,
     };
     let body = "    step();\n".repeat(18);
     let old = format!("fn walk() {{\n    start();\n{body}    finish();\n}}\nconst UNUSED: i32 = 0;\n");
     let new = format!("fn walk() {{\n    log();\n    start();\n{body}}}\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-    let mut view = SourceDiffProjection::new(diff, Some(before), Some(after), Default::default())
+    let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .into_reconfigured(DiffViewOptions {
             filters: Some(SourceFilters { deletes: true, ..Default::default() }),

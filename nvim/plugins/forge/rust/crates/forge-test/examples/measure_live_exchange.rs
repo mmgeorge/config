@@ -24,12 +24,12 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result, ensure};
-use forge_harness::history::{SqliteStore, state};
+use forge_harness::history::{HistoryStore, state};
 use forge_harness::session::continuation::ContinuationBudget;
 use forge_harness::session::planning::{
     PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState,
 };
-use forge_harness::session::presentation::session::PresentationRequest;
+use forge_harness::session::timeline::ViewRequest;
 use forge_harness::session::tasks::Task;
 use forge_harness::session::{ActivityPhase, ActivitySnapshot};
 use forge_plan::SemanticProgress;
@@ -38,10 +38,10 @@ use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentActiveState, AgentDelegation, AgentDescription,
     AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, BindingId, CancelRequest,
     ConfiguredSession, EventScope, EventSequence, InputAcceptance, InspectableArguments,
-    InvocationScope, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageClassification,
-    MessageCompletion, MessageOutcome, OpenedSession, OperationContext, PromptRequest,
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderModel, ProviderOperation,
-    SessionBinding, SessionConfiguration, SessionRequest, TextUpdate, ThreadId, ToolCompletion,
+    InvocationScope, FinishedItem, ItemEvent, ItemId, ItemStart, MessageClassification,
+    MessageSnapshot, MessageOutcome, OpenedSession, OperationContext, PromptRequest,
+    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderModel, ProviderOperation,
+    SessionBinding, SessionConfiguration, SessionRequest, TextUpdate, ToolSnapshot,
     ToolDescriptor, ToolItemEvent, ToolOutcome, TurnAddress, TurnInterruptResult, TurnResult,
     capability::CapabilityManifest,
     catalog::QueryContext,
@@ -49,10 +49,9 @@ use forge_provider_api::{
     message::{AgentMessageRole, AgentMessageStart},
     provider::Provider,
     tool::ToolSemantics,
-    turn::{TurnCompletionReason, TurnOutcome},
+    turn::{TurnEndReason, TurnOutcome},
 };
 use forge_test::{SessionFixture, TestState, provider::MockProvider};
-use forge_thread_identity::ScopeOwner;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -204,7 +203,7 @@ impl Provider for BenchmarkProvider {
         let (sink, events) = events::channel(
             id.clone(),
             EventScope::Binding {
-                thread_id: ThreadId::from(request.owner().clone()),
+                thread_id: request.thread_id,
             },
         );
         self.sessions
@@ -272,9 +271,9 @@ impl Provider for BenchmarkProvider {
             .get(binding)
             .map(|session| session.sink.clone())
             .ok_or_else(|| {
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::SessionMissing,
+                    ProviderErrorKind::SessionMissing,
                 )
             })?;
         let turn_index = self.turns_started.fetch_add(1, Ordering::Relaxed);
@@ -405,7 +404,7 @@ async fn emit_synthetic_tool(
             thread_id: turn.thread_id.clone(),
             turn_id: turn.turn_id.clone(),
             item_id,
-            event: ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
+            event: ItemEvent::Completed(FinishedItem::CommandExecution(ToolSnapshot {
                 outcome: ToolOutcome::Succeeded,
                 descriptor: None,
                 output: None,
@@ -440,12 +439,12 @@ async fn run_benchmark_turn(
     publisher: forge_provider_api::events::TurnPublisher,
     metrics: Arc<ProviderMetrics>,
 ) -> std::result::Result<(), ProviderError> {
-    publisher.start_handle().observed(now_ms()).await?;
+    publisher.start_handle().publish_started(now_ms()).await?;
     if turn_index > 0 {
         let completed_at = now_ms();
         let result = TurnResult::new(
             TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
+                stop_reason: TurnEndReason::Normal,
             },
             completed_at,
             None,
@@ -462,7 +461,7 @@ async fn run_benchmark_turn(
     let root_writer = parent.activity_writer();
     let (root_tools, child_counts) = distribute_tools(total_tools);
 
-    // Start all 4 observed children before running interleaved tool workloads.
+    // Start the child turns before sending interleaved tool events.
     let mut child_handles = Vec::with_capacity(CHILD_NAMES.len());
     let mut next_tool_id = 1usize;
     for (idx, name) in CHILD_NAMES.iter().enumerate() {
@@ -515,7 +514,7 @@ async fn run_benchmark_turn(
         );
         let child_turn = TurnAddress {
             thread_id: child_scope.thread_id.clone(),
-            turn_id: child_scope.turn_id().expect("child turn id is valid"),
+            turn_id: child_scope.turn_id.clone(),
             scope: child_scope,
         };
         let agent = Arc::new(AgentDescription {
@@ -546,11 +545,14 @@ async fn run_benchmark_turn(
             &metrics,
         )
         .await?;
-        let child_publisher = parent.observed_turn_publisher(child_turn.clone())?;
-        child_publisher.start_handle().observed(now_ms()).await?;
+        let child_publisher = parent.child_turn_publisher(child_turn.clone())?;
+        child_publisher
+            .start_handle()
+            .publish_started(now_ms())
+            .await?;
         let child_writer = parent
             .activity_writer()
-            .register_observed_turn(child_turn.clone())?;
+            .register_child_turn(child_turn.clone())?;
         child_handles.push((
             idx,
             *name,
@@ -600,7 +602,7 @@ async fn run_benchmark_turn(
                     text: Arc::clone(&text),
                     classification: MessageClassification::Known(AgentMessageRole::Response),
                 },
-                MessageCompletion {
+                MessageSnapshot {
                     text,
                     outcome: MessageOutcome::Completed,
                 },
@@ -625,7 +627,7 @@ async fn run_benchmark_turn(
             let completed_at = now_ms();
             let result = TurnResult::new(
                 TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
+                    stop_reason: TurnEndReason::Normal,
                 },
                 completed_at,
                 None,
@@ -641,7 +643,7 @@ async fn run_benchmark_turn(
                     thread_id: root_turn.thread_id.clone(),
                     turn_id: root_turn.turn_id.clone(),
                     item_id: delegation_item,
-                    event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+                    event: ItemEvent::Completed(FinishedItem::ToolCall(ToolSnapshot {
                         outcome: ToolOutcome::Succeeded,
                         descriptor: None,
                         output: None,
@@ -682,7 +684,7 @@ async fn run_benchmark_turn(
             text: Arc::clone(&summary),
             classification: MessageClassification::Known(AgentMessageRole::Response),
         },
-        MessageCompletion {
+        MessageSnapshot {
             text: summary,
             outcome: MessageOutcome::Completed,
         },
@@ -693,7 +695,7 @@ async fn run_benchmark_turn(
     let completed_at = now_ms();
     let result = TurnResult::new(
         TurnOutcome::Completed {
-            stop_reason: TurnCompletionReason::Normal,
+            stop_reason: TurnEndReason::Normal,
         },
         completed_at,
         None,
@@ -809,14 +811,14 @@ fn seed_large_comparison_task(
         approval_comments: Vec::new(),
         pending_revision_reason: None,
         resume_after_review: false,
-        observed_source: BTreeMap::new(),
-        observed_checkpoint: None,
-        observed_document_version: 0,
+        scanned_sources: BTreeMap::new(),
+        workspace_checkpoint: None,
+        scanned_draft_version: 0,
         created_at_ms: 1,
         completed_at_ms: None,
     };
 
-    let mut store = SqliteStore::open(data_root)?;
+    let mut store = HistoryStore::open(data_root)?;
     store.save_plan(&plan)?;
     store.save_plan_execution(&execution)?;
     drop(store);
@@ -1045,7 +1047,7 @@ async fn main() -> Result<()> {
         .open()
         .await?;
 
-    // 3. Open a live transcript document so SessionPresentation projects every update.
+    // 3. Open a live transcript document so SessionTimeline projects every update.
     let document = DocumentId("bench-transcript".into());
     let view = ViewId("bench-view".into());
     let opened = test
@@ -1053,7 +1055,7 @@ async fn main() -> Result<()> {
         .service
         .document(
             Some(session_id.clone()),
-            PresentationRequest::Open {
+            ViewRequest::Open {
                 document: document.clone(),
                 view,
                 width: WidthProfile::default(),
@@ -1096,7 +1098,7 @@ async fn main() -> Result<()> {
             if let Ok(reply) = sync_service
                 .document(
                     Some(sync_session.clone()),
-                    PresentationRequest::Sync {
+                    ViewRequest::Sync {
                         document: sync_doc.clone(),
                         revision,
                     },
@@ -1178,7 +1180,7 @@ async fn main() -> Result<()> {
         .service
         .document(
             Some(session_id.clone()),
-            PresentationRequest::Close { document },
+            ViewRequest::Close { document },
         )
         .await;
     test.shutdown().await?;

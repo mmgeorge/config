@@ -1,8 +1,8 @@
-//! Route manual compaction through the session owner's durable FIFO and completion contract.
+//! Queue manual compaction in the session and return its recorded result.
 
 use super::*;
 use crate::session::command::{
-    Command, CommandId, CommandRequest, ContextCompactionRequest, ExecuteCommandError, InputControl,
+    Command, CommandId, CommandRequest, ContextCompactionRequest, ExecuteCommandError,
 };
 
 #[derive(serde::Serialize)]
@@ -10,13 +10,13 @@ use crate::session::command::{
 enum Receipt {
     Compact {
         #[serde(flatten)]
-        result: Completion,
+        result: CompactionReply,
     },
 }
 
 #[derive(serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum Completion {
+enum CompactionReply {
     Completed {
         #[serde(flatten)]
         result: crate::session::command::CommandResult,
@@ -53,24 +53,23 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     Ok(CommandRequest {
         id: CommandId::new(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?,
         command: Command::CompactContext(ContextCompactionRequest::default()),
-        input_control: InputControl::AtExecution,
     })
 }
 
 /// Resolve after confirmed compaction and required replacement dispatch, independently of the answer.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
     let command = decode_command(request)?;
     let id = command.id.clone();
-    let outcome = controller.execute_command(command, messages).await;
+    let outcome = handle.execute_command(command, messages).await;
     let response = match outcome {
         Ok(result) => Response::success(
             request.id,
             Receipt::Compact {
-                result: Completion::Completed { result },
+                result: CompactionReply::Completed { result },
             },
         )?,
         Err(ExecuteCommandError::Failed(error)) if request.method == "session.active.compact" => {
@@ -79,7 +78,7 @@ pub(super) async fn apply(
         Err(ExecuteCommandError::Failed(error)) => Response::success(
             request.id,
             Receipt::Compact {
-                result: Completion::Failed {
+                result: CompactionReply::Failed {
                     id,
                     error: error.to_string(),
                     error_code: error.code(),
@@ -89,11 +88,11 @@ pub(super) async fn apply(
         Err(
             error @ (ExecuteCommandError::OutcomeUncommitted
             | ExecuteCommandError::OutcomeUncommittedWithCause(_)
-            | ExecuteCommandError::ObservationLost),
+            | ExecuteCommandError::ReplyLost),
         ) => Response::success(
             request.id,
             Receipt::Compact {
-                result: Completion::OutcomeUnknown {
+                result: CompactionReply::OutcomeUnknown {
                     id,
                     error: error.to_string(),
                     error_code: error.code(),

@@ -3,26 +3,18 @@ use crate::ensure;
 use crate::{Context, Result};
 use crate::{
     content,
-    exchange::ExchangeOwner,
-    identity::{read_id, row_id},
+    exchange::ExchangeKey,
+    identity::{read_id, read_optional_id, row_id},
     state_code::StateCode,
-    turn::addressed_owner,
+    turn::turn_key,
 };
 use forge_exchange::{
     CompactionPredecessor, Exchange, ExchangeNode, ExchangeState, HistoryDisposition,
-    timeline::{SessionEventKind, SessionEventRecord, TimelineOwner},
+    timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement},
 };
 use forge_provider_api::{Compaction, CompactionState, TurnAddress};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
-
-/// Supply the saved display facts after native evidence has been merged.
-pub struct DisplayFacts {
-    pub context_tokens: Option<(u64, u64)>,
-    pub detail: Option<String>,
-}
-
-pub type Capture = fn(&Compaction) -> DisplayFacts;
 
 /// Address a committed compaction and the exact predecessor it replaced.
 #[derive(Debug)]
@@ -35,7 +27,7 @@ pub struct RetainedCompaction {
 /// The proposed compaction identity already belongs to a saved owner.
 #[derive(Debug, thiserror::Error)]
 #[error("compaction already has a retained owner")]
-pub struct ExistingCompactionOwner;
+pub struct CompactionConflictError;
 
 mod entity;
 use entity::Retained;
@@ -43,7 +35,6 @@ use entity::Retained;
 /// Select the original exchange and invocation of a compaction.
 #[derive(Clone, Copy, Debug)]
 pub struct Scope<'scope> {
-    pub capture: Capture,
     pub session_id: &'scope str,
     pub exchange_id: Option<&'scope str>,
     pub turn_id: Option<&'scope str>,
@@ -57,13 +48,41 @@ pub struct ExchangeCompaction {
     pub summary: Option<super::activity::StreamRange>,
 }
 
+/// Saved compaction status without the summary text or provider payload.
+#[derive(Debug)]
+pub struct CompactionRecord {
+    pub exchange_id: Option<String>,
+    pub state: CompactionState,
+    pub manual: bool,
+    pub turn_restarted: bool,
+    pub provider_explanation: Option<String>,
+}
+
+/// List the session's compactions in display order.
+pub fn list(connection: &Connection, session_id: &str) -> Result<Vec<CompactionRecord>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT exchange_id, state, manual, turn_restarted, provider_explanation
+         FROM compaction WHERE session_id = ?1 ORDER BY display_at_ms, id",
+    )?;
+    let records = statement.query_map([session_id], |row| {
+        Ok(CompactionRecord {
+            exchange_id: read_optional_id(row, 0)?,
+            state: row.get::<_, StateCode<CompactionState>>(1)?.0,
+            manual: row.get(2)?,
+            turn_restarted: row.get(3)?,
+            provider_explanation: row.get(4)?,
+        })
+    })?;
+    Ok(records.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Settle a running compaction in its terminal turn transaction.
 pub fn settle_running(
     connection: &Connection,
     scope: Scope<'_>,
     previous: &Compaction,
     compaction: &Compaction,
-    observed_at_ms: i64,
+    event_at_ms: i64,
 ) -> Result<()> {
     ensure!(
         previous.state == CompactionState::Running,
@@ -74,17 +93,17 @@ pub fn settle_running(
         scope,
         previous,
         compaction,
-        observed_at_ms,
+        event_at_ms,
         false,
     )
 }
 
-/// Persist the settled state of one resident exchange compaction inside the caller's transaction.
-pub fn settle_resident_exchange_compaction(
+/// Persist the settled state of one exchange compaction inside the caller's transaction.
+pub fn settle_exchange_compaction(
     connection: &Connection,
     scope: Scope<'_>,
     compaction: &Compaction,
-    observed_at_ms: i64,
+    event_at_ms: i64,
     turn_restarted: bool,
 ) -> Result<()> {
     if let Some(existing) = entity::get(
@@ -101,7 +120,7 @@ pub fn settle_resident_exchange_compaction(
                 scope,
                 &existing.compaction,
                 compaction,
-                observed_at_ms,
+                event_at_ms,
                 turn_restarted,
             )?;
         }
@@ -111,27 +130,25 @@ pub fn settle_resident_exchange_compaction(
             scope,
             &Uuid::new_v4().to_string(),
             compaction,
-            observed_at_ms,
+            event_at_ms,
             turn_restarted,
         )?;
     }
     Ok(())
 }
 
-/// Open a newly admitted session compaction from its resident record.
-pub fn open_resident_session_compaction(
+/// Open a newly admitted session compaction from its cached record.
+pub fn open_session_compaction(
     connection: &mut Connection,
-    capture: Capture,
     event: &SessionEventRecord,
     compaction: &Compaction,
 ) -> Result<i64> {
     ensure!(
-        event.owner == TimelineOwner::session(&event.session_id),
-        "session compaction changed its timeline owner"
+        event.placement == TimelinePlacement::session(&event.session_id),
+        "session compaction changed its timeline placement"
     );
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scope = Scope {
-        capture,
         session_id: &event.session_id,
         exchange_id: None,
         turn_id: None,
@@ -148,49 +165,46 @@ pub fn open_resident_session_compaction(
     Ok(id)
 }
 
-/// Commit progress from the broker's exact resident owned compaction.
-pub fn update_resident_compaction(
+/// Commit progress from the broker's exact cached owned compaction.
+pub fn save_compaction_progress(
     connection: &mut Connection,
-    capture: Capture,
     session_id: &str,
     exchange_id: Option<&str>,
     previous: &Compaction,
     compaction: &Compaction,
-    observed_at_ms: i64,
+    event_at_ms: i64,
 ) -> Result<Compaction> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scope = Scope {
-        capture,
         session_id,
         exchange_id,
         turn_id: None,
     };
     let mut compaction = compaction.clone();
     compaction.manual = previous.manual;
-    let updated = merge(Some(previous), &compaction, observed_at_ms);
+    let updated = merge(Some(previous), &compaction, event_at_ms);
     entity::update(
         &transaction,
         scope,
         previous,
         &updated,
-        observed_at_ms,
+        event_at_ms,
         false,
     )?;
     transaction.commit()?;
     Ok(updated)
 }
 
-/// Commit the resident transition under its original exchange and timeline position.
+/// Commit the cached transition under its original exchange and timeline position.
 pub fn retain_indexed_active_compaction(
     connection: &mut Connection,
-    capture: Capture,
     exchange: &Exchange,
     compaction: &Compaction,
     now: i64,
     address: Option<&TurnAddress>,
 ) -> Result<RetainedCompaction> {
     let turn_id = if let Some(address) = address {
-        let turn = addressed_owner(&exchange.session_id, address)?;
+        let turn = turn_key(&exchange.session_id, address)?;
         ensure!(
             turn.exchange_id == exchange.id && exchange.turn_by_address(address).is_some(),
             "compaction has no original native start in this exchange"
@@ -218,24 +232,16 @@ pub fn retain_indexed_active_compaction(
         )
     };
     let updated = merge(previous, compaction, now);
-    let turn_restarted = updated.manual
-        && updated.state == CompactionState::Completed
-        && updated.started_at_ms.is_some_and(|started| {
-            exchange
-                .turn
-                .iter()
-                .any(|turn| turn.started_at_ms() >= started)
-        });
-    let node = ExchangeNode::observed_compaction(&exchange.id, updated.clone(), now);
+    let turn_restarted = exchange.turn_restarted_after(&updated);
+    let node = ExchangeNode::compaction(&exchange.id, updated.clone(), now);
     ensure!(
-        exchange.retained_compaction_predecessor_matches(&node, &predecessor),
+        exchange.matches_compaction(&node, &predecessor),
         "active compaction changed its live source predecessor"
     );
 
-    // Commit the row and content before publishing the resident transition.
+    // Commit the row and content before publishing the cached transition.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scope = Scope {
-        capture,
         session_id: &exchange.session_id,
         exchange_id: Some(&exchange.id),
         turn_id,
@@ -263,13 +269,12 @@ pub fn retain_indexed_active_compaction(
 /// Retain a first late observation under the exact admitted native turn.
 pub fn admit_indexed_late_exchange_compaction(
     connection: &mut Connection,
-    capture: Capture,
     session_id: &str,
     address: &TurnAddress,
     compaction: &Compaction,
     now_ms: i64,
 ) -> Result<Option<RetainedCompaction>> {
-    let Ok(turn) = addressed_owner(session_id, address) else {
+    let Ok(turn) = turn_key(session_id, address) else {
         return Ok(None);
     };
     if compaction.thread_id != address.thread_id.as_str() {
@@ -301,7 +306,6 @@ pub fn admit_indexed_late_exchange_compaction(
         return Ok(None);
     }
     let scope = Scope {
-        capture,
         session_id,
         exchange_id: Some(turn.exchange_id),
         turn_id: Some(turn.turn_id),
@@ -314,7 +318,6 @@ pub fn admit_indexed_late_exchange_compaction(
 /// Amend the addressed compaction without modifying its closed exchange.
 pub fn observe_indexed_retained_exchange_compaction(
     connection: &mut Connection,
-    capture: Capture,
     session_id: &str,
     exchange_id: &str,
     compaction: &Compaction,
@@ -332,7 +335,6 @@ pub fn observe_indexed_retained_exchange_compaction(
         return Ok(None);
     };
     let scope = Scope {
-        capture,
         session_id,
         exchange_id: Some(exchange_id),
         turn_id: None,
@@ -343,10 +345,9 @@ pub fn observe_indexed_retained_exchange_compaction(
     Ok(Some(edit))
 }
 
-/// Open a host-owned restart attempt under the parked exchange.
+/// Open a host-owned restart attempt under the waiting exchange.
 pub fn open_indexed_restart_compaction(
     connection: &mut Connection,
-    capture: Capture,
     exchange: &Exchange,
     compaction: &Compaction,
     now: i64,
@@ -358,7 +359,6 @@ pub fn open_indexed_restart_compaction(
     );
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scope = Scope {
-        capture,
         session_id: &exchange.session_id,
         exchange_id: Some(&exchange.id),
         turn_id: exchange
@@ -386,7 +386,6 @@ pub fn load_indexed_restart_compaction(
 /// Apply native evidence to the pinned owner of the restart attempt.
 pub fn merge_indexed_restart_compaction(
     connection: &mut Connection,
-    capture: Capture,
     session: &str,
     exchange: &str,
     compaction: &Compaction,
@@ -397,7 +396,6 @@ pub fn merge_indexed_restart_compaction(
         return Ok(false);
     };
     let scope = Scope {
-        capture,
         session_id: session,
         exchange_id: Some(exchange),
         turn_id: attempt.turn_id.as_deref(),
@@ -419,7 +417,6 @@ pub fn merge_indexed_restart_compaction(
 /// Mark root-owned compactions unconfirmed when the owner's worker loses evidence.
 pub fn unconfirm_indexed_root_compactions(
     connection: &mut Connection,
-    capture: Capture,
     session: &str,
     thread: &str,
     now: i64,
@@ -451,7 +448,6 @@ pub fn unconfirm_indexed_root_compactions(
             continue;
         }
         let scope = Scope {
-            capture,
             session_id: session,
             exchange_id: attempt.exchange_id.as_deref(),
             turn_id: attempt.turn_id.as_deref(),
@@ -471,7 +467,7 @@ pub fn unconfirm_indexed_root_compactions(
 }
 
 /// Load the original exchange by the native operation identity.
-pub fn event_exchange_compaction_owner(
+pub fn compaction_exchange_id(
     connection: &Connection,
     session_id: &str,
     thread_id: &str,
@@ -486,17 +482,15 @@ pub fn event_exchange_compaction_owner(
 /// Save a standalone compaction under its original session timeline identity.
 pub fn save_event_session_compaction(
     connection: &mut Connection,
-    capture: Capture,
     event: &SessionEventRecord,
     compaction: &Compaction,
 ) -> Result<()> {
     ensure!(
-        event.owner == TimelineOwner::session(&event.session_id),
-        "session compaction changed its timeline owner"
+        event.placement == TimelinePlacement::session(&event.session_id),
+        "session compaction changed its timeline placement"
     );
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let scope = Scope {
-        capture,
         session_id: &event.session_id,
         exchange_id: None,
         turn_id: None,
@@ -512,21 +506,21 @@ pub fn save_event_session_compaction(
             previous.item_id == event.id && previous.exchange_id.is_none(),
             "compaction changed its original owner"
         );
-        let observed_at_ms = compaction
+        let event_at_ms = compaction
             .completed_at_ms
             .or(compaction.started_at_ms)
             .unwrap_or(event.created_at_ms);
-        let updated = merge_saved(&previous, compaction, observed_at_ms);
+        let updated = merge_saved(&previous, compaction, event_at_ms);
         entity::update(
             &transaction,
             scope,
             &previous.compaction,
             &updated,
-            observed_at_ms,
+            event_at_ms,
             false,
         )?;
     } else {
-        let compaction = compaction.clone().observed(event.created_at_ms);
+        let compaction = compaction.clone().with_event_time(event.created_at_ms);
         entity::open(
             &transaction,
             scope,
@@ -635,7 +629,7 @@ fn retain_exchange_observation(
     };
     Ok(RetainedCompaction {
         exchange_id: exchange_id.to_owned(),
-        node: ExchangeNode::observed_compaction(exchange_id, updated, now_ms),
+        node: ExchangeNode::compaction(exchange_id, updated, now_ms),
         predecessor,
     })
 }
@@ -643,7 +637,7 @@ fn retain_exchange_observation(
 /// Read the saved exchange's compaction evidence in observation order.
 pub fn saved_exchange_compactions(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
 ) -> Result<Vec<ExchangeCompaction>> {
     let sql = format!(
         "SELECT {} FROM compaction WHERE session_id = ?1 AND exchange_id = ?2
@@ -653,7 +647,7 @@ pub fn saved_exchange_compactions(
     Ok(connection
         .prepare_cached(&sql)?
         .query_map(
-            params![owner.session_id, row_id(owner.exchange_id)?],
+            params![exchange_key.session_id, row_id(exchange_key.exchange_id)?],
             entity::decode,
         )?
         .map(|row| {
@@ -705,7 +699,7 @@ fn same_operation(left: &Compaction, right: &Compaction) -> bool {
 
 fn merge(previous: Option<&Compaction>, incoming: &Compaction, now: i64) -> Compaction {
     let Some(previous) = previous else {
-        return incoming.clone().observed(now);
+        return incoming.clone().with_event_time(now);
     };
     let mut updated = previous.clone();
     let mut incoming = incoming.clone();
@@ -733,7 +727,7 @@ fn session_record(session_id: &str, retained: Retained) -> SessionEventRecord {
     SessionEventRecord {
         id: retained.item_id,
         session_id: session_id.to_owned(),
-        owner: TimelineOwner::session(session_id),
+        placement: TimelinePlacement::session(session_id),
         created_at_ms: retained.display_at_ms,
         detail: SessionEventKind::Compaction {
             compaction: retained.compaction.into(),
@@ -743,7 +737,7 @@ fn session_record(session_id: &str, retained: Retained) -> SessionEventRecord {
 
 fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction {
     use forge_provider_api::{
-        FailureDisposition, ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase,
+        FailureDisposition, ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
     };
 
     let mut updated = compaction.clone();
@@ -751,9 +745,9 @@ fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction
     updated.completed_at_ms = Some(at.max(compaction.started_at_ms.unwrap_or(at)));
     if standalone {
         updated.result.error.get_or_insert_with(|| {
-            ProviderFailure::new(
+            ProviderOperationError::new(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             )
             .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
         });
@@ -790,25 +784,6 @@ pub fn status_root(
         .optional()?)
 }
 
-/// Read the latest running compaction of the root thread.
-pub fn latest_start(
-    connection: &Connection,
-    session_id: &str,
-    thread_id: &str,
-) -> Result<Option<i64>> {
-    Ok(connection
-        .query_row(
-            "SELECT CASE WHEN state = ?3 THEN COALESCE(started_at_ms, display_at_ms) END
-                     FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL
-                       AND provider_thread_id = ?2
-                     ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-            params![session_id, thread_id, StateCode(CompactionState::Running),],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,7 +792,7 @@ mod tests {
 
     /// The terminal edit owns its content and leaves the first observation's position intact.
     #[test]
-    fn resident_compaction_accepts_progress_and_terminal_evidence_without_selects() -> Result<()> {
+    fn running_compaction_accepts_progress_and_terminal_evidence_without_selects() -> Result<()> {
         let mut store = crate::tests::history_database()?;
         let session_id = "session";
         crate::tests::seed_session(&store, session_id)?;
@@ -829,10 +804,6 @@ mod tests {
              RELEASE fixture_exchange;",
             )?;
         let scope = Scope {
-            capture: |_| DisplayFacts {
-                context_tokens: None,
-                detail: None,
-            },
             session_id,
             exchange_id: Some("1"),
             turn_id: None,

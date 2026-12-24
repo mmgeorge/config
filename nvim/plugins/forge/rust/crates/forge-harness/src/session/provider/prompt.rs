@@ -1,6 +1,6 @@
 use super::{HARNESS_SYSTEM_MESSAGE, PromptMode, ProviderRequest};
 
-use super::context_delivery::{StandingSections, StandingTask};
+use super::accepted_context::{StandingSections, StandingTask};
 use forge_provider_api::forge::{
     ExecuteTask, GoalTask, PausedTask, Permissions, PlanTask, ReadAccess, Task, WriteAccess,
 };

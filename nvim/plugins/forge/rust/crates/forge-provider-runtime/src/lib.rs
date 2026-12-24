@@ -3,11 +3,14 @@
 pub mod agent;
 pub mod error;
 pub mod instructions;
+pub mod operations;
 pub mod pending_input;
 pub mod permission_input;
 pub mod profile;
+pub mod prompt;
 pub mod resource_cleanup;
 pub mod retained_task;
+pub mod settlement;
 pub mod terminal;
 pub mod thread_name;
 pub mod tool_display;

@@ -15,7 +15,7 @@
 local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local temp = dofile("nvim/plugins/forge/tests/support/temp.lua")
 local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
-local encode_delivery = dofile("nvim/plugins/forge/tests/support/plan_delivery.lua")
+local encode_review_reply = dofile("nvim/plugins/forge/tests/support/plan_response.lua")
 
 local plan_review_host = {}
 
@@ -44,7 +44,7 @@ function plan_review_host.start(options)
   local host = { annotation = {}, actions = {}, requests = {}, saves = 0, revision = 0,
     public_only = false, show_tests = false, show_imports = false,
     version = 1 }
-  local client = mock_client.new({ wrap_callback = encode_delivery })
+  local client = mock_client.new({ wrap_callback = encode_review_reply })
   host.client = client
   local state = require("forge.session").harness
   state.session = { id = session_id, model = "mock-model", effort = "high" }
@@ -53,7 +53,7 @@ function plan_review_host.start(options)
     stub(require("forge.views.harness.winbar"), "refresh", function() end)
     stub(require("forge.views.harness.winbar"), "render", function() end)
     stub(require("forge.views.harness.session_sync"), "synchronize_state", function() end)
-    stub(require("forge.views.harness.session_sync"), "present_plan_question", function() end)
+    stub(require("forge.views.harness.session_sync"), "open_plan_question", function() end)
   end
   host.plan = { id = "plan", state = "awaiting_review", model_revision = 1, document_version = 1, review_digest = "digest:1",
     working_path = temp.file("plan.md", options.lines) }
@@ -146,9 +146,9 @@ function plan_review_host.start(options)
     client:handle(method, hold_decision)
   end
 
-  ---Opens the review through the native controller and returns `session.harness.plan_review`.
+  ---Opens the review through the Plan Review view and returns `session.harness.plan_review`.
   function host.open()
-    require("forge.views.plan_review.native_controller").open(host.plan)
+    require("forge.views.plan_review").open(host.plan)
     return assert(state.plan_review, "PlanReview did not open")
   end
 

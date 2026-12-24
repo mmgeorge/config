@@ -129,7 +129,7 @@ function M.capture(state, region)
   return M.record(state, region, native_rows(native.buffer, anchor))
 end
 
----Remove trailing line breaks from a native input and retain the normalized text for dispatch.
+---Remove trailing line breaks from a native input and retain the normalized text for sending.
 ---@param state {native: {buffer: integer, active: boolean, anchor: table<string, ForgeEditableAnchor>}, fault?: string}
 ---@param region string
 ---@return string? text

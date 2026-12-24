@@ -3,7 +3,7 @@
 use forge_diff::DiffVisibility;
 
 pub mod action;
-pub mod controller;
+pub mod expansion;
 pub mod grouping;
 /// Render agent-authored examples without attaching repository actions.
 pub mod illustration;
@@ -11,7 +11,7 @@ pub mod model;
 pub mod paging;
 pub mod suggestion;
 
-/// Get the common delivery budget for one interactive file page.
+/// Get the common row and byte budget for one interactive file page.
 pub fn page_limits() -> forge_diff::ChunkLimits {
     forge_diff::ChunkLimits {
         rows: 128,
@@ -162,7 +162,7 @@ impl DiffViewState {
         Self::with_options(capabilities, options)
     }
 
-    /// Keep a prepared document's initial projection and controls in sync.
+    /// Keep a prepared document's initial blocks and controls in sync.
     pub fn with_options(capabilities: DiffCapabilities, options: DiffViewOptions) -> Self {
         Self {
             capabilities,

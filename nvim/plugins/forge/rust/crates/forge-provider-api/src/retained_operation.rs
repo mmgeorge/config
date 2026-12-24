@@ -13,7 +13,7 @@ use tokio::{
 
 use crate::{
     FailureDisposition, OperationContext, OperationId, OperationInterruption, ProviderError,
-    ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
 
 /// Keep a provisional operation observation separate from the native owner's concurrently polled cleanup.
@@ -257,7 +257,7 @@ where
             {
                 return Err(failure(
                     operation,
-                    ProviderFailureKind::OperationConflict,
+                    ProviderErrorKind::OperationConflict,
                     ProviderPhase::Admission,
                     FailureDisposition::Unchanged,
                 ));
@@ -271,7 +271,7 @@ where
         } else {
             Err(failure(
                 operation,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
                 ProviderPhase::Admission,
                 FailureDisposition::Invalidated,
             ))
@@ -380,7 +380,7 @@ impl IdentityRegistry {
             {
                 return Err(failure(
                     operation,
-                    ProviderFailureKind::OperationConflict,
+                    ProviderErrorKind::OperationConflict,
                     ProviderPhase::Admission,
                     FailureDisposition::Unchanged,
                 ));
@@ -397,7 +397,7 @@ impl IdentityRegistry {
         {
             return Err(failure(
                 operation,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
                 ProviderPhase::Admission,
                 FailureDisposition::Invalidated,
             ));
@@ -493,7 +493,7 @@ impl<Payload, Output> Record<Payload, Output> {
             Outcome::Ready(result) => Some(result.clone()),
             Outcome::Taken => Some(Err(failure(
                 self.operation,
-                ProviderFailureKind::OperationResultTaken,
+                ProviderErrorKind::OperationResultTaken,
                 ProviderPhase::Observation,
                 FailureDisposition::Unchanged,
             ))),
@@ -512,7 +512,7 @@ impl<Payload, Output> Record<Payload, Output> {
             Outcome::Taken => {
                 return Some(Err(failure(
                     self.operation,
-                    ProviderFailureKind::OperationResultTaken,
+                    ProviderErrorKind::OperationResultTaken,
                     ProviderPhase::Observation,
                     FailureDisposition::Unchanged,
                 )));
@@ -562,7 +562,7 @@ impl<Payload, Output> Record<Payload, Output> {
             WorkerState::Running(worker) => worker.await.unwrap_or_else(|error| {
                 Err(failure(
                     self.operation,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                     ProviderPhase::Collection,
                     FailureDisposition::Invalidated,
                 )
@@ -602,7 +602,7 @@ where
                     let cleanup = cleanup.unwrap_or_else(|error| {
                         Err(failure(
                             record.operation,
-                            ProviderFailureKind::Runtime,
+                            ProviderErrorKind::Runtime,
                             ProviderPhase::Collection,
                             FailureDisposition::Invalidated,
                         )
@@ -611,7 +611,7 @@ where
                     (native, cleanup, unexpected)
                 }
                 Err(_) => {
-                    let failure = failure(record.operation, ProviderFailureKind::Runtime, ProviderPhase::Interruption, FailureDisposition::Invalidated);
+                    let failure = failure(record.operation, ProviderErrorKind::Runtime, ProviderPhase::Interruption, FailureDisposition::Invalidated);
                     record.interrupt(failure.clone());
                     ((&mut worker).await, Err(failure), true)
                 }
@@ -622,7 +622,7 @@ where
     let native = native.unwrap_or_else(|error| {
         Err(failure(
             record.operation,
-            ProviderFailureKind::Runtime,
+            ProviderErrorKind::Runtime,
             ProviderPhase::Collection,
             FailureDisposition::Invalidated,
         )
@@ -643,7 +643,7 @@ where
         return Err(supervisor_result.unwrap_or_else(|| {
             failure(
                 record.operation,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
                 ProviderPhase::Collection,
                 FailureDisposition::Invalidated,
             )
@@ -655,11 +655,11 @@ where
 /// Construct safe lifecycle diagnostics without retaining native payloads or panic text.
 fn failure(
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
     phase: ProviderPhase,
     disposition: FailureDisposition,
 ) -> ProviderError {
-    ProviderFailure::new(operation, kind)
+    ProviderOperationError::new(operation, kind)
         .at_phase(phase, disposition)
         .into()
 }

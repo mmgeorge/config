@@ -27,7 +27,7 @@ pub enum AlgorithmDiffLineKind {
 /// Authored Change row split at its diff prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AlgorithmDiffLine<'source> {
-    /// Role of the row in the projections.
+    /// Role of the row on each side of the diff.
     pub kind: AlgorithmDiffLineKind,
     /// Source after the diff prefix, including statement indentation.
     pub payload: &'source str,
@@ -122,8 +122,8 @@ pub fn validate_algorithm_diff(
     let mut start = 0;
     for hunk in rows.split(|row| row.kind == Separator) {
         for omitted in [Added, Removed] {
-            if let Some(projection) = project_hunk(hunk, omitted) {
-                match validate_algorithm(&projection) {
+            if let Some(source) = build_hunk_source(hunk, omitted) {
+                match validate_algorithm(&source) {
                     Ok(sites) => invocations.extend(sites.into_iter().filter_map(|mut site| {
                         let row = hunk.get(site.line - 1)?;
                         if row.elision_column.is_some() {
@@ -200,10 +200,10 @@ fn is_elision(statement: &str) -> bool {
     })
 }
 
-fn project_hunk(rows: &[AlgorithmDiffLine<'_>], omitted: AlgorithmDiffLineKind) -> Option<String> {
+fn build_hunk_source(rows: &[AlgorithmDiffLine<'_>], omitted: AlgorithmDiffLineKind) -> Option<String> {
     use AlgorithmDiffLineKind::*;
 
-    let mut projection = String::new();
+    let mut source = String::new();
     let mut has_statement = false;
     let mut has_shared_elision = false;
     let mut has_omitted_statement = false;
@@ -218,21 +218,21 @@ fn project_hunk(rows: &[AlgorithmDiffLine<'_>], omitted: AlgorithmDiffLineKind) 
                 let indent = column - row.prefix_width;
                 if indent > 0 {
                     // Match the elision's byte width so diagnostics retain authored columns.
-                    projection.push_str(&row.payload[..indent]);
-                    projection.push_str("f()");
-                    projection.push_str(&statement[3..]);
+                    source.push_str(&row.payload[..indent]);
+                    source.push_str("f()");
+                    source.push_str(&statement[3..]);
                     has_shared_elision |= row.kind == Context;
                     has_statement |= row.kind != Context;
                 }
             } else {
-                projection.push_str(row.payload);
+                source.push_str(row.payload);
                 has_statement |= authored_statement;
             }
         }
-        projection.push('\n');
+        source.push('\n');
     }
     // A shared elision can stand for the whole opposite side when a wrapper is added or removed.
-    (has_statement || has_shared_elision && !has_omitted_statement).then_some(projection)
+    (has_statement || has_shared_elision && !has_omitted_statement).then_some(source)
 }
 
 fn reference_source(source: &str) -> String {

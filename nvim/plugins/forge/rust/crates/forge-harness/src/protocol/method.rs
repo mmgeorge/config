@@ -177,7 +177,7 @@ pub enum RuntimeMethod {
     /// Read display messages from one inline discussion fork.
     #[serde(rename = "thread.exchange.list")]
     ThreadExchangeList,
-    /// Render the resident status of a discussion exchange.
+    /// Render the cached status of a discussion exchange.
     #[serde(rename = "thread.status.get")]
     ThreadStatusGet,
     /// Archive an inline card's session after stopping its matching foreground.

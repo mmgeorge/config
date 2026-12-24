@@ -113,7 +113,7 @@ impl MockProvider {
         self.routes.lock().unwrap().session = Some(Arc::new(create));
     }
 
-    /// Keep background requests independent of conversation holds.
+    /// Keep background requests independent of thread holds.
     pub fn generation(&self, provider: Arc<dyn Provider>) {
         self.routes.lock().unwrap().generation = Some(adapter(provider));
     }

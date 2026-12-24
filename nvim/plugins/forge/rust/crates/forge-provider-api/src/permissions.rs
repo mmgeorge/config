@@ -36,7 +36,7 @@ pub trait ProviderPermissions: Send + Sync {
 
     /// Authorize an explicitly registered native child under its original parent authority.
     /// Implementations must validate binding, ancestry, child turn ownership, and independent revocation.
-    async fn authorize_observed_child(
+    async fn authorize_child_tool(
         &self,
         parent: &crate::InvocationScope,
         child: &crate::TurnAddress,
@@ -49,7 +49,7 @@ pub trait ProviderPermissions: Send + Sync {
     }
 
     /// Wait for the original child's host barrier after validating its registered parent relationship.
-    async fn before_observed_child(
+    async fn before_child_tool(
         &self,
         parent: &crate::InvocationScope,
         child: &crate::TurnAddress,

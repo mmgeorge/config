@@ -48,16 +48,16 @@ function M.release_attachment(result, requested)
 end
 
 ---Keep all callers waiting for the same provider even when the editor reattaches.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param callback? fun(ready: boolean, failure?: string)
-function M.when_settled(state, callback)
+function M.when_provider_opened(state, callback)
   if not callback then return end
-  if state.execution_ready or state.startup_failure then
-    callback(state.execution_ready == true, state.startup_failure)
+  if state.provider_ready or state.provider_open_failure then
+    callback(state.provider_ready == true, state.provider_open_failure)
     return
   end
-  local pending = state.on_execution_settled
-  state.on_execution_settled = pending and function(ready, failure)
+  local pending = state.on_provider_opened
+  state.on_provider_opened = pending and function(ready, failure)
     pending(ready, failure)
     callback(ready, failure)
   end or callback

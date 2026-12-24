@@ -1,11 +1,11 @@
-//! Admit steering on the active invocation and track its immediate delivery.
+//! Send steering on the active invocation and record native acceptance.
 
 use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
-use crate::{handle::CopilotSession, input, operation, turn};
-use copilot_sdk::DeliveryMode;
+use crate::{thread::CopilotThread, input, operation, turn};
+use copilot_sdk::DeliveryMode as SendMode;
 use forge_provider_api::session::{BindingId, SteeringAcceptance, SteeringRequest};
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -26,9 +26,9 @@ impl CopilotProvider {
         });
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
@@ -38,9 +38,9 @@ impl CopilotProvider {
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::BindingInvalidated,
+                    ProviderErrorKind::BindingInvalidated,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
@@ -51,12 +51,12 @@ impl CopilotProvider {
         if request.scope.thread_id != state.owner {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
-        let submission_id = request.delivery.submission_id().cloned();
+        let submission_id = request.source.submission_id().cloned();
         let covered_input = request
-            .delivery
+            .source
             .receipt()
             .map(|receipt| {
                 receipt.attempt_id().map(|attempt| {
@@ -64,9 +64,9 @@ impl CopilotProvider {
                 })
             })
             .transpose()?;
-        if let Some(dispatch) = &request.dispatch
+        if let Some(send) = &request.send
             && !covered_input.as_ref().is_some_and(|covered| {
-                dispatch.matches(
+                send.matches(
                     binding,
                     &request.scope,
                     covered.submission_id(),
@@ -76,7 +76,7 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         let active_scope = state
@@ -91,7 +91,7 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if !state.turn.is_active() || active_scope.is_none() {
@@ -104,7 +104,7 @@ impl CopilotProvider {
                 .map_err(|error| {
                     failure(
                         ProviderOperation::TurnSteer,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     )
                     .with_source(error)
                 })?;
@@ -118,16 +118,16 @@ impl CopilotProvider {
         if let Some(shell) = state.callbacks.shell() {
             shell.interrupt_waits();
         }
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         let workspace = state.request.lock().await.workspace.clone();
         state
             .turn
-            .steer_native(
-                Some(&request.scope),
+            .send_steer(
+                &request.scope,
                 submission_id.clone(),
-                |authority| async {
+                async {
                     session
-                        .steer(&request, &workspace, authority)
+                        .steer(&request, &workspace, &state.turn)
                         .await
                         .map_err(crate::CopilotError::from)
                 },
@@ -135,7 +135,7 @@ impl CopilotProvider {
             .await
             .map_err(|error| {
                 error.provider().cloned().unwrap_or_else(|| {
-                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)
+                    failure(ProviderOperation::TurnSteer, ProviderErrorKind::Protocol)
                 })
             })?;
         Ok(match submission_id {
@@ -145,12 +145,12 @@ impl CopilotProvider {
     }
 }
 
-impl CopilotSession {
+impl CopilotThread {
     async fn steer(
         &self,
         request: &SteeringRequest,
         workspace: &str,
-        authority: turn::NativeSendAuthority<'_>,
+        turn: &turn::TurnLedger,
     ) -> Result<(String, String), ProviderError> {
         self.ensure_healthy()?;
         // Steering adds only this input's elements before the user's words.
@@ -169,17 +169,17 @@ impl CopilotSession {
         .collect::<Vec<_>>()
         .join("\n");
         let message =
-            input::message(prompt, request.attachments.iter()).with_mode(DeliveryMode::Immediate);
-        let receipt = request.delivery.receipt();
+            input::message(prompt, request.attachments.iter()).with_mode(SendMode::Immediate);
+        let receipt = request.source.receipt();
         let scope = &request.scope;
         if let Some(receipt) = receipt {
-            let (cursor, anchor) = self.delivery_boundary().await?;
+            let (cursor, anchor) = self.history_boundary().await?;
             self.ensure_healthy()?;
             input::record_sending(
                 receipt,
                 scope,
-                input::NativeDeliveryBoundary {
-                    session_id: self.id(),
+                input::NativeHistoryBoundary {
+                    session_id: self.native_session_id(),
                     cursor,
                     anchor,
                 },
@@ -191,17 +191,17 @@ impl CopilotSession {
         self.ensure_healthy()?;
         let expected_prompt = message.prompt.clone();
         let accepted = match input::send(
-            &self.inner,
+            &self.sdk_session,
             message,
-            request.dispatch.as_ref(),
-            authority,
+            request.send.as_ref(),
+            turn,
             ProviderOperation::TurnSteer,
         )
         .await
         {
             Ok(accepted) => accepted,
             Err(error) => {
-                if operation::current().is_some_and(|operation| !operation.dispatched())
+                if operation::mutation_started() == Some(false)
                     && let Some(receipt) = receipt
                 {
                     receipt.clone().record_rejected(error.clone()).await?;
@@ -210,7 +210,7 @@ impl CopilotSession {
             }
         };
         if let Some(receipt) = receipt {
-            input::record_accepted(receipt, scope, self.id(), &accepted).await?;
+            input::record_accepted(receipt, scope, self.native_session_id(), &accepted).await?;
         }
         Ok((accepted, expected_prompt))
     }

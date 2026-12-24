@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
-use forge_provider_api::{ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::resource_cleanup::{NativeResource, ResourceCleanup, RetainedProfile};
 use std::path::Path;
 use std::sync::Arc;
@@ -39,9 +39,9 @@ impl FixtureNative {
 impl NativeResource for FixtureNative {
     async fn shutdown(&self) -> Result<(), ProviderError> {
         if !self.collects {
-            return Err(ProviderFailure::new(
+            return Err(ProviderOperationError::new(
                 ProviderOperation::Shutdown,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             )
             .into());
         }
@@ -101,7 +101,7 @@ async fn forced_termination_succeeds_and_retains_a_profile_that_cannot_close() {
         retried,
         ProviderError::Failure { failure, .. }
             if failure.operation() == ProviderOperation::Shutdown
-                && failure.kind() == ProviderFailureKind::Runtime
+                && failure.kind() == ProviderErrorKind::Runtime
     ));
     assert!(!binding.is_collected());
 
@@ -132,7 +132,7 @@ async fn forced_termination_fails_while_a_native_resource_is_uncollected() {
 
     assert!(matches!(
         error,
-        ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Runtime
+        ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::Runtime
     ));
     assert!(!native.is_collected());
     assert!(!binding.natives_collected());

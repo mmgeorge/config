@@ -3,12 +3,12 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use crate::error::{Context, GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::queue::{RemoteCompletion, RemoteIntent, RemoteResource, RemoteScope};
+use crate::queue::{RemoteIntent, RemoteResource, RemoteScope};
 use crate::recovery::{
     RecoveryCapture, RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource,
     RecoveryResourceKind,
 };
-use crate::remote::{GithubRemote, RemoteFailure, ReviewReceipt};
+use crate::remote::{GithubRemote, RemoteError, ReviewReceipt};
 use crate::service::GithubService;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -235,8 +235,8 @@ pub struct ReviewMutationRequest {
 
 pub enum ReviewMutationOutcome {
     Confirmed(ReviewReceipt),
-    Rejected(RemoteFailure),
-    OutcomeUnknown(RemoteFailure),
+    Rejected(RemoteError),
+    OutcomeUnknown(RemoteError),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -251,18 +251,18 @@ pub trait GithubReviewWriteRemote: GithubRemote {
     fn plan_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
         Box::pin(async move { Ok(vec![request.mutation]) })
     }
     fn read_review_write_result(
         &self,
         request: ReviewMutationRequest,
         remote_id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteError>> + Send + '_>>;
     fn validate_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>>;
     fn mutate_review(
         &self,
         request: ReviewMutationRequest,
@@ -655,13 +655,13 @@ impl GithubService {
             RemoteIntent::Reconcile,
             4096,
             move |operation| async move {
-                let mut journal = service
+                let mut lease = service
                     .submit(move || store.resume(&resource, &operation_id))?
                     .await
                     .context("recovery ownership was not collected")??;
                 let linked = if let RecoveryResolution::Link { remote_id } = resolution {
                     ensure!(remote_id > 0, "invalid recovery remote identity");
-                    let request = journal.record().capture.submitted.clone();
+                    let request = lease.record().capture.submitted.clone();
                     Some(remote.read_review_write_result(request, remote_id).await?)
                 } else {
                     None
@@ -669,26 +669,26 @@ impl GithubService {
                 let record = service
                     .submit(move || {
                         match resolution {
-                            RecoveryResolution::Link { .. } => journal
+                            RecoveryResolution::Link { .. } => lease
                                 .user_linked(linked.context("verified remote result missing")?)?,
-                            RecoveryResolution::CloseUnknown => journal.user_closed_unknown()?,
+                            RecoveryResolution::CloseUnknown => lease.user_closed_unknown()?,
                             RecoveryResolution::NotDispatched => {
                                 ensure!(
-                                    matches!(journal.record().state, RecoveryPhase::Prepared),
+                                    matches!(lease.record().state, RecoveryPhase::Prepared),
                                     "possible dispatch cannot be resolved as not dispatched"
                                 );
-                                journal.settle(RecoveryPhase::Rejected {
+                                lease.settle(RecoveryPhase::Rejected {
                                     diagnostic:
                                         "operation was prepared but never reached possible dispatch"
                                             .into(),
                                 })?;
                             }
                         }
-                        Ok(journal.into_record())
+                        Ok(lease.into_record())
                     })?
                     .await
                     .context("recovery resolution was not collected")??;
-                operation.complete(RemoteCompletion::Reconciled)?;
+                operation.reconcile()?;
                 Ok(record)
             },
         )
@@ -702,7 +702,7 @@ impl GithubService {
         request: ReviewMutationRequest,
     ) -> Result<RecoveryRecord> {
         request.validate()?;
-        self.recovery_store()?;
+        let store = self.recovery_store()?;
         let resource = queue_resource(&request.resource)?;
         let retained_bytes = serde_json::to_vec(&request)?.len();
         let service = self.clone();
@@ -712,9 +712,12 @@ impl GithubService {
             RemoteIntent::Mutation,
             retained_bytes,
             move |mut operation| async move {
-                let mut journal = service
-                    .recovery_prepare(request.resource.clone(), request.capture())
-                    .await?;
+                let write_resource = request.resource.clone();
+                let capture = request.capture();
+                let mut lease = service
+                    .submit(move || store.prepare(write_resource, capture))?
+                    .await
+                    .context("GitHub recovery record write ended without a result")??;
                 let preflight = async {
                     let actor = remote
                         .read_actor(request.resource.repository.clone())
@@ -738,29 +741,29 @@ impl GithubService {
                         let diagnostic = bounded_diagnostic(failure.to_string());
                         let record = service
                             .submit(move || {
-                                journal.settle(RecoveryPhase::Rejected { diagnostic })?;
-                                Ok(journal.into_record())
+                                lease.settle(RecoveryPhase::Rejected { diagnostic })?;
+                                Ok(lease.into_record())
                             })?
                             .await
                             .context("preflight rejection was not collected")??;
-                        operation.complete(RemoteCompletion::Unchanged)?;
+                        operation.finish_known();
                         return Ok(record);
                     }
                 };
-                journal = service
+                lease = service
                     .submit(move || {
-                        journal.dispatch_possible()?;
-                        Ok(journal)
+                        lease.dispatch_possible()?;
+                        Ok(lease)
                     })?
                     .await
-                    .context("dispatch record was not collected")??;
+                    .context("GitHub write admission record was not collected")??;
                 operation.begin_mutation()?;
                 let mut steps = plan.into_iter().enumerate().peekable();
                 let phase = loop {
                     let (index, mut mutation) =
                         steps.next().context("remote write plan is empty")?;
                     if matches!(mutation, ReviewMutation::MilestoneAssignCreated) {
-                        let milestone_number = journal
+                        let milestone_number = lease
                             .record()
                             .confirmed_steps
                             .last()
@@ -803,10 +806,10 @@ impl GithubService {
                     match remote.mutate_review(step).await {
                         ReviewMutationOutcome::Confirmed(result) => {
                             if steps.peek().is_some() {
-                                journal = service
+                                lease = service
                                     .submit(move || {
-                                        journal.confirmed_step(result)?;
-                                        Ok(journal)
+                                        lease.confirmed_step(result)?;
+                                        Ok(lease)
                                     })?
                                     .await
                                     .context("confirmed mutation step was not collected")??;
@@ -826,19 +829,19 @@ impl GithubService {
                         }
                     }
                 };
-                let completion = if matches!(phase, RecoveryPhase::OutcomeUnknown { .. }) {
-                    RemoteCompletion::Uncertain
-                } else {
-                    RemoteCompletion::Confirmed
-                };
+                let uncertain = matches!(phase, RecoveryPhase::OutcomeUnknown { .. });
                 let record = service
                     .submit(move || {
-                        journal.settle(phase)?;
-                        Ok(journal.into_record())
+                        lease.settle(phase)?;
+                        Ok(lease.into_record())
                     })?
                     .await
                     .context("remote outcome publication was not collected")??;
-                operation.complete(completion)?;
+                if uncertain {
+                    operation.finish_uncertain()?;
+                } else {
+                    operation.finish_known();
+                }
                 Ok(record)
             },
         )

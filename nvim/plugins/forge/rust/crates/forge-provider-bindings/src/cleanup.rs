@@ -20,12 +20,12 @@ pub enum CleanupWorkKind {
 
 /// Retain a task exit while keeping panic details out of its display text.
 #[derive(Debug)]
-pub struct CleanupJoinFailure {
+pub struct CleanupJoinError {
     cancelled: bool,
     source: tokio::task::JoinError,
 }
 
-impl From<tokio::task::JoinError> for CleanupJoinFailure {
+impl From<tokio::task::JoinError> for CleanupJoinError {
     /// Normalize the terminal task result before it reaches retained diagnostics.
     fn from(source: tokio::task::JoinError) -> Self {
         Self {
@@ -35,7 +35,7 @@ impl From<tokio::task::JoinError> for CleanupJoinFailure {
     }
 }
 
-impl std::fmt::Display for CleanupJoinFailure {
+impl std::fmt::Display for CleanupJoinError {
     /// Render the normalized task exit without the original panic text.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(if self.cancelled {
@@ -46,7 +46,7 @@ impl std::fmt::Display for CleanupJoinFailure {
     }
 }
 
-impl std::error::Error for CleanupJoinFailure {
+impl std::error::Error for CleanupJoinError {
     /// Keep the typed Tokio task failure available to Rust callers.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
@@ -68,7 +68,7 @@ pub enum CleanupError<E> {
     },
     Join {
         kind: CleanupWorkKind,
-        failure: CleanupJoinFailure,
+        failure: CleanupJoinError,
     },
 }
 impl<E: std::error::Error + Send + Sync + 'static> std::fmt::Display for CleanupError<E> {
@@ -104,11 +104,11 @@ impl<E: std::error::Error + Send + Sync + 'static> std::error::Error for Cleanup
 
 /// Share distinct typed failures between waiters and the retained task owner.
 #[derive(Debug)]
-pub struct RetainedCleanupFailure<E> {
+pub struct RetainedCleanupError<E> {
     primary: Arc<CleanupError<E>>,
     additional: Vec<Arc<CleanupError<E>>>,
 }
-impl<E> Clone for RetainedCleanupFailure<E> {
+impl<E> Clone for RetainedCleanupError<E> {
     fn clone(&self) -> Self {
         Self {
             primary: self.primary.clone(),
@@ -116,7 +116,7 @@ impl<E> Clone for RetainedCleanupFailure<E> {
         }
     }
 }
-impl<E: std::error::Error + Send + Sync + 'static> RetainedCleanupFailure<E> {
+impl<E: std::error::Error + Send + Sync + 'static> RetainedCleanupError<E> {
     /// Get the primary failure followed by independent cleanup failures.
     pub fn failures(&self) -> impl Iterator<Item = &CleanupError<E>> {
         std::iter::once(self.primary.as_ref()).chain(self.additional.iter().map(Arc::as_ref))
@@ -137,7 +137,7 @@ impl<E: std::error::Error + Send + Sync + 'static> RetainedCleanupFailure<E> {
     }
 }
 impl<E: std::error::Error + Send + Sync + 'static> From<CleanupError<E>>
-    for RetainedCleanupFailure<E>
+    for RetainedCleanupError<E>
 {
     /// Share a failed obligation without flattening its source chain.
     fn from(error: CleanupError<E>) -> Self {
@@ -147,7 +147,7 @@ impl<E: std::error::Error + Send + Sync + 'static> From<CleanupError<E>>
         }
     }
 }
-impl<E: std::error::Error + Send + Sync + 'static> std::fmt::Display for RetainedCleanupFailure<E> {
+impl<E: std::error::Error + Send + Sync + 'static> std::fmt::Display for RetainedCleanupError<E> {
     /// Describe each retained failure once at a host reporting boundary.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for (index, error) in self.failures().enumerate() {
@@ -159,14 +159,14 @@ impl<E: std::error::Error + Send + Sync + 'static> std::fmt::Display for Retaine
         Ok(())
     }
 }
-impl<E: std::error::Error + Send + Sync + 'static> std::error::Error for RetainedCleanupFailure<E> {
+impl<E: std::error::Error + Send + Sync + 'static> std::error::Error for RetainedCleanupError<E> {
     /// Get the original primary obligation while retaining all causes for inspection.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.primary.as_ref())
     }
 }
 
-type CleanupHandle<E> = JoinHandle<Result<(), RetainedCleanupFailure<E>>>;
+type CleanupHandle<E> = JoinHandle<Result<(), RetainedCleanupError<E>>>;
 
 struct RetainedTask<E> {
     kind: CleanupWorkKind,
@@ -179,7 +179,7 @@ struct LedgerState<E> {
 /// Own cleanup and write tasks until their typed result is collected.
 pub struct CleanupLedger<E> {
     state: Mutex<LedgerState<E>>,
-    failure: Mutex<Option<RetainedCleanupFailure<E>>>,
+    failure: Mutex<Option<RetainedCleanupError<E>>>,
     collecting: AsyncMutex<()>,
 }
 impl<E> Default for CleanupLedger<E> {
@@ -200,7 +200,7 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
         &self,
         kind: CleanupWorkKind,
         future: F,
-    ) -> Result<oneshot::Receiver<Result<(), RetainedCleanupFailure<E>>>, CleanupError<E>>
+    ) -> Result<oneshot::Receiver<Result<(), RetainedCleanupError<E>>>, CleanupError<E>>
     where
         F: Future<Output = Result<(), E>> + Send + 'static,
     {
@@ -218,7 +218,7 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
         let (sender, receiver) = oneshot::channel();
         let handle = runtime.spawn(async move {
             let result = future.await.map_err(|source| {
-                RetainedCleanupFailure::from(CleanupError::Work { kind, source })
+                RetainedCleanupError::from(CleanupError::Work { kind, source })
             });
             let _ = sender.send(result.clone());
             result
@@ -242,7 +242,7 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
         self.record_retained_failure(error.into());
     }
     /// Accumulate independent failures even when the failure lock was poisoned.
-    fn record_retained_failure(&self, error: RetainedCleanupFailure<E>) {
+    fn record_retained_failure(&self, error: RetainedCleanupError<E>) {
         let mut failure = self
             .failure
             .lock()
@@ -253,13 +253,13 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
         }
     }
     /// Join each task without removing ownership if this collector is cancelled.
-    pub async fn collect(&self) -> Result<(), RetainedCleanupFailure<E>> {
+    pub async fn collect(&self) -> Result<(), RetainedCleanupError<E>> {
         let _collecting = self.collecting.lock().await;
         loop {
             let task = self
                 .state
                 .lock()
-                .map_err(|_| RetainedCleanupFailure::from(CleanupError::Poisoned))?
+                .map_err(|_| RetainedCleanupError::from(CleanupError::Poisoned))?
                 .tasks
                 .front()
                 .cloned();
@@ -280,7 +280,7 @@ impl<E: std::error::Error + Send + Sync + 'static> CleanupLedger<E> {
             }
             self.state
                 .lock()
-                .map_err(|_| RetainedCleanupFailure::from(CleanupError::Poisoned))?
+                .map_err(|_| RetainedCleanupError::from(CleanupError::Poisoned))?
                 .tasks
                 .pop_front();
         }

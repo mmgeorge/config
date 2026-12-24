@@ -9,7 +9,7 @@ use super::count_cache::{
     CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
 };
 use super::{
-    ChangeKind, LineStats, LineStatsTiming, ObservedPath, PathState, PreparedAnalysis,
+    ChangeKind, LineStats, LineStatsTiming, PathSnapshot, PathState, PreparedAnalysis,
     WorktreeLineCount, WorktreeStamp,
 };
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
 pub(crate) fn collect(
     local: &gix::Repository,
     identity: &RepositoryIdentity,
-    paths: &mut [ObservedPath],
+    paths: &mut [PathSnapshot],
     analysis: Option<&AnalysisStore>,
     count_cache: Option<&LineStatsCache>,
     skip_line_stats: bool,
@@ -141,7 +141,7 @@ pub(crate) fn collect(
                 continue;
             };
             if !staged
-                && path.worktree == super::WorktreeStamp::Unobserved
+                && path.worktree == super::WorktreeStamp::Unchecked
                 && let ContentOrigin::Worktree { stamp, .. } = &origin
             {
                 path.worktree = stamp.clone();
@@ -228,7 +228,7 @@ pub(crate) fn collect(
         }
     }
     timing.verification_us = started.elapsed().as_micros();
-    timing.preparation_us = batch.preparation_us;
+    timing.conversion_setup_us = batch.conversion_setup_us;
     timing.source_reads = batch.source_reads;
     if let Some(analysis) = analysis {
         let usage = analysis.usage();

@@ -1,9 +1,15 @@
 use super::*;
 use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::{CommandCompletionState, input::SessionStatus};
+use forge_harness::protocol::session::SessionSnapshot;
+use forge_harness::protocol::settings::GetTask;
+use forge_harness::protocol::{TaskCommandStatus, input::SessionStatus};
 use forge_harness::session::ExchangeOpening;
-use forge_harness::session::tasks::{Task, TaskInputDelivery, TaskKind, TaskStatus};
+use forge_harness::session::continuation::ContinuationBudget;
+use forge_harness::session::tasks::{Task, TaskInputStatus, TaskKind, TaskStatus};
+use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::CompactionState;
+use forge_provider_api::testing::TestPromptStep;
+use forge_test::storage::WriteFailure;
 
 #[tokio::test]
 async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result<()> {
@@ -38,7 +44,12 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
         let exchange = &exchanges[0];
         assert_eq!(exchange.state(), ExchangeState::Complete);
         assert!(exchange.turn.len() >= 2);
-        let compactions = test.store.list_compaction(&test.session)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "verify the compaction retained across the restarted turn"
+        )]
+        let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
+        let compactions = compaction::list(&history, &test.session)?;
         let saved = compactions
             .iter()
             .find(|entry| entry.exchange_id.as_deref() == Some(exchange.id.as_str()))
@@ -65,6 +76,63 @@ async fn active_task(test: &mut SessionFixture) -> Result<Task> {
 }
 
 #[tokio::test]
+async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
+    let template = SessionFixture::builder().open().await?;
+    let fixture = template.state.clone();
+    let mut saved = template
+        .store
+        .load_session(&template.session)?
+        .context("missing session")?;
+    template.shutdown().await?;
+    let goal = Task::goal("Survey the orchard".into(), ContinuationBudget::default(), 1);
+    saved.id = "orchard".into();
+    saved.primary_agent_id = forge_thread_identity::primary_agent_id(&saved.id);
+    saved.provider_session_id = Some("orchard-conversation".into());
+    saved.active_task = Some(goal.clone());
+    let mut options = initialize(&fixture)?;
+    options.session_id = Some(saved.id.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "seed a detached session with a running task"
+    )]
+    let mut history = HistoryStore::open(std::path::Path::new(&options.data_root))?;
+    history.save_session(&saved)?;
+
+    let host = service();
+    let opened: SessionSnapshot = host
+        .open_session(1, options)
+        .await?
+        .decode_result()?
+        .context("session did not reopen")?;
+    let mut client = Client::new(&host);
+    let snapshot_task = client
+        .state(&saved.id)
+        .await?
+        .session
+        .active_task
+        .context("missing task")?;
+    let queried_task = client
+        .rpc(Some(&saved.id), GetTask {})
+        .await?
+        .context("missing task")?;
+    let opened_task = opened.session.active_task.context("missing initial task")?;
+    let revision = opened_task.revision.clone();
+    assert_ne!(revision, goal.revision);
+    for task in [opened_task, snapshot_task, queried_task] {
+        assert_eq!(task.id, goal.id);
+        assert_eq!(task.status(), TaskStatus::Paused);
+        assert_eq!(task.revision, revision);
+    }
+    let stored = history
+        .load_session(&saved.id)?
+        .and_then(|saved| saved.active_task)
+        .context("missing saved task")?;
+    assert_eq!(stored.status(), TaskStatus::Running);
+    assert_eq!(stored.revision, goal.revision);
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
 async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Result<()> {
     for kind in [TaskKind::Goal, TaskKind::Plan] {
         let mut test = SessionFixture::builder().open().await?;
@@ -79,12 +147,12 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
             .client
             .rpc(Some(&test.session), command.clone())
             .await?;
-        assert_eq!(reply.state, CommandCompletionState::Completed, "{reply:?}");
+        assert_eq!(reply.state, TaskCommandStatus::Completed, "{reply:?}");
         let task = active_task(&mut test).await?;
         assert_eq!(task.kind(), kind, "{task:?}");
         assert_eq!(
-            task.entry.as_ref().context("missing entry")?.delivery,
-            TaskInputDelivery::Pending,
+            task.entry.as_ref().context("missing entry")?.status,
+            TaskInputStatus::Pending,
             "{task:?}"
         );
         let active = test.store.list_exchange(&test.session)?;
@@ -139,7 +207,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     let replaced = events
         .iter()
         .filter_map(|event| match &event.detail {
-            forge_harness::session::updates::SessionEventKind::TaskFinished { outcome }
+            forge_harness::session::timeline::SessionEventKind::TaskFinished { outcome }
                 if outcome.summary == "Task replaced" =>
             {
                 Some(&outcome.id)
@@ -211,7 +279,7 @@ async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
 }
 
 #[tokio::test]
-async fn resumed_goal_keeps_its_original_checkpoint_owner() -> Result<()> {
+async fn resumed_goal_keeps_its_task_check_baseline() -> Result<()> {
     let workspace = forge_test_support::git_repository();
     let data = tempfile::tempdir()?;
     let host = service();
@@ -243,11 +311,58 @@ async fn resumed_goal_keeps_its_original_checkpoint_owner() -> Result<()> {
     let current = history.last().context("missing resumed turn")?;
     assert_eq!(
         current
-            .check_owner
+            .check_scope_id
             .as_deref()
-            .context("missing change owner")?,
+            .context("missing task check scope")?,
         task.id.as_str()
     );
     client.cancel_turn(&session).await?;
     host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn high_context_usage_does_not_request_compaction() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let report = forge_provider_api::context::ContextUsage::reported(195_000, 200_000)
+        .context("missing usage")?;
+    test.provider().turn([TestPromptStep::ContextUsage { report }]).await?;
+    test.chat("Summarize the catalog").await?;
+    test.wait_idle().await?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verify that high context usage leaves no compaction record"
+    )]
+    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
+    assert!(compaction::list(&history, &test.session)?.is_empty());
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let hold = test.client.hold(&test.session).await?;
+    test.client
+        .rpc(
+            Some(&test.session),
+            SessionCommand::goal("goal", "Fail while recording progress"),
+        )
+        .await?;
+    test.client.wait(&test.session, &hold).await?;
+    let failure = test.reject_write(WriteFailure::GoalProgress)?;
+    test.client.release(&test.session, &hold).await?;
+    let failed = settled(&test.store, &test.session, 1).await?.remove(0);
+    failure.restore()?;
+    assert_eq!(failed.state(), ExchangeState::Failed);
+    loop {
+        let state = test.client.state(&test.session).await?;
+        if state.task_status() == Some(forge_harness::session::tasks::TaskStatus::Paused) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        test.chat("Check the failure").await?.state(),
+        ExchangeState::Complete
+    );
+    test.shutdown().await
 }

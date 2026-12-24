@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lease::RepositoryLease;
 use crate::model::GithubRepositoryId;
-use crate::remote::RemoteFailure;
+use crate::remote::RemoteError;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RepositoryUser {
@@ -28,13 +28,13 @@ pub struct RepositoryMetadata {
     pub contributors: Vec<RepositoryUser>,
     /// Failed sources retained when another source completed successfully.
     #[serde(default)]
-    pub failure: Vec<RemoteFailure>,
+    pub failure: Vec<RemoteError>,
 }
 
 #[derive(Clone, Debug)]
 pub struct RepositoryUsers {
     pub contributors: Vec<RepositoryUser>,
-    pub failure: Vec<RemoteFailure>,
+    pub failure: Vec<RemoteError>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

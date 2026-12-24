@@ -1,5 +1,5 @@
 use crate::{
-    OperationContext, ProviderDescriptor, ProviderError, ProviderFailureKind, ProviderOperation,
+    OperationContext, ProviderDescriptor, ProviderError, ProviderErrorKind, ProviderOperation,
 };
 use std::{
     collections::HashMap,
@@ -221,7 +221,7 @@ impl ProviderLease {
         {
             return Err(ProviderError::failure(
                 operation,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         Ok(self.adapter().as_ref())
@@ -267,7 +267,7 @@ async fn await_shutdown(mut result: ShutdownResult) -> Result<(), ProviderError>
 }
 
 fn shutdown_timeout() -> ProviderError {
-    ProviderError::failure(ProviderOperation::Shutdown, ProviderFailureKind::Timeout)
+    ProviderError::failure(ProviderOperation::Shutdown, ProviderErrorKind::Timeout)
 }
 
 impl Instance {

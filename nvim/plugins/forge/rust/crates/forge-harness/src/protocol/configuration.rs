@@ -9,7 +9,7 @@ use forge_protocol::{
 use serde::{Deserialize, Serialize};
 
 pub use crate::session::command::ConfigureSession;
-pub use crate::session::tasks::PermissionChange;
+pub use crate::session::command::ExecutionPolicyChange as PermissionChange;
 
 /// Set a session override or restore inheritance when the value is omitted.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -179,7 +179,7 @@ impl ConfigurationReceipt {
             Err(
                 error @ (ExecuteCommandError::OutcomeUncommitted
                 | ExecuteCommandError::OutcomeUncommittedWithCause(_)
-                | ExecuteCommandError::ObservationLost),
+                | ExecuteCommandError::ReplyLost),
             ) => {
                 receipt.state = ConfigurationState::OutcomeUnknown;
                 receipt.error = Some(error.to_string());

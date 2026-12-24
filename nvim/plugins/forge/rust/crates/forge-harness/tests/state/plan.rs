@@ -7,7 +7,7 @@ use forge_harness::session::{ApprovalMode, ResolutionSource};
 
 #[test]
 fn rejected_event_leaves_the_clock_and_pending_question_unchanged() -> Result<()> {
-    let mut plan = super::persistence::draft("plan", "session")?;
+    let mut plan = super::fixtures::draft("plan", "session")?;
     plan.request = "Choose a name".into();
     let pending = PlanElicitation::new(PlanQuestionSet {
         id: "naming".into(),

@@ -10,12 +10,12 @@ local command = require("forge.command")
 ---@field host_generation integer
 ---@field revision integer
 ---@field confirmed table[] Committed host input; never optimistically edited.
----@field drafts table[] Unacknowledged or rejected editor drafts, never eligible for host delivery.
+---@field drafts table[] Unacknowledged or rejected editor drafts, ineligible for sending.
 ---@field entry_by_id table<string, table> Stable display objects for queue editing.
----@field committing table<string, integer> In-flight edit commits per message id.
+---@field saving table<string, integer> Pending edit requests per message ID.
 ---@field removing table<string, integer> In-flight editor commands that remove a message, which no
 ---  list draws while the host has yet to answer.
----@field commit_waiters table<string, fun()[]> Reservations waiting for a message's commit result.
+---@field edit_waiters table<string, fun()[]> Reservations waiting for an edit request's result.
 ---@field saved_edit table<string, ForgeSavedQueueEdit> Queue edits the user saved that the host has
 ---  yet to publish, drawn in place of the host's text so a saved row never shows its old text.
 ---@field refreshing? boolean
@@ -28,14 +28,14 @@ local command = require("forge.command")
 ---@field changed fun()
 
 ---@class ForgeInputControlFence
----@field input table Input projection the fence was captured from.
+---@field input table Input state when the fence was captured.
 ---@field control_revision integer Queue control revision the user had seen.
 ---@field pause_operation_id? string Newest interrupt the user had requested.
 
 ---@class ForgeSavedQueueEdit
 ---@field text string Draft the user saved, as the composer showed it.
----@field revision? integer Message revision the commit edits; the host publishes the edit at a
----  later revision. Unset while the commit waits for the edit's reservations.
+---@field revision? integer Original message revision. The host publishes the edit at a
+---  later revision. Unset while the edit waits for its reservations.
 ---@field draft? ForgePromptDraft Submitted text, paths, and live attachment positions.
 
 local function index_of(entries, id)
@@ -48,14 +48,14 @@ local function owns_input(state, input)
     and client.host_get_generation() == input.host_generation
 end
 
----Check whether the session's input projection still belongs to the current host.
----@param state ForgeHarnessPresentationState
+---Check whether the session's input state still belongs to the current host.
+---@param state ForgeHarnessViewState
 ---@return boolean
 function M.is_current(state)
   return state.input ~= nil and owns_input(state, state.input) == true
 end
 
--- Preserve display identity for editor-owned drafts without mutating the host projection.
+-- Preserve display identity for editor-owned drafts without mutating the host's input state.
 local function display_entry(input, entry, saved)
   local target = input.entry_by_id[entry.id] or {}
   input.entry_by_id[entry.id] = target
@@ -91,13 +91,13 @@ local function render(state)
   local queue, steering, handoff, submitting, retained, known = {}, {}, {}, {}, {}, {}
   local function place(entry, destination)
     local saved = input.saved_edit[entry.id]
-    local committed
+    local saved_locally
     if saved and saved.revision and (entry.revision or 0) > saved.revision then
-      committed, input.saved_edit[entry.id] = saved, nil
+      saved_locally, input.saved_edit[entry.id] = saved, nil
       saved = nil
     end
     if destination then
-      local displayed = display_entry(input, entry, committed)
+      local displayed = display_entry(input, entry, saved_locally)
       displayed.saved_text = saved and saved.text
       destination[#destination + 1] = displayed
     end
@@ -106,8 +106,8 @@ local function render(state)
   for _, entry in ipairs(input.confirmed) do
     known[entry.id] = true
     local destination
-    if not (host_produced(entry) or input.removing[entry.id] or entry.delivery == "accepted") then
-      if entry.delivery == "delivering" then
+    if not (host_produced(entry) or input.removing[entry.id] or entry["delivery"] == "accepted") then
+      if entry["delivery"] == "delivering" then
         if entry.route == "steering" then destination = steering
         elseif entry.intent == "queue" then destination = handoff
         else destination = submitting end
@@ -140,7 +140,7 @@ end
 ---@param state table
 ---@param input ForgeInputViewState
 ---@param update table
-local function project(state, input, update)
+local function apply_confirmed_update(state, input, update)
   if update.revision < input.revision then return end
   if type(update.snapshot) == "table" and update.snapshot.revision >= (input.required_revision or input.revision) then
     input.confirmed = vim.deepcopy(update.snapshot.messages)
@@ -187,7 +187,7 @@ end
 function M.receive(state, update)
   local input = state.input
   if not input or type(update.revision) ~= "number" then return end
-  project(state, input, update)
+  apply_confirmed_update(state, input, update)
 end
 
 ---Remember live positions before Stop can replace the original entries with recovery copies.
@@ -237,7 +237,7 @@ function M.attach(state, changed, baseline)
     session_id = state.session.id, runtime_epoch = state.runtime_epoch,
     host_generation = client.host_get_generation(), revision = 0, control_revision = 0,
     confirmed = {}, drafts = {}, entry_by_id = {}, suspended = false, changed = changed,
-    committing = {}, removing = {}, commit_waiters = {}, saved_edit = {},
+    saving = {}, removing = {}, edit_waiters = {}, saved_edit = {},
   }
   if previous and previous.session_id == state.session.id then
     for _, draft in ipairs(previous.drafts) do
@@ -255,7 +255,7 @@ function M.attach(state, changed, baseline)
   else M.refresh(state) end
 end
 
----Read a baseline for initial attachment, reconnect, or an observed stream gap.
+---Read a baseline for initial attachment, reconnect, or a gap in the input revisions.
 ---@param state table
 function M.refresh(state)
   local input = state.input
@@ -305,11 +305,11 @@ function M.perform(state, action, callback, target, restore, placement)
     render(state)
   end
   local completed = false
-  local committing = {}
+  local edits_sent = {}
   local removing = {}
   for _, edit in ipairs(action.kind == "commit" and action.edits or {}) do
-    committing[#committing + 1] = edit.id
-    input.committing[edit.id] = (input.committing[edit.id] or 0) + 1
+    edits_sent[#edits_sent + 1] = edit.id
+    input.saving[edit.id] = (input.saving[edit.id] or 0) + 1
     if edit.text == "" and not edit.config and #(edit.attachments or {}) == 0 then removing[#removing + 1] = edit.id end
   end
   if action.kind == "remove" then removing[#removing + 1] = action.id end
@@ -322,16 +322,16 @@ function M.perform(state, action, callback, target, restore, placement)
     if completed then return end
     completed = true
     local waiters = {}
-    -- Release commit ownership only after the result updated the displayed revision, so waiters
+    -- Release waiting edits only after updating the displayed revision, so waiters
     -- observe the revision the host published.
-    local function settle_commits()
+    local function finish_edits()
       for _, removed_id in ipairs(removing) do M.release_removal(state, input, removed_id) end
-      for _, edit_id in ipairs(committing) do
-        local remaining = input.committing[edit_id] - 1
-        input.committing[edit_id] = remaining > 0 and remaining or nil
-        if not input.committing[edit_id] then
-          for _, waiter in ipairs(input.commit_waiters[edit_id] or {}) do waiters[#waiters + 1] = waiter end
-          input.commit_waiters[edit_id] = nil
+      for _, edit_id in ipairs(edits_sent) do
+        local remaining = input.saving[edit_id] - 1
+        input.saving[edit_id] = remaining > 0 and remaining or nil
+        if not input.saving[edit_id] then
+          for _, waiter in ipairs(input.edit_waiters[edit_id] or {}) do waiters[#waiters + 1] = waiter end
+          input.edit_waiters[edit_id] = nil
         end
       end
       for _, waiter in ipairs(waiters) do waiter() end
@@ -353,7 +353,7 @@ function M.perform(state, action, callback, target, restore, placement)
     if not owns_input(state, input) then
       -- The view moved to another session, epoch, or host while the command was in flight. The
       -- caller still owns state tied to this command, so it hears the settlement as a failure.
-      -- A replaced projection already carries its own copy of the draft.
+      -- The replacement input state already carries its own copy of the draft.
       if draft and failure and state.input == input then
         reject(input, failure)
         render(state)
@@ -361,7 +361,7 @@ function M.perform(state, action, callback, target, restore, placement)
       if failure then notifications.error(failure, "Harness message") end
       if history_settled then history_settled() end
       if callback then callback(failure or "Harness input changed before the host answered", detail) end
-      settle_commits()
+      finish_edits()
       return
     end
     local admitted = draft and not index_of(input.drafts, draft.id)
@@ -382,28 +382,28 @@ function M.perform(state, action, callback, target, restore, placement)
     end
     if history_settled then history_settled() end
     if callback then callback(failure, detail) end
-    settle_commits()
+    finish_edits()
   end)
 end
 
----Run `continuation` once no edit commit for the message is awaiting its host result.
+---Run `continuation` when the host has answered every pending edit for this message.
 ---A reservation must name the revision that result publishes, so it cannot read the displayed
----revision while a commit for the same message is still in flight.
+---revision while an edit request for the same message is still pending.
 ---@param state table
 ---@param id string
 ---@param continuation fun()
-function M.after_commit(state, id, continuation)
+function M.after_pending_edits(state, id, continuation)
   local input = state.input
-  if not input.committing[id] then continuation() return end
-  local waiters = input.commit_waiters[id] or {}
-  input.commit_waiters[id] = waiters
+  if not input.saving[id] then continuation() return end
+  local waiters = input.edit_waiters[id] or {}
+  input.edit_waiters[id] = waiters
   waiters[#waiters + 1] = continuation
 end
 
 ---Draw `text` as the queued message `id` from the frame the user saves its edit.
 ---
----The edit ends in the editor before the host answers its commit, and the host's copy still holds
----the old text until then. Call again with the commit's base `revision` once the commit leaves; the
+---The edit ends in the editor before the host acknowledges the edit, and the host's copy still holds
+---the old text until then. Call again with the source `revision` after sending the edit; the
 ---row keeps `text` until the host publishes a later revision of the message.
 ---@param state table
 ---@param id string
@@ -450,7 +450,7 @@ function M.clear_queue(state)
   for _, action in ipairs(removals) do M.perform(state, action) end
 end
 
----Retry explicitly rejected content, keeping uncertain delivery blocked for inspection.
+---Retry explicitly rejected content, keeping drafts with an unknown outcome blocked for inspection.
 ---
 ---A message the host holds is retried by the host, which also resumes a paused queue. A draft only
 ---the editor holds, such as a prompt a Stop returned while the composer was busy, has no host entry
@@ -487,7 +487,7 @@ function M.retry(state, entry)
   M.perform(state, { kind = "submit", message = message }, resume_after_retry, entry.submission_target, nil, entry.placement)
 end
 
----Resume delivery of a queue an interrupt paused, keeping its order.
+---Resume sending a queue that an interrupt paused, keeping its order.
 function M.resume(state)
   M.perform(state, { kind = "resume" })
 end
@@ -508,7 +508,7 @@ end
 
 ---Run `action` so that the submissions it makes follow `fence` rather than the current control.
 ---
----A fence from another input projection, such as one replaced by a session switch, is ignored.
+---A fence from another input state, such as one replaced by a session switch, is ignored.
 ---@param state table
 ---@param fence? ForgeInputControlFence
 ---@param action fun()
@@ -527,7 +527,7 @@ end
 ---`restore` puts the text back into the composer when the host rejects the submission and the
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
----@param authored? ForgePromptDraft Exact composer draft when delivery text differs from it.
+---@param authored? ForgePromptDraft Exact composer draft when the sent text differs.
 ---@param draft ForgePromptDraft
 function M.submit(state, draft, intent, config, callback, restore, authored, target)
   local message = { id = command.identity(), text = draft.text, attachments = draft.attachments,
@@ -537,7 +537,7 @@ function M.submit(state, draft, intent, config, callback, restore, authored, tar
 end
 
 ---Queue context compaction at the current input control fence.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param restore fun(check_only?: boolean): boolean
 function M.queue_compaction(state, restore)
   M.perform(state, { kind = "compact", id = command.identity() }, nil, nil, restore)

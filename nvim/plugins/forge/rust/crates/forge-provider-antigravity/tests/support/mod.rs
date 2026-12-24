@@ -45,8 +45,8 @@ impl InputReceipt for FixtureReceipt {
     fn id(&self) -> &SubmissionId {
         &self.id
     }
-    fn attempt_id(&self) -> Result<forge_provider_api::DeliveryAttemptId, ProviderError> {
-        Ok(forge_provider_api::DeliveryAttemptId::new(format!(
+    fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
+        Ok(forge_provider_api::SendAttemptId::new(format!(
             "attempt-{}",
             self.id.as_str()
         ))?)

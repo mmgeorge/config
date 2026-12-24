@@ -26,10 +26,10 @@ pub struct ToolCallId(String);
 
 impl ToolCallId {
     /// Create a tool-call identity from the adapter's authenticated request envelope.
-    pub fn new(value: impl Into<String>) -> Result<Self, InvalidToolCallId> {
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidToolCallIdError> {
         let value = value.into();
         if value.trim().is_empty() {
-            return Err(InvalidToolCallId);
+            return Err(InvalidToolCallIdError);
         }
         Ok(Self(value))
     }
@@ -43,10 +43,10 @@ impl ToolCallId {
 /// Reject absent tool-call identity before host effects can be admitted.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("tool call identity must not be empty")]
-pub struct InvalidToolCallId;
+pub struct InvalidToolCallIdError;
 
 impl TryFrom<String> for ToolCallId {
-    type Error = InvalidToolCallId;
+    type Error = InvalidToolCallIdError;
     /// Validate a serialized identity through the same adapter boundary.
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::new(value)
@@ -176,32 +176,32 @@ pub trait ProviderTools: Send + Sync {
 
     /// Execute for an independently registered native child using its original parent authority.
     /// Hosts must explicitly support this boundary; root execution is never a fallback.
-    async fn call_observed_child(
+    async fn call_child_tool(
         &self,
         _parent: &crate::InvocationScope,
         _child: &crate::TurnAddress,
         _call: ToolCall,
     ) -> Result<String, ProviderError> {
-        Err(crate::ProviderFailure::new(
+        Err(crate::ProviderOperationError::new(
             crate::ProviderOperation::TurnStart,
-            crate::ProviderFailureKind::Authorization,
+            crate::ProviderErrorKind::Authorization,
         )
         .into())
     }
 
     /// Execute for a native child and report whether the host refused the call.
-    async fn call_observed_child_reply(
+    async fn call_child_tool_reply(
         &self,
         parent: &crate::InvocationScope,
         child: &crate::TurnAddress,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.call_observed_child(parent, child, call)
+        self.call_child_tool(parent, child, call)
             .await
             .map(ToolReply::succeeded)
     }
 
-    /// Explain to the model why a tool registered for the conversation is unavailable in this
+    /// Explain to the model why a tool registered for the thread is unavailable in this
     /// invocation. Adapters with a fixed tool catalog return it when the model calls such a tool.
     fn unavailable_reason(&self, name: &str) -> String {
         format!("`{name}` is not available in this turn.")

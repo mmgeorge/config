@@ -222,14 +222,14 @@ impl Services {
         let (method, envelope) = match operation {
             Operation::Request(method, envelope) => (method, envelope),
             Operation::Generation { request_id, work } => {
-                let result = self.harness.sessions.dispatch_generation(work).await?;
-                return send_completed_result(sink, request_id, result).await;
+                let result = self.harness.sessions.generate_commit_message(work).await?;
+                return send_result(sink, request_id, result).await;
             }
         };
         let request = envelope.request;
         match method {
             RoutedMethod::CacheUsage => {
-                send_completed_result(sink, request.id, self.cache_usage().await).await?;
+                send_result(sink, request.id, self.cache_usage().await).await?;
             }
             RoutedMethod::Markdown(route) => {
                 markdown::route(
@@ -324,7 +324,7 @@ impl Services {
             }
             RoutedMethod::Runtime(method) => {
                 self.harness
-                    .dispatch(envelope.session_id, method, request, sink)
+                    .handle_request(envelope.session_id, method, request, sink)
                     .await?;
             }
         }
@@ -332,7 +332,7 @@ impl Services {
     }
 }
 
-async fn send_completed_result(
+async fn send_result(
     sink: &MessageSender,
     request_id: u64,
     result: impl Serialize,

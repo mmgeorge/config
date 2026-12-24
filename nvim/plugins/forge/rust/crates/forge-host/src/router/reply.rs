@@ -99,7 +99,7 @@ pub(super) enum Refresh {
 }
 
 #[derive(Serialize)]
-pub(super) struct Projection {
+pub(super) struct StatusPatch {
     pub success: bool,
     pub patch: Option<StatusDelta>,
 }
@@ -117,7 +117,7 @@ pub(crate) struct Complete {
 }
 
 #[derive(Serialize)]
-pub(crate) struct DeliveryTiming {
+pub(crate) struct StatusSendTiming {
     pub operation_id: u64,
     pub phase: &'static str,
     pub revision: DocumentRevision,

@@ -98,7 +98,7 @@ impl CodeCaptures {
     ) -> std::result::Result<Self, CodeDecorationError> {
         let mut metadata = BlockMetadata::default();
         for (index, row) in code.row.iter().enumerate() {
-            crate::projection::append_syntax_row(&mut metadata, syntax, index, index, &row.text)?;
+            crate::blocks::append_syntax_row(&mut metadata, syntax, index, index, &row.text)?;
         }
         Ok(Self(metadata.visible_decoration))
     }

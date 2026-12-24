@@ -1,81 +1,85 @@
-//! Host publications retain their resolved owner independently of native transport.
-use crate::session::provider::ScopeOwner;
+//! Route native events and host updates under the thread and turn that produced them.
+use crate::session::provider::ThreadScope;
 
 use super::{EventScope, InvocationScope, ProviderEvent};
 use forge_exchange::input::InputRoute;
-pub use forge_provider_api::events::EventDeliveryError;
+pub use forge_provider_api::events::EventSendError;
 
-/// Observe host state and derive host effects without granting native publication authority.
-pub trait EventObserver: Send + Sync {
-    /// Observe a publication before the host delivery boundary.
-    fn before_delivery(&self, _event: &HarnessEvent) -> Result<(), EventDeliveryError> {
-        Ok(())
-    }
-    /// Derive host observations from an already validated original native observation.
-    fn additional_events(
-        &self,
-        _scope: &EventScope,
-        _event: &ProviderEvent,
-    ) -> Result<Vec<HostEvent>, EventDeliveryError> {
-        Ok(Vec::new())
-    }
-}
+use std::sync::{Arc, Mutex};
 pub use super::host_event::HostEvent;
 
-/// Preserve the exact native generation and ordered publication position through host fanout.
+/// The binding and stream position to acknowledge after consuming a native event.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct NativeEventSource {
-    /// Identify the original connection generation.
     pub binding_id: forge_provider_api::BindingId,
-    /// Preserve the original ordered publication position.
     pub sequence: forge_provider_api::EventSequence,
 }
 
-/// Carry either a native observation or a host-owned effect with its original scope.
+/// A provider event or a local update to the same turn.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub enum HarnessEvent {
-    /// Preserve an actual native observation and its validated original provenance.
+    /// A provider event with its position in the native stream.
     Native {
         source: NativeEventSource,
         scope: EventScope,
         event: Box<ProviderEvent>,
     },
-    /// Publish an effect committed by its original host owner.
+    /// An update from a host tool or permission request.
     Host { scope: EventScope, event: HostEvent },
 }
 impl HarnessEvent {
-    /// Get the original owner resolved before this publication entered delivery.
+    /// Get the scope resolved before the event was queued.
     pub fn scope(&self) -> &EventScope {
         match self {
             Self::Native { scope, .. } | Self::Host { scope, .. } => scope,
         }
     }
+
+    /// Resolve the original invocation and provider turn for a content update.
+    pub(crate) fn turn(&self) -> Option<forge_provider_api::TurnAddress> {
+        let (thread_id, turn_id) = match self {
+            Self::Native { event, .. } => match event.as_ref() {
+                ProviderEvent::Turn { thread_id, turn_id, .. }
+                | ProviderEvent::Item { thread_id, turn_id, .. } => (thread_id, turn_id),
+                ProviderEvent::Agent {
+                    event: forge_provider_api::AgentEvent::Interaction(interaction), ..
+                } => (&interaction.thread_id, &interaction.turn_id),
+                _ => return None,
+            },
+            Self::Host { event: HostEvent::SkillRead { thread_id, turn_id, .. }, .. } => {
+                (thread_id, turn_id)
+            }
+            Self::Host { .. } => return None,
+        };
+        Some(forge_provider_api::TurnAddress {
+            scope: self.scope().invocation()?.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+        })
+    }
+
     /// Get the native observation timestamp where the event supplies one.
-    pub fn observed_at_ms(&self, fallback: i64) -> i64 {
+    pub fn event_time_ms(&self, fallback: i64) -> i64 {
         match self {
-            Self::Native { event, .. } => event.observed_at_ms(fallback),
+            Self::Native { event, .. } => event.event_time_ms(fallback),
             Self::Host { .. } => fallback,
         }
     }
 }
 
-/// Deliver original-owner activity or an actually committed input receipt to the session owner.
+/// Carry scoped provider activity to the session.
 #[derive(Clone, Debug)]
 pub(crate) enum QueueItem {
     /// Apply native or host activity through its canonical reducer.
     Event(HarnessEvent),
-    /// Persist a committed physical child effect independently of native or foreground lifetimes.
+    /// A child's file change that must survive the foreground turn ending.
     HostFileChange {
         binding_id: forge_provider_api::BindingId,
         scope: InvocationScope,
         change: crate::session::tools::lsp::HostFileChange,
     },
-    /// Apply input presentation only after the original provider acceptance succeeded.
-    InputAcceptance {
-        scope: InvocationScope,
-        receipt: std::sync::Arc<super::submission::Submission>,
-        presentation: InputPresentation,
-    },
+    /// Record input accepted by the provider under its original exchange.
+    InputAccepted(AcceptedInput),
 }
 impl QueueItem {
     /// Append `following` to this observation when both are adjacent output for one native item.
@@ -120,73 +124,50 @@ impl QueueItem {
         queue.push_back(observation);
     }
 
-    /// Get the immutable owner captured before input dispatch or event publication.
-    pub fn scope(&self) -> EventScope {
+    pub(crate) fn invocation(&self) -> Option<&InvocationScope> {
         match self {
-            Self::Event(event) => event.scope().clone(),
-            Self::InputAcceptance { scope, .. } | Self::HostFileChange { scope, .. } => {
-                scope.clone().into()
-            }
+            Self::Event(event) => event.scope().invocation(),
+            Self::InputAccepted(input) => Some(&input.scope),
+            Self::HostFileChange { scope, .. } => Some(scope),
         }
     }
 }
 
-/// Carry typed input delivered to the original active exchange.
+/// Input accepted by the provider for a particular invocation.
 #[derive(Clone, Debug)]
-pub(crate) struct InputPresentation {
-    pub(crate) turn: forge_provider_api::forge::TurnInput,
+pub(crate) struct AcceptedInput {
+    pub(crate) scope: InvocationScope,
+    pub(crate) receipt: std::sync::Arc<super::submission::Submission>,
     pub(crate) text: String,
-    pub(crate) delivery: InputRoute,
+    pub(crate) route: InputRoute,
 }
 
-/// Carry native sequence evidence separately from host-generated publications.
-#[derive(Debug)]
-pub(crate) struct ProviderObservation {
-    pub(crate) event: QueueItem,
-    pub(crate) native: Option<(
-        forge_provider_api::BindingId,
-        forge_provider_api::EventSequence,
-    )>,
+pub(super) type EventSender =
+    tokio::sync::mpsc::UnboundedSender<Result<QueueItem, EventSendError>>;
+
+struct EventChannel {
+    sender: Option<EventSender>,
+    failure: Option<EventSendError>,
 }
 
-impl ProviderObservation {
-    /// Wrap a host publication without assigning a native stream position.
-    pub(crate) fn host(event: HarnessEvent) -> Self {
-        Self {
-            event: QueueItem::Event(event),
-            native: None,
-        }
-    }
-}
-
-/// Publish host events under one immutable scope capability.
+/// Publish events for one binding or turn. All clones share the same close and failure state.
 #[derive(Clone)]
 pub struct HarnessEventSink {
     scope: EventScope,
     delegation: Option<InvocationScope>,
-    sender: tokio::sync::mpsc::UnboundedSender<Result<QueueItem, EventDeliveryError>>,
-    observers: Vec<std::sync::Arc<dyn EventObserver>>,
-    failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
-}
-/// Keep an observation available for idle delivery when its foreground delivery closes.
-pub(super) enum ObservationDeliveryError {
-    /// Original observation that never entered the foreground channel.
-    Closed(Box<QueueItem>),
-    /// Failure that disallows routing the observation to another sink.
-    Rejected(EventDeliveryError),
-}
-
-impl From<ObservationDeliveryError> for EventDeliveryError {
-    fn from(error: ObservationDeliveryError) -> Self {
-        match error {
-            ObservationDeliveryError::Closed(_) => Self::Closed,
-            ObservationDeliveryError::Rejected(error) => error,
-        }
-    }
+    channel: Arc<Mutex<EventChannel>>,
 }
 
 impl HarnessEventSink {
-    /// Get the original scope authorized by this capability.
+    pub(super) fn new(scope: EventScope, sender: EventSender) -> Self {
+        Self {
+            scope,
+            delegation: None,
+            channel: Arc::new(Mutex::new(EventChannel { sender: Some(sender), failure: None })),
+        }
+    }
+
+    /// Get the binding or turn for this sink.
     pub fn scope(&self) -> &EventScope {
         &self.scope
     }
@@ -194,15 +175,15 @@ impl HarnessEventSink {
     /// the registered child turn that actually requested approval.
     pub(crate) fn child_event_sink(
         &self,
-        association: &super::ObservedAgentAssociation,
-    ) -> Result<Self, EventDeliveryError> {
+        association: &super::ChildAgentBinding,
+    ) -> Result<Self, EventSendError> {
         let child = association.turn();
         let parent = self
             .scope
             .invocation()
             .ok_or_else(|| self.mismatch(child.clone().into()))?;
-        if !parent.owner().is_root()
-            || parent.owner().session_id() != child.owner().session_id()
+        if !parent.thread().is_root()
+            || parent.thread().session_id() != child.thread().session_id()
             || parent.exchange_id != child.exchange_id
         {
             return Err(self.mismatch(child.clone().into()));
@@ -221,45 +202,45 @@ impl HarnessEventSink {
         binding_id: forge_provider_api::BindingId,
         change: crate::session::tools::lsp::HostFileChange,
     ) -> Result<(), super::ProviderError> {
-        self.try_send_observation(QueueItem::HostFileChange {
+        self.send(QueueItem::HostFileChange {
             binding_id,
             scope: change.scope.clone(),
             change,
         }).map_err(|_| super::ProviderError::Execution(
-            forge_provider_api::ExecutionFault::ownership_conflict(),
+            forge_provider_api::ExecutionError::ownership_conflict(),
         ))
     }
     /// Get the invocation without inventing one for binding metadata.
     pub fn invocation_scope(&self) -> Result<&InvocationScope, super::ProviderError> {
         self.scope.invocation().ok_or_else(|| {
-            super::ProviderError::from(forge_provider_api::ProviderFailure::new(
+            super::ProviderError::from(forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::WrongInvocation,
+                forge_provider_api::ProviderErrorKind::WrongInvocation,
             ))
         })
     }
-    /// Restrict binding authority to a scope owned by the same conversation.
-    pub fn bind_scope(&self, scope: EventScope) -> Result<Self, EventDeliveryError> {
-        if !matches!(self.scope, EventScope::Binding { .. }) || self.scope.owner() != scope.owner()
+    /// Select a turn on the same thread as this binding.
+    pub fn bind_scope(&self, scope: EventScope) -> Result<Self, EventSendError> {
+        if !matches!(self.scope, EventScope::Binding { .. }) || self.scope.thread_id() != scope.thread_id()
         {
             return Err(self.mismatch(scope));
         }
         Ok(self.scoped(scope))
     }
     /// Restrict binding authority to one admitted invocation.
-    pub fn invocation_sink(&self, scope: &InvocationScope) -> Result<Self, EventDeliveryError> {
+    pub fn invocation_sink(&self, scope: &InvocationScope) -> Result<Self, EventSendError> {
         self.bind_scope(scope.clone().into())
     }
     /// Route a fresh admitted retry within the same exchange without changing the old capability.
     pub fn successor_invocation_sink(
         &self,
         invocation: &InvocationScope,
-    ) -> Result<Self, EventDeliveryError> {
+    ) -> Result<Self, EventSendError> {
         let original = self
             .scope
             .invocation()
             .ok_or_else(|| self.mismatch(invocation.clone().into()))?;
-        if original.owner() != invocation.owner()
+        if original.thread_id() != invocation.thread_id()
             || original.exchange_id != invocation.exchange_id
             || original.turn_id == invocation.turn_id
         {
@@ -271,148 +252,141 @@ impl HarnessEventSink {
         Self {
             scope,
             delegation: None,
-            sender: self.sender.clone(),
-            observers: self.observers.clone(),
-            failure: self.failure.clone(),
+            channel: self.channel.clone(),
         }
-    }
-    /// Attach a host-only observer to this capability.
-    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EventObserver>) -> Self {
-        self.observers.push(observer);
-        self
     }
     /// Retain the first channel failure for every publisher and wake the receiver.
-    pub fn fail(&self, error: EventDeliveryError) {
-        let mut failure = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if failure.is_none() {
-            *failure = Some(error.clone());
-            let _ = self.sender.send(Err(error));
-        }
-    }
-    /// Publish only after validating the already resolved original owner.
-    pub fn send(&self, event: HarnessEvent) -> Result<(), EventDeliveryError> {
-        self.try_send_observation(QueueItem::Event(event))
-            .map_err(EventDeliveryError::from)
-    }
-
-    /// Publish a validated observation and preserve it if the sink closes before admission.
-    pub(super) fn try_send_observation(
-        &self,
-        observation: QueueItem,
-    ) -> Result<(), ObservationDeliveryError> {
-        match self.validate_observation(&observation) {
-            Ok(()) => self
-                .sender
-                .send(Ok(observation))
-                .map_err(|error| match error.0 {
-                    Ok(observation) => ObservationDeliveryError::Closed(Box::new(observation)),
-                    Err(error) => ObservationDeliveryError::Rejected(error),
-                }),
-            Err(EventDeliveryError::Closed) => {
-                Err(ObservationDeliveryError::Closed(Box::new(observation)))
-            }
-            Err(error) => Err(ObservationDeliveryError::Rejected(error)),
+    pub(super) fn fail(&self, error: EventSendError) {
+        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if channel.failure.is_none() && let Some(sender) = &channel.sender {
+            let _ = sender.send(Err(error.clone()));
+            channel.failure = Some(error);
         }
     }
 
-    fn validate_observation(&self, observation: &QueueItem) -> Result<(), EventDeliveryError> {
+    /// Close all callback publishers after the invocation's tools finish.
+    pub(super) fn close(&self) -> Result<(), EventSendError> {
+        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        channel.sender.take();
+        match &channel.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn validate_scope(&self, observation: &QueueItem) -> Result<(), EventSendError> {
         let same_scope = match observation {
             QueueItem::Event(event) => event.scope() == &self.scope,
-            QueueItem::HostFileChange { scope, .. } | QueueItem::InputAcceptance { scope, .. } => {
+            QueueItem::HostFileChange { scope, .. } | QueueItem::InputAccepted(AcceptedInput { scope, .. }) => {
                 self.scope.invocation() == Some(scope)
             }
         };
         if !same_scope {
-            return Err(self.mismatch(observation.scope()));
-        }
-        // Committed file effects still reach their binding after an earlier stream failure.
-        if matches!(observation, QueueItem::HostFileChange { .. }) {
-            return Ok(());
-        }
-        if let Some(error) = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return Err(error);
-        }
-        if let QueueItem::Event(event) = observation {
-            for observer in &self.observers {
-                observer.before_delivery(event)?;
-            }
+            let received = match observation {
+                QueueItem::Event(event) => event.scope().clone(),
+                QueueItem::InputAccepted(input) => input.scope.clone().into(),
+                QueueItem::HostFileChange { scope, .. } => scope.clone().into(),
+            };
+            return Err(self.mismatch(received));
         }
         Ok(())
     }
-    /// Publish durable native acceptance directly to the session input owner.
-    pub(crate) fn send_acceptance(
-        &self,
-        scope: InvocationScope,
-        receipt: std::sync::Arc<super::submission::Submission>,
-        presentation: InputPresentation,
-    ) -> Result<(), EventDeliveryError> {
-        self.try_send_observation(QueueItem::InputAcceptance {
-            scope,
-            receipt,
-            presentation,
-        })
-        .map_err(EventDeliveryError::from)
-    }
-    /// Publish a host effect under this capability's immutable owner.
-    pub async fn send_host(&self, event: HostEvent) -> Result<(), EventDeliveryError> {
-        self.send(HarnessEvent::Host {
+
+    /// Publish tool and approval updates under the bound turn's scope.
+    pub fn send_host(&self, event: HostEvent) -> Result<(), EventSendError> {
+        self.send(QueueItem::Event(HarnessEvent::Host {
             scope: self.scope.clone(),
             event,
-        })
+        }))
     }
-    /// Reject a publication that crosses its admitted ownership boundary.
-    fn mismatch(&self, received: EventScope) -> EventDeliveryError {
-        EventDeliveryError::OwnershipMismatch {
+
+    pub(super) fn send_acceptance(&self, input: AcceptedInput) -> Result<(), EventSendError> {
+        self.send(QueueItem::InputAccepted(input))
+    }
+
+    fn send(&self, item: QueueItem) -> Result<(), EventSendError> {
+        self.validate_scope(&item)?;
+        match self.send_scoped(item)? {
+            Some(_) => Err(EventSendError::Closed),
+            None => Ok(()),
+        }
+    }
+
+    /// Send a scope-checked item. Recover the item for the idle queue if the turn closed.
+    pub(super) fn send_scoped(&self, item: QueueItem) -> Result<Option<QueueItem>, EventSendError> {
+        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sender) = &channel.sender else {
+            return Ok(Some(item));
+        };
+        // A committed file change still has to reach the session after a stream failure.
+        if !matches!(item, QueueItem::HostFileChange { .. })
+            && let Some(error) = &channel.failure
+        {
+            return Err(error.clone());
+        }
+        if let Err(error) = sender.send(Ok(item)) {
+            channel.sender = None;
+            channel.failure.get_or_insert(EventSendError::Closed);
+            return error.0.map(Some);
+        }
+        Ok(None)
+    }
+
+    fn mismatch(&self, received: EventScope) -> EventSendError {
+        EventSendError::OwnershipMismatch {
             expected: Box::new(self.scope.clone()),
             received: Box::new(received),
         }
     }
 }
 
-/// Receive host publications without fabricating native stream positions.
+/// Read a provider thread or foreground turn's events in order.
 pub struct HarnessEventStream {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<QueueItem, EventDeliveryError>>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Result<QueueItem, EventSendError>>,
 }
 impl HarnessEventStream {
-    /// Receive the next original-owner publication.
-    pub(crate) async fn recv(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
+    /// Release publishers waiting for events the thread can no longer consume.
+    pub(super) fn close(&mut self) {
+        self.receiver.close();
+    }
+
+    /// Count the events already queued when publishers finish.
+    pub(super) fn queued(&self) -> usize {
+        self.receiver.len()
+    }
+
+    /// Drain the accepted prefix on disconnect, including any queued stream errors.
+    pub(super) fn try_queued(&mut self) -> Option<Result<QueueItem, EventSendError>> {
+        self.receiver.try_recv().ok()
+    }
+
+    /// Receive the next event in order.
+    pub(crate) async fn recv(&mut self) -> Result<Option<QueueItem>, EventSendError> {
         self.receiver.recv().await.transpose()
     }
     /// Drain one available publication.
-    pub(crate) fn try_recv(&mut self) -> Result<QueueItem, EventDeliveryError> {
+    pub(crate) fn try_recv(&mut self) -> Result<QueueItem, EventSendError> {
         self.receiver.try_recv().map_err(|error| match error {
-            tokio::sync::mpsc::error::TryRecvError::Empty => EventDeliveryError::Empty,
-            tokio::sync::mpsc::error::TryRecvError::Disconnected => EventDeliveryError::Closed,
+            tokio::sync::mpsc::error::TryRecvError::Empty => EventSendError::Empty,
+            tokio::sync::mpsc::error::TryRecvError::Disconnected => EventSendError::Closed,
         })?
     }
-    /// Distinguish no available publication from a delivery failure.
-    pub(crate) fn try_next(&mut self) -> Result<Option<QueueItem>, EventDeliveryError> {
+    /// Distinguish an empty queue from a send failure.
+    pub(crate) fn try_next(&mut self) -> Result<Option<QueueItem>, EventSendError> {
         match self.try_recv() {
             Ok(event) => Ok(Some(event)),
-            Err(EventDeliveryError::Empty | EventDeliveryError::Closed) => Ok(None),
+            Err(EventSendError::Empty | EventSendError::Closed) => Ok(None),
             Err(error) => Err(error),
         }
     }
 }
-/// Create an owner-bound host channel independent of native transport generations.
-pub fn channel(scope: impl Into<EventScope>) -> (HarnessEventSink, HarnessEventStream) {
+pub(super) fn event_stream() -> (EventSender, HarnessEventStream) {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    (
-        HarnessEventSink {
-            scope: scope.into(),
-            delegation: None,
-            sender,
-            observers: Vec::new(),
-            failure: Default::default(),
-        },
-        HarnessEventStream { receiver },
-    )
+    (sender, HarnessEventStream { receiver })
+}
+
+/// Create a foreground event stream for a binding or turn.
+pub fn channel(scope: impl Into<EventScope>) -> (HarnessEventSink, HarnessEventStream) {
+    let (sender, stream) = event_stream();
+    (HarnessEventSink::new(scope.into(), sender), stream)
 }

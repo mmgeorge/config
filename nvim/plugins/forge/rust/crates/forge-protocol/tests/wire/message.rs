@@ -1,7 +1,7 @@
 use forge_protocol::message::{Message, Response};
 
 #[test]
-fn decode_raw_outcomes_and_events_by_owner() {
+fn decode_raw_outcomes_and_events_by_route() {
     let decode = serde_json::from_str::<Message>;
     let Message::Response(response) = decode(r#"{"result":null,"id":4}"#).unwrap() else {
         panic!("expected response");

@@ -9,7 +9,7 @@ pub enum PlanResolutionKind {
     Cancelled,
 }
 
-/// Summarizes task completion for one terminal timeline event.
+/// Count settled tasks in a terminal timeline event.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanTaskSummary {
     pub completed: u32,

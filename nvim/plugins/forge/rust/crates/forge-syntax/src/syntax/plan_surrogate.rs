@@ -157,9 +157,9 @@ impl PlanSurrogate for Rust {
         if !root.has_error() || !source.contains("pub macro") {
             return None;
         }
-        let mut projection = source.as_bytes().to_vec();
-        project_public_macros(root, source, &mut projection)
-            .then(|| String::from_utf8(projection).expect("macro replacement preserves UTF-8"))
+        let mut surrogate = source.as_bytes().to_vec();
+        replace_public_macro_prefixes(root, source, &mut surrogate)
+            .then(|| String::from_utf8(surrogate).expect("macro replacement preserves UTF-8"))
     }
 }
 
@@ -389,7 +389,7 @@ impl PlanSurrogate for Lua {
     ) -> Option<String> {
         let record = records.node.get(&node.id())?;
         let text = &source[node.byte_range()];
-        if record.flag("projection.return") {
+        if record.flag("overview.return") {
             let value = text
                 .trim()
                 .strip_prefix("return ")
@@ -407,23 +407,23 @@ impl PlanSurrogate for Lua {
                 },
             );
         }
-        if record.flag("projection.invocation") {
+        if record.flag("overview.invocation") {
             return Some(if import.is_some_and(|import| import.origin.is_some()) {
                 text.into()
             } else {
                 String::new()
             });
         }
-        if record.flag("projection.callable") {
+        if record.flag("overview.callable") {
             return Some(
                 record
-                    .capture("projection.parameters")
+                    .capture("overview.parameters")
                     .map_or_else(String::new, |parameters| {
                         source[node.start_byte()..parameters.end_byte()].to_owned()
                     }),
             );
         }
-        let assignment = record.capture("projection.assignment")?;
+        let assignment = record.capture("overview.assignment")?;
         let details = records.node.get(&assignment.id())?;
         let variables = assignment.named_child(0)?;
         let prefix = &source[node.start_byte()..variables.end_byte()];
@@ -432,7 +432,7 @@ impl PlanSurrogate for Lua {
                 return Some(text.into());
             }
             let name = prefix.trim_start_matches("local ").trim();
-            if let Some(parameters) = details.capture("projection.parameters") {
+            if let Some(parameters) = details.capture("overview.parameters") {
                 // Bracket-indexed targets are legal assignments but not Lua function names.
                 if name.contains('[') {
                     return Some(format!(
@@ -450,9 +450,9 @@ impl PlanSurrogate for Lua {
                     &source[parameters.byte_range()]
                 ));
             }
-            if let Some(table) = details.capture("projection.table") {
+            if let Some(table) = details.capture("overview.table") {
                 let mut output = prefix.to_owned();
-                project_lua_table(table, name, source, records, &mut output);
+                write_table_declarations(table, name, source, records, &mut output);
                 return Some(output);
             }
             if name.contains('[') {
@@ -464,7 +464,7 @@ impl PlanSurrogate for Lua {
     }
 }
 
-fn project_lua_table(
+fn write_table_declarations(
     table: Node<'_>,
     owner: &str,
     source: &str,
@@ -481,20 +481,20 @@ fn project_lua_table(
             output.push_str(&source[field.byte_range()]);
             continue;
         }
-        let Some(name) = record.capture("projection.field_name") else {
+        let Some(name) = record.capture("overview.field_name") else {
             continue;
         };
         let binding = format!("{owner}.{}", &source[name.byte_range()]);
         output.push('\n');
-        if let Some(parameters) = record.capture("projection.parameters") {
+        if let Some(parameters) = record.capture("overview.parameters") {
             output.push_str(&format!(
                 "function {binding}{}",
                 &source[parameters.byte_range()]
             ));
-        } else if !record.flag("projection.callable") {
+        } else if !record.flag("overview.callable") {
             output.push_str(&binding);
-            if let Some(table) = record.capture("projection.table") {
-                project_lua_table(table, &binding, source, records, output);
+            if let Some(table) = record.capture("overview.table") {
+                write_table_declarations(table, &binding, source, records, output);
             }
         }
     }
@@ -510,7 +510,7 @@ fn normalize_lines(overview: &str) -> String {
 }
 
 // Recover unsupported public macro signatures without shifting source coordinates.
-fn project_public_macros(node: Node<'_>, source: &str, projection: &mut [u8]) -> bool {
+fn replace_public_macro_prefixes(node: Node<'_>, source: &str, surrogate: &mut [u8]) -> bool {
     let mut changed = false;
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
@@ -536,8 +536,8 @@ fn project_public_macros(node: Node<'_>, source: &str, projection: &mut [u8]) ->
                     if *byte == b')' {
                         nesting -= 1;
                         if nesting == 0 {
-                            projection[node.byte_range()].copy_from_slice(b"fn   ");
-                            for byte in &mut projection[start + 1..start + offset] {
+                            surrogate[node.byte_range()].copy_from_slice(b"fn   ");
+                            for byte in &mut surrogate[start + 1..start + offset] {
                                 if !matches!(*byte, b'\n' | b'\r') {
                                     *byte = b' ';
                                 }

@@ -1,8 +1,8 @@
-mod journal;
-mod owner;
+mod operations;
+mod reservation;
 
-pub(crate) use owner::RepositoryAccessError;
-pub(crate) use owner::{
-    RepositoryAccess, RepositoryExecution, RepositoryReservation, RepositoryScope,
+pub(crate) use operations::RepositoryAccess;
+pub(crate) use reservation::{
+    RepositoryAccessError, RepositoryExecution, RepositoryReservation, RepositoryScope,
+    clear_retired, clear_version, lock_check_config, reset_preflight,
 };
-pub(crate) use owner::{clear_retired, clear_version, lock_check_config, reset_preflight};

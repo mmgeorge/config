@@ -4,7 +4,7 @@ mod compaction;
 mod history;
 mod interruption;
 mod peer;
-mod session;
+mod threads;
 mod steering;
 mod turns;
 mod usage;
@@ -48,8 +48,8 @@ impl InputReceipt for FixtureReceipt {
     fn id(&self) -> &SubmissionId {
         &self.id
     }
-    fn attempt_id(&self) -> Result<forge_provider_api::DeliveryAttemptId, ProviderError> {
-        Ok(forge_provider_api::DeliveryAttemptId::new(format!(
+    fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
+        Ok(forge_provider_api::SendAttemptId::new(format!(
             "attempt-{}",
             self.id.as_str()
         ))?)
@@ -71,9 +71,9 @@ impl InputReceipt for FixtureReceipt {
     async fn record_rejected(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
         let mut state = self.state.lock().unwrap();
         if state.retired {
-            return Err(forge_provider_api::ProviderFailure::new(
+            return Err(forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Persistence,
+                forge_provider_api::ProviderErrorKind::Persistence,
             )
             .at_phase(
                 forge_provider_api::ProviderPhase::Persistence,
@@ -132,18 +132,8 @@ impl forge_provider_api::turn_control::TurnControl for OpenTurnControl {
     ) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn status(
-        &self,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::turn_control::HostTurnStatus, ProviderError> {
-        Ok(forge_provider_api::turn_control::HostTurnStatus {
-            replay_safe: false,
-            cancelled: false,
-            error: None,
-        })
+    fn is_cancelled(&self, _: &forge_provider_api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -163,18 +153,8 @@ impl forge_provider_api::turn_control::TurnControl for HeldTurnControl {
         self.entered.notify_one();
         std::future::pending().await
     }
-    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn status(
-        &self,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::turn_control::HostTurnStatus, ProviderError> {
-        Ok(forge_provider_api::turn_control::HostTurnStatus {
-            replay_safe: false,
-            cancelled: false,
-            error: None,
-        })
+    fn is_cancelled(&self, _: &forge_provider_api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -240,7 +220,7 @@ fn owner_prompt(
         forge_provider_api::testing::root_thread(owner),
         turn,
     );
-    let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
+    let (send, _) = forge_provider_api::submission::SendReporter::channel(
         binding.clone(),
         scope.clone(),
         receipt.id.clone(),
@@ -248,9 +228,9 @@ fn owner_prompt(
     );
     forge_provider_api::session::PromptRequest {
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope,
-        dispatch,
+        send,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
             agent_overrides: Default::default(),
@@ -284,13 +264,13 @@ fn steering_request(
     text: &str,
 ) -> forge_provider_api::session::SteeringRequest {
     forge_provider_api::session::SteeringRequest {
-        dispatch: None,
+        send: None,
         scope,
         input: forge_provider_api::forge::TurnInput::user(
             forge_provider_api::input::PromptInput::Text(text.into()),
         ),
         attachments: Default::default(),
-        delivery: forge_provider_api::session::SteeringDelivery::Context,
+        source: forge_provider_api::session::SteeringSource::Context,
     }
 }
 
@@ -543,8 +523,8 @@ fn tracked_steering(
     id: &str,
 ) -> forge_provider_api::session::SteeringRequest {
     forge_provider_api::session::SteeringRequest {
-        dispatch: None,
-        delivery: forge_provider_api::session::SteeringDelivery::Tracked {
+        send: None,
+        source: forge_provider_api::session::SteeringSource::Tracked {
             receipt: receipt(id),
         },
         ..steering_request(scope, text)
@@ -553,7 +533,7 @@ fn tracked_steering(
 
 /// Summarize events as streamed text and consumed user inputs, in arrival order.
 fn consumption_trace(events: &[forge_provider_api::ProviderEvent]) -> Vec<String> {
-    use forge_provider_api::message::{ItemCompletion, ItemEvent, ItemStart, MessageItemEvent};
+    use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart, MessageItemEvent};
     events
         .iter()
         .filter_map(|event| match event {
@@ -566,7 +546,7 @@ fn consumption_trace(events: &[forge_provider_api::ProviderEvent]) -> Vec<String
                         .as_ref()
                         .map_or("-", SubmissionId::as_str)
                 )),
-                ItemEvent::Completed(ItemCompletion::UserMessage(_)) => Some("user done".into()),
+                ItemEvent::Completed(FinishedItem::UserMessage(_)) => Some("user done".into()),
                 ItemEvent::Started(ItemStart::AgentMessage(start)) if !start.text.is_empty() => {
                     Some(start.text.as_ref().clone())
                 }

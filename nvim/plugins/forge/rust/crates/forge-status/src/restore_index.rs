@@ -8,7 +8,7 @@ use forge_diff::{
 use forge_git::{
     snapshot::{HeadState, PathState},
     writer::{
-        GitWriteAction, RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath, TargetCompletion,
+        GitWriteAction, RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath, WriteTargetState,
     },
 };
 use forge_syntax::source::Representation;
@@ -17,10 +17,9 @@ use crate::{
     StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot,
     document::{FileTarget, StatusDocument},
     error::{Context, Result, bail, ensure},
-    mutation::{SelectionUnit, SelectionVersion},
+    selection::{SelectionUnit, SelectionVersion, resolve_position},
     protocol::file_target,
     selection::ChangeSelection,
-    service::resolve_position,
 };
 
 /// Validate the confirmed document selection, apply it through the Git writer, and publish its result.
@@ -29,8 +28,8 @@ pub(super) async fn restore(
     input: StatusInput,
     selection: Option<StatusSelection>,
 ) -> Result<StatusSnapshot> {
-    let owner = service.get(&input.document)?;
-    let mut document = owner.lock().await;
+    let document_handle = service.get(&input.document)?;
+    let mut document = document_handle.lock().await;
     let comparison = document
         .comparison
         .as_ref()
@@ -40,7 +39,7 @@ pub(super) async fn restore(
         .comparison_checkout
         .clone()
         .context("comparison has no checkout")?;
-    let HeadState::Detached { target: base } = document.observed_head else {
+    let HeadState::Detached { target: base } = document.displayed_head else {
         bail!("comparison has no resolved base");
     };
     resolve_position(&document, &input)?;
@@ -55,14 +54,14 @@ pub(super) async fn restore(
     // Keep this document from admitting another input while its confirmed selection settles.
     let intent = service
         .writer
-        .prepare(Arc::clone(&document.repository), action)
+        .reserve_with_preconditions(Arc::clone(&document.repository), action)
         .await?;
     document._admission.check()?;
     let outcome = service.writer.execute(intent).await?;
     if let Some(target) = outcome
         .target
         .iter()
-        .find(|target| target.completion != TargetCompletion::Completed)
+        .find(|target| target.state != WriteTargetState::Completed)
     {
         if let Some((primary, secondary)) = outcome.failures.split_first() {
             return Err(crate::StatusError::WriteFailure {
@@ -216,7 +215,7 @@ fn reverse_selection(
     source: &DocumentPair<forge_syntax::source::SourceVersion>,
 ) -> Result<EditSelection> {
     let analysis = file
-        .projection
+        .source_state
         .analysis()
         .context("selected diff is no longer loaded")?;
     ensure!(

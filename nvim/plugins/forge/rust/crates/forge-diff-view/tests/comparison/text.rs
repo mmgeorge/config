@@ -9,9 +9,9 @@ use forge_diff::{
     test_support::fixture,
 };
 use forge_diff_view::{
-    saved_projection::{SavedDiffProjection, SavedPatchPresentation},
-    source_projection::SourceDiffProjection,
-    view::{DiffViewOptions, paging::ComparisonProjection},
+    saved_diff::{SavedDiffView, SavedPatchPresentation},
+    source_diff::SourceDiffView,
+    view::{DiffViewOptions, paging::ComparisonPager},
 };
 use forge_syntax::workers::{WorkBudget, WorkPriority};
 use std::sync::Arc;
@@ -70,7 +70,7 @@ async fn single_value_replacement() {
 }
 
 #[tokio::test]
-async fn equivalent_inputs_share_projection() {
+async fn equivalent_edits_match_across_views() {
     let services = engine(Default::default());
     let input = fixture("text/changed_value");
     let comparison = compare(&services, &input.before, &input.after, input.language).await;
@@ -93,7 +93,7 @@ async fn equivalent_inputs_share_projection() {
         &WorkBudget::new(input.before.len() + input.after.len(), None),
     )
     .unwrap();
-    let mut review = SourceDiffProjection::new(
+    let mut review = SourceDiffView::new(
         anchored.handle(PAIR).unwrap(),
         None,
         None,
@@ -105,7 +105,7 @@ async fn equivalent_inputs_share_projection() {
     assert_eq!(rows(&frame(&mut review, Default::default()), 0), ordinary);
 
     let mut suggestion =
-        ComparisonProjection::new(BlockId("captured".into()), source.clone(), 40).unwrap();
+        ComparisonPager::new(BlockId("captured".into()), source.clone(), 40).unwrap();
     let mut blocks = Vec::new();
     while suggestion.more() {
         blocks.extend(suggestion.prepare(one_row()).unwrap().unwrap());
@@ -117,7 +117,7 @@ async fn equivalent_inputs_share_projection() {
         "--- a/color.txt\n+++ b/color.txt\n",
         "@@ -1,3 +1,3 @@\n before\n-color = blue\n+color = green\n after\n",
     );
-    let saved = SavedDiffProjection::new(
+    let saved = SavedDiffView::new(
         SavedDiffSource {
             text: Arc::new(patch.into()),
             file: vec![SavedFileSource {
@@ -150,7 +150,7 @@ async fn equivalent_inputs_share_projection() {
             .unwrap()
             .unwrap();
         saved
-            .install(&key, analysis.projection, analysis.diagnostic)
+            .install(analysis)
             .unwrap();
         saved.demand(&key, Default::default()).unwrap();
         assert_eq!(rows(&saved.render("saved").unwrap().block, 0), ordinary);

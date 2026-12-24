@@ -6,7 +6,7 @@ local sidebar = require("github.sidebar")
 
 local M = {}
 
----@alias GithubPickerPublish fun(delivery:ForgeGithubReviewMaterialization|{snapshot:ForgeGithubBufferSnapshot}?, failure?:string, ready?:fun())
+---@alias GithubPickerPublish fun(response:ForgeGithubReviewMaterialization|{snapshot:ForgeGithubBufferSnapshot}?, failure?:string, ready?:fun())
 
 ---@class GithubPickerTarget
 ---@field item GithubSubject
@@ -180,7 +180,7 @@ function M.new(origin, windows, cwd)
       displayed = request
     end
 
-    local function mount(delivery)
+    local function mount(review_reply)
       local replica = request.replica
       if not request.view then
         vim.api.nvim_win_set_buf(window, replica.buffer)
@@ -195,8 +195,8 @@ function M.new(origin, windows, cwd)
         end
       end
       if item.kind == "pr" then
-        request.fields = delivery.field
-        require("forge.views.review.document").present(request, delivery)
+        request.fields = review_reply.field
+        require("forge.views.review.document").present(request, review_reply)
       end
       if item.kind == "pr" and not request.projects then field_editor.load_projects(request) end
       sidebar.refresh(request)
@@ -204,21 +204,21 @@ function M.new(origin, windows, cwd)
       vim.bo[replica.buffer].readonly = true
     end
 
-    local function apply(delivery, done)
+    local function apply(review_reply, done)
       if request.local_comment_view then
-        done(require("forge.review_comments").apply_snapshot(request, delivery))
+        done(require("forge.review_comments").apply_snapshot(request, review_reply))
       else
-        request.replica.source_projected = delivery.comment ~= nil
-        buffer.apply_async(request.replica, delivery.snapshot, current, done)
+        request.replica.source_layout = review_reply.comment ~= nil
+        buffer.apply_async(request.replica, review_reply.snapshot, current, done)
       end
     end
 
     ---@type GithubPickerPublish
-    local function publish(delivery, failure, ready)
+    local function publish(review_reply, failure, ready)
       if not current() then return end
-      if not delivery then fail(failure or "GitHub preview unavailable") return end
+      if not review_reply then fail(failure or "GitHub preview unavailable") return end
       if not request.replica then
-        request.document = delivery.snapshot.document
+        request.document = review_reply.snapshot.document
         request.replica = buffer.open(request.document, {
           filetype = item.kind == "issue" and "ForgeGithubIssuePreview" or "forge",
           preserve_screen_row = item.kind == "pr",
@@ -226,10 +226,10 @@ function M.new(origin, windows, cwd)
           editable = item.kind == "pr" and { notice = request.notice } or nil,
         })
       end
-      apply(delivery, function(result)
+      apply(review_reply, function(result)
         if not current() then return end
         if result.kind ~= "Applied" then fail(result.diagnostic or result.reason or result.kind) return end
-        mount(delivery)
+        mount(review_reply)
         if ready and current() then ready() end
         if request.confirm and current() then request.confirm() end
       end)

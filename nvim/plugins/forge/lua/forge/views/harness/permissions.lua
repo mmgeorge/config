@@ -10,7 +10,7 @@ local owner = "harness-permissions"
 local opening
 
 ---@class ForgeSessionPermissionsView
----@field state ForgeHarnessPresentationState
+---@field state ForgeHarnessViewState
 ---@field host table
 ---@field current fun(): boolean?
 ---@field refresh fun(completed: fun(result?: table, failure?: string))
@@ -22,7 +22,7 @@ local opening
 
 local rows, apply
 
---- Open the current conversation's permission controls and refresh after each change.
+--- Open the current session's permission controls and refresh after each change.
 ---@param view ForgeSessionPermissionsView
 function M.open(view)
   local token, pending = {}, false
@@ -111,7 +111,7 @@ local function sandbox_row(state, policy)
   return row("Sandbox", "sandbox", "Enabled", "toggle", running, source .. " " .. description, disabled)
 end
 
---- List the current conversation's execution permissions.
+--- List the current session's execution permissions.
 rows = function(state)
   local session = state.session
   local policy = access.policy(session)

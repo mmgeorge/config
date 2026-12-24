@@ -27,7 +27,7 @@ local prompt = require("forge.shared.prompt")
 ---@param target ForgeCommentInputTarget
 ---@param question boolean
 ---@param save fun()
----@param harness? ForgeHarnessPresentationState
+---@param harness? ForgeHarnessViewState
 ---@param options? ForgeCommentComposerOptions
 function M.open(target, question, save, harness, options)
   options = options or {}
@@ -171,7 +171,7 @@ function M.open(target, question, save, harness, options)
     if confirming or (options.is_current and not options.is_current()) then return end
     if not model then
       deliver({ text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"), attachments = {} }, submit)
-    elseif not prompt.dispatch_command(model.editor) then
+    elseif not prompt.run_command(model.editor) then
       prompt.submit(model.editor, function(draft) deliver(draft, submit) end)
     end
   end
@@ -186,7 +186,7 @@ function M.open(target, question, save, harness, options)
       desc = discussion and "Send discussion prompt and close" or confirm_label })
   end
   if discussion then
-    vim.keymap.set("n", control_keys.confirm, function() prompt.dispatch_command(model.editor) end,
+    vim.keymap.set("n", control_keys.confirm, function() prompt.run_command(model.editor) end,
       { buffer = buf, desc = "Run a discussion prompt command" })
   else
     vim.keymap.set("n", control_keys.confirm, function() finish(options.plain == true or options.session_model == true) end, { buffer = buf,
@@ -194,7 +194,7 @@ function M.open(target, question, save, harness, options)
   end
   if model then
     local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
-    vim.keymap.set("i", prompt_command, function() prompt.dispatch_command(model.editor) end, { buffer = buf })
+    vim.keymap.set("i", prompt_command, function() prompt.run_command(model.editor) end, { buffer = buf })
     vim.keymap.set("i", control_keys.confirm, function()
       return prompt.supports_command(model.editor, vim.trim(vim.api.nvim_get_current_line())) and prompt_command or "<CR>"
     end, { buffer = buf, expr = true, desc = "Run a review prompt command or insert a newline" })

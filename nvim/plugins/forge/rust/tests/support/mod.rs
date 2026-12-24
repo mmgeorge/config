@@ -1,7 +1,7 @@
 //! Shared stdio framing for a real host using the production RPC types.
 use forge::rpc::InitializeSession;
 use forge_harness::session::provider::{ProviderId, ProviderLaunch};
-use forge_harness::session::state::InitializeRequest;
+use forge_harness::session::InitializeRequest;
 use forge_protocol::{
     RpcRequest,
     credit::Consumption,

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::completion::{ProviderCompletion, TurnMetrics};
 
 /// Identifies an existing input journal record without creating another identity space.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -63,7 +62,7 @@ pub enum LifecycleError {
     /// A retained mutation operation identity was empty.
     EmptyOperation,
     /// A journal delivery-attempt identity was empty.
-    EmptyDeliveryAttempt,
+    EmptySendAttempt,
     /// A binding-scoped terminal identity was empty.
     EmptyTerminal,
     /// The execution address belongs to a different invocation.
@@ -73,7 +72,7 @@ pub enum LifecycleError {
     /// A state transition references an input that was never admitted.
     UnknownSubmission(SubmissionId),
     /// An immutable delivery result was replaced by a conflicting result.
-    DeliveryConflict(SubmissionId),
+    SendConflict(SubmissionId),
     /// A native execution was not started before its terminal evidence arrived.
     UnknownExecution,
     /// A completed execution was assigned a second terminal result.
@@ -86,7 +85,7 @@ impl fmt::Display for LifecycleError {
         match self {
             Self::EmptySubmission => f.write_str("submission identity is empty"),
             Self::EmptyOperation => f.write_str("provider operation identity is empty"),
-            Self::EmptyDeliveryAttempt => f.write_str("delivery attempt identity is empty"),
+            Self::EmptySendAttempt => f.write_str("delivery attempt identity is empty"),
             Self::EmptyTerminal => f.write_str("provider terminal identity is empty"),
             Self::OwnershipMismatch => {
                 f.write_str("execution address belongs to another invocation")
@@ -95,7 +94,7 @@ impl fmt::Display for LifecycleError {
                 write!(f, "terminal coverage repeats submission {}", id.as_str())
             }
             Self::UnknownSubmission(id) => write!(f, "submission {} was not admitted", id.as_str()),
-            Self::DeliveryConflict(id) => {
+            Self::SendConflict(id) => {
                 write!(f, "conflicting delivery for submission {}", id.as_str())
             }
             Self::UnknownExecution => {
@@ -108,68 +107,13 @@ impl fmt::Display for LifecycleError {
 
 impl std::error::Error for LifecycleError {}
 
-/// Carry all observed native metadata over the internal event transport.
-/// The persisted completion representation continues to omit transient metrics.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct CompletionSnapshot {
-    native: ProviderCompletion,
-    metrics: TurnMetrics,
-}
-
-impl From<ProviderCompletion> for CompletionSnapshot {
-    /// Capture transient metrics separately from the persisted representation.
-    fn from(native: ProviderCompletion) -> Self {
-        let ProviderCompletion {
-            provider_session_id,
-            provider_checkpoint_id,
-            evidence,
-            capability,
-            runtime,
-            metrics,
-        } = native;
-        Self {
-            native: ProviderCompletion {
-                provider_session_id,
-                provider_checkpoint_id,
-                evidence,
-                capability,
-                runtime,
-                metrics: TurnMetrics::default(),
-            },
-            metrics,
-        }
-    }
-}
-
-impl From<CompletionSnapshot> for ProviderCompletion {
-    /// Restore the complete native observations at host settlement.
-    fn from(snapshot: CompletionSnapshot) -> Self {
-        let CompletionSnapshot { native, metrics } = snapshot;
-        let ProviderCompletion {
-            provider_session_id,
-            provider_checkpoint_id,
-            evidence,
-            capability,
-            runtime,
-            metrics: _,
-        } = native;
-        Self {
-            provider_session_id,
-            provider_checkpoint_id,
-            evidence,
-            capability,
-            runtime,
-            metrics,
-        }
-    }
-}
-
 /// Classify why reliable execution observation ended without proving native completion.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum ExecutionFaultKind {
+pub enum ExecutionErrorKind {
     /// The native operation has no supported correlated terminal signal.
-    CompletionUnconfirmed,
+    #[serde(rename = "completion_unconfirmed")]
+    ResultUnconfirmed,
     /// A bounded transport could not retain all required observations.
     EventStreamOverflow,
     /// The native stream ended outside intentional session teardown.
@@ -193,8 +137,8 @@ pub enum ExecutionFaultKind {
 /// Identify the execution contract that failed and retain its original typed causes.
 /// Serialization and equality use only the fault kind. Native causes stay private.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ExecutionFault {
-    kind: ExecutionFaultKind,
+pub struct ExecutionError {
+    kind: ExecutionErrorKind,
     #[serde(skip)]
     causes: Vec<ObservationCause>,
 }
@@ -205,9 +149,9 @@ struct ObservationCause {
     source: Arc<dyn std::error::Error + Send + Sync>,
 }
 
-impl ExecutionFault {
+impl ExecutionError {
     /// Create a classified observation failure without an attached source.
-    pub const fn new(kind: ExecutionFaultKind) -> Self {
+    pub const fn new(kind: ExecutionErrorKind) -> Self {
         Self {
             kind,
             causes: Vec::new(),
@@ -215,20 +159,20 @@ impl ExecutionFault {
     }
 
     /// Classify the failed operation independently of its attached diagnostics.
-    pub fn provider_kind(&self) -> crate::ProviderFailureKind {
-        use crate::ProviderFailureKind as Kind;
+    pub fn provider_kind(&self) -> crate::ProviderErrorKind {
+        use crate::ProviderErrorKind as Kind;
         match self.kind {
-            ExecutionFaultKind::TransportDisconnected
-            | ExecutionFaultKind::EventStreamClosed
-            | ExecutionFaultKind::EventStreamOverflow => Kind::Transport,
-            ExecutionFaultKind::ExecutionTaskLost | ExecutionFaultKind::CompletionUnconfirmed => {
+            ExecutionErrorKind::TransportDisconnected
+            | ExecutionErrorKind::EventStreamClosed
+            | ExecutionErrorKind::EventStreamOverflow => Kind::Transport,
+            ExecutionErrorKind::ExecutionTaskLost | ExecutionErrorKind::ResultUnconfirmed => {
                 Kind::Runtime
             }
-            ExecutionFaultKind::EventSequenceGap { .. }
-            | ExecutionFaultKind::InvalidRequiredEvent
-            | ExecutionFaultKind::UnpublishedEvent => Kind::Protocol,
-            ExecutionFaultKind::ExecutionOwnershipConflict => Kind::ResourceConflict,
-            ExecutionFaultKind::UnexpectedExecution => Kind::WrongInvocation,
+            ExecutionErrorKind::EventSequenceGap { .. }
+            | ExecutionErrorKind::InvalidRequiredEvent
+            | ExecutionErrorKind::UnpublishedEvent => Kind::Protocol,
+            ExecutionErrorKind::ExecutionOwnershipConflict => Kind::ResourceConflict,
+            ExecutionErrorKind::UnexpectedExecution => Kind::WrongInvocation,
         }
     }
 
@@ -256,7 +200,7 @@ impl ExecutionFault {
     }
 
     /// Get the observation classification independently of any attached cause.
-    pub const fn kind(&self) -> ExecutionFaultKind {
+    pub const fn kind(&self) -> ExecutionErrorKind {
         self.kind
     }
 
@@ -277,31 +221,31 @@ impl ExecutionFault {
     pub fn ownership_conflict() -> Self {
         let site = std::panic::Location::caller();
         RAISED_CONFLICT_SITE.set(Some(site));
-        Self::new(ExecutionFaultKind::ExecutionOwnershipConflict)
+        Self::new(ExecutionErrorKind::ExecutionOwnershipConflict)
     }
 }
 
 #[allow(non_upper_case_globals)]
-impl ExecutionFault {
+impl ExecutionError {
     /// Classify unavailable native lifecycle observation.
-    pub const CompletionUnconfirmed: Self = Self::new(ExecutionFaultKind::CompletionUnconfirmed);
+    pub const ResultUnconfirmed: Self = Self::new(ExecutionErrorKind::ResultUnconfirmed);
     /// Classify bounded observation overflow.
-    pub const EventStreamOverflow: Self = Self::new(ExecutionFaultKind::EventStreamOverflow);
+    pub const EventStreamOverflow: Self = Self::new(ExecutionErrorKind::EventStreamOverflow);
     /// Classify an unexpected native stream close.
-    pub const EventStreamClosed: Self = Self::new(ExecutionFaultKind::EventStreamClosed);
+    pub const EventStreamClosed: Self = Self::new(ExecutionErrorKind::EventStreamClosed);
     /// Classify malformed native protocol evidence.
-    pub const InvalidRequiredEvent: Self = Self::new(ExecutionFaultKind::InvalidRequiredEvent);
+    pub const InvalidRequiredEvent: Self = Self::new(ExecutionErrorKind::InvalidRequiredEvent);
     /// Classify conflicting execution ownership.
     pub const ExecutionOwnershipConflict: Self =
-        Self::new(ExecutionFaultKind::ExecutionOwnershipConflict);
+        Self::new(ExecutionErrorKind::ExecutionOwnershipConflict);
     /// Classify execution after its input was settled.
-    pub const UnexpectedExecution: Self = Self::new(ExecutionFaultKind::UnexpectedExecution);
+    pub const UnexpectedExecution: Self = Self::new(ExecutionErrorKind::UnexpectedExecution);
 }
 
-impl fmt::Debug for ExecutionFault {
+impl fmt::Debug for ExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ExecutionFault")
+            .debug_struct("ExecutionError")
             .field("kind", &self.kind)
             .field(
                 "diagnostics",
@@ -315,13 +259,13 @@ impl fmt::Debug for ExecutionFault {
     }
 }
 
-impl PartialEq for ExecutionFault {
+impl PartialEq for ExecutionError {
     fn eq(&self, other: &Self) -> bool {
         self.kind == other.kind
     }
 }
 
-impl Eq for ExecutionFault {}
+impl Eq for ExecutionError {}
 
 thread_local! {
     /// Retain the most recent conflict site until its receiving owner observes the failure.
@@ -336,31 +280,31 @@ pub fn take_ownership_conflict_site() -> Option<String> {
     RAISED_CONFLICT_SITE.take().map(ToString::to_string)
 }
 
-impl fmt::Display for ExecutionFault {
+impl fmt::Display for ExecutionError {
     /// Describe the loss without treating it as native terminal evidence.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            ExecutionFaultKind::EventSequenceGap { previous, received } =>
+            ExecutionErrorKind::EventSequenceGap { previous, received } =>
                 write!(formatter, "provider event {received} does not follow {previous}"),
-            ExecutionFaultKind::TransportDisconnected => formatter.write_str("provider transport disconnected"),
-            ExecutionFaultKind::UnpublishedEvent => formatter.write_str("event position exceeds the published stream"),
-            ExecutionFaultKind::ExecutionTaskLost => formatter.write_str("execution task ended without a result"),
-            ExecutionFaultKind::CompletionUnconfirmed => {
+            ExecutionErrorKind::TransportDisconnected => formatter.write_str("provider transport disconnected"),
+            ExecutionErrorKind::UnpublishedEvent => formatter.write_str("event position exceeds the published stream"),
+            ExecutionErrorKind::ExecutionTaskLost => formatter.write_str("execution task ended without a result"),
+            ExecutionErrorKind::ResultUnconfirmed => {
                 formatter.write_str("native lifecycle observation is unavailable")
             }
-            ExecutionFaultKind::EventStreamOverflow => {
+            ExecutionErrorKind::EventStreamOverflow => {
                 formatter.write_str("provider event queue overflowed")
             }
-            ExecutionFaultKind::EventStreamClosed => {
+            ExecutionErrorKind::EventStreamClosed => {
                 formatter.write_str("provider event stream closed")
             }
-            ExecutionFaultKind::InvalidRequiredEvent => {
+            ExecutionErrorKind::InvalidRequiredEvent => {
                 formatter.write_str("invalid required provider event")
             }
-            ExecutionFaultKind::ExecutionOwnershipConflict => {
+            ExecutionErrorKind::ExecutionOwnershipConflict => {
                 formatter.write_str("provider execution conflicts with the admitted owner")
             }
-            ExecutionFaultKind::UnexpectedExecution => {
+            ExecutionErrorKind::UnexpectedExecution => {
                 formatter.write_str("provider started new execution after its input was settled")
             }
         }?;
@@ -396,7 +340,7 @@ impl fmt::Display for ExecutionFault {
     }
 }
 
-impl std::error::Error for ExecutionFault {
+impl std::error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.causes
             .first()

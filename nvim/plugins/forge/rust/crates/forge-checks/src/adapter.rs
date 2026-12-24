@@ -4,7 +4,7 @@ use crate::{CheckCategory, targets::BuildArguments};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Maximum time without an observation before a runner reports inactivity.
+/// Maximum time without output or progress before a check reports inactivity.
 pub const INACTIVITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Describe a rejected adapter request or event stream.
@@ -71,7 +71,7 @@ pub enum AdapterError {
     /// A running process failed during communication or collection.
     #[error("adapter process: {0}")]
     Process(#[source] std::io::Error),
-    /// A supervised command exceeded the owner's absolute deadline.
+    /// A command exceeded its execution deadline.
     #[error("adapter command exceeded its execution deadline")]
     Timeout,
     /// No check output or progress arrived before the inactivity deadline.
@@ -80,7 +80,7 @@ pub enum AdapterError {
         seconds = INACTIVITY_LIMIT.as_secs()
     )]
     InactivityTimeout,
-    /// The owner cancelled execution.
+    /// The check was cancelled.
     #[error("adapter run cancelled")]
     Cancelled,
 }

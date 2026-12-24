@@ -1,20 +1,20 @@
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::operation_failure;
 use std::error::Error as _;
 
-/// Preserve leaf details while projecting a composite cause to the existing unknown category.
+/// Preserve leaf details while mapping a composite cause to the existing unknown category.
 #[test]
 fn provider_error_message_operation_failure() {
     use forge_provider_api::terminal::TerminalInventoryError;
     use forge_provider_api::{FailureDisposition, ProviderPhase};
 
-    let original = ProviderFailure::terminal_inventory(
+    let original = ProviderOperationError::terminal_inventory(
         ProviderOperation::TurnStart,
         TerminalInventoryError::MissingIdentity,
     );
     let error = ProviderError::from_failure(original, Some("missing identity".into()));
     let operation = ProviderOperation::ThreadOpen;
-    let project = |cause: &ProviderError| {
+    let classify = |cause: &ProviderError| {
         operation_failure(
             operation,
             cause,
@@ -22,7 +22,7 @@ fn provider_error_message_operation_failure() {
             FailureDisposition::Unchanged,
         )
     };
-    let leaf = project(&error);
+    let leaf = classify(&error);
     assert_eq!(leaf.message(), error.message());
     assert_eq!(
         leaf.primary_failure(),
@@ -32,11 +32,11 @@ fn provider_error_message_operation_failure() {
                 .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged,)
         )
     );
-    let wrapped = project(&ProviderError::InputNotConsumed(Some(Box::new(error))));
+    let wrapped = classify(&ProviderError::InputNotConsumed(Some(Box::new(error))));
     assert_eq!(wrapped.message(), leaf.message());
     assert_eq!(
         wrapped.primary_failure().unwrap().kind(),
-        ProviderFailureKind::Unknown
+        ProviderErrorKind::Unknown
     );
     assert!(matches!(
         wrapped
@@ -48,7 +48,7 @@ fn provider_error_message_operation_failure() {
         primary: Box::new(ProviderError::Cancelled),
         secondary: vec![ProviderError::InputNotConsumed(None)],
     };
-    let reclassified = project(&combined);
+    let reclassified = classify(&combined);
     let retained = reclassified
         .source()
         .and_then(|cause| cause.downcast_ref::<ProviderError>())
@@ -58,10 +58,10 @@ fn provider_error_message_operation_failure() {
         });
     assert_eq!(retained, Some(1));
     assert_eq!(
-        project(&ProviderError::Cancelled)
+        classify(&ProviderError::Cancelled)
             .primary_failure()
             .unwrap()
             .kind(),
-        ProviderFailureKind::Cancelled
+        ProviderErrorKind::Cancelled
     );
 }

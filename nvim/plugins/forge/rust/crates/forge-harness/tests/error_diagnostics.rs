@@ -1,5 +1,5 @@
 use forge_harness::HarnessError;
-use forge_provider_api::error::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderError, ProviderErrorKind, ProviderOperation};
 
 #[test]
 fn alternate_format_preserves_context_and_typed_source() {
@@ -21,11 +21,11 @@ fn harness_diagnostics_render_combined_provider_failures_once() {
     let cause = ProviderError::Combined {
         primary: Box::new(ProviderError::failure(
             ProviderOperation::Shutdown,
-            ProviderFailureKind::Runtime,
+            ProviderErrorKind::Runtime,
         )),
         secondary: vec![ProviderError::failure(
             ProviderOperation::ThreadClose,
-            ProviderFailureKind::Transport,
+            ProviderErrorKind::Transport,
         )],
     };
     let expected = format!("collect provider: {cause}");

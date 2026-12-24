@@ -1,10 +1,10 @@
 //! Harness RPC adapter for provider-neutral deterministic response controls.
-use crate::session::provider::ScopeOwner;
+use crate::session::provider::ThreadScope;
 
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::session::provider::ThreadOwner;
+use crate::session::provider::ThreadIdentity;
 use forge_provider_api::testing::{
     ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, TestPromptScript,
 };
@@ -43,7 +43,7 @@ pub enum MockResponseCommand {
     /// Hold the session's next native conversation rewind until `Release` names the hold.
     HoldRewind,
     /// Fire the session's pending timed approvals through their deadline path immediately.
-    /// The session service owns the permission coordinator, so it handles this operation.
+    /// The session handles expiration because it tracks pending approvals.
     ExpireApproval,
     /// Decline the session's next native compaction in the given words.
     DeclineCompaction { explanation: String },
@@ -100,22 +100,22 @@ impl MockResponseControl {
         session_id: &str,
     ) -> Vec<forge_provider_api::testing::TestSubmittedInput> {
         self.control
-            .submitted_inputs(&ThreadOwner::root(session_id).thread_id())
+            .submitted_inputs(&ThreadIdentity::root(session_id).thread_id())
     }
 
     /// Cancel holds armed by this session, including holds without a native binding.
     pub(crate) fn cancel_session(&self, session_id: &str) {
         self.control
-            .cancel_thread(Some(&ThreadOwner::root(session_id).thread_id()));
+            .cancel_thread(Some(&ThreadIdentity::root(session_id).thread_id()));
     }
 
     /// Apply a test operation for this session.
-    pub(crate) async fn dispatch(
+    pub(crate) async fn apply_command(
         &self,
         session_id: &str,
         command: MockResponseCommand,
     ) -> Result<MockReply> {
-        let owner = ThreadOwner::root(session_id);
+        let root_thread = ThreadIdentity::root(session_id);
         let command = match command {
             MockResponseCommand::Hold { mode, any_session } => TestControlCommand::Hold {
                 mode: mode.map(super::PromptMode::execution),
@@ -143,12 +143,12 @@ impl MockResponseControl {
                 TestControlCommand::RequireBindingModelCatalog
             }
             MockResponseCommand::ExpireApproval => {
-                crate::error::bail!("expire_approval requires the session permission coordinator")
+                crate::error::bail!("expire_approval requires access to session approvals")
             }
         };
         let result = self
             .control
-            .dispatch(&owner.thread_id(), command)
+            .apply_command(&root_thread.thread_id(), command)
             .await
             .map_err(|error| crate::error::HarnessError::Rejected(error.to_string()))?;
         let reply = match result {
@@ -157,7 +157,7 @@ impl MockResponseControl {
             },
             TestControlResult::Pending { response } => MockReply::Pending {
                 id: response.id.as_str().into(),
-                session_id: response.owner().runtime_key().to_owned(),
+                session_id: response.thread().runtime_key(),
                 mode: response.mode,
                 prompt: response.prompt,
             },

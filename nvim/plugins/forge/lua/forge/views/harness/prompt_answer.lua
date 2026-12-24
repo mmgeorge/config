@@ -13,7 +13,7 @@ local terminal = { complete = true, failed = true, cancelled = true, interrupted
 ---@field text? string
 ---@field failure? string
 
----@param state ForgeHarnessPresentationState?
+---@param state ForgeHarnessViewState?
 ---@return string?
 function M.unavailable(state)
   if not state then return "Activate a Harness session before asking about the diff." end
@@ -29,7 +29,7 @@ local function model(settings)
 end
 
 ---Observe an existing input without submitting it again.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param input_id string
 ---@param changed fun(update: ForgePromptAnswerUpdate)
 ---@return fun() stop_observing
@@ -39,7 +39,7 @@ function M.observe(state, input_id, changed)
   local selection = model(state.session)
   local exchange_id, cancelled, unsubscribe
   local stopped, reading, pending, scheduled = false, false, false, false
-  local observed_status, revision_seen, label
+  local latest_status, revision_seen, label
   local track_clock = comment_model.track_clock(function()
     if stopped then return false end
     changed({ model = selection, label = label })
@@ -82,8 +82,8 @@ function M.observe(state, input_id, changed)
           return
         end
         selection.activity, selection.thought = exchange.activity, exchange.thought
-        local phase = observed_status and (not observed_status.exchange_id or observed_status.exchange_id == exchange_id)
-          and observed_status.kind or nil
+        local phase = latest_status and (not latest_status.exchange_id or latest_status.exchange_id == exchange_id)
+          and latest_status.kind or nil
         label = ({ awaiting_approval = "Waiting for approval", awaiting_input = "Waiting for input",
           retrying_provider = "Retrying", paused = "Paused" })[phase]
         track_clock(selection)
@@ -117,9 +117,9 @@ function M.observe(state, input_id, changed)
       local revision = payload.revision or payload.status_revision or 0
       if revision_seen and revision <= revision_seen then return end
       revision_seen = revision
-      if not observed_status or status.kind ~= observed_status.kind or status.activity == "handing_off"
+      if not latest_status or status.kind ~= latest_status.kind or status.activity == "handing_off"
         or (exchange_id and (not status.exchange_id or status.exchange_id == exchange_id)) then schedule() end
-      observed_status = status
+      latest_status = status
     elseif event == "activity_changed" and payload.activity and payload.activity.phase ~= "working" then
       schedule()
     end
@@ -129,7 +129,7 @@ function M.observe(state, input_id, changed)
 end
 
 ---Submit a question and report the input identity after the host accepts it.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param draft string|{text: string, attachments: string[]}
 ---@param changed fun(update: ForgePromptAnswerUpdate)
 ---@param accepted? fun(input_id: string)

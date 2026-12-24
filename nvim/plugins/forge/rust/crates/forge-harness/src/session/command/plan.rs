@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use super::{PlanId, TaskCommandFailure};
-use crate::history::SqliteStore;
+use super::{PlanId, TaskCommandError};
+use crate::history::HistoryStore;
 use crate::session::planning::{PlanRecord, PlanState};
 
 /// Select one saved plan at the exact document, model, user, and review revision observed by its caller.
@@ -25,10 +25,10 @@ pub struct PlanSelection {
 
 impl PlanSelection {
     /// Capture validated authority from a saved artifact rather than a caller-supplied latest-plan flag.
-    pub(crate) fn capture(plan: &PlanRecord) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn capture(plan: &PlanRecord) -> Result<Self, TaskCommandError> {
         Self::try_from(RawPlanSelection {
             id: PlanId::new(plan.id.clone())
-                .map_err(|_| TaskCommandFailure::InvalidPlanSelection)?,
+                .map_err(|_| TaskCommandError::InvalidPlanSelection)?,
             session_id: plan.session_id.clone(),
             document_version: plan.document_version,
             model_revision: plan.model_revision,
@@ -61,34 +61,34 @@ impl PlanSelection {
     }
 
     /// Require an editable submitted plan rather than a historical accepted revision.
-    pub(crate) fn validate_edit(&self) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate_edit(&self) -> Result<(), TaskCommandError> {
         if self.state != PlanState::AwaitingReview {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         self.execution_digest().map(|_| ())
     }
 
     /// Require a submitted reviewable source before capturing an execution command.
-    pub(crate) fn execution_digest(&self) -> Result<&str, TaskCommandFailure> {
+    pub(crate) fn execution_digest(&self) -> Result<&str, TaskCommandError> {
         if self.model_revision == 0
             || !matches!(self.state, PlanState::AwaitingReview | PlanState::Accepted)
         {
-            return Err(TaskCommandFailure::PlanRevisionUnavailable);
+            return Err(TaskCommandError::PlanRevisionUnavailable);
         }
         self.review_digest
             .as_deref()
-            .ok_or(TaskCommandFailure::PlanRevisionUnavailable)
+            .ok_or(TaskCommandError::PlanRevisionUnavailable)
     }
 
     /// Require a live unaccepted source before attaching its existing lineage to this session task.
-    pub(crate) fn validate_attachment(&self) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate_attachment(&self) -> Result<(), TaskCommandError> {
         if self.accepted_revision.is_some() {
-            return Err(TaskCommandFailure::PlanRequiresFork);
+            return Err(TaskCommandError::PlanRequiresFork);
         }
         match self.state {
-            PlanState::Accepted => Err(TaskCommandFailure::PlanRequiresFork),
+            PlanState::Accepted => Err(TaskCommandError::PlanRequiresFork),
             PlanState::Cancelled | PlanState::Rejected => {
-                Err(TaskCommandFailure::PlanAttachmentUnavailable)
+                Err(TaskCommandError::PlanAttachmentUnavailable)
             }
             PlanState::ConfiguringChecks
             | PlanState::Generating
@@ -100,7 +100,7 @@ impl PlanSelection {
     }
 
     /// Reject changed content or approval state without retargeting to the newest stored artifact.
-    pub(crate) fn validate(&self, plan: &PlanRecord) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate(&self, plan: &PlanRecord) -> Result<(), TaskCommandError> {
         if self.id.as_str() != plan.id
             || self.session_id != plan.session_id
             || self.document_version != plan.document_version
@@ -111,7 +111,7 @@ impl PlanSelection {
             || self.review_digest != plan.review_digest
             || self.review_evidence != ReviewFingerprint::capture(plan)?
         {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         Ok(())
     }
@@ -119,14 +119,14 @@ impl PlanSelection {
     /// Check saved content and scope before collection, after collection, and before task commit.
     fn validate_storage(
         &self,
-        store: &SqliteStore,
+        store: &HistoryStore,
         session_id: &str,
         scope: PlanSourceScope,
-    ) -> Result<(), TaskCommandFailure> {
+    ) -> Result<(), TaskCommandError> {
         let plan = store
             .load_plan(self.id.as_str())
-            .map_err(|_| TaskCommandFailure::StateUnavailable)?
-            .ok_or(TaskCommandFailure::PlanMissing)?;
+            .map_err(|_| TaskCommandError::StateUnavailable)?
+            .ok_or(TaskCommandError::PlanMissing)?;
         self.validate(&plan)?;
         self.validate_scope(store, session_id, scope)
     }
@@ -134,43 +134,43 @@ impl PlanSelection {
     /// Validate source ownership independently of mutable working-plan metadata.
     fn validate_scope(
         &self,
-        store: &SqliteStore,
+        store: &HistoryStore,
         session_id: &str,
         scope: PlanSourceScope,
-    ) -> Result<(), TaskCommandFailure> {
+    ) -> Result<(), TaskCommandError> {
         if self.session_id == session_id {
             return Ok(());
         }
         match scope {
-            PlanSourceScope::Session => Err(TaskCommandFailure::PlanForeignSession),
+            PlanSourceScope::Session => Err(TaskCommandError::PlanForeignSession),
             PlanSourceScope::Workspace => {
-                let owner = store
+                let source_session = store
                     .load_session(&self.session_id)
-                    .map_err(|_| TaskCommandFailure::StateUnavailable)?
-                    .ok_or(TaskCommandFailure::PlanMissing)?;
+                    .map_err(|_| TaskCommandError::StateUnavailable)?
+                    .ok_or(TaskCommandError::PlanMissing)?;
                 let current = store
                     .load_session(session_id)
-                    .map_err(|_| TaskCommandFailure::StateUnavailable)?
-                    .ok_or(TaskCommandFailure::StateUnavailable)?;
-                if owner.workspace != current.workspace {
-                    return Err(TaskCommandFailure::PlanForeignWorkspace);
+                    .map_err(|_| TaskCommandError::StateUnavailable)?
+                    .ok_or(TaskCommandError::StateUnavailable)?;
+                if source_session.workspace != current.workspace {
+                    return Err(TaskCommandError::PlanForeignWorkspace);
                 }
                 Ok(())
             }
         }
     }
 
-    /// Validate the stable artifact owner used by an immutable submitted revision.
-    fn validate_identity(&self, plan: &PlanRecord) -> Result<(), TaskCommandFailure> {
+    /// Verify that the submitted revision refers to this plan and source session.
+    fn validate_identity(&self, plan: &PlanRecord) -> Result<(), TaskCommandError> {
         if self.id.as_str() != plan.id || self.session_id != plan.session_id {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         Ok(())
     }
 }
 
 impl TryFrom<RawPlanSelection> for PlanSelection {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Validate saved or external selection metadata without treating opaque digests as protocol strings.
     fn try_from(raw: RawPlanSelection) -> Result<Self, Self::Error> {
         let RawPlanSelection {
@@ -190,7 +190,7 @@ impl TryFrom<RawPlanSelection> for PlanSelection {
                 .as_ref()
                 .is_some_and(|digest| digest.trim().is_empty())
         {
-            return Err(TaskCommandFailure::InvalidPlanSelection);
+            return Err(TaskCommandError::InvalidPlanSelection);
         }
         Ok(Self {
             id,
@@ -237,11 +237,11 @@ pub(crate) struct PlanRevisionSelection {
 
 impl PlanRevisionSelection {
     /// Require a positive revision that existed in the captured source artifact.
-    pub(crate) fn new(source: PlanSelection, revision: u32) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn new(source: PlanSelection, revision: u32) -> Result<Self, TaskCommandError> {
         let revision =
-            NonZeroU32::new(revision).ok_or(TaskCommandFailure::PlanRevisionUnavailable)?;
+            NonZeroU32::new(revision).ok_or(TaskCommandError::PlanRevisionUnavailable)?;
         if revision.get() > source.model_revision {
-            return Err(TaskCommandFailure::PlanRevisionUnavailable);
+            return Err(TaskCommandError::PlanRevisionUnavailable);
         }
         Ok(Self { source, revision })
     }
@@ -258,7 +258,7 @@ impl PlanRevisionSelection {
 }
 
 impl TryFrom<RawPlanRevisionSelection> for PlanRevisionSelection {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Revalidate historical revision bounds when loading a request or command journal.
     fn try_from(raw: RawPlanRevisionSelection) -> Result<Self, Self::Error> {
         Self::new(raw.source, raw.revision)
@@ -303,7 +303,7 @@ impl PlanSourceGuard {
     }
 
     /// Revalidate only the authority required by this kind of source.
-    pub(crate) fn validate(&self, plan: &PlanRecord) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate(&self, plan: &PlanRecord) -> Result<(), TaskCommandError> {
         match self {
             Self::Working(source) => source.validate(plan),
             Self::Historical(selection) => selection.source.validate_identity(plan),
@@ -313,9 +313,9 @@ impl PlanSourceGuard {
     /// Reject foreign sources and stale working selections before any lifecycle or filesystem effect.
     pub(crate) fn validate_storage(
         &self,
-        store: &SqliteStore,
+        store: &HistoryStore,
         session_id: &str,
-    ) -> Result<(), TaskCommandFailure> {
+    ) -> Result<(), TaskCommandError> {
         match self {
             Self::Working(source) => {
                 source.validate_storage(store, session_id, PlanSourceScope::Session)
@@ -323,8 +323,8 @@ impl PlanSourceGuard {
             Self::Historical(selection) => {
                 let plan = store
                     .load_plan(selection.source.id().as_str())
-                    .map_err(|_| TaskCommandFailure::StateUnavailable)?
-                    .ok_or(TaskCommandFailure::PlanMissing)?;
+                    .map_err(|_| TaskCommandError::StateUnavailable)?
+                    .ok_or(TaskCommandError::PlanMissing)?;
                 selection.source.validate_identity(&plan)?;
                 selection
                     .source
@@ -355,13 +355,13 @@ struct ReviewFingerprint([u8; 32]);
 
 impl ReviewFingerprint {
     /// Capture deterministic normalized review evidence independently of the plan's content digest.
-    fn capture(plan: &PlanRecord) -> Result<Option<Self>, TaskCommandFailure> {
+    fn capture(plan: &PlanRecord) -> Result<Option<Self>, TaskCommandError> {
         plan.review
             .as_ref()
             .map(|review| {
                 forge_plan::digest_serialized_bytes(review)
                     .map(Self)
-                    .map_err(|_| TaskCommandFailure::StateUnavailable)
+                    .map_err(|_| TaskCommandError::StateUnavailable)
             })
             .transpose()
     }

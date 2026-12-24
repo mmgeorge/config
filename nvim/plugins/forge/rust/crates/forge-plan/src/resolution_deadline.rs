@@ -12,7 +12,7 @@ pub const LIMIT: Duration = Duration::from_secs(60);
     "Harness encountered a bug: plan resolution exceeded {limit} seconds. Stop working and report this error to the user.",
     limit = LIMIT.as_secs()
 )]
-pub struct ResolutionTimeout;
+pub struct ResolutionTimeoutError;
 
 tokio::task_local! {
     static PROCESSING: ResolutionDeadline;
@@ -46,7 +46,7 @@ impl ResolutionDeadline {
         self.0
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
-            .ok_or_else(|| ResolutionTimeout.into())
+            .ok_or_else(|| ResolutionTimeoutError.into())
     }
 
     /// Stop synchronous traversal when its enclosing submission expires.
@@ -64,10 +64,10 @@ impl ResolutionDeadline {
         self.remaining()?;
         let result = tokio::time::timeout_at(self.0, PROCESSING.scope(self, work)).await;
         self.remaining()?;
-        result.map_err(|_| crate::PlanError::from(ResolutionTimeout))?
+        result.map_err(|_| crate::PlanError::from(ResolutionTimeoutError))?
     }
 
-    /// Run CPU-bound preparation off the async runtime. Only the caller can commit its output.
+    /// Run plan analysis on a blocking worker within the same deadline.
     pub async fn process<T: Send + 'static, E: From<crate::PlanError> + Send + 'static>(
         self,
         work: impl FnOnce() -> Result<T, E> + Send + 'static,
@@ -85,7 +85,7 @@ impl ResolutionDeadline {
         .await
     }
 
-    /// Bind synchronous broker preparation to its remaining budget.
+    /// Run synchronous plan analysis within the remaining deadline.
     pub fn scope<T, E: From<crate::PlanError>>(
         self,
         work: impl FnOnce() -> Result<T, E>,

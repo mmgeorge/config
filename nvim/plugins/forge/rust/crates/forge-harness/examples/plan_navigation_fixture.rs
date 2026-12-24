@@ -3,7 +3,7 @@
 //! Seeds a disposable mock Harness session with real captured language fixtures.
 
 use forge_harness::error::{Context, Result};
-use forge_harness::history::SqliteStore;
+use forge_harness::history::HistoryStore;
 use forge_harness::session::planning::{
     DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore,
 };
@@ -172,7 +172,7 @@ fn main() -> Result<()> {
     document.design = Some(design);
     document.version += 1;
     files.create_working_document(session, plan, &document)?;
-    let mut store = SqliteStore::open(&data)?;
+    let mut store = HistoryStore::open(&data)?;
     let mut record = store
         .load_plan(plan)?
         .context("mock plan record is missing")?;

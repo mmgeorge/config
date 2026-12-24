@@ -41,7 +41,7 @@ static CONTROL_TOOL_VALIDATOR_MAP: OnceLock<HashMap<&'static str, ControlToolVal
 
 /// The untrusted portion of a tool call, shared by MCP, provider admission,
 /// and retry comparison. Only this boundary retains the original JSON instance
-/// because JSON Schema must diagnose malformed input before any typed projection.
+/// because JSON Schema must diagnose malformed input before any typed view.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ToolRequest {
     name: String,

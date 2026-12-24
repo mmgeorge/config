@@ -1,7 +1,7 @@
 use crate::failure::{Context, Result};
 use copilot_sdk::SessionEvent;
 use copilot_sdk::subscription::RecvErrorKind;
-use forge_provider_api::lifecycle::ExecutionFault;
+use forge_provider_api::lifecycle::ExecutionError;
 use forge_provider_runtime::error::now_ms;
 use std::{sync::Arc, time::Instant};
 
@@ -38,7 +38,7 @@ impl ObservationTimes {
             .or_insert_with(|| (now_ms(), Instant::now()));
     }
     /// Get the original native receipt time without charging later queue or decoder waits.
-    pub(crate) fn observed_at(&self, event: &SessionEvent) -> i64 {
+    pub(crate) fn received_at_ms(&self, event: &SessionEvent) -> i64 {
         self.receipt_time(event).0
     }
 
@@ -80,13 +80,13 @@ pub struct SessionEventStream {
 impl SessionEventStream {
     /// Subscribe before starting work and retain only events needed by this consumer.
     pub fn new(
-        session: &Arc<crate::handle::CopilotSession>,
+        session: &Arc<crate::thread::CopilotThread>,
         accepts: fn(&SessionEvent) -> bool,
         harness_session_id: String,
     ) -> Self {
         Self::from_subscription(
-            session.inner.subscribe(),
-            session.id().to_string(),
+            session.sdk_session.subscribe(),
+            session.native_session_id(),
             accepts,
             harness_session_id,
             StartupState::Finished(StartupOutcome::Started),
@@ -108,7 +108,7 @@ impl SessionEventStream {
         let observation_times = ObservationTimes::default();
         let observations = observation_times.clone();
         let task = tokio::spawn(async move {
-            let result: std::result::Result<(), ExecutionFault> = async {
+            let result: std::result::Result<(), ExecutionError> = async {
                 loop {
                     let event = match subscription.recv().await {
                         Ok(event) => event,
@@ -127,15 +127,15 @@ impl SessionEventStream {
                             }
                             let (failure, diagnostic) = match error.kind() {
                                 RecvErrorKind::Lagged(_) => (
-                                    forge_provider_api::lifecycle::ExecutionFault::EventStreamOverflow,
+                                    forge_provider_api::lifecycle::ExecutionError::EventStreamOverflow,
                                     "Copilot event subscription overflowed",
                                 ),
                                 RecvErrorKind::Closed => (
-                                    forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed,
+                                    forge_provider_api::lifecycle::ExecutionError::EventStreamClosed,
                                     "Copilot event subscription closed unexpectedly",
                                 ),
                                 _ => (
-                                    forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
+                                    forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
                                     "Copilot event subscription failed",
                                 ),
                             };

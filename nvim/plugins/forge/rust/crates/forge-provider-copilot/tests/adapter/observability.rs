@@ -1,6 +1,6 @@
 use copilot_sdk::session_events as native;
 use forge_provider_api::{
-    ItemCompletion, ItemEvent, ProviderConnectionEvent, ProviderEvent, ProviderFailureKind,
+    FinishedItem, ItemEvent, ProviderConnectionEvent, ProviderEvent, ProviderErrorKind,
     ProviderNoticeSeverity, ProviderWarningKind, ToolOutcome, TurnEvent, provider::Provider,
 };
 
@@ -8,7 +8,7 @@ use crate::{completed_turn_events, support, test_peer};
 use test_peer::{Empty, Outbound, Request, notification};
 
 #[tokio::test(start_paused = true)]
-async fn conflicting_tool_reports_correct_the_result_without_a_second_completion() {
+async fn conflicting_tool_reports_correct_the_result_without_a_second_end_event() {
     use forge_provider_api::ToolItemEvent;
 
     let events = run_turn(|session| {
@@ -49,7 +49,7 @@ async fn conflicting_tool_reports_correct_the_result_without_a_second_completion
         .filter_map(|event| match event {
             ProviderEvent::Item {
                 event:
-                    event @ (ItemEvent::Completed(ItemCompletion::ToolCall(_))
+                    event @ (ItemEvent::Completed(FinishedItem::ToolCall(_))
                     | ItemEvent::Tool {
                         event: ToolItemEvent::OutcomeUnconfirmed,
                     }),
@@ -60,7 +60,7 @@ async fn conflicting_tool_reports_correct_the_result_without_a_second_completion
         .collect::<Vec<_>>();
     assert!(
         matches!(results.as_slice(), [
-        ItemEvent::Completed(ItemCompletion::ToolCall(result)),
+        ItemEvent::Completed(FinishedItem::ToolCall(result)),
         ItemEvent::Tool { event: ToolItemEvent::OutcomeUnconfirmed }
     ] if result.outcome == ToolOutcome::Succeeded),
         "{results:?}"
@@ -98,7 +98,7 @@ async fn empty_model_does_not_discard_turn_end() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn empty_usage_does_not_prevent_completion() {
+async fn empty_usage_preserves_the_turn_result() {
     let events = run_turn(empty_usage).await;
     let input_counts: Vec<_> = events.iter().filter_map(|event| {
         if let ProviderEvent::Turn { event: TurnEvent::Usage(report), .. } = event {
@@ -110,11 +110,11 @@ async fn empty_usage_does_not_prevent_completion() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn malformed_message_delta_does_not_prevent_completion() {
+async fn malformed_message_delta_preserves_the_turn_result() {
     let events = run_turn(malformed_message_delta).await;
     assert!(events.iter().any(|event| matches!(
         event,
-        ProviderEvent::Item { event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), .. }
+        ProviderEvent::Item { event: ItemEvent::Completed(FinishedItem::AgentMessage(message)), .. }
             if message.text.as_str() == "Native answer"
     )));
 }
@@ -131,7 +131,7 @@ async fn native_notices_keep_severity_and_rewind_stays_silent() {
         }
         _ => None,
     }).collect();
-    use ProviderFailureKind::{ContextLimit, Rejected, Runtime, Unknown};
+    use ProviderErrorKind::{ContextLimit, Rejected, Runtime, Unknown};
     use ProviderNoticeSeverity::{Error, Info, Warning};
     assert_eq!(notices, [
         (Warning, Runtime, "Copilot model request (meadow) failed with HTTP 503"),
@@ -159,7 +159,7 @@ async fn intent_retry_and_hosted_tool_progress_reach_the_active_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn tool_completion_without_success_retains_an_unknown_result() {
+async fn tool_end_without_success_retains_an_unknown_result() {
     let events = run_turn(|session| {
         let start = native::ToolExecutionStartData {
             tool_call_id: "sample-clay".into(),
@@ -187,7 +187,7 @@ async fn tool_completion_without_success_retains_an_unknown_result() {
     assert!(events.iter().any(|event| matches!(
         event,
         ProviderEvent::Item {
-            event: ItemEvent::Completed(ItemCompletion::ToolCall(result)),
+            event: ItemEvent::Completed(FinishedItem::ToolCall(result)),
             ..
         } if result.outcome == ToolOutcome::Unknown
     )));
@@ -198,9 +198,9 @@ async fn sandbox_denial_names_the_refused_resource_on_the_tool() {
     let events = run_turn(denied_tool).await;
     let reason = events.iter().find_map(|event| {
         if let ProviderEvent::Item {
-            event: ItemEvent::Completed(ItemCompletion::FileChange(completion)), ..
+            event: ItemEvent::Completed(FinishedItem::FileChange(snapshot)), ..
         } = event
-            && let ToolOutcome::Denied { reason } = &completion.outcome
+            && let ToolOutcome::Denied { reason } = &snapshot.outcome
         {
             return Some(reason.as_str());
         }
@@ -233,7 +233,7 @@ async fn mcp_connection_failure_reaches_an_idle_binding() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn compaction_summary_waits_for_completion_and_survives_it() {
+async fn compaction_summary_is_retained_after_the_turn_ends() {
     let (provider, mut opened, _root, peer) = support::open(
         tempfile::tempdir().unwrap(), None, support::session_reply,
     ).await;

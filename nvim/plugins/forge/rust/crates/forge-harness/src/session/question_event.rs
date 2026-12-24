@@ -1,15 +1,15 @@
-//! Carry validated user decisions and scoped tool question mutations to the exchange owner.
+//! Validate question decisions and bind tool changes to their provider invocation.
 
 use std::sync::Arc;
 
 use crate::session::questions::{
-    LocalQuestionWait, QuestionAction, QuestionCommand, QuestionController, QuestionDraft,
+    LocalQuestionWait, QuestionAction, QuestionCommand, SessionQuestions, QuestionDraft,
     QuestionId, QuestionOrigin, QuestionSnapshot,
 };
 use crate::session::tasks::Task;
-use crate::session::tasks::TaskAuthority;
+use crate::session::tasks::TaskCallbackPermit;
 
-/// Bind question tool effects to one authenticated invocation and provider-assigned tool call.
+/// Bind question tool changes to one authenticated invocation and provider-assigned tool call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct QuestionToolCall {
     scope: crate::session::provider::InvocationScope,
@@ -32,7 +32,7 @@ impl QuestionToolCall {
             saved_tool_id: None,
         }
     }
-    /// Get the invocation whose current admission gate must authorize new effects.
+    /// Get the invocation that authorizes new question changes.
     pub(crate) fn scope(&self) -> &crate::session::provider::InvocationScope {
         &self.scope
     }
@@ -40,7 +40,7 @@ impl QuestionToolCall {
     pub(crate) fn item_id(&self) -> Option<&forge_provider_api::ItemId> {
         self.item_id.as_ref()
     }
-    /// Get the committed tool row if its native observation has already reached the owner.
+    /// Get the saved tool row if the session has processed the provider event.
     pub(crate) fn saved_tool_id(&self) -> Option<i64> {
         self.saved_tool_id
     }
@@ -71,32 +71,26 @@ impl QuestionOperationId {
     }
 }
 
-/// Distinguish user-owned decisions from model-owned question discussion and content changes.
-enum ChangeSource {
-    User,
+/// Keep a question mutation paired with the actor allowed to commit it.
+pub(crate) struct QuestionChange {
+    mutation: QuestionMutation,
+}
+
+enum QuestionMutation {
+    User(QuestionCommand),
+    Batch(crate::session::questions::QuestionBatch),
     Tool {
-        authority: Box<TaskAuthority>,
+        command: QuestionCommand,
+        permit: Box<TaskCallbackPermit>,
         call: QuestionToolCall,
     },
 }
 
-/// Keep an allowed question action paired with the scope that may commit it.
-pub(crate) struct QuestionChange {
-    mutation: QuestionMutation,
-    source: ChangeSource,
-}
-
-enum QuestionMutation {
-    Single(QuestionCommand),
-    Batch(crate::session::questions::QuestionBatch),
-}
-
 impl QuestionChange {
-    /// Admit one validated set of user decisions to the same owner boundary as single answers.
+    /// Admit one validated set of user decisions through the same queue as single answers.
     pub(crate) fn batch(batch: crate::session::questions::QuestionBatch) -> Self {
         Self {
             mutation: QuestionMutation::Batch(batch),
-            source: ChangeSource::User,
         }
     }
 
@@ -113,15 +107,14 @@ impl QuestionChange {
         }
         Self::validate(&command)?;
         Ok(Self {
-            mutation: QuestionMutation::Single(command),
-            source: ChangeSource::User,
+            mutation: QuestionMutation::User(command),
         })
     }
 
-    /// Create a model-owned mutation with the original task and permission authority retained.
+    /// Create a question change with the original task callback permit.
     pub(crate) fn tool(
         command: QuestionCommand,
-        authority: TaskAuthority,
+        permit: TaskCallbackPermit,
         call: QuestionToolCall,
     ) -> Result<Self, QuestionEventError> {
         if command.operation_id != call.operation_id().as_str() {
@@ -138,79 +131,82 @@ impl QuestionChange {
         }
         Self::validate(&command)?;
         Ok(Self {
-            mutation: QuestionMutation::Single(command),
-            source: ChangeSource::Tool {
-                authority: Box::new(authority),
+            mutation: QuestionMutation::Tool {
+                command,
+                permit: Box::new(permit),
                 call,
             },
         })
     }
 
-    /// Replay the original committed mutation before a new-effect admission gate.
+    /// Replay the original committed mutation before checking whether the tool can write.
     pub(super) fn replay(
         &self,
-        controller: &QuestionController,
+        store: &SessionQuestions,
     ) -> Result<Option<QuestionSnapshot>, QuestionEventError> {
         match &self.mutation {
-            QuestionMutation::Single(command) => controller.replay_mutation(command),
-            QuestionMutation::Batch(batch) => controller.replay_batch(batch),
+            QuestionMutation::User(command) | QuestionMutation::Tool { command, .. } => {
+                store.replay_mutation(command)
+            }
+            QuestionMutation::Batch(batch) => store.replay_batch(batch),
         }
         .map_err(QuestionEventError::Replay)
     }
 
-    /// Get invocation authority for model-owned mutations; user decisions remain independent events.
+    /// Get the tool call that requested the change, if any.
     pub(super) fn tool_call(&self) -> Option<&QuestionToolCall> {
-        match &self.source {
-            ChangeSource::User => None,
-            ChangeSource::Tool { call, .. } => Some(call),
+        match &self.mutation {
+            QuestionMutation::User(_) | QuestionMutation::Batch(_) => None,
+            QuestionMutation::Tool { call, .. } => Some(call),
         }
     }
 
-    /// Commit under the owner's mutation boundary and the tool's captured authority where applicable.
-    pub(super) fn apply(
+    /// Apply a new change after the session has checked for a retry.
+    pub(super) fn apply_new(
         self,
-        controller: &QuestionController,
-        tasks: &Arc<crate::session::tasks::SessionTaskController>,
+        store: &SessionQuestions,
+        tasks: &Arc<crate::session::tasks::SessionTasks>,
     ) -> Result<QuestionSnapshot, QuestionEventError> {
-        if let Some(snapshot) = self.replay(controller)? {
-            return Ok(snapshot);
-        }
-        match (self.source, self.mutation) {
-            (ChangeSource::User, QuestionMutation::Single(command)) => {
-                controller.apply(command).map_err(QuestionEventError::State)
+        match self.mutation {
+            QuestionMutation::User(command) => {
+                store.apply(command).map_err(QuestionEventError::State)
             }
-            (ChangeSource::User, QuestionMutation::Batch(batch)) => controller
-                .apply_batch(batch)
-                .map_err(QuestionEventError::State),
-            (ChangeSource::Tool { .. }, QuestionMutation::Batch(_)) => {
-                Err(QuestionEventError::InvalidAction)
+            QuestionMutation::Batch(batch) => {
+                store.apply_batch(batch).map_err(QuestionEventError::State)
             }
-            (ChangeSource::Tool { authority, call: _ }, QuestionMutation::Single(command)) => {
-                if !authority.belongs_to(tasks) {
-                    return Err(QuestionEventError::ForeignScope);
-                }
-                let questions = controller.snapshot().map_err(QuestionEventError::State)?;
-                let question = questions
-                    .questions
-                    .iter()
-                    .find(|question| question.id == command.question_id)
-                    .ok_or(QuestionEventError::TargetMissing)?;
-                if question.task_id.as_deref()
-                    != authority
-                        .task_id()
-                        .map(crate::session::tasks::TaskId::as_str)
-                {
-                    return Err(QuestionEventError::ForeignScope);
-                }
-                authority
-                    .commit(|| Ok(controller.apply(command)))
-                    .map_err(QuestionEventError::Authority)?
-                    .map_err(QuestionEventError::State)
+            QuestionMutation::Tool { command, permit, .. } => {
+                Self::apply_tool(store, tasks, command, &permit)
             }
         }
     }
 
-    /// Reject incomplete identities/revisions before they enter owner intake.
+    fn apply_tool(
+        store: &SessionQuestions,
+        tasks: &Arc<crate::session::tasks::SessionTasks>,
+        command: QuestionCommand,
+        permit: &TaskCallbackPermit,
+    ) -> Result<QuestionSnapshot, QuestionEventError> {
+        if !permit.belongs_to(tasks) {
+            return Err(QuestionEventError::ForeignScope);
+        }
+        let questions = store.snapshot();
+        let question = questions
+            .questions
+            .iter()
+            .find(|question| question.id == command.question_id)
+            .ok_or(QuestionEventError::TargetMissing)?;
+        if question.task_id.as_deref()
+            != permit.task_id().map(crate::session::tasks::TaskId::as_str)
+        {
+            return Err(QuestionEventError::ForeignScope);
+        }
+        permit
+            .while_current(|| Ok(store.apply(command)))
+            .map_err(QuestionEventError::TaskPermit)?
+            .map_err(QuestionEventError::State)
+    }
+
+    /// Reject incomplete identities/revisions before queuing the mutation.
     fn validate(command: &QuestionCommand) -> Result<(), QuestionEventError> {
         if command.operation_id.trim().is_empty() || command.revision == 0 {
             return Err(QuestionEventError::InvalidRequest);
@@ -228,6 +224,15 @@ pub(crate) enum QuestionCreationOrigin {
     Discussion,
 }
 
+impl QuestionCreationOrigin {
+    fn question_origin(self, task: Option<&Task>) -> QuestionOrigin<'_> {
+        match self {
+            Self::Workflow => task.map_or(QuestionOrigin::Chat, QuestionOrigin::Task),
+            Self::Discussion => QuestionOrigin::Discussion(task),
+        }
+    }
+}
+
 /// Retain one tool's immutable question creation and revocable task/permission scope.
 pub(crate) struct QuestionCreation {
     operation: QuestionOperationId,
@@ -235,19 +240,19 @@ pub(crate) struct QuestionCreation {
     task: Option<Task>,
     drafts: Vec<QuestionDraft>,
     origin: QuestionCreationOrigin,
-    authority: TaskAuthority,
+    permit: TaskCallbackPermit,
     call: Option<QuestionToolCall>,
 }
 
 impl QuestionCreation {
-    /// Create authenticated question input before waiting for owner admission.
+    /// Create authenticated question input before queuing the request.
     pub(crate) fn from_tool(
         call: QuestionToolCall,
         exchange: crate::session::provider::ExchangeId,
         task: Option<Task>,
         drafts: Vec<QuestionDraft>,
         origin: QuestionCreationOrigin,
-        authority: TaskAuthority,
+        permit: TaskCallbackPermit,
     ) -> Result<Self, QuestionEventError> {
         if call.scope.exchange_id != exchange {
             return Err(QuestionEventError::ForeignScope);
@@ -258,13 +263,13 @@ impl QuestionCreation {
             task,
             drafts,
             origin,
-            authority,
+            permit,
         )?;
         creation.call = Some(call);
         Ok(creation)
     }
 
-    /// Create local fixture input without granting production tool admission authority.
+    /// Create test input without a provider tool call.
     #[cfg(test)]
     pub(crate) fn new(
         operation: QuestionOperationId,
@@ -272,9 +277,9 @@ impl QuestionCreation {
         task: Option<Task>,
         drafts: Vec<QuestionDraft>,
         origin: QuestionCreationOrigin,
-        authority: TaskAuthority,
+        permit: TaskCallbackPermit,
     ) -> Result<Self, QuestionEventError> {
-        Self::new_inner(operation, exchange, task, drafts, origin, authority)
+        Self::new_inner(operation, exchange, task, drafts, origin, permit)
     }
 
     /// Validate shared question payload independently of invocation admission.
@@ -284,7 +289,7 @@ impl QuestionCreation {
         task: Option<Task>,
         drafts: Vec<QuestionDraft>,
         origin: QuestionCreationOrigin,
-        authority: TaskAuthority,
+        permit: TaskCallbackPermit,
     ) -> Result<Self, QuestionEventError> {
         if exchange.as_str().trim().is_empty()
             || drafts.is_empty()
@@ -294,7 +299,7 @@ impl QuestionCreation {
         {
             return Err(QuestionEventError::InvalidRequest);
         }
-        if task.as_ref().map(|task| &task.id) != authority.task_id() {
+        if task.as_ref().map(|task| &task.id) != permit.task_id() {
             return Err(QuestionEventError::ForeignScope);
         }
         Ok(Self {
@@ -303,12 +308,12 @@ impl QuestionCreation {
             task,
             drafts,
             origin,
-            authority,
+            permit,
             call: None,
         })
     }
 
-    /// Get authenticated tool authority; unscoped fixtures cannot authorize production effects.
+    /// Get the authenticated tool call behind this question.
     pub(super) fn call(&self) -> Option<&QuestionToolCall> {
         self.call.as_ref()
     }
@@ -321,16 +326,16 @@ impl QuestionCreation {
         self
     }
 
-    /// Read the original result before any new-effect gate; a retry never republishes questions.
+    /// Read previously created question ids without republishing them.
     pub(super) fn replay(
         &self,
-        controller: &QuestionController,
+        store: &SessionQuestions,
     ) -> Result<Option<Vec<QuestionId>>, QuestionEventError> {
-        controller
+        store
             .replay_creation(
                 self.operation.as_str(),
                 self.exchange.as_str(),
-                self.question_origin(),
+                self.origin.question_origin(self.task.as_ref()),
                 &self.drafts,
             )
             .map_err(QuestionEventError::Replay)
@@ -339,9 +344,9 @@ impl QuestionCreation {
     /// Replay a blocking creation whose answer destination is the original tool call.
     pub(super) fn replay_wait(
         &self,
-        controller: &QuestionController,
+        store: &SessionQuestions,
     ) -> Result<Option<Vec<QuestionId>>, QuestionEventError> {
-        controller
+        store
             .replay_creation(
                 self.operation.as_str(),
                 self.exchange.as_str(),
@@ -351,104 +356,70 @@ impl QuestionCreation {
             .map_err(QuestionEventError::Replay)
     }
 
-    /// Get the question domain attribution without exposing mutable task authority.
-    fn question_origin(&self) -> QuestionOrigin<'_> {
-        match self.origin {
-            QuestionCreationOrigin::Workflow => self
-                .task
-                .as_ref()
-                .map_or(QuestionOrigin::Chat, QuestionOrigin::Task),
-            QuestionCreationOrigin::Discussion => QuestionOrigin::Discussion(self.task.as_ref()),
-        }
-    }
-
-    /// Publish asynchronous questions only while the captured task/permission authority remains current.
+    /// Publish asynchronous questions while the original task callback permit is current.
     pub(super) fn publish(
         mut self,
-        controller: &QuestionController,
-        services: &super::services::ExecutionServices,
+        services: &super::services::SessionServices,
     ) -> Result<Vec<QuestionId>, QuestionEventError> {
         self.prepare_source(services)?;
-        self.authority
-            .commit(|| {
-                Ok(controller.ask_with_tool(
+        self.permit
+            .while_current(|| {
+                Ok(services.observer.questions.ask_with_tool(
                     self.operation.as_str(),
                     self.exchange.as_str(),
-                    match self.origin {
-                        QuestionCreationOrigin::Workflow => self
-                            .task
-                            .as_ref()
-                            .map_or(QuestionOrigin::Chat, QuestionOrigin::Task),
-                        QuestionCreationOrigin::Discussion => {
-                            QuestionOrigin::Discussion(self.task.as_ref())
-                        }
-                    },
+                    self.origin.question_origin(self.task.as_ref()),
                     self.drafts,
                     self.call.as_ref(),
                 ))
             })
-            .map_err(QuestionEventError::Authority)?
+            .map_err(QuestionEventError::TaskPermit)?
             .map_err(QuestionEventError::State)
     }
 
-    /// Prepare publication with local rollback custody; the driver installs retirement before replying.
+    /// Publish blocking questions and keep their registration until the session adopts it.
     pub(super) fn prepare_wait(
         mut self,
-        controller: &Arc<QuestionController>,
-        services: &super::services::ExecutionServices,
+        services: &super::services::SessionServices,
     ) -> Result<LocalQuestionWait, QuestionEventError> {
-        for draft in &mut self.drafts {
-            draft.requirement = crate::session::questions::QuestionRequirement::Required;
-        }
-        if let Some(ids) = self.replay_wait(controller)? {
-            return controller
-                .replay_tool_wait(ids)
-                .map_err(QuestionEventError::State);
-        }
+        let store = &services.observer.questions;
         self.prepare_source(services)?;
-        if matches!(self.origin, QuestionCreationOrigin::Workflow)
-            && controller
-                .snapshot()
-                .map_err(QuestionEventError::State)?
-                .required_pending()
+        if matches!(self.origin, QuestionCreationOrigin::Workflow) && store.snapshot().required_pending()
         {
             return Err(QuestionEventError::RequiredPending);
         }
-        for draft in &mut self.drafts {
-            draft.requirement = crate::session::questions::QuestionRequirement::Required;
-        }
-        controller
+        store
             .prepare_tool_wait(
                 self.operation.as_str(),
                 self.exchange.as_str(),
                 self.task.as_ref(),
                 self.drafts,
-                Some(&self.authority),
+                Some(&self.permit),
                 self.call.as_ref(),
             )
             .map_err(QuestionEventError::State)
     }
 
-    /// Reject foreign or completed source exchanges before any waiting destination or question is created.
+    /// Check the source exchange and save the originating tool row id when available.
     fn prepare_source(
         &mut self,
-        services: &super::services::ExecutionServices,
+        services: &super::services::SessionServices,
     ) -> Result<(), QuestionEventError> {
-        if !self.authority.belongs_to(&services.tasks) {
+        if !self.permit.belongs_to(&services.tasks) {
             return Err(QuestionEventError::ForeignScope);
         }
-        self.authority
+        self.permit
             .validate_scope()
-            .map_err(QuestionEventError::Authority)?;
-        let presentation = services.presentation.lock().map_err(|_| {
+            .map_err(QuestionEventError::TaskPermit)?;
+        let observer = &services.observer;
+        let timeline = observer.timeline.lock().map_err(|_| {
             QuestionEventError::State(crate::error::HarnessError::Rejected(
-                "session presentation lock poisoned".to_owned(),
+                "session timeline lock poisoned".to_owned(),
             ))
         })?;
-        let source = presentation
-            .resident_exchange(self.exchange.as_str())
+        let source = timeline
+            .exchange(self.exchange.as_str())
             .ok_or(QuestionEventError::TargetMissing)?;
-        if source.session_id != services.observer.session_id() {
+        if source.session_id != observer.session_id() {
             return Err(QuestionEventError::ForeignScope);
         }
         if source.is_finished() {
@@ -470,14 +441,14 @@ impl QuestionCreation {
 pub(crate) enum QuestionEventError {
     /// The durable authenticated call receipt rejected replay or could not be reconstructed.
     #[error(transparent)]
-    Replay(crate::session::questions::QuestionCreationReplayError),
+    Replay(crate::session::questions::QuestionReplayError),
     /// A revision-scoped plan answer failed before its result could be returned.
     #[error(transparent)]
     PlanAnswer(crate::session::planning::PlanQuestionAnswerError),
-    /// The owner cannot admit another live destination without retiring an existing wait.
+    /// The session has no space for another live wait.
     #[error("question wait capacity is exhausted")]
     WaitCapacity,
-    /// The callback controller or question attribution differs from the receiving session/task.
+    /// The callback or question belongs to another session or task.
     #[error("question event belongs to another session or task scope")]
     ForeignScope,
     /// The selected question or originating exchange is absent from this session.
@@ -495,21 +466,21 @@ pub(crate) enum QuestionEventError {
     /// An ingress identity, revision, or required question field is empty or invalid.
     #[error("question event requires valid identities and revisions")]
     InvalidRequest,
-    /// New tool effects are fenced while invocation admission or durable storage is unavailable.
+    /// The invocation cannot write while admission or storage is unavailable.
     #[error("question tool admission is closed for this invocation")]
     AdmissionClosed,
-    /// No live owner can admit this event; no question mutation was started by this send.
+    /// The session closed before accepting the event.
     #[error("question mutation owner is closed")]
-    OwnerClosed,
-    /// Bounded owner intake rejected this event before admission.
+    SessionClosed,
+    /// The session queue rejected the event before accepting it.
     #[error("question mutation intake is full")]
     QueueFull,
     /// The event was admitted but its response was lost; this is not proof that no mutation committed.
     #[error("question mutation result was not observed")]
-    ObservationLost,
-    /// Captured task generation or permission authority was revoked before mutation.
+    ReplyLost,
+    /// The original task callback permit was revoked before the change.
     #[error("question tool authority is no longer available")]
-    Authority(#[source] crate::error::HarnessError),
+    TaskPermit(#[source] crate::error::HarnessError),
     /// The legacy question store rejected or failed the mutation; preserve its cause for local diagnosis.
     #[error("question mutation could not be committed")]
     State(#[source] crate::error::HarnessError),
@@ -526,12 +497,12 @@ impl QuestionEventError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Replay(
-                crate::session::questions::QuestionCreationReplayError::IdentityConflict,
+                crate::session::questions::QuestionReplayError::IdentityConflict,
             ) => "question_call_conflict",
-            Self::Replay(crate::session::questions::QuestionCreationReplayError::Incomplete) => {
+            Self::Replay(crate::session::questions::QuestionReplayError::Incomplete) => {
                 "question_receipt_incomplete"
             }
-            Self::Replay(crate::session::questions::QuestionCreationReplayError::State(_)) => {
+            Self::Replay(crate::session::questions::QuestionReplayError::State(_)) => {
                 "question_receipt_unavailable"
             }
             Self::PlanAnswer(error) => error.code(),
@@ -543,10 +514,10 @@ impl QuestionEventError {
             Self::InvalidAction => "question_action_not_allowed",
             Self::InvalidRequest => "question_event_invalid",
             Self::AdmissionClosed => "question_tool_admission_closed",
-            Self::OwnerClosed => "question_owner_closed",
+            Self::SessionClosed => "question_owner_closed",
             Self::QueueFull => "question_event_queue_full",
-            Self::ObservationLost => "question_event_observation_lost",
-            Self::Authority(_) => "question_authority_unavailable",
+            Self::ReplyLost => "question_event_observation_lost",
+            Self::TaskPermit(_) => "question_authority_unavailable",
             Self::State(_) => "question_mutation_failed",
         }
     }

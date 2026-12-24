@@ -32,7 +32,7 @@ pub async fn collect(
     syntax: &Arc<SourceAnalysis>,
     request: &GenerationInput,
 ) -> Result<CommitContext> {
-    let background = crate::generation::BackgroundContext::read(store, &request.workspace).await?;
+    let background = crate::background::BackgroundContext::read(store, &request.workspace).await?;
     let repository = store
         .open(PathBuf::from(&request.workspace))
         .await?
@@ -52,7 +52,7 @@ pub async fn collect(
         .value
         .path
         .into_iter()
-        .map(|observed| observed.change)
+        .map(|entry| entry.change)
         .collect()
     } else {
         store
@@ -307,7 +307,7 @@ pub async fn collect(
 /// Frames the current changes with the comparison point and recent history the model may borrow
 /// style from.
 fn background_comparison_prompt(
-    background: &crate::generation::BackgroundContext,
+    background: &crate::background::BackgroundContext,
     diff: &str,
 ) -> String {
     format!(

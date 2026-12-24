@@ -1,5 +1,5 @@
 use forge_github::model::GithubRepositoryId;
-use forge_github::queue::{RemoteCompletion, RemoteIntent, RemoteQueue, RemoteResource};
+use forge_github::queue::{RemoteIntent, RemoteQueue, RemoteResource};
 
 fn resource(hostname: &str, number: u64) -> RemoteResource {
     RemoteResource::new(
@@ -10,7 +10,7 @@ fn resource(hostname: &str, number: u64) -> RemoteResource {
 }
 
 #[tokio::test]
-async fn unknown_completion_rejects_waiting_writes_until_reconciliation() {
+async fn unknown_write_outcome_rejects_waiting_writes_until_reconciliation() {
     let queue = RemoteQueue::default();
     let key = resource("github.com", 1);
     let mut active = queue
@@ -45,8 +45,7 @@ async fn unknown_completion_rejects_waiting_writes_until_reconciliation() {
         .ready()
         .await
         .unwrap()
-        .complete(RemoteCompletion::Unchanged)
-        .unwrap();
+        .finish_known();
     assert!(
         queue
             .enqueue(key.clone(), RemoteIntent::Mutation, 0)
@@ -58,7 +57,7 @@ async fn unknown_completion_rejects_waiting_writes_until_reconciliation() {
         .ready()
         .await
         .unwrap()
-        .complete(RemoteCompletion::Reconciled)
+        .reconcile()
         .unwrap();
     queue
         .enqueue(key, RemoteIntent::Mutation, 0)
@@ -66,6 +65,5 @@ async fn unknown_completion_rejects_waiting_writes_until_reconciliation() {
         .ready()
         .await
         .unwrap()
-        .complete(RemoteCompletion::Confirmed)
-        .unwrap();
+        .finish_known();
 }

@@ -37,15 +37,15 @@ impl WorktreeStore {
             .context("Status needs a worktree")?;
         let mut watches = self.0.lock().expect("worktree subscriptions");
         watches.retain(|_, watch| watch.strong_count() > 0);
-        let owner = match watches.get(root).and_then(Weak::upgrade) {
-            Some(owner) => owner,
+        let watch = match watches.get(root).and_then(Weak::upgrade) {
+            Some(watch) => watch,
             None => {
-                let owner = Arc::new(WorktreeWatch::start(identity.clone())?);
-                watches.insert(root.clone(), Arc::downgrade(&owner));
-                owner
+                let watch = Arc::new(WorktreeWatch::start(identity.clone())?);
+                watches.insert(root.clone(), Arc::downgrade(&watch));
+                watch
             }
         };
-        let mut changes = owner.changes.clone();
+        let mut changes = watch.changes.clone();
         let task = tokio::spawn(async move {
             while changes.changed().await.is_ok() {
                 let failure = changes.borrow_and_update().clone();
@@ -55,14 +55,14 @@ impl WorktreeStore {
             }
         });
         Ok(Subscription {
-            _owner: owner,
+            _watch: watch,
             task,
         })
     }
 }
 
 pub(crate) struct Subscription {
-    _owner: Arc<WorktreeWatch>,
+    _watch: Arc<WorktreeWatch>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -514,9 +514,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(receive.recv().await, Some(None));
-            let owner = service.get(&id).unwrap();
-            let document = owner.lock().await;
-            let watch = Arc::downgrade(&document.watch.as_ref().unwrap()._owner);
+            let document_handle = service.get(&id).unwrap();
+            let document = document_handle.lock().await;
+            let watch = Arc::downgrade(&document.watch.as_ref().unwrap()._watch);
             subscriptions.push((id, receive, watch));
         }
         let [(first, mut left, one), (second, mut right, two)] =

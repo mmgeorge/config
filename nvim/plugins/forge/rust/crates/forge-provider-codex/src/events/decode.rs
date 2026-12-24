@@ -14,11 +14,9 @@ pub(crate) enum CodexDecodeError {
     #[error("invalid Codex collaboration item: {0}")]
     CollaborationItem(serde_json::Error),
     #[error("invalid Codex tool status")]
-    ToolStatus(#[source] InvalidCodexToolStatus),
+    ToolStatus(#[source] InvalidCodexToolStatusError),
     #[error(transparent)]
     Provider(#[from] forge_provider_api::ProviderError),
-    #[error(transparent)]
-    Delivery(#[from] forge_provider_api::events::EventDeliveryError),
 }
 
 #[derive(serde::Deserialize)]
@@ -84,7 +82,7 @@ pub(crate) fn dynamic_tool_response(text: String, success: bool) -> CallbackRepl
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid Codex tool status")]
-pub(crate) struct InvalidCodexToolStatus;
+pub(crate) struct InvalidCodexToolStatusError;
 
 /// Classify the native item representation before constructing the canonical typed start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +123,7 @@ pub enum CollabAgentTool {
     ResumeAgent,
     /// Wait for child results without changing child ownership.
     Wait,
-    /// Close a child conversation.
+    /// Close a child thread.
     CloseAgent,
     /// Send a message to an existing child.
     SendMessage,
@@ -174,7 +172,7 @@ enum CollabAgentStatus {
     Errored,
     /// The child was shut down.
     Shutdown,
-    /// The child conversation no longer exists.
+    /// The child thread no longer exists.
     NotFound,
 }
 
@@ -1060,7 +1058,7 @@ pub(crate) fn normalize_tool_activity<'native>(
 /// Decode native Codex lifecycle spellings before exposing the canonical host status.
 fn parse_tool_status(
     status: &str,
-) -> Result<forge_provider_api::ToolStatus, InvalidCodexToolStatus> {
+) -> Result<forge_provider_api::ToolStatus, InvalidCodexToolStatusError> {
     use forge_provider_api::ToolStatus;
     match status.to_ascii_lowercase().as_str() {
         "pending" | "running" | "inprogress" | "in_progress" => Ok(ToolStatus::Running),
@@ -1069,7 +1067,7 @@ fn parse_tool_status(
         "denied" | "declined" | "rejected" => Ok(ToolStatus::Denied),
         "cancelled" | "canceled" => Ok(ToolStatus::Cancelled),
         "interrupted" => Ok(ToolStatus::Interrupted),
-        _ => Err(InvalidCodexToolStatus),
+        _ => Err(InvalidCodexToolStatusError),
     }
 }
 

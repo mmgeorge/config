@@ -20,7 +20,7 @@ function M.request(workspace, prompt, ready, restore)
     end
     ready(reply.message)
   end
-  require("forge.integrations.generation").utility_config(function() return true end, function(config, reason)
+  require("forge.integrations.background_settings").utility_config(function() return true end, function(config, reason)
     if not config then named(nil, reason) return end
     rpc.repository_generation({
       operation = "worktree_branch", workspace = workspace, generation = config, prompt = prompt,

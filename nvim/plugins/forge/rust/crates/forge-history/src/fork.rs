@@ -29,14 +29,14 @@ pub enum Boundary<'target> {
         stops_at_compaction: bool,
     },
     /// The authoritative live owner already retained its most recent closed exchange pin.
-    Resident(&'target ResidentCheckpoint),
+    Checkpoint(&'target ForkCheckpoint),
     /// Inherit transcript history while opening a fresh conversation with another provider.
     Continuation,
 }
 
 /// A complete exchange and its final native checkpoint retained by its current owner.
 #[derive(Clone, Debug)]
-pub struct ResidentCheckpoint {
+pub struct ForkCheckpoint {
     pub exchange_id: i64,
     pub turn_id: i64,
     pub native: NativeBoundary,
@@ -120,7 +120,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
         ensure!(
             matches!(
                 source.parent,
-                SessionParent::Conversation | SessionParent::Fork(_)
+                SessionParent::Chat | SessionParent::Fork(_)
             ),
             "only a root chat or a fork can fork to another provider"
         );
@@ -163,7 +163,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
             )
         }
         Boundary::Fresh => (None, None, None),
-        Boundary::Resident(checkpoint) => {
+        Boundary::Checkpoint(checkpoint) => {
             ensure!(
                 source.provider_thread_id.as_deref()
                     == Some(checkpoint.native.provider_session_id.as_str()),
@@ -224,11 +224,11 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
             let inherited = fork_lineage::inherited_exchanges(connection, source_id)?
                 .into_iter()
                 .find(|(_, id)| *id == exchange);
-            let owner = inherited
+            let ancestor_session = inherited
                 .as_ref()
-                .map_or(source_id, |(owner, _)| owner.as_str());
+                .map_or(source_id, |(ancestor_session, _)| ancestor_session.as_str());
             ensure!(
-                fork_lineage::checkpoint_source(connection, source_id, owner)? == source_id,
+                fork_lineage::checkpoint_source(connection, source_id, ancestor_session)? == source_id,
                 "this exchange has no checkpoint in the source provider conversation"
             );
             let turn = connection
@@ -244,13 +244,13 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                          AND last.agent_id IS NULL
                        ORDER BY last.requested_at_ms DESC, last.id DESC LIMIT 1
                    )",
-                    params![row_id(turn_id)?, exchange, owner, inherited.is_some()],
+                    params![row_id(turn_id)?, exchange, ancestor_session, inherited.is_some()],
                     read_turn,
                 )
                 .optional()?;
             let turn = match turn {
                 Some(turn) => turn,
-                None => invalid_historical_boundary(connection, owner, exchange)?,
+                None => invalid_historical_boundary(connection, ancestor_session, exchange)?,
             };
             let pin = turn.id;
             let rendered_boundary = turn.rendered_boundary;
@@ -277,10 +277,10 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
 
 fn invalid_historical_boundary(
     connection: &Connection,
-    owner: &str,
+    ancestor_session: &str,
     exchange_id: i64,
 ) -> Result<SelectedTurn> {
-    let recorded_owner = connection
+    let stored_session_id = connection
         .query_row(
             "SELECT session_id FROM exchange WHERE id = ?1",
             [exchange_id],
@@ -288,7 +288,7 @@ fn invalid_historical_boundary(
         )
         .optional()?;
     ensure!(
-        recorded_owner.as_deref() == Some(owner),
+        stored_session_id.as_deref() == Some(ancestor_session),
         "selected exchange is outside session history"
     );
     crate::bail!(
@@ -385,10 +385,10 @@ fn inherited_tip(
         [pin],
         |row| Ok((read_turn(row)?, row.get::<_, String>(4)?)),
     ).optional()?;
-    let Some((turn, owner)) = pinned else {
+    let Some((turn, ancestor_session)) = pinned else {
         return Ok(None);
     };
-    Ok((fork_lineage::checkpoint_source(connection, source, &owner)? == source).then_some(turn))
+    Ok((fork_lineage::checkpoint_source(connection, source, &ancestor_session)? == source).then_some(turn))
 }
 
 /// Find the newest finished turn in visible history, optionally requiring a native checkpoint.

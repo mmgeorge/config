@@ -1,5 +1,5 @@
-//! Resolve a projected row back to file-local, zero-context edits.
-use crate::source_projection::SourceDiffProjection;
+//! Resolve a display row back to file-local, zero-context edits.
+use crate::source_diff::SourceDiffView;
 use forge_diff::{DisplayRow, RawHunkId};
 use forge_syntax::source::{SourceCoordinate, SourceSide};
 use std::ops::Range;
@@ -13,8 +13,8 @@ pub struct EditTarget {
     pub replacement: Option<(Range<usize>, Range<usize>)>,
 }
 
-impl SourceDiffProjection {
-    /// Use the row delivered by the cursor. Decorations and virtual text cannot add authority.
+impl SourceDiffView {
+    /// Use the row returned by the cursor. Decorations and virtual text cannot add authority.
     pub fn source_edits(&self, row: &DisplayRow) -> Option<EditTarget> {
         let hunk = row.raw_id?;
         let coordinate = row.new_coordinate().or(row.old_coordinate())?;

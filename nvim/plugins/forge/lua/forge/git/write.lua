@@ -86,7 +86,7 @@ end
 ---@param action table
 ---@param callback fun(result: ForgeGitWriteResult)
 ---@param progress? fun(text: string, stream: string)
----@param trace_id? string Correlates preparation and execution with the initiating action.
+---@param trace_id? string Correlates intent reservation and the Git write with the initiating action.
 ---@return fun()
 function M.execute(workspace, action, callback, progress, trace_id)
   local tracing = perf.enabled("diff")
@@ -124,8 +124,8 @@ function M.execute(workspace, action, callback, progress, trace_id)
     if failure then diagnostic[#diagnostic + 1] = failure code = 1 uncertain = true end
     if outcome and outcome.success == false then code = 1 end
     for _, target in ipairs(outcome and outcome.target or {}) do
-      if target.completion ~= "completed" then code = target.exit_code or 1 end
-      if target.completion == "outcome_unknown" then uncertain = true end
+      if target["completion"] ~= "completed" then code = target.exit_code or 1 end
+      if target["completion"] == "outcome_unknown" then uncertain = true end
       if target.diagnostic then diagnostic[#diagnostic + 1] = target.diagnostic end
     end
     if outcome and outcome.settlement_diagnostic then diagnostic[#diagnostic + 1] = outcome.settlement_diagnostic end
@@ -160,7 +160,7 @@ function M.execute(workspace, action, callback, progress, trace_id)
     record("prepare.complete", { ms = perf.elapsed_ms(started), status = failure and "failed" or "ok" })
     if failure then finish(nil, failure) return end
     if type(prepared) ~= "table" or type(prepared.intent) ~= "string" or prepared.intent == "" then
-      finish(nil, "Git write preparation returned no intent")
+      finish(nil, "The host returned no Git write intent")
       return
     end
     for _, phase in ipairs(vim.fn.sort(vim.tbl_keys(prepared.timing_us or {}))) do

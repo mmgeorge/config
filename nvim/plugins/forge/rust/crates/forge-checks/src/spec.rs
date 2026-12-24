@@ -41,7 +41,8 @@ pub struct Action {
     #[schemars(required)]
     pub category: Option<CheckCategory>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub prepare: bool,
+    #[serde(rename = "prepare")]
+    pub edits_sources: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(skip)]
     pub input: bool,
@@ -95,59 +96,6 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
                 action.command.is_some() != action.adapter.is_some(),
                 "{id}: action requires exactly one of command or adapter"
             );
-            if let Some(adapter) = action.adapter {
-                ensure!(
-                    action.inputs.is_none() && !action.input && !action.prepare,
-                    "{id}: adapter checks reject inputs, input, and prepare"
-                );
-                let trigger = if check.trigger.paths.is_empty() && check.trigger.exclude.is_empty()
-                {
-                    CheckTrigger::AnyChange
-                } else {
-                    CheckTrigger::Paths {
-                        include: if check.trigger.paths.is_empty() {
-                            vec!["**".into()]
-                        } else {
-                            check.trigger.paths
-                        },
-                        exclude: check.trigger.exclude,
-                    }
-                };
-                definitions.push(CheckDefinition {
-                    id: id.clone(),
-                    name: action.label.unwrap_or(id),
-                    category,
-                    enabled: check.enabled,
-                    auto: check.trigger.auto,
-                    area: action.directory.clone(),
-                    trigger,
-                    scope: adapter.scope(category),
-                    directory: action.directory,
-                    runner: CheckRunner::Adapter(adapter),
-                    depends_on: action.after,
-                });
-                continue;
-            }
-            let (command, args) = match action
-                .command
-                .expect("command required when adapter is absent")
-            {
-                Command::Arguments(mut arguments) => {
-                    ensure!(
-                        !arguments.is_empty(),
-                        "{id}: action.command cannot be empty"
-                    );
-                    (arguments.remove(0), Some(arguments))
-                }
-                Command::Shell(source) => (source, None),
-            };
-            let operation = CheckOperation {
-                prepare: action.prepare,
-                command,
-                args,
-                inputs: action.inputs,
-            };
-            super::invocation::validate(&operation)?;
             let trigger = if check.trigger.paths.is_empty() && check.trigger.exclude.is_empty() {
                 CheckTrigger::AnyChange
             } else {
@@ -160,23 +108,43 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
                     exclude: check.trigger.exclude,
                 }
             };
-            let source = operation
-                .inputs
-                .as_ref()
-                .map(|inputs| {
-                    inputs
-                        .values()
-                        .any(|input| input.source == Some(super::CheckInputSource::ChangedFiles))
-                })
-                .unwrap_or_default();
-            let scope = if source {
-                CheckScope::Paths
-            } else {
-                CheckScope::All
+            let (runner, scope) = match action.adapter {
+                Some(adapter) => {
+                    ensure!(
+                        action.inputs.is_none() && !action.edits_sources,
+                        "{id}: adapter checks reject inputs, input, and prepare"
+                    );
+                    let scope = adapter.scope(category);
+                    (CheckRunner::Adapter(adapter), scope)
+                }
+                None => {
+                    let (command, args) = match action.command.expect("command or adapter validated") {
+                        Command::Arguments(mut arguments) => {
+                            ensure!(!arguments.is_empty(), "{id}: action.command cannot be empty");
+                            (arguments.remove(0), Some(arguments))
+                        }
+                        Command::Shell(source) => (source, None),
+                    };
+                    let scope = if action.inputs.as_ref().is_some_and(|inputs| {
+                        inputs.values().any(|input| {
+                            input.source == Some(super::CheckInputSource::ChangedFiles)
+                        })
+                    }) {
+                        CheckScope::Paths
+                    } else {
+                        CheckScope::All
+                    };
+                    (CheckRunner::Command(CheckOperation {
+                        edits_sources: action.edits_sources,
+                        command,
+                        args,
+                        inputs: action.inputs,
+                    }), scope)
+                }
             };
             definitions.push(CheckDefinition {
-                id: id.clone(),
-                name: action.label.unwrap_or(id),
+                name: action.label.unwrap_or_else(|| id.clone()),
+                id,
                 category,
                 enabled: check.enabled,
                 auto: check.trigger.auto,
@@ -184,7 +152,7 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
                 trigger,
                 scope,
                 directory: action.directory,
-                runner: CheckRunner::Command(operation),
+                runner,
                 depends_on: action.after,
             });
         }
@@ -198,7 +166,7 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
 }
 
 impl Serialize for CheckConfig {
-    /// Project borrowed definitions into the stable keyed configuration.
+    /// Serialize borrowed definitions in the saved configuration format.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let definitions: BTreeMap<_, _> = self
             .definitions
@@ -245,7 +213,8 @@ struct ActionRef<'definition> {
     label: Option<&'definition str>,
     category: CheckCategory,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    prepare: bool,
+    #[serde(rename = "prepare")]
+    edits_sources: bool,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     after: &'definition [String],
 }
@@ -277,7 +246,7 @@ impl<'definition> From<&'definition CheckDefinition> for CheckRef<'definition> {
                 directory: &definition.directory,
                 label: (definition.name != definition.id).then_some(definition.name.as_str()),
                 category: definition.category,
-                prepare: operation.is_some_and(|operation| operation.prepare),
+                edits_sources: operation.is_some_and(|operation| operation.edits_sources),
                 after: &definition.depends_on,
             },
         }

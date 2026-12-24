@@ -1,4 +1,3 @@
-use forge_diff::source::DocumentPair;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -12,23 +11,20 @@ use std::{
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     admission::DocumentAdmissionStore,
-    block::TextRange,
-    delivery::BodyState,
+    BodyState,
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
 use forge_diff::{engine::DiffEngine, line_mapping::LineMapping};
-use forge_diff_view::{projection::optional_syntax_pair, source_filter::SourceFilters};
+use forge_diff_view::source_filter::SourceFilters;
 use forge_git::{
     snapshot::LineStats,
     store::RepositoryStore,
-    writer::{
-        DiscardSource, GitWriteAction, GitWriteService, GitWriteTicket, PatchDirection, PatchTarget,
-    },
+    writer::{GitWriteAction, GitWriteService, GitWriteTicket},
 };
 use forge_syntax::{
     source::{SourceSide, SourceVersion},
-    syntax::{HighlightedSource, ParseRequest, SourceAnalysis},
+    syntax::SourceAnalysis,
     workers::{WorkBudget, WorkPriority},
 };
 use serde::Serialize;
@@ -41,21 +37,13 @@ use crate::{
         CountTarget, FileMatch, StatusDelta, StatusInput, StatusLocation, StatusSelection,
         StatusSnapshot, file_target,
     },
-    source::sources,
+    selection::{resolve_position, validate_input},
+    source::{LoadedBody, load_body, load_content, source_syntax},
+    write_selection::StatusAction,
 };
 
 const OPEN_STAGE_DEADLINE: Duration = Duration::from_secs(8);
 const FILE_QUERY_PAGE_LIMIT: usize = 100;
-
-pub(crate) enum LoadedBody {
-    Text(
-        forge_diff::cache::AnalysisHandle,
-        Option<HighlightedSource>,
-        Option<HighlightedSource>,
-        Option<String>,
-    ),
-    Summary(String),
-}
 
 /// Loaded source from the displayed side of a Status file.
 pub struct DiscussionSource {
@@ -101,7 +89,7 @@ impl DiscussionSource {
 }
 
 #[derive(Debug, Serialize)]
-pub struct BodyDelivery {
+pub struct FileBodyUpdate {
     /// Header derived from this body, scoped to the same file generation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_record: Option<crate::protocol::StatusFile>,
@@ -144,7 +132,7 @@ pub struct StatusOpenTiming {
     pub file_count: usize,
 }
 
-/// Projects repository timing into the status transport without coupling Git state to Serde.
+/// Repository timing fields reported by Status open.
 #[derive(Debug, Serialize)]
 pub struct StatusObservationTiming {
     pub queue_wait_ms: u128,
@@ -156,7 +144,8 @@ pub struct StatusObservationTiming {
     pub line_stats_skipped: bool,
     pub line_stats_eligible_pairs: usize,
     pub line_stats_skipped_pairs: usize,
-    pub line_stats_preparation_us: u128,
+    #[serde(rename = "line_stats_preparation_us")]
+    pub line_stats_conversion_setup_us: u128,
     pub line_stats_verification_us: u128,
     pub line_stats_source_reads: usize,
     pub line_stats_fast_count_pairs: usize,
@@ -195,7 +184,7 @@ impl From<forge_git::snapshot::ObservationTiming> for StatusObservationTiming {
             line_stats_skipped: timing.line_stats_detail.skipped,
             line_stats_eligible_pairs: timing.line_stats_detail.eligible_pairs,
             line_stats_skipped_pairs: timing.line_stats_detail.skipped_pairs,
-            line_stats_preparation_us: timing.line_stats_detail.preparation_us,
+            line_stats_conversion_setup_us: timing.line_stats_detail.conversion_setup_us,
             line_stats_verification_us: timing.line_stats_detail.verification_us,
             line_stats_source_reads: timing.line_stats_detail.source_reads,
             line_stats_fast_count_pairs: timing.line_stats_detail.fast_count_pairs,
@@ -223,8 +212,6 @@ impl From<forge_git::snapshot::ObservationTiming> for StatusObservationTiming {
         }
     }
 }
-
-pub(crate) use crate::selection::ChangeSelection as SelectedFile;
 
 /// Owns at most eight status documents and reuses the host's repository and analysis services.
 #[derive(Clone)]
@@ -438,8 +425,8 @@ impl StatusService {
     where
         F: Future<Output = bool> + Send,
     {
-        let owner = self.get(id)?;
-        let mut document = owner.lock().await;
+        let document_handle = self.get(id)?;
+        let mut document = document_handle.lock().await;
         document.watch = Some(
             self.watches
                 .subscribe(&document.repository.identity, publish)?,
@@ -462,8 +449,8 @@ impl StatusService {
         generation: u64,
         side: SourceSide,
     ) -> Result<(PathBuf, DiscussionSource)> {
-        let owner = self.get(id)?;
-        let document = owner.lock().await;
+        let document_handle = self.get(id)?;
+        let document = document_handle.lock().await;
         ensure!(
             document.local_path.is_none()
                 && document
@@ -485,7 +472,7 @@ impl StatusService {
             .file
             .get(&file_target(file))
             .filter(|target| target.generation == generation)
-            .and_then(|target| target.projection.analysis())
+            .and_then(|target| target.source_state.analysis())
             .context("Status source changed or is no longer loaded")?;
         let pair = source.source();
         let (side, version) = match side {
@@ -511,13 +498,13 @@ impl StatusService {
         id: &DocumentId,
         files: Vec<crate::protocol::CountTarget>,
     ) -> Result<Vec<crate::protocol::FileCount>> {
-        use forge_git::snapshot::{ChangeKind, ObservedPath, WorktreeStamp};
+        use forge_git::snapshot::{ChangeKind, PathSnapshot, WorktreeStamp};
         ensure!(
             files.len() <= FILE_QUERY_PAGE_LIMIT,
             "line count page exceeds 100 files"
         );
-        let owner = self.get(id)?;
-        let document = owner.lock().await;
+        let document_handle = self.get(id)?;
+        let document = document_handle.lock().await;
         ensure!(
             document.cursor_counts(),
             "document does not page line counts"
@@ -534,9 +521,9 @@ impl StatusService {
             if file.generation != target.generation {
                 continue;
             }
-            if let Some(projected) = &file.projected {
+            if let Some(preview) = &file.index_preview {
                 if file.review.is_some() {
-                    let source = projected
+                    let source = preview
                         .captured_sources(file.section)
                         .context("missing partial review sources")?;
                     partial.push((target, source));
@@ -551,16 +538,16 @@ impl StatusService {
                 change.staged = ChangeKind::Unchanged;
             }
             targets.push(target);
-            paths.push(ObservedPath {
+            paths.push(PathSnapshot {
                 change,
-                worktree: WorktreeStamp::Unobserved,
+                worktree: WorktreeStamp::Unchecked,
                 origin: None,
                 analysis: Default::default(),
                 worktree_count: None,
             });
         }
         drop(document);
-        let observed = if paths.is_empty() {
+        let counted_paths = if paths.is_empty() {
             Vec::new()
         } else {
             match repository.count_headers(&self.store, paths).await {
@@ -586,26 +573,26 @@ impl StatusService {
             };
             counts.push((target, stats));
         }
-        let mut document = owner.lock().await;
+        let mut document = document_handle.lock().await;
         document._admission.check()?;
         if repository.generation() != generation {
             return Ok(Vec::new());
         }
-        let mut result = Vec::with_capacity(observed.len() + counts.len());
-        for (target, observed) in targets.into_iter().zip(observed) {
+        let mut result = Vec::with_capacity(counted_paths.len() + counts.len());
+        for (target, counted) in targets.into_iter().zip(counted_paths) {
             let Some(file) = document.file.get_mut(&file_target(target.id)) else {
                 continue;
             };
-            if file.generation != target.generation || file.projected.is_some() {
+            if file.generation != target.generation || file.index_preview.is_some() {
                 continue;
             }
             let stats = if file.comparison_source().1 == StatusSection::Staged {
-                observed.change.staged_stats
-            } else if observed.change.unstaged_stats == LineStats::Lfs {
+                counted.change.staged_stats
+            } else if counted.change.unstaged_stats == LineStats::Lfs {
                 LineStats::Lfs
-            } else if observed.worktree == file.stamp {
-                file.worktree_count = observed.worktree_count;
-                observed.change.unstaged_stats
+            } else if counted.worktree == file.stamp {
+                file.worktree_count = counted.worktree_count;
+                counted.change.unstaged_stats
             } else {
                 LineStats::Unknown
             };
@@ -615,7 +602,7 @@ impl StatusService {
             let Some(file) = document.file.get_mut(&file_target(target.id)) else {
                 continue;
             };
-            if file.generation == target.generation && file.projected.is_some() {
+            if file.generation == target.generation && file.index_preview.is_some() {
                 result.push(file.header_count(stats));
             }
         }
@@ -640,8 +627,8 @@ impl StatusService {
             files.len() <= FILE_QUERY_PAGE_LIMIT,
             "file filter page exceeds 100 files"
         );
-        let owner = self.get(id)?;
-        let document = owner.lock().await;
+        let document_handle = self.get(id)?;
+        let document = document_handle.lock().await;
         document._admission.check()?;
         ensure!(document.revision == revision, "stale status revision");
         let repository = Arc::clone(&document.repository);
@@ -659,7 +646,7 @@ impl StatusService {
                         section,
                         file.stamp.clone(),
                         file.prepared.clone(),
-                        file.projected.clone(),
+                        file.index_preview.clone(),
                         file.filter_counts,
                     )
                 })
@@ -669,25 +656,25 @@ impl StatusService {
 
         let mut result = Vec::with_capacity(targets.len());
         let mut counted = Vec::new();
-        for (target, record, section, stamp, prepared, projected, counts) in targets {
+        for (target, record, section, stamp, prepared, preview, counts) in targets {
             ensure!(
                 repository.generation() == generation,
                 "status file filtering was superseded"
             );
             let matched = async {
-                if projected.is_none()
+                if preview.is_none()
                     && section == StatusSection::Staged
                     && let LineStats::Exact { added, deleted } = record.staged_stats
                     && let Some(matches) = filters.full_counts(options, added, deleted)
                 {
                     return Ok((matches, None));
                 }
-                let worktree = projected.is_none()
+                let worktree = preview.is_none()
                     && matches!(
                         section,
                         StatusSection::Unstaged | StatusSection::Untracked | StatusSection::Ignored
                     )
-                    && stamp != forge_git::snapshot::WorktreeStamp::Unobserved;
+                    && stamp != forge_git::snapshot::WorktreeStamp::Unchecked;
                 if worktree {
                     repository
                         .verify_worktree_stamp(&self.store, record.path.clone(), stamp.clone())
@@ -699,7 +686,7 @@ impl StatusService {
                     record.unstaged_stats
                 };
                 let counts = counts.or(match stats {
-                    LineStats::Exact { added, deleted } if projected.is_none() => {
+                    LineStats::Exact { added, deleted } if preview.is_none() => {
                         Some((added, deleted))
                     }
                     _ => None,
@@ -709,15 +696,15 @@ impl StatusService {
                 {
                     return Ok((matches, None));
                 }
-                let content = self
-                    .load_content(
-                        &repository,
-                        &record,
-                        section,
-                        prepared.as_ref(),
-                        projected.as_deref(),
-                    )
-                    .await?;
+                let content = load_content(
+                    &self.store,
+                    &repository,
+                    &record,
+                    section,
+                    prepared.as_ref(),
+                    preview.as_deref(),
+                )
+                .await?;
                 if worktree {
                     repository
                         .verify_worktree_stamp(&self.store, record.path.clone(), stamp)
@@ -743,7 +730,7 @@ impl StatusService {
                         return Ok((matches, None));
                     }
                 }
-                let (old, new, diagnostic) = self.source_syntax(&record, &source).await;
+                let (old, new, diagnostic) = source_syntax(&self.syntax, &record, &source).await;
                 if diagnostic.is_some() {
                     return Ok((true, diagnostic));
                 }
@@ -790,7 +777,7 @@ impl StatusService {
             });
         }
 
-        let mut document = owner.lock().await;
+        let mut document = document_handle.lock().await;
         document._admission.check()?;
         ensure!(
             document.revision == revision
@@ -942,7 +929,7 @@ impl StatusService {
             request.reference = observation.commit.to_string();
         }
         let review = if request.worktree {
-            self.project_review(&repository, &mut observation).await?
+            self.restore_review(&repository, &mut observation).await?
         } else {
             Default::default()
         };
@@ -980,11 +967,11 @@ impl StatusService {
                 stage, duration_ms = started.elapsed().as_secs_f64() * 1000.0,
                 "document={}", id.0);
         };
-        let owner = self.get(id)?;
-        if owner.lock().await.stash.is_some() {
+        let document_handle = self.get(id)?;
+        if document_handle.lock().await.stash.is_some() {
             return Ok(None);
         }
-        let repository = Arc::clone(&owner.lock().await.repository);
+        let repository = Arc::clone(&document_handle.lock().await.repository);
         let waiting = Instant::now();
         let _refresh = repository.begin_status_refresh().await;
         timing("repository_lock", waiting);
@@ -994,7 +981,7 @@ impl StatusService {
         if self.has_pending_mutation(&repository).await {
             return Ok(None);
         }
-        let comparison = owner.lock().await.comparison.clone();
+        let comparison = document_handle.lock().await.comparison.clone();
         repository.invalidate()?;
         let reading = Instant::now();
         if let Some(comparison) = comparison {
@@ -1007,9 +994,9 @@ impl StatusService {
             .await?
             .value;
             timing("comparison_read", reading);
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             let review = if observation.worktree {
-                self.project_review(&repository, &mut observation).await?
+                self.restore_review(&repository, &mut observation).await?
             } else {
                 Default::default()
             };
@@ -1038,7 +1025,7 @@ impl StatusService {
             }
             return Ok(delta);
         }
-        let local_path = owner.lock().await.local_path.clone();
+        let local_path = document_handle.lock().await.local_path.clone();
         let observation = if local_path.is_some() {
             repository.observe(&self.store).await?
         } else {
@@ -1047,17 +1034,17 @@ impl StatusService {
         timing("status_read", reading);
         let ignored = self.load_ignored(&repository).await?;
         if let Some(path) = local_path {
-            let journal = self.lock_mutations(&repository).await?;
-            if journal.has_pending() {
+            let mutations = self.lock_mutations(&repository).await?;
+            if mutations.has_pending() {
                 return Ok(None);
             }
-            let observed: Vec<_> = observation
+            let path_snapshots: Vec<_> = observation
                 .path
                 .iter()
-                .filter(|observed| observed.change.affects(&path))
+                .filter(|snapshot| snapshot.change.affects(&path))
                 .cloned()
                 .collect();
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             ensure!(
                 observation.generation == repository.generation(),
                 "status refresh was invalidated"
@@ -1065,7 +1052,7 @@ impl StatusService {
             return crate::reconcile::reconcile(
                 &mut document,
                 &observation.head,
-                &observed,
+                &path_snapshots,
                 None,
                 ignored,
             );
@@ -1074,11 +1061,11 @@ impl StatusService {
             .context
             .collect_repository(Arc::clone(&repository))
             .await?;
-        let journal = self.lock_mutations(&repository).await?;
-        if journal.has_pending() {
+        let mutations = self.lock_mutations(&repository).await?;
+        if mutations.has_pending() {
             return Ok(None);
         }
-        let mut document = owner.lock().await;
+        let mut document = document_handle.lock().await;
         ensure!(
             observation.generation == repository.generation(),
             "status refresh was invalidated"
@@ -1096,8 +1083,8 @@ impl StatusService {
         &self,
         input: StatusInput,
     ) -> Result<crate::context::ContextAction> {
-        let owner = self.get(&input.document)?;
-        let mut document = owner.lock().await;
+        let document_handle = self.get(&input.document)?;
+        let mut document = document_handle.lock().await;
         let target = validate_input(&mut document, &input)?;
         document
             .context
@@ -1112,9 +1099,9 @@ impl StatusService {
     }
 
     pub async fn context_issues(&self, input: StatusInput, text: &str) -> Result<GitWriteTicket> {
-        let owner = self.get(&input.document)?;
+        let document_handle = self.get(&input.document)?;
         let (repository, action) = {
-            let mut document = owner.lock().await;
+            let mut document = document_handle.lock().await;
             let target = validate_input(&mut document, &input)?;
             let context = document
                 .context
@@ -1135,15 +1122,18 @@ impl StatusService {
                 },
             )
         };
-        let intent = self.writer.prepare(repository, action).await?;
+        let intent = self
+            .writer
+            .reserve_with_preconditions(repository, action)
+            .await?;
         Ok(self.writer.submit(intent)?)
     }
 
-    /// Produces one bounded body delivery. `more` requests another visible-demand turn.
+    /// Produces one bounded body update. `more` indicates that another page is available.
     /// Body blocks remain installed when demand stops or a window collapses its native fold.
-    pub async fn navigate(&self, input: StatusInput, forward: bool) -> Result<NavigationDelivery> {
-        let owner = self.get(&input.document)?;
-        let mut document = owner.lock().await;
+    pub async fn navigate(&self, input: StatusInput, forward: bool) -> Result<NavigationReply> {
+        let document_handle = self.get(&input.document)?;
+        let mut document = document_handle.lock().await;
         resolve_position(&document, &input)?;
         let destination = crate::navigation::destination(&document, &input.location, forward)?;
         match destination {
@@ -1155,18 +1145,18 @@ impl StatusService {
                 demand.action = "demand".into();
                 drop(document);
                 let body = self.demand(demand).await?;
-                Ok(NavigationDelivery {
-                    effect: None,
+                Ok(NavigationReply {
+                    cursor: None,
                     body: Some(body),
                     more: true,
                 })
             }
             crate::navigation::Destination::Header(location) => {
                 document.input.insert(input.view.clone(), input.sequence);
-                Ok(NavigationDelivery {
+                Ok(NavigationReply {
                     body: None,
                     more: false,
-                    effect: Some(NavigationEffect {
+                    cursor: Some(CursorMove {
                         document: input.document,
                         revision: document.revision,
                         view: input.view,
@@ -1179,8 +1169,8 @@ impl StatusService {
             }
             crate::navigation::Destination::End => {
                 document.input.insert(input.view, input.sequence);
-                Ok(NavigationDelivery {
-                    effect: None,
+                Ok(NavigationReply {
+                    cursor: None,
                     body: None,
                     more: false,
                 })
@@ -1194,16 +1184,16 @@ impl StatusService {
         mut input: StatusInput,
         filename: &Path,
         line: usize,
-    ) -> Result<SourceLineDelivery> {
+    ) -> Result<SourceLineReply> {
         use crate::navigation::{SourceDestination, source_destination};
 
-        let owner = self.get(&input.document)?;
-        let document = owner.lock().await;
+        let document_handle = self.get(&input.document)?;
+        let document = document_handle.lock().await;
         resolve_position(&document, &input)?;
         let file = match source_destination(&document, filename, line) {
-            SourceDestination::End => return Ok(SourceLineDelivery::default()),
+            SourceDestination::End => return Ok(SourceLineReply::default()),
             SourceDestination::Row(location) => {
-                return Ok(SourceLineDelivery {
+                return Ok(SourceLineReply {
                     location: Some(location),
                     ..Default::default()
                 });
@@ -1217,7 +1207,7 @@ impl StatusService {
         input.action = "demand".into();
         let revision = input.revision;
         let body = self.demand(input).await?;
-        let document = owner.lock().await;
+        let document = document_handle.lock().await;
         let (location, more) = if document.revision == revision {
             match source_destination(&document, filename, line) {
                 SourceDestination::Row(location) => (Some(location), false),
@@ -1230,7 +1220,7 @@ impl StatusService {
         } else {
             (None, false)
         };
-        Ok(SourceLineDelivery {
+        Ok(SourceLineReply {
             body: Some(body),
             location,
             more,
@@ -1238,10 +1228,10 @@ impl StatusService {
     }
 
     /// Load a file body, deferring invalidated reads to the next demand without caching a failure.
-    pub async fn demand(&self, mut input: StatusInput) -> Result<BodyDelivery> {
+    pub async fn demand(&self, mut input: StatusInput) -> Result<FileBodyUpdate> {
         let mut syntax_diagnostic = None;
-        let owner = self.get(&input.document)?;
-        let mut document = owner.lock().await;
+        let document_handle = self.get(&input.document)?;
+        let mut document = document_handle.lock().await;
         if matches!(input.location, StatusLocation::File { .. }) {
             ensure!(
                 input.revision <= document.revision,
@@ -1258,13 +1248,13 @@ impl StatusService {
             .file
             .get_mut(&file_id)
             .context("target is not a status file")?;
-        if matches!(file.projection.state(), BodyState::Loading)
+        if matches!(file.source_state.state(), BodyState::Loading)
             && file
-                .projection
+                .source_state
                 .loading()
                 .is_some_and(|active| active.load(Ordering::Acquire))
         {
-            return Ok(BodyDelivery {
+            return Ok(FileBodyUpdate {
                 file_record: None,
                 patch: None,
                 document: input.document.clone(),
@@ -1276,37 +1266,37 @@ impl StatusService {
                 syntax_diagnostic: None,
             });
         }
-        if file.projection.analysis().is_none()
+        if file.source_state.analysis().is_none()
             && !matches!(
-                file.projection.state(),
+                file.source_state.state(),
                 BodyState::Ready | BodyState::Unavailable(_) | BodyState::Failed(_)
             )
         {
             let active = Arc::new(AtomicBool::new(true));
-            file.projection = crate::document::SourceProjection::Loading(Arc::clone(&active));
+            file.source_state = crate::document::SourceLoadState::Loading(Arc::clone(&active));
             let lease = LoadingLease(active);
             let (record, section) = file.comparison_source();
             let record = record.clone();
             let stamp = file.stamp.clone();
             let prepared = file.prepared.clone();
-            let projected = file.projected.clone();
+            let preview = file.index_preview.clone();
             let repository = Arc::clone(&document.repository);
             drop(document);
-            let loaded = self
-                .load(
-                    &repository,
-                    &record,
-                    section,
-                    prepared.as_ref(),
-                    projected.as_deref(),
-                )
-                .await;
+            let loaded = load_body(
+                self,
+                &repository,
+                &record,
+                section,
+                prepared.as_ref(),
+                preview.as_deref(),
+            )
+            .await;
             ensure!(
                 self.get(&input.document)
-                    .is_ok_and(|current| Arc::ptr_eq(&current, &owner)),
+                    .is_ok_and(|current| Arc::ptr_eq(&current, &document_handle)),
                 "status demand document closed"
             );
-            document = owner.lock().await;
+            document = document_handle.lock().await;
             let statistics = loaded.as_ref().ok().and_then(|loaded| {
                 let LoadedBody::Text(analysis, _, _, _) = loaded else {
                     return None;
@@ -1329,21 +1319,21 @@ impl StatusService {
                 file.comparison_source() == (&record, section)
                     && file.stamp == stamp
                     && file
-                        .projection
+                        .source_state
                         .loading()
                         .is_some_and(|active| Arc::ptr_eq(active, &lease.0)),
                 "status demand was superseded"
             );
             match loaded {
                 Ok(LoadedBody::Summary(summary)) => {
-                    file.projection = crate::document::SourceProjection::Summary(summary)
+                    file.source_state = crate::document::SourceLoadState::Summary(summary)
                 }
                 Ok(LoadedBody::Text(analysis, old_syntax, new_syntax, diagnostic)) => {
                     if let Some(statistics) = statistics {
                         file.retain_statistics(statistics);
                     }
                     file.source_view = None;
-                    file.projection = crate::document::SourceProjection::loaded(analysis);
+                    file.source_state = crate::document::SourceLoadState::loaded(analysis);
                     file.old_syntax = old_syntax;
                     file.new_syntax = new_syntax;
                     file.context_requested = true;
@@ -1351,54 +1341,54 @@ impl StatusService {
                 }
                 Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::transient_observation_failure(source)) =>
                 {
-                    file.projection = crate::document::SourceProjection::Deferred;
+                    file.source_state = crate::document::SourceLoadState::Deferred;
                 }
                 Err(error) => {
-                    file.projection = if error.source_unavailable() {
-                        crate::document::SourceProjection::Unavailable(format!("{error:#}"))
+                    file.source_state = if error.source_unavailable() {
+                        crate::document::SourceLoadState::Unavailable(format!("{error:#}"))
                     } else {
-                        crate::document::SourceProjection::Failed(format!("{error:#}"))
+                        crate::document::SourceLoadState::Failed(format!("{error:#}"))
                     };
                 }
             }
             drop(lease);
         }
-        if document.file[&file_id].projection.analysis().is_some() {
+        if document.file[&file_id].source_state.analysis().is_some() {
             drop(document);
-            let mut delivery = self
+            let mut update = self
                 .demand_source_view(
                     &input.document,
                     &file_id,
                     crate::diff_view::SourceViewChange::Demand,
                 )
                 .await?;
-            delivery.syntax_diagnostic = syntax_diagnostic.or(delivery.syntax_diagnostic);
-            return Ok(delivery);
+            update.syntax_diagnostic = syntax_diagnostic.or(update.syntax_diagnostic);
+            return Ok(update);
         }
         let mut file = document
             .file
             .remove(&file_id)
             .context("status file disappeared")?;
         let result = self
-            .deliver_notice(&mut document, &file_id, &mut file)
-            .map(|mut delivery| {
-                delivery.syntax_diagnostic = syntax_diagnostic;
-                delivery
+            .update_body_notice(&mut document, &file_id, &mut file)
+            .map(|mut update| {
+                update.syntax_diagnostic = syntax_diagnostic;
+                update
             });
         document.file.insert(file_id, file);
         result
     }
 
     /// Resolve stage, unstage, discard, and ignore from native file or raw-hunk identity.
-    /// Discard confirmation remains an editor effect completed before this call is admitted.
+    /// The editor confirms discard before admitting this call.
     pub async fn act(
         &self,
-        mut input: StatusInput,
-        mut selection: Option<StatusSelection>,
+        input: StatusInput,
+        selection: Option<StatusSelection>,
     ) -> Result<StatusAction> {
-        let private_unignore = if input.action == "unstage" {
-            let owner = self.get(&input.document)?;
-            let document = owner.lock().await;
+        let unignore = if input.action == "unstage" {
+            let document_handle = self.get(&input.document)?;
+            let document = document_handle.lock().await;
             match &input.location {
                 StatusLocation::Section { section } => *section == StatusSection::Ignored,
                 StatusLocation::File { id } | StatusLocation::Body { file: id, .. } => document
@@ -1410,380 +1400,16 @@ impl StatusService {
         } else {
             false
         };
-        if matches!(input.action.as_str(), "stage" | "unstage") && !private_unignore {
+        if matches!(input.action.as_str(), "stage" | "unstage") && !unignore {
             let (accepted, ticket) = self.admit_mutation(input, selection).await?;
             return Ok(StatusAction::Accepted(accepted, ticket));
         }
-        let owner = self.get(&input.document)?;
-        let mut document = owner.lock().await;
-        ensure!(
-            document.comparison.is_none(),
-            "comparison documents are read-only"
-        );
-        if (input.action == "ignore" || private_unignore) && input.revision != document.revision {
-            let captured =
-                crate::mutation::SelectionVersion::historical(&document, input.revision)?;
-            let rebased = captured.rebase_file_selection(&document, &input, selection.as_ref())?;
-            input.location = rebased.target[0].clone();
-            input.revision = document.revision;
-            selection = Some(rebased);
-        }
-        let target = validate_input(&mut document, &input)?;
-        ensure!(
-            matches!(
-                input.action.as_str(),
-                "stage" | "unstage" | "discard" | "ignore"
-            ),
-            "unknown status action"
-        );
-        let selected = selected_files(&document, &input, selection.as_ref(), &target)?;
-        let mut selected: Vec<_> = selected.into_iter().collect();
-        selected.sort_by(|(left, _), (right, _)| {
-            document.file[left]
-                .record
-                .path
-                .raw()
-                .cmp(document.file[right].record.path.raw())
-        });
-        let mut path_selection = HashMap::new();
-        if input.action == "discard" {
-            for (id, choice) in &selected {
-                let entry = path_selection
-                    .entry(document.file[id].record.path.clone())
-                    .or_insert((0usize, false));
-                entry.0 += 1;
-                entry.1 |= !choice.whole;
-            }
-        }
-        let mut captured = HashMap::new();
-        let mut missing = Vec::new();
-        for (id, _) in &selected {
-            let file = &document.file[id];
-            let mixed = path_selection
-                .get(&file.record.path)
-                .is_some_and(|(count, partial)| *count > 1 && *partial);
-            if mixed {
-                if let Some(analysis) = file.projection.analysis() {
-                    captured.insert(id.clone(), analysis.clone());
-                } else {
-                    missing.push((
-                        id.clone(),
-                        file.record.clone(),
-                        file.section,
-                        file.stamp.clone(),
-                    ));
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let repository = Arc::clone(&document.repository);
-            drop(document);
-            for (id, record, section, _) in &missing {
-                let (source, _) = sources(&self.store, &repository, record, *section).await?;
-                let analysis = source
-                    .prepare(&self.diff, [None, None])
-                    .analyze_one(WorkPriority::Visible)
-                    .await
-                    .map_err(|error| {
-                        crate::StatusError::external("analyze discard selection", error)
-                    })?;
-                captured.insert(id.clone(), analysis);
-            }
-            document = owner.lock().await;
-            document._admission.check()?;
-            ensure!(
-                document.revision == input.revision
-                    && document.input.get(&input.view) == Some(&input.sequence),
-                "discard input changed while capturing sources"
-            );
-            for (id, record, _, stamp) in &missing {
-                let current = document
-                    .file
-                    .get(id)
-                    .context("discard target disappeared")?;
-                ensure!(
-                    current.record == *record && current.stamp == *stamp,
-                    "discard source changed"
-                );
-            }
-        }
-        let visibility = document.diff_view.committed().visibility;
-        let mut scoped_source = selected
-            .iter()
-            .filter(|(_, selected)| {
-                input.action != "ignore" && selected.requires_comparison(visibility)
-            })
-            .map(|(id, _)| {
-                (
-                    id.clone(),
-                    crate::selection::SelectedSource::capture(&document.file[id], &document.hunk),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let mut scoped_edit = HashMap::new();
-        if !scoped_source.is_empty() {
-            let repository = Arc::clone(&document.repository);
-            drop(document);
-            for (id, source) in &mut scoped_source {
-                let selected = &selected
-                    .iter()
-                    .find(|(target, _)| target == id)
-                    .context("selected source disappeared")?
-                    .1;
-                source
-                    .prepare_comparison(self, &repository, selected.whole)
-                    .await?;
-                if let Some(analysis) = &source.analysis {
-                    let edit = selected.capture(
-                        analysis,
-                        source.comparison.as_deref(),
-                        visibility,
-                        if input.action == "stage" {
-                            forge_diff::edit::EditDirection::Forward
-                        } else {
-                            forge_diff::edit::EditDirection::Reverse
-                        },
-                    )?;
-                    captured.insert(id.clone(), analysis.clone());
-                    scoped_edit.insert(id.clone(), edit);
-                }
-            }
-            document = owner.lock().await;
-            document._admission.check()?;
-            ensure!(
-                document.revision == input.revision
-                    && document.input.get(&input.view) == Some(&input.sequence),
-                "scoped status input changed while capturing sources"
-            );
-            for (id, source) in &scoped_source {
-                let current = document.file.get(id).context("scoped target disappeared")?;
-                ensure!(
-                    current.record == source.observed.change
-                        && current.stamp == source.observed.worktree
-                        && current.generation == source.generation,
-                    "scoped status source changed"
-                );
-            }
-        }
-        let mut action = Vec::new();
-        let mut observed = Vec::new();
-        let observed_head = document.observed_head.clone();
-        let mut private_path = Vec::new();
-        let mut ignored_unstage = std::collections::HashSet::new();
-        for (id, selected) in selected {
-            let file = &document.file[&id];
-            if scoped_edit
-                .get(&id)
-                .and_then(Option::as_ref)
-                .is_some_and(|edit| edit.is_empty())
-            {
-                continue;
-            }
-            if input.action == "ignore" {
-                if file.section == StatusSection::Staged {
-                    let mut path = vec![file.record.path.clone()];
-                    if let forge_git::snapshot::PathState::Tracked {
-                        relocation: Some(relocation),
-                        ..
-                    } = &file.record.state
-                        && relocation.kind == forge_git::snapshot::ChangeKind::Renamed
-                    {
-                        path.push(relocation.origin.clone());
-                    }
-                    ignored_unstage.extend(path.iter().cloned());
-                    private_path.extend(path.iter().cloned());
-                    action.push(whole_action(file.section, path, "unstage")?);
-                } else if matches!(
-                    file.section,
-                    StatusSection::Unstaged | StatusSection::Untracked
-                ) {
-                    private_path.push(file.record.path.clone());
-                }
-                continue;
-            }
-            if file.section == StatusSection::Ignored
-                && matches!(input.action.as_str(), "stage" | "unstage")
-            {
-                private_path.push(file.record.path.clone());
-                if input.action == "unstage" {
-                    continue;
-                }
-            }
-            if (input.action == "stage" && file.section == StatusSection::Staged)
-                || (input.action == "unstage" && file.section != StatusSection::Staged)
-            {
-                continue;
-            }
-            validate_action(file.section, &input.action)?;
-            observed.push(forge_git::snapshot::ObservedPath {
-                analysis: Default::default(),
-                change: file.record.clone(),
-                worktree: file.stamp.clone(),
-                origin: file.origin_stamp.clone(),
-                worktree_count: None,
-            });
-            if selected.whole && !captured.contains_key(&id) {
-                let mut path = vec![file.record.path.clone()];
-                if let forge_git::snapshot::PathState::Tracked {
-                    relocation: Some(relocation),
-                    ..
-                } = &file.record.state
-                    && relocation.kind == forge_git::snapshot::ChangeKind::Renamed
-                {
-                    path.push(relocation.origin.clone());
-                }
-                action.push(whole_action(file.section, path, &input.action)?);
-            } else {
-                let direction = match input.action.as_str() {
-                    "stage" => PatchDirection::Stage,
-                    "unstage" => PatchDirection::Unstage,
-                    "discard" if file.section == StatusSection::Staged => {
-                        PatchDirection::DiscardStaged
-                    }
-                    "discard" => PatchDirection::Discard,
-                    _ => unreachable!("validated Git action"),
-                };
-                action.push(GitWriteAction::Patch {
-                    direction,
-                    target: PatchTarget {
-                        scoped: scoped_edit.remove(&id).flatten().map(Box::new),
-                        path: file.record.path.clone(),
-                        analysis: (**captured
-                            .get(&id)
-                            .or(file.projection.analysis())
-                            .context("selection analysis expired")?)
-                        .clone(),
-                        selected: if selected.whole {
-                            captured[&id].hunks().iter().map(|hunk| hunk.id).collect()
-                        } else {
-                            selected.hunk.keys().copied().collect()
-                        },
-                    },
-                });
-            }
-        }
-        if input.action == "discard" {
-            action = combine_discard(action)?;
-        }
-        private_path.sort_by(|left, right| left.raw().cmp(right.raw()));
-        private_path.dedup();
-        let expected: crate::ignored::IgnoredPathSet = private_path
-            .iter()
-            .filter(|path| document.ignored.contains(*path))
-            .cloned()
-            .collect();
-        let repository = Arc::clone(&document.repository);
-        let root = repository
-            .identity
-            .worktree_root
-            .clone()
-            .context("ignored paths require worktree")?;
-        let directory = self
-            .ignored_directory
-            .lock()
-            .expect("ignored directory lock")
-            .clone();
-        if !private_path.is_empty() {
-            ensure!(
-                directory.is_some(),
-                "Forge ignored-path persistence is unavailable"
-            );
-        }
-        drop(document);
-        if action.is_empty() {
-            if private_path.is_empty() && visibility == forge_diff::DiffVisibility::Public {
-                return Ok(StatusAction::Projection(None));
-            }
-            ensure!(
-                !private_path.is_empty(),
-                "selection contains no applicable changes"
-            );
-            let directory = directory.context("ignored persistence unavailable")?;
-            let ignored = input.action == "ignore";
-            let retained = private_path
-                .iter()
-                .map(|path| path.retained_bytes() * 2 + 64)
-                .sum::<usize>();
-            let ignored_paths = self
-                .store
-                .reads
-                .submit(retained, move |cancellation| {
-                    cancellation.check()?;
-                    Ok(crate::ignored::update(
-                        &directory,
-                        &root,
-                        &expected,
-                        &private_path,
-                        ignored,
-                    ))
-                })?
-                .finish()
-                .await??;
-            let mut document = owner.lock().await;
-            document._admission.check()?;
-            // A concurrent refresh or Git write owns newer observations. Reconcile from disk
-            // rather than applying a marker result to a different document version.
-            if document.revision != input.revision || !document.pending.is_empty() {
-                drop(document);
-                return Ok(StatusAction::Projection(
-                    self.refresh(&input.document).await?,
-                ));
-            }
-            // An in-flight repository refresh may still hold the previous marker set.
-            repository.invalidate()?;
-            let changed = document
-                .ignored
-                .symmetric_difference(&ignored_paths)
-                .collect();
-            let ids = document.affected_targets(&changed);
-            let paths: HashMap<_, _> = ids
-                .iter()
-                .map(|id| {
-                    let file = &document.file[id];
-                    (&file.record.path, crate::selection::observed(file))
-                })
-                .collect();
-            let paths = paths.into_values().collect::<Vec<_>>();
-            document.ignored = ignored_paths;
-            let delta = Self::replace_paths(&mut document, &ids, &paths)?;
-            return Ok(StatusAction::Projection(Some(delta)));
-        }
-        let action = if action.len() == 1 {
-            action.pop().expect("one action")
-        } else {
-            GitWriteAction::Batch { action }
-        };
-        let mut intent = self.writer.prepare(repository, action).await?;
-        intent.validate_observed_sources(&observed_head, observed)?;
-        if !private_path.is_empty() {
-            let directory = directory.context("ignored persistence unavailable")?;
-            let stage = input.action == "stage";
-            let ignore = input.action == "ignore";
-            intent.set_settlement_handler(Arc::new(move |outcome| {
-                let completed: Vec<_> = private_path
-                    .iter()
-                    .filter(|path| {
-                        (!stage && !ignored_unstage.contains(*path))
-                            || outcome.target.iter().any(|target| {
-                                target.path.as_ref() == Some(*path)
-                                    && target.completion
-                                        == forge_git::writer::TargetCompletion::Completed
-                            })
-                    })
-                    .cloned()
-                    .collect();
-                if !completed.is_empty() {
-                    crate::ignored::settle(&directory, &root, &expected, &completed, ignore)?;
-                }
-                Ok(())
-            }))?;
-        }
-        Ok(StatusAction::Write(self.writer.submit(intent)?))
+        crate::write_selection::write_selection(self, input, selection, unignore).await
     }
 
     pub async fn open_target(&self, input: StatusInput) -> Result<StatusOpenTarget> {
-        let owner = self.get(&input.document)?;
-        let mut document = owner.lock().await;
+        let document_handle = self.get(&input.document)?;
+        let mut document = document_handle.lock().await;
         let target = validate_input(&mut document, &input)?;
         let file_target = document
             .hunk
@@ -1845,9 +1471,9 @@ impl StatusService {
             .replace('\\', "/");
         let row = if file.review.is_some() && matches!(&input.location, StatusLocation::Body { .. })
         {
-            file.projected
+            file.index_preview
                 .as_ref()
-                .and_then(|projected| projected.review_line(file.section, coordinate))
+                .and_then(|preview| preview.review_line(file.section, coordinate))
                 .unwrap_or(coordinate.line)
         } else {
             coordinate.line
@@ -1894,8 +1520,8 @@ impl StatusService {
         id: &DocumentId,
         view: &forge_buffer::identity::ViewId,
     ) -> Result<Option<StatusDelta>> {
-        let owner = self.get(id)?;
-        let mut document = owner.lock().await;
+        let document_handle = self.get(id)?;
+        let mut document = document_handle.lock().await;
         document.input.remove(view);
         Ok(None)
     }
@@ -1905,9 +1531,9 @@ impl StatusService {
         id: &DocumentId,
         file: u64,
         generation: u64,
-    ) -> Result<BodyDelivery> {
-        let owner = self.get(id)?;
-        let document = owner.lock().await;
+    ) -> Result<FileBodyUpdate> {
+        let document_handle = self.get(id)?;
+        let document = document_handle.lock().await;
         document._admission.check()?;
         let file = document
             .file
@@ -1917,16 +1543,16 @@ impl StatusService {
             file.generation == generation,
             "status body generation changed"
         );
-        Ok(BodyDelivery {
+        Ok(FileBodyUpdate {
             file_record: file.source_statistics.map(|_| file.semantic()),
             document: id.clone(),
             file: file.id,
             generation,
             patch: None,
             snapshot: file.body.as_ref().map(|body| body.snapshot()),
-            state: file.projection.state().clone(),
+            state: file.source_state.state().clone(),
             more: matches!(
-                file.projection.state(),
+                file.source_state.state(),
                 BodyState::Deferred | BodyState::Partial
             ),
             syntax_diagnostic: None,
@@ -1942,23 +1568,23 @@ impl StatusService {
             .context("unknown status document")
     }
 
-    pub(crate) fn deliver_notice(
+    pub(crate) fn update_body_notice(
         &self,
         document: &mut StatusDocument,
         target: &TargetId,
         file: &mut FileTarget,
-    ) -> Result<BodyDelivery> {
+    ) -> Result<FileBodyUpdate> {
         document._admission.check()?;
         file.body_mut()?;
         if matches!(
-            file.projection.state(),
+            file.source_state.state(),
             BodyState::Ready | BodyState::Unavailable(_) | BodyState::Failed(_)
         ) {
-            let patch = if !file.notice_delivered {
-                match &file.projection {
-                    crate::document::SourceProjection::Summary(diagnostic)
-                    | crate::document::SourceProjection::Unavailable(diagnostic)
-                    | crate::document::SourceProjection::Failed(diagnostic) => {
+            let patch = if !file.diagnostic_rendered {
+                match &file.source_state {
+                    crate::document::SourceLoadState::Summary(diagnostic)
+                    | crate::document::SourceLoadState::Unavailable(diagnostic)
+                    | crate::document::SourceLoadState::Failed(diagnostic) => {
                         let block = label(
                             BlockId(document.next_id("notice")?),
                             &diagnostic.replace(['\n', '\r'], " "),
@@ -1968,7 +1594,7 @@ impl StatusService {
                         let body = file.body_mut()?;
                         let after = body.block_count();
                         let patch = body.edit(after..after, vec![block])?;
-                        file.notice_delivered = true;
+                        file.diagnostic_rendered = true;
                         patch
                     }
                     _ => None,
@@ -1976,420 +1602,66 @@ impl StatusService {
             } else {
                 None
             };
-            return body_delivery(document, file, patch);
+            return body_update(document, file, patch);
         }
-        body_delivery(document, file, None)
-    }
-
-    pub(crate) async fn load(
-        &self,
-        repository: &Arc<forge_git::repository::RepositoryState>,
-        record: &forge_git::snapshot::PathRecord,
-        section: StatusSection,
-        prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
-        projected: Option<&crate::mutation::ProjectedIndex>,
-    ) -> Result<LoadedBody> {
-        let generation = repository.generation();
-        let content = self
-            .load_content(repository, record, section, prepared, projected)
-            .await?;
-        let source = match content {
-            forge_diff::body::DiffContent::Text(source) => source,
-            forge_diff::body::DiffContent::Binary { before, after } => {
-                return Ok(LoadedBody::Summary(
-                    forge_diff_view::file_header::binary_summary(Some((before, after))),
-                ));
-            }
-            forge_diff::body::DiffContent::MissingPayload { before, after } => {
-                return Err(forge_git::content::SourceUnavailable(format!(
-                    "LFS content not downloaded: {}",
-                    forge_diff_view::file_header::size_change(before, after)
-                ))
-                .into());
-            }
-        };
-        let (old_syntax, new_syntax, diagnostic) = self.source_syntax(record, &source).await;
-        let analysis = source
-            .prepare(&self.diff, [old_syntax.as_ref(), new_syntax.as_ref()])
-            .analyze_one(WorkPriority::Visible)
-            .await
-            .map_err(|error| crate::StatusError::external("compare Status sources", error))?;
-        ensure!(
-            projected.is_some() || generation == repository.generation(),
-            "status body source generation changed"
-        );
-        Ok(LoadedBody::Text(
-            analysis, old_syntax, new_syntax, diagnostic,
-        ))
-    }
-
-    async fn load_content(
-        &self,
-        repository: &Arc<forge_git::repository::RepositoryState>,
-        record: &forge_git::snapshot::PathRecord,
-        section: StatusSection,
-        prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
-        projected: Option<&crate::mutation::ProjectedIndex>,
-    ) -> Result<forge_diff::body::DiffContent> {
-        if projected.is_some()
-            && !repository
-                .lfs_paths(&self.store, record.source_paths().cloned().collect())
-                .await?
-                .value
-                .is_empty()
-        {
-            return Err(forge_git::content::SourceUnavailable(
-                "LFS content awaits index settlement".into(),
-            )
-            .into());
-        }
-        if let Some(projected) = projected {
-            Ok(forge_diff::body::DiffContent::Text(
-                projected.sources(self, repository, section).await?.0,
-            ))
-        } else {
-            crate::source::body_sources(&self.store, repository, record, section, prepared).await
-        }
-    }
-
-    async fn source_syntax(
-        &self,
-        record: &forge_git::snapshot::PathRecord,
-        source: &DocumentPair<forge_syntax::source::SourceVersion>,
-    ) -> (
-        Option<HighlightedSource>,
-        Option<HighlightedSource>,
-        Option<String>,
-    ) {
-        let Some(language) = crate::source::diff_language(&record.path, source) else {
-            return (None, None, None);
-        };
-        optional_syntax_pair(
-            &self.syntax,
-            ParseRequest {
-                source: source.old().clone(),
-                language,
-                priority: WorkPriority::Visible,
-                deadline: None,
-            },
-            ParseRequest {
-                source: source.new_side().clone(),
-                language,
-                priority: WorkPriority::Visible,
-                deadline: None,
-            },
-        )
-        .await
+        body_update(document, file, None)
     }
 }
 
-fn body_delivery(
+fn body_update(
     document: &StatusDocument,
     file: &mut FileTarget,
     patch: Option<BufferPatch>,
-) -> Result<BodyDelivery> {
+) -> Result<FileBodyUpdate> {
     let first = patch.as_ref().is_some_and(|patch| patch.base.0 == 0);
     let snapshot = if first {
         Some(file.body_mut()?.snapshot())
     } else {
         None
     };
-    Ok(BodyDelivery {
+    Ok(FileBodyUpdate {
         file_record: None,
         document: document.id.clone(),
         file: file.id,
         generation: file.generation,
         snapshot,
         patch: if first { None } else { patch },
-        state: file.projection.state().clone(),
+        state: file.source_state.state().clone(),
         more: matches!(
-            file.projection.state(),
+            file.source_state.state(),
             BodyState::Deferred | BodyState::Partial
         ),
         syntax_diagnostic: None,
     })
 }
 
-fn validate_input(document: &mut StatusDocument, input: &StatusInput) -> Result<TargetId> {
-    let target = resolve_input(document, input)?;
-    document.input.insert(input.view.clone(), input.sequence);
-    Ok(target)
-}
-
-fn resolve_input(document: &StatusDocument, input: &StatusInput) -> Result<TargetId> {
-    resolve_position(document, input)?.context("status input position has no target")
-}
-
-pub(crate) fn resolve_position(
-    document: &StatusDocument,
-    input: &StatusInput,
-) -> Result<Option<TargetId>> {
-    document._admission.check()?;
-    input.validate()?;
-    ensure!(
-        input.revision == document.revision,
-        "status input uses a stale revision"
-    );
-    ensure!(
-        input.sequence.0 > 0
-            && document
-                .input
-                .get(&input.view)
-                .is_none_or(|sequence| *sequence < input.sequence),
-        "status input sequence was already accepted"
-    );
-    resolve_location(document, &input.location)
-}
-
-fn resolve_location(
-    document: &StatusDocument,
-    location: &StatusLocation,
-) -> Result<Option<TargetId>> {
-    match location {
-        StatusLocation::Boundary { .. } => Ok(None),
-        StatusLocation::File { id } => {
-            let target = file_target(*id);
-            ensure!(
-                document.file.contains_key(&target),
-                "status file disappeared"
-            );
-            Ok(Some(target))
-        }
-        StatusLocation::Section { section } => {
-            ensure!(
-                document.section_files(*section).next().is_some(),
-                "status section disappeared"
-            );
-            Ok(Some(TargetId(format!("section:{section:?}"))))
-        }
-        StatusLocation::Context { role } => {
-            let target = TargetId(format!("status:context:{role}"));
-            ensure!(
-                document
-                    .context
-                    .as_ref()
-                    .is_some_and(|context| context.action(&target).is_some()),
-                "context target disappeared"
-            );
-            Ok(Some(target))
-        }
-        StatusLocation::Body {
-            file,
-            generation,
-            revision,
-            block,
-            position,
-            target,
-        } => {
-            let file = document
-                .file
-                .get(&file_target(*file))
-                .context("status body file disappeared")?;
-            ensure!(
-                file.generation == *generation,
-                "status body generation changed"
-            );
-            let body = file.body.as_ref().context("status body is not loaded")?;
-            ensure!(body.revision() == *revision, "status body revision changed");
-            let block = body.block(block).context("status body block disappeared")?;
-            TextRange {
-                start: *position,
-                end: *position,
-            }
-            .validate(&block.text)?;
-            let resolved = block.target_at(*position);
-            ensure!(
-                target
-                    .as_ref()
-                    .is_none_or(|target| Some(target) == resolved),
-                "status target does not match position"
-            );
-            Ok(resolved.cloned())
-        }
-    }
-}
-
-fn section_target(target: &TargetId) -> Option<StatusSection> {
-    [
-        StatusSection::Staged,
-        StatusSection::Unstaged,
-        StatusSection::Untracked,
-        StatusSection::Conflicted,
-        StatusSection::Ignored,
-    ]
-    .into_iter()
-    .find(|section| target.0 == format!("section:{section:?}"))
-}
-
-fn validate_action(section: StatusSection, action: &str) -> Result<()> {
-    match action {
-        "stage" => ensure!(section != StatusSection::Staged, "target is already staged"),
-        "unstage" => ensure!(section == StatusSection::Staged, "target is not staged"),
-        "discard" => {}
-        _ => crate::error::bail!("unknown status action"),
-    }
-    Ok(())
-}
-
-fn whole_action(
-    section: StatusSection,
-    path: Vec<forge_git::RepositoryPath>,
-    action: &str,
-) -> Result<GitWriteAction> {
-    validate_action(section, action)?;
-    Ok(match action {
-        "stage" => GitWriteAction::Stage { path },
-        "unstage" => GitWriteAction::Unstage { path },
-        "discard" => GitWriteAction::Discard {
-            path,
-            source: if section == StatusSection::Staged {
-                DiscardSource::Head
-            } else {
-                DiscardSource::Index
-            },
-        },
-        _ => unreachable!("validated status action"),
-    })
-}
-
 #[derive(Serialize)]
-pub struct NavigationDelivery {
-    pub effect: Option<NavigationEffect>,
-    pub body: Option<BodyDelivery>,
+pub struct NavigationReply {
+    #[serde(rename = "effect")]
+    pub cursor: Option<CursorMove>,
+    pub body: Option<FileBodyUpdate>,
     pub more: bool,
 }
 
-/// Carry a published source-line destination or a bounded body delivery.
+/// Carry a published source-line destination or a body update.
 #[derive(Default, Serialize)]
-pub struct SourceLineDelivery {
+pub struct SourceLineReply {
     /// Body update to install before resolving the destination.
-    pub body: Option<BodyDelivery>,
+    pub body: Option<FileBodyUpdate>,
     /// Exact changed row in the current body revision.
     pub location: Option<StatusLocation>,
-    /// Continue the lookup after applying this delivery.
+    /// Continue the lookup after applying this update.
     pub more: bool,
 }
 
+/// Move the cursor in the addressed Status view and revision.
 #[derive(Serialize)]
-pub struct NavigationEffect {
+pub struct CursorMove {
     pub document: DocumentId,
     pub revision: forge_buffer::identity::DocumentRevision,
     pub view: forge_buffer::identity::ViewId,
     pub sequence: forge_buffer::identity::InputSequence,
     pub id: String,
-    pub kind: &'static str,
+    kind: &'static str,
     pub location: StatusLocation,
-}
-
-fn selected_files(
-    document: &StatusDocument,
-    _input: &StatusInput,
-    selection: Option<&StatusSelection>,
-    target: &TargetId,
-) -> Result<HashMap<TargetId, SelectedFile>> {
-    let mut selected = HashMap::new();
-    if let Some(selection) = selection {
-        ensure!(
-            !selection.target.is_empty(),
-            "invalid status selection size"
-        );
-        for location in &selection.target {
-            let target =
-                resolve_location(document, location)?.context("status selection has no target")?;
-            select_target(document, &target, &mut selected);
-        }
-    } else {
-        select_target(document, target, &mut selected);
-    }
-    Ok(selected)
-}
-
-fn select_target(
-    document: &StatusDocument,
-    target: &TargetId,
-    selected: &mut HashMap<TargetId, SelectedFile>,
-) {
-    if let Some(section) = section_target(target) {
-        for id in document.section_files(section) {
-            selected.entry(id.clone()).or_default().whole = true;
-        }
-    } else if document.file.contains_key(target) {
-        selected.entry(target.clone()).or_default().whole = true;
-    } else if let Some(hunk) = document.hunk.get(target) {
-        selected
-            .entry(hunk.file.clone())
-            .or_default()
-            .include(&hunk.raw, hunk.declaration.as_deref());
-    }
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The router consumes one action immediately. Keep the public status delta inline without allocating a separate box for each projection."
-)]
-pub enum StatusAction {
-    Accepted(crate::StatusActionAccepted, crate::StatusOperationTicket),
-    Write(GitWriteTicket),
-    Projection(Option<StatusDelta>),
-}
-
-fn combine_discard(action: Vec<GitWriteAction>) -> Result<Vec<GitWriteAction>> {
-    let mut result: Vec<GitWriteAction> = Vec::new();
-    for next in action {
-        let path = match &next {
-            GitWriteAction::Discard { path, .. } => &path[0],
-            GitWriteAction::Patch { target, .. } => &target.path,
-            _ => crate::error::bail!("invalid discard action"),
-        };
-        let existing = result
-            .last()
-            .filter(|action| match action {
-                GitWriteAction::Discard { path: previous, .. } => previous.first() == Some(path),
-                GitWriteAction::Patch { target, .. } => target.path == *path,
-                _ => false,
-            })
-            .map(|_| result.len() - 1);
-        let Some(index) = existing else {
-            result.push(next);
-            continue;
-        };
-        let previous = result.remove(index);
-        let combined = match (previous, next) {
-            (
-                GitWriteAction::Discard { mut path, .. },
-                GitWriteAction::Discard { path: other, .. },
-            ) => {
-                path.extend(other);
-                path.sort_by(|left, right| left.raw().cmp(right.raw()));
-                path.dedup();
-                GitWriteAction::Discard {
-                    path,
-                    source: DiscardSource::Head,
-                }
-            }
-            (
-                GitWriteAction::Patch {
-                    direction: PatchDirection::DiscardStaged,
-                    target: staged,
-                },
-                GitWriteAction::Patch {
-                    direction: PatchDirection::Discard,
-                    target: unstaged,
-                },
-            )
-            | (
-                GitWriteAction::Patch {
-                    direction: PatchDirection::Discard,
-                    target: unstaged,
-                },
-                GitWriteAction::Patch {
-                    direction: PatchDirection::DiscardStaged,
-                    target: staged,
-                },
-            ) => GitWriteAction::DiscardCombined { staged, unstaged },
-            _ => crate::error::bail!("incompatible discard selections for one path"),
-        };
-        result.insert(index, combined);
-    }
-    Ok(result)
 }

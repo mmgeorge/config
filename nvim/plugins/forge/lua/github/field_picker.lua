@@ -73,7 +73,7 @@ local function choices(document, region, selected, values)
   if region == "milestone" then append("") end
   if region == "reviewers" then
     local replica = document.replica
-    local author = replica.projection and replica.projection.source.block["overview:Author"]
+    local author = replica.block_view and replica.block_view.source.block["overview:Author"]
     if author then seen[author.text[1]:gsub("^@", ""):lower()] = true end
     if document.actor then seen[document.actor:lower()] = true end
   end

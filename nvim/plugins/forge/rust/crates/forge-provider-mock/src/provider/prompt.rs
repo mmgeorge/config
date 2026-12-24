@@ -34,22 +34,19 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::TurnStart);
                     Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => {
-                                cleanup
-                                    .pending_inputs
-                                    .cancel(&cleanup_binding, &cleanup_scope)
-                                    .await;
-                                Ok(())
-                            }
-                            NativeDispatch::Dispatched => {
-                                cleanup
-                                    .interrupt_exact(&cleanup_binding, &cleanup_scope)
-                                    .await
-                            }
+                        if needs_cleanup {
+                            cleanup
+                                .interrupt_exact(&cleanup_binding, &cleanup_scope)
+                                .await
+                        } else {
+                            cleanup
+                                .pending_inputs
+                                .cancel(&cleanup_binding, &cleanup_scope)
+                                .await;
+                            Ok(())
                         }
                     })
                 },
@@ -75,13 +72,13 @@ impl MockProvider {
         };
         pending.check_admission(ProviderOperation::TurnStart)?;
         operation
-            .admit(ProviderOperation::TurnStart)
+            .check_admission(ProviderOperation::TurnStart)
             .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         ensure_open(&session, ProviderOperation::TurnStart)?;
-        if request.scope.thread_id != session.owner
+        if request.scope.thread_id != session.thread_id
             || request.receipt.id() != &request.submission_id
             || request.receipt.attempt_id()? != request.attempt_id
-            || !request.dispatch.matches(
+            || !request.send.matches(
                 binding,
                 &request.scope,
                 &request.submission_id,
@@ -90,18 +87,18 @@ impl MockProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if session
-            .receipts
+            .accepted_inputs
             .lock()
             .await
             .contains_key(&(request.submission_id.clone(), request.attempt_id.clone()))
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::HistoryConflict,
+                ProviderErrorKind::HistoryConflict,
             ));
         }
         if session
@@ -112,25 +109,25 @@ impl MockProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if session.isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         if let Err(error) = validate_invocation(&request) {
-            return Err(reject_before_dispatch(&request.receipt, error).await);
+            return Err(reject_before_send(&request.receipt, error).await);
         }
-        let preparation = tokio::select! {
+        let before_send = tokio::select! {
             result = request.turn_control.before_send(&request.scope) => result,
             () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
-                .expect_err("pending cancellation is sticky during preparation")),
+                .expect_err("pending cancellation is sticky before send")),
         };
-        if let Err(error) = preparation {
-            return Err(reject_before_dispatch(&request.receipt, error).await);
+        if let Err(error) = before_send {
+            return Err(reject_before_send(&request.receipt, error).await);
         }
         pending.check_admission(ProviderOperation::TurnStart)?;
         ensure_open(&session, ProviderOperation::TurnStart)?;
@@ -139,10 +136,10 @@ impl MockProvider {
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
-        let script = self.control.take_script(&session.owner);
+        let script = self.control.take_script(&session.thread_id);
         if let Some(script) = &script {
             match &script.terminal {
                 TestPromptTerminal::RejectedBeforeDispatch(kind) => {
@@ -171,15 +168,15 @@ impl MockProvider {
                         .into_bytes(),
                     )
                     .map_err(|_| {
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
+                        failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
                     })?;
                     request.receipt.clone().record_sending(Some(token)).await?;
-                    if let Err(error) = operation.dispatch(ProviderOperation::TurnStart) {
-                        return Err(reject_before_dispatch(&request.receipt, error).await);
+                    if let Err(error) = operation.start(ProviderOperation::TurnStart) {
+                        return Err(reject_before_send(&request.receipt, error).await);
                     }
-                    request.dispatch.confirm();
+                    request.send.confirm();
                     let error = ProviderError::Execution(
-                        forge_provider_api::ExecutionFault::EventStreamClosed,
+                        forge_provider_api::ExecutionError::EventStreamClosed,
                     );
                     request
                         .receipt
@@ -197,7 +194,7 @@ impl MockProvider {
         }
         pending.check_admission(ProviderOperation::TurnStart)?;
         operation
-            .dispatch(ProviderOperation::TurnStart)
+            .start(ProviderOperation::TurnStart)
             .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         let (cancelled, cancel_receiver) = watch::channel(false);
         let (settled, _) = watch::channel(None);
@@ -265,7 +262,7 @@ impl MockProvider {
         drop(_admission);
         let accepted = acceptance.await.unwrap_or_else(|_| {
             Err(ProviderError::Execution(
-                forge_provider_api::ExecutionFault::EventStreamClosed,
+                forge_provider_api::ExecutionError::EventStreamClosed,
             ))
         });
         for_start.started().await?;
@@ -326,7 +323,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for MockTurnDriver {
             .lock()
             .await
             .clone()
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
     }
     /// Signal the original script's cancellation channel without changing its result.
     async fn interrupt(&self) -> Result<(), ProviderError> {
@@ -345,12 +342,12 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for MockTurnDriver {
     /// Collect the original script's resources independently of its terminal event.
     async fn collect(&self) -> Result<(), ProviderError> {
         if let Some(id) = self.session.collection_barrier.lock().await.take() {
-            let hold = self.session.control.find(&self.session.owner, &id)?;
+            let hold = self.session.control.find(&self.session.thread_id, &id)?;
             self.session
                 .control
                 .arrive_hold(
                     hold,
-                    &self.session.owner,
+                    &self.session.thread_id,
                     ExecutionMode::Default,
                     "Native collection".into(),
                 )

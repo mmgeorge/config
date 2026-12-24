@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use forge_diff::engine::DiffEngine;
 use forge_diff::{write_file_header, write_unified};
-use forge_git::coordinator::AdmissionGuard;
-use forge_git::mutation::{MutationScope, OperationCompletion, OperationId};
+use forge_git::write_queue::AdmissionGuard;
+use forge_git::mutation::{MutationScope, MutationOutcome, OperationId};
 use forge_git::read_pool::{BlockingReadPool, ReadCancellation};
 use forge_git::repository::RepositoryState;
 use forge_git::store::RepositoryStore;
@@ -107,18 +107,18 @@ impl CheckpointCapture {
                 self.check(&cancellation)?;
                 Ok(record)
             });
-        let completion = self
+        let finish = self
             .admission
             .guard
             .take()
             .context("checkpoint capture lost admission")?
             .finish(if result.is_ok() {
-                OperationCompletion::Completed
+                MutationOutcome::Completed
             } else {
-                OperationCompletion::Failed
+                MutationOutcome::Failed
             })
             .map_err(crate::CheckpointError::from);
-        let secondary = completion.err().into_iter().collect();
+        let secondary = finish.err().into_iter().collect();
         crate::CheckpointError::combine(result, secondary).map(|record| (record, self))
     }
 
@@ -141,7 +141,7 @@ impl Drop for CaptureAdmission {
     fn drop(&mut self) {
         // Capture only publishes immutable objects, so abandonment cannot leave a worktree mutation.
         if let Some(guard) = self.guard.take() {
-            let _ = guard.finish(OperationCompletion::Failed);
+            let _ = guard.finish(MutationOutcome::Failed);
         }
         let _ = self.repositories.writes.cancel(self.operation);
         self.repositories.writes.take_receipt(self.operation);
@@ -233,12 +233,12 @@ impl GitCheckpoint {
                     crate::CheckpointError::from(error).context("invalidate restored repository"),
                 );
             }
-            let completion = admission.guard.take().unwrap().finish(if result.is_ok() {
-                OperationCompletion::Completed
+            let finish = admission.guard.take().unwrap().finish(if result.is_ok() {
+                MutationOutcome::Completed
             } else {
-                OperationCompletion::Uncertain
+                MutationOutcome::Uncertain
             });
-            if let Err(error) = completion {
+            if let Err(error) = finish {
                 secondary
                     .push(crate::CheckpointError::from(error).context("settle restore receipt"));
             }
@@ -265,11 +265,11 @@ impl GitCheckpoint {
 }
 
 impl GitCheckpoint {
-    /// Capture changed non-LFS files from Git's status inventory under shared repository admission.
+    /// Capture changed non-LFS files from Git's status sources under shared repository admission.
     /// Concurrent workspace edits do not require a globally consistent snapshot or a retry.
     ///
     /// Discovery resolves the canonical worktree before admitting its index, file, and shared-ref
-    /// scopes. Capacity and closure errors reject before checkpoint file acquisition. Observed
+    /// scopes. Capacity and closure errors reject before checkpoint file acquisition. Captured
     /// repository invalidation rejects the result. Dropping the waiter requests cancellation and
     /// retains native ownership until acquisition exits. Cancellation can leave unreferenced
     /// immutable objects, but returns no checkpoint for publication. File I/O already in progress
@@ -361,8 +361,8 @@ impl GitCheckpoint {
             check()?;
             return Ok(previous.record.clone());
         }
-        let inventory = run_git_capture(&mut check, |check| {
-            forge_git::checkpoint::inventory(&self.workspace, &signature, check)
+        let sources = run_git_capture(&mut check, |check| {
+            forge_git::checkpoint::sources(&self.workspace, &signature, check)
         })?;
         let cache_dir = objects.git_storage().join("verified");
         let cache_path =
@@ -380,19 +380,19 @@ impl GitCheckpoint {
         let mut references = BTreeMap::new();
         let mut git_files = BTreeMap::new();
         let mut file = Vec::new();
-        let mut deleted = inventory.missing.into_iter().collect::<Vec<_>>();
+        let mut deleted = sources.missing.into_iter().collect::<Vec<_>>();
         let mut source = Vec::new();
         #[cfg(windows)]
         let mut link_kinds = Vec::new();
         let mut reusable = true;
-        let mut excluded = inventory.excluded;
-        for relative in &inventory.candidate {
+        let mut excluded = sources.excluded;
+        for relative in &sources.capture_paths {
             check()?;
             let path = self.file_path(relative)?;
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if inventory.base.contains_key(relative) {
+                    if sources.base.contains_key(relative) {
                         deleted.push(relative.clone());
                     }
                     continue;
@@ -400,14 +400,14 @@ impl GitCheckpoint {
                 Err(error) => return Err(error.into()),
             };
             if metadata.is_dir() {
-                if inventory
+                if sources
                     .base
                     .get(relative)
                     .is_some_and(|base| base.mode == 0o160000)
                 {
                     continue;
                 }
-                if inventory.base.contains_key(relative) {
+                if sources.base.contains_key(relative) {
                     deleted.push(relative.clone());
                 }
                 continue;
@@ -422,7 +422,7 @@ impl GitCheckpoint {
             let mut mode = super::restore::file_mode(&metadata);
             #[cfg(windows)]
             if mode == 0o100644
-                && inventory
+                && sources
                     .base
                     .get(relative)
                     .is_some_and(|base| base.mode == 0o100755)
@@ -431,18 +431,18 @@ impl GitCheckpoint {
             }
             let directory_link = super::file_kind::is_directory_link(&metadata);
             // Git cannot supply the directory bit, even when the target text is unchanged.
-            let base = inventory.base.get(relative).filter(|base| {
+            let base = sources.base.get(relative).filter(|base| {
                 !directory_link && base.mode == mode && base.checkout.unsupported.is_none()
             });
             if metadata.is_file()
-                && (prior_refs.contains_key(relative) || inventory.staged.contains_key(relative))
+                && (prior_refs.contains_key(relative) || sources.staged.contains_key(relative))
                 && let Some(stamp) = crate::objects::source_stamp_from_metadata(&path, &metadata)?
             {
                 use super::manifest::Content;
                 let content =
                     if let Some(saved) = prior_refs.get(relative).filter(|r| r.stamp == stamp) {
                         Some(saved.file.clone())
-                    } else if let Some(staged) = inventory.staged.get(relative) {
+                    } else if let Some(staged) = sources.staged.get(relative) {
                         staged.unchanged_blob(&metadata, mode)?.map(Content::Git)
                     } else {
                         None
@@ -504,7 +504,7 @@ impl GitCheckpoint {
                                 error.kind() == std::io::ErrorKind::NotFound
                             }) =>
                     {
-                        if inventory.base.contains_key(relative) {
+                        if sources.base.contains_key(relative) {
                             deleted.push(relative.clone());
                         }
                         reusable = false;
@@ -557,7 +557,7 @@ impl GitCheckpoint {
             forge_git::checkpoint::retain(
                 &self.workspace,
                 &objects.git_storage(),
-                inventory.tree.as_deref(),
+                sources.tree.as_deref(),
                 git_files.values().map(|file| file.object_id.as_str()),
                 check,
             )
@@ -571,8 +571,8 @@ impl GitCheckpoint {
             drop(writer);
             temporary.persist(cache_path)?;
         }
-        let head = inventory.head.unwrap_or_else(|| "UNBORN".into());
-        let checkout = inventory
+        let head = sources.head.unwrap_or_else(|| "UNBORN".into());
+        let checkout = sources
             .base
             .into_iter()
             .filter_map(|(path, base)| {
@@ -581,7 +581,7 @@ impl GitCheckpoint {
             .collect::<BTreeMap<_, _>>();
         let id = crate::digest_serialized(&(
             session_id,
-            &inventory.tree,
+            &sources.tree,
             &file,
             &git_files,
             &deleted,
@@ -593,7 +593,7 @@ impl GitCheckpoint {
             session_id: session_id.into(),
             workspace: self.workspace.to_string_lossy().into_owned(),
             head,
-            tree: inventory.tree,
+            tree: sources.tree,
             retained: Some(super::manifest::RetainedSources {
                 repository,
                 files: git_files,
@@ -634,7 +634,7 @@ fn run_git_capture<T>(
         Err(error) => {
             interruption = Some(error);
             Err(forge_git::GitError::Rejected(
-                "checkpoint owner ended capture".into(),
+                "checkpoint request ended".into(),
             ))
         }
     });
@@ -660,7 +660,7 @@ fn checkpoint_scopes(repository: &RepositoryState) -> Result<Vec<MutationScope>>
     ])
 }
 
-/// Build the exact per-interaction diff between two durable checkpoints.
+/// Build the exact exchange diff between two durable checkpoints.
 pub async fn checkpoint_diff(
     objects: &ObjectStore,
     reads: &BlockingReadPool,
@@ -668,19 +668,53 @@ pub async fn checkpoint_diff(
     before: &CheckpointRecord,
     after: &CheckpointRecord,
 ) -> Result<String> {
-    checkpoint_diff_matching(objects, reads, engine, before, after, None).await
-}
-
-/// Build the exact per-interaction diff for one selected set of normalized paths.
-pub async fn checkpoint_diff_for_paths(
-    objects: &ObjectStore,
-    reads: &BlockingReadPool,
-    engine: &Arc<DiffEngine>,
-    before: &CheckpointRecord,
-    after: &CheckpointRecord,
-    path_set: &std::collections::BTreeSet<String>,
-) -> Result<String> {
-    checkpoint_diff_matching(objects, reads, engine, before, after, Some(path_set)).await
+    let (before_file, after_file) = before.resolve_pair(after)?;
+    let mut path_set = std::collections::BTreeSet::new();
+    path_set.extend(before_file.keys().cloned());
+    path_set.extend(after_file.keys().cloned());
+    let mut output = Vec::new();
+    for path in path_set {
+        let before_id = before_file.get(&path);
+        let after_id = after_file.get(&path);
+        if before_id == after_id {
+            continue;
+        }
+        let source = checkpoint_source(
+            objects,
+            reads,
+            before.git_root(),
+            after.git_root(),
+            before_id,
+            after_id,
+        )
+        .await?;
+        let before_mode = before_id.map(|file| file.mode);
+        let after_mode = after_id.map(|file| file.mode);
+        if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {
+            continue;
+        }
+        let (before_header, after_header) =
+            write_checkpoint_header(&path, before_mode, after_mode, &mut output)?;
+        let pair = match source {
+            CheckpointSource::IdenticalBytes => continue,
+            CheckpointSource::Text(pair) => pair,
+            CheckpointSource::Binary => {
+                writeln!(output, "Binary files a/{path} and b/{path} differ")?;
+                continue;
+            }
+            CheckpointSource::UnsupportedEncoding => {
+                output.write_all(b"Diff unavailable: checkpoint source is not valid UTF-8\n")?;
+                continue;
+            }
+        };
+        let diff = pair.prepare(&engine, [None, None]).analyze_one(WorkPriority::Foreground)
+            .await
+            .map_err(|error| {
+                crate::CheckpointError::external("compare checkpoint sources", error)
+            })?;
+        write_unified(&diff, &before_header, &after_header, 3, &mut output)?;
+    }
+    String::from_utf8(output).context("checkpoint diff output is not UTF-8")
 }
 
 /// Render a reconstructed path on the caller's blocking worker using checkpoint semantics.
@@ -735,66 +769,6 @@ fn write_checkpoint_header(
         _ => {}
     }
     Ok((before, after))
-}
-
-async fn checkpoint_diff_matching(
-    objects: &ObjectStore,
-    reads: &BlockingReadPool,
-    engine: &Arc<DiffEngine>,
-    before: &CheckpointRecord,
-    after: &CheckpointRecord,
-    selected_path_set: Option<&std::collections::BTreeSet<String>>,
-) -> Result<String> {
-    let (before_file, after_file) = before.resolve_pair(after)?;
-    let mut path_set = std::collections::BTreeSet::new();
-    path_set.extend(before_file.keys().cloned());
-    path_set.extend(after_file.keys().cloned());
-    let mut output = Vec::new();
-    for path in path_set {
-        if selected_path_set.is_some_and(|selected| !selected.contains(&path)) {
-            continue;
-        }
-        let before_id = before_file.get(&path);
-        let after_id = after_file.get(&path);
-        if before_id == after_id {
-            continue;
-        }
-        let source = checkpoint_source(
-            objects,
-            reads,
-            before.git_root(),
-            after.git_root(),
-            before_id,
-            after_id,
-        )
-        .await?;
-        let before_mode = before_id.map(|file| file.mode);
-        let after_mode = after_id.map(|file| file.mode);
-        if matches!(source, CheckpointSource::IdenticalBytes) && before_mode == after_mode {
-            continue;
-        }
-        let (before_header, after_header) =
-            write_checkpoint_header(&path, before_mode, after_mode, &mut output)?;
-        let pair = match source {
-            CheckpointSource::IdenticalBytes => continue,
-            CheckpointSource::Text(pair) => pair,
-            CheckpointSource::Binary => {
-                writeln!(output, "Binary files a/{path} and b/{path} differ")?;
-                continue;
-            }
-            CheckpointSource::UnsupportedEncoding => {
-                output.write_all(b"Diff unavailable: checkpoint source is not valid UTF-8\n")?;
-                continue;
-            }
-        };
-        let diff = pair.prepare(&engine, [None, None]).analyze_one(WorkPriority::Foreground)
-            .await
-            .map_err(|error| {
-                crate::CheckpointError::external("compare checkpoint sources", error)
-            })?;
-        write_unified(&diff, &before_header, &after_header, 3, &mut output)?;
-    }
-    String::from_utf8(output).context("checkpoint diff output is not UTF-8")
 }
 
 #[derive(Debug)]

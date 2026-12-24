@@ -11,7 +11,7 @@ use forge_provider_api::{
     ProviderError, ProviderOperation, SanitizedMessage, TurnAddress, TurnResult,
 };
 use forge_provider_api::agent::AgentProfile;
-use forge_provider_runtime::agent::ObservedAgent;
+use forge_provider_runtime::agent::AgentPublisher;
 use forge_provider_runtime::error::now_ms;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 /// Keep the child's normalization and approvals separate from the root's item namespace.
 pub(super) struct Child {
-    pub(super) agent: ObservedAgent,
+    pub(super) agent: AgentPublisher,
     pub(super) normalization: Mutex<CodexNormalization>,
     id: AgentId,
     turn: String,
@@ -628,7 +628,7 @@ impl Child {
         let id = AgentId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
             protocol_error("Codex could not assign a local identity to the child").with_source(source)
         })?;
-        let agent = ObservedAgent::start(
+        let agent = AgentPublisher::start(
             &session.sink,
             &link.parent,
             id.clone(),
@@ -676,7 +676,6 @@ impl Child {
         }
         let events = normalization
             .normalize_retained(message, &session.workspace)
-            .await
             .map_err(crate::events::normalization::decode_failure)?;
         for event in events.into_iter().flatten() {
             self.agent.writer().send_wait(event).await?;
@@ -684,7 +683,7 @@ impl Child {
         let Some((outcome, completed)) = normalization.terminal_evidence(address) else {
             return Ok(None);
         };
-        if normalization.has_unresolved_sessions(address) {
+        if normalization.has_unresolved_commands(address) {
             return Err(protocol_error("Codex child completed with unresolved command sessions"));
         }
         if normalization.pending_commands(address) {

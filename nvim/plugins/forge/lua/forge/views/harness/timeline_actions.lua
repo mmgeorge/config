@@ -13,11 +13,11 @@ local M = {}
 function M.open_timeline_entry()
   local state = session.harness
   if vim.api.nvim_get_current_buf() ~= state.transcript_buf then return end
-  if not state.presentation then return end
+  if not state.transcript_view then return end
   local workspace = state.session and state.session.workspace
-  if require("forge.shared.diff_jump").open_diff_line(state.presentation.transcript, workspace) then return end
-  state.presentation.activate(function(action, captured)
-    if state.presentation.open_output(action, captured, workspace) then return end
+  if require("forge.shared.diff_jump").open_diff_line(state.transcript_view.transcript, workspace) then return end
+  state.transcript_view.activate(function(action, captured)
+    if state.transcript_view.open_output(action, captured, workspace) then return end
     if action.kind == "historical_questions" then
       require("forge.views.harness.questions").open_saved(picker_host.for_session(state), action.questions)
     elseif action.kind == "question" then
@@ -31,9 +31,9 @@ function M.open_timeline_entry()
       end
       local elicitation = state.active_elicitation and state.active_elicitation.elicitation
       if elicitation and elicitation.question_set and elicitation.question_set.id == action.question_set_id then
-        session_sync.present_plan_question(true)
+        session_sync.open_plan_question(true)
       else
-        state.presentation.toggle_heading(vim.api.nvim_get_current_win())
+        state.transcript_view.toggle_heading(vim.api.nvim_get_current_win())
       end
     elseif action.kind == "session" then session_navigation.open_parent(action.session_id)
     elseif action.kind == "agent" then M.select_agent(action.run_id, "follow")
@@ -41,10 +41,10 @@ function M.open_timeline_entry()
     elseif action.kind == "url" then
       require("forge.views.harness.source_actions").open_link(state.session.workspace, action.url, action.column)
     elseif action.kind == "suggestion" then
-      local presentation = state.presentation
+      local transcript_view = state.transcript_view
       require("forge.shared.suggestion").confirm_apply(state.session.workspace, action.edit, {
         refresh = function(applied)
-          presentation.refresh_suggestion(action.edit.path, applied and captured.target or nil)
+          transcript_view.refresh_suggestion(action.edit.path, applied and captured.target or nil)
         end,
       })
     elseif action.kind == "declaration" then
@@ -78,7 +78,7 @@ function M.open_artifact(state, artifact, revision, target)
   require("forge.views.plan_review").open_artifact(state, artifact, revision, target)
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.browse_artifacts(state)
   local session_id, generation = state.session.id, client.host_get_generation()
   local artifact_list = vim.deepcopy(state.artifact or {})
@@ -126,8 +126,8 @@ local function select_agent_timeline(state, target_run_id, navigation, exchange_
     state.selected_agent_exchange_id = previous_exchange_id
     winbar.render(state)
   end
-  if state.presentation then
-    local immediate = state.presentation.select_agent(target_run_id, selection_settled, navigation, exchange_id)
+  if state.transcript_view then
+    local immediate = state.transcript_view.select_agent(target_run_id, selection_settled, navigation, exchange_id)
     if type(immediate) == "string" then selection_settled(immediate) end
   end
   winbar.render(state)
@@ -180,7 +180,7 @@ function M.jump_prompt(delta)
     if not (state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)) then return end
     vim.api.nvim_set_current_win(state.transcript_win)
   end
-  if state.presentation then state.presentation.navigate_prompt(delta < 0) end
+  if state.transcript_view then state.transcript_view.navigate_prompt(delta < 0) end
 end
 
 function M.toggle_activity()
@@ -189,11 +189,11 @@ function M.toggle_activity()
     if not (state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)) then return end
     vim.api.nvim_set_current_win(state.transcript_win)
   end
-  if state.presentation and state.presentation.toggle_heading(vim.api.nvim_get_current_win()) then return end
+  if state.transcript_view and state.transcript_view.toggle_heading(vim.api.nvim_get_current_win()) then return end
 end
 
 ---Locate the row in the attached transcript, including answers still streaming.
----@param message ForgeInlineMessageAddress
+---@param message ForgeInlineMessageLink
 ---@param transcript table
 local function message_row(message, transcript)
   local exchange = message.exchange_id
@@ -212,7 +212,7 @@ local function message_row(message, transcript)
   if turn then return row(turn .. ":content:" .. item) end
 end
 
----@param message ForgeInlineMessageAddress
+---@param message ForgeInlineMessageLink
 ---@param source integer
 local function discussion_destination(message, source)
   local buffer = vim.api.nvim_win_get_buf(source)
@@ -230,20 +230,20 @@ local function discussion_destination(message, source)
     vim.cmd("normal! zvzz")
   end
   local function live(state)
-    local presentation = state.presentation
-    if not presentation then return end
+    local transcript_view = state.transcript_view
+    if not transcript_view then return end
     local selected = vim.api.nvim_get_current_win()
     local function reveal()
-      if state.presentation ~= presentation or vim.api.nvim_get_current_win() ~= selected then return end
-      focus(state.transcript_win, presentation.transcript)
+      if state.transcript_view ~= transcript_view or vim.api.nvim_get_current_win() ~= selected then return end
+      focus(state.transcript_win, transcript_view.transcript)
     end
-    if presentation.timeline_key ~= "main" or state.selected_agent_run_id then
+    if transcript_view.timeline_key ~= "main" or state.selected_agent_run_id then
       M.select_agent("main", nil, state)
-      presentation.sync(reveal)
-    elseif presentation.ready then
+      transcript_view.sync(reveal)
+    elseif transcript_view.ready then
       reveal()
     else
-      presentation.when_rendered(function(rendered)
+      transcript_view.when_rendered(function(rendered)
         if rendered then vim.schedule(reveal) end
       end)
     end
@@ -254,7 +254,7 @@ local function discussion_destination(message, source)
 end
 
 ---Open the discussion that owns the selected message.
----@param message ForgeInlineMessageAddress
+---@param message ForgeInlineMessageLink
 ---@param window integer
 function M.open_discussion(message, window)
   session_navigation.resume(message.session_id, discussion_destination(message, window))

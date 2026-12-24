@@ -175,7 +175,7 @@ pub async fn commit_changes(
     Ok(read.value)
 }
 
-/// Render a local fallback patch for a changed path whose source cannot be projected.
+/// Render a local fallback patch for a changed path whose source cannot be rendered.
 pub async fn patch(
     store: &RepositoryStore,
     repository: Arc<RepositoryState>,

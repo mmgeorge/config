@@ -37,10 +37,10 @@ fn older_save_preserves_newer_local_text() {
     change(&mut store, "submitted");
     let save = store.begin_save(&region()).unwrap().unwrap();
     change(&mut store, "newer");
-    let result = store.complete_save(&save, SaveOutcome::Confirmed).unwrap();
-    assert!(result.dirty);
-    assert_eq!(result.current_sequence, EditSequence(2));
+    store.complete_save(&save, SaveOutcome::Confirmed).unwrap();
     let snapshot = store.snapshot(&region()).unwrap();
+    assert!(snapshot.dirty);
+    assert_eq!(snapshot.sequence, EditSequence(2));
     assert_eq!((snapshot.text, snapshot.baseline), ("newer", "submitted"));
     assert_eq!(save.text(), "submitted");
     assert_eq!(save.revision(), RegionRevision(1));

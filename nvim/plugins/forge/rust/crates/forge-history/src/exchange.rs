@@ -1,15 +1,20 @@
+pub mod agent;
 pub mod current;
-pub mod hydrate;
+mod load;
+pub use load::{input_exchange, list, load, read_check_setup};
 pub mod read;
+pub mod resource_reads;
 pub mod report;
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub mod host_effect;
+pub mod file_changes;
 pub mod lifecycle;
 pub mod rollback;
+pub mod start;
+pub mod stop;
 pub mod wait;
 
 use super::{
@@ -24,7 +29,7 @@ use forge_provider_api::approval::ApprovalMode;
 /// Lifecycle writes require an active transaction or savepoint. Roll back the
 /// enclosing operation on error so an incomplete lifecycle change cannot commit.
 #[derive(Clone, Copy, Debug)]
-pub struct ExchangeOwner<'exchange> {
+pub struct ExchangeKey<'exchange> {
     pub session_id: &'exchange str,
     pub exchange_id: &'exchange str,
 }
@@ -157,7 +162,7 @@ pub fn read_opening(connection: &Connection, id: &str) -> Result<Option<Retained
     }))
 }
 
-impl ExchangeOwner<'_> {
+impl ExchangeKey<'_> {
     /// Read the state of the exact local exchange in the supplied snapshot.
     pub fn state(self, connection: &Connection) -> Result<ExchangeState> {
         connection

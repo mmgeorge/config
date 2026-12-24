@@ -39,9 +39,9 @@ pub enum WalkthroughError {
     /// A diff-view action was rejected by its state machine.
     #[error("Walkthrough diff control failed: {0:?}")]
     DiffControl(forge_diff_view::view::DiffViewError),
-    /// The projection worker exited without returning a result.
+    /// The render worker exited without returning a result.
     #[error("{0}")]
-    ProjectionDelivery(#[from] tokio::sync::oneshot::error::RecvError),
+    RenderWorkerClosed(#[from] tokio::sync::oneshot::error::RecvError),
     /// The inventory command stopped after its owner rejected continued collection.
     #[error("{source}\nInventory command: {command}")]
     InventoryInterrupted {

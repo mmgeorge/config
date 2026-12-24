@@ -53,7 +53,7 @@ async fn distinct_clients() {
     review("sql/distinct_clients", &[Change(2, 2, &[Highlight(13, "DISTINCT ")]), Keep(3, 3)]).await;
 }
 
-/// Does the billing projection lose only the obsolete date alias?
+/// Does the billing select list lose only the obsolete date alias?
 #[tokio::test]
 async fn obsolete_column() {
     review("sql/obsolete_column", &[Delete(3), Keep(4, 3)]).await;

@@ -32,10 +32,10 @@ pub struct BlockSequence {
     node: Vec<Option<SequenceNode>>,
     free: Vec<NodeIndex>,
     locator: HashMap<BlockId, NodeIndex>,
-    region_owner: HashMap<RegionId, BlockId>,
-    fold_owner: HashMap<FoldId, BlockId>,
-    fold_endpoint: HashMap<BlockId, HashSet<BlockId>>,
-    node_owner: HashMap<FoldId, BlockId>,
+    region_blocks: HashMap<RegionId, BlockId>,
+    fold_headers: HashMap<FoldId, BlockId>,
+    fold_end_headers: HashMap<BlockId, HashSet<BlockId>>,
+    node_blocks: HashMap<FoldId, BlockId>,
     node_child: HashMap<FoldId, HashSet<BlockId>>,
 }
 
@@ -69,19 +69,20 @@ impl BlockSequence {
     }
 
     pub fn region_block(&self, region: &RegionId) -> Option<&BufferBlock> {
-        let owner = self.region_owner.get(region)?;
-        Some(&self.entry(*self.locator.get(owner)?).block)
+        let block = self.region_blocks.get(region)?;
+        Some(&self.entry(*self.locator.get(block)?).block)
     }
 
-    pub(crate) fn fold_endpoint_owner(
+    /// Find the headers of folds ending in this block.
+    pub(crate) fn fold_headers_ending_at(
         &self,
         endpoint: &BlockId,
     ) -> impl Iterator<Item = &BufferBlock> {
-        self.fold_endpoint
+        self.fold_end_headers
             .get(endpoint)
             .into_iter()
             .flatten()
-            .map(|owner| &self.entry(self.locator[owner]).block)
+            .map(|header| &self.entry(self.locator[header]).block)
     }
 
     pub fn range(&self, range: Range<usize>) -> Result<BlockIter<'_>, ContractError> {
@@ -228,7 +229,7 @@ impl BlockSequence {
             for region in &block.metadata.editable_region {
                 if !incoming_region.insert(&region.id)
                     || self
-                        .region_owner
+                        .region_blocks
                         .get(&region.id)
                         .is_some_and(|owner| !removed.contains(owner))
                 {
@@ -238,7 +239,7 @@ impl BlockSequence {
             for fold in &block.metadata.fold {
                 if !incoming_fold.insert(&fold.id)
                     || self
-                        .fold_owner
+                        .fold_headers
                         .get(&fold.id)
                         .is_some_and(|owner| !removed.contains(owner))
                 {
@@ -248,7 +249,7 @@ impl BlockSequence {
             if let Some(node) = &block.metadata.node
                 && (!incoming_node.insert(&node.id)
                     || self
-                        .node_owner
+                        .node_blocks
                         .get(&node.id)
                         .is_some_and(|owner| !removed.contains(owner)))
             {
@@ -316,7 +317,7 @@ impl BlockSequence {
         };
         let mut affected: HashSet<&BlockId> = incoming.keys().copied().collect();
         for endpoint in removed {
-            if let Some(owners) = self.fold_endpoint.get(*endpoint) {
+            if let Some(owners) = self.fold_end_headers.get(*endpoint) {
                 affected.extend(owners.iter().filter(|owner| !removed.contains(owner)));
             }
             if let Some(node) = &self.entry(self.locator[*endpoint]).block.metadata.node
@@ -338,8 +339,8 @@ impl BlockSequence {
             .filter_map(|block| block.metadata.node.as_ref().map(|node| (&node.id, *block)))
             .collect();
         for owner in affected {
-            let block = resolve(owner).ok_or(ContractError("fold owner is absent"))?;
-            let start_index = position(owner).ok_or(ContractError("fold owner has no position"))?;
+            let block = resolve(owner).ok_or(ContractError("fold header is absent"))?;
+            let start_index = position(owner).ok_or(ContractError("fold header has no position"))?;
             for fold in &block.metadata.fold {
                 if let Some(heading) = &fold.heading_start {
                     let heading_block =
@@ -382,7 +383,7 @@ impl BlockSequence {
                     let parent = incoming_node
                         .get(parent_id)
                         .copied()
-                        .or_else(|| self.node_owner.get(parent_id).and_then(resolve))
+                        .or_else(|| self.node_blocks.get(parent_id).and_then(resolve))
                         .filter(|parent| {
                             parent
                                 .metadata
@@ -621,7 +622,7 @@ impl BlockSequence {
         };
         self.locator.insert(block.id.clone(), index);
         if let Some(node) = &block.metadata.node {
-            self.node_owner.insert(node.id.clone(), block.id.clone());
+            self.node_blocks.insert(node.id.clone(), block.id.clone());
             if let Some(parent) = &node.parent {
                 self.node_child
                     .entry(parent.clone())
@@ -630,18 +631,18 @@ impl BlockSequence {
             }
         }
         for region in &block.metadata.editable_region {
-            self.region_owner
+            self.region_blocks
                 .insert(region.id.clone(), block.id.clone());
         }
         for fold in &block.metadata.fold {
-            self.fold_owner.insert(fold.id.clone(), block.id.clone());
+            self.fold_headers.insert(fold.id.clone(), block.id.clone());
             if let Some(heading) = &fold.heading_start {
-                self.fold_endpoint
+                self.fold_end_headers
                     .entry(heading.block.clone())
                     .or_default()
                     .insert(block.id.clone());
             }
-            self.fold_endpoint
+            self.fold_end_headers
                 .entry(fold.end.block.clone())
                 .or_default()
                 .insert(block.id.clone());
@@ -668,7 +669,7 @@ impl BlockSequence {
             self.release(node.right);
             self.locator.remove(&node.block.id);
             if let Some(state) = &node.block.metadata.node {
-                self.node_owner.remove(&state.id);
+                self.node_blocks.remove(&state.id);
                 if let Some(parent) = &state.parent
                     && let Some(children) = self.node_child.get_mut(parent)
                 {
@@ -679,22 +680,22 @@ impl BlockSequence {
                 }
             }
             for region in node.block.metadata.editable_region {
-                self.region_owner.remove(&region.id);
+                self.region_blocks.remove(&region.id);
             }
             for fold in node.block.metadata.fold {
-                self.fold_owner.remove(&fold.id);
+                self.fold_headers.remove(&fold.id);
                 if let Some(heading) = &fold.heading_start
-                    && let Some(owners) = self.fold_endpoint.get_mut(&heading.block)
+                    && let Some(owners) = self.fold_end_headers.get_mut(&heading.block)
                 {
                     owners.remove(&node.block.id);
                     if owners.is_empty() {
-                        self.fold_endpoint.remove(&heading.block);
+                        self.fold_end_headers.remove(&heading.block);
                     }
                 }
-                if let Some(owners) = self.fold_endpoint.get_mut(&fold.end.block) {
+                if let Some(owners) = self.fold_end_headers.get_mut(&fold.end.block) {
                     owners.remove(&node.block.id);
                     if owners.is_empty() {
-                        self.fold_endpoint.remove(&fold.end.block);
+                        self.fold_end_headers.remove(&fold.end.block);
                     }
                 }
             }

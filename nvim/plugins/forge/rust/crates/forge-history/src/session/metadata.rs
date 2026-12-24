@@ -4,9 +4,9 @@ use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Reuse the prepared activity query across all members of the session list.
-pub struct ConversationActivity<'connection>(rusqlite::CachedStatement<'connection>);
+pub struct SessionActivity<'connection>(rusqlite::CachedStatement<'connection>);
 
-impl<'connection> ConversationActivity<'connection> {
+impl<'connection> SessionActivity<'connection> {
     pub fn prepare(connection: &'connection Connection) -> Result<Self> {
         Ok(Self(connection.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM exchange
@@ -96,7 +96,7 @@ pub fn save_native_capabilities(
         .context("session is unavailable or requires configuration recovery")
 }
 
-pub fn save_completion(
+pub fn save_final_settings(
     connection: &Connection,
     id: &str,
     provider_label: &str,

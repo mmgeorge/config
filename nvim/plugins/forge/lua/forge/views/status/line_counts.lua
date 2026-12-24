@@ -45,7 +45,7 @@ local function next_page(replica, cursor, epoch)
   end
 end
 
----Request at most one page. On completion, reselect from the current cursor rather
+---Request at most one page. When the page arrives, reselect from the current cursor rather
 ---than draining a FIFO of work collected while the user was moving.
 ---@param state ForgeNativeStatus
 ---@param send fun(params: table, callback: function)

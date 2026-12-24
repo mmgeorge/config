@@ -11,7 +11,7 @@ local buffer = require("forge.buffer")
 ---@return boolean pending
 function M.prepare(state, send, again, notice)
   local replica = state.replica
-  local choice = replica.projection and replica.projection.choice
+  local choice = replica.block_view and replica.block_view.choice
   local options = replica.inventory.diff_view or {}
   local native = type(options.filters) == "table" and options.filters
   if not choice or not filters.active(native or choice) then

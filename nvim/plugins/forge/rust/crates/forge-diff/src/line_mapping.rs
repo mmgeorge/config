@@ -39,7 +39,7 @@ impl LineMapping {
         if selected.is_empty() || selected.end > diff.source().old().newline().line_count {
             return None;
         }
-        let mapped = project(diff, selected);
+        let mapped = map_lines(diff, selected);
         let start = mapped.start.min(diff.source().new_side().newline().line_count - 1);
         Some([
             u64::try_from(start + 1).ok()?,
@@ -61,7 +61,7 @@ fn normalized_source(text: &str) -> Option<SourceVersion> {
     SourceVersion::new(normalized.into_bytes(), Representation::DisplayOnly).ok()
 }
 
-fn project(diff: &RawDiff, selected: Range<usize>) -> Range<usize> {
+fn map_lines(diff: &RawDiff, selected: Range<usize>) -> Range<usize> {
     let hunks = diff.hunks();
     let first = hunks.partition_point(|h| h.old_lines.end <= selected.start);
     if let Some(hunk) = hunks.get(first)
@@ -131,8 +131,8 @@ mod tests {
             "a\r\nabove\r\nb\r\nbelow\r\nc\r\nfirst\r\nsecond\r\ne",
         );
         let diff = mapping.comparison.as_ref().unwrap();
-        assert_eq!(project(diff, 1..2), 2..3);
-        assert_eq!(project(diff, 3..4), 5..7);
+        assert_eq!(map_lines(diff, 1..2), 2..3);
+        assert_eq!(map_lines(diff, 3..4), 5..7);
         assert_eq!(mapping.translate([2, 2]), Some([3, 3]));
         assert_eq!(mapping.translate([2, 4]), Some([3, 7]));
         let reverted = LineMapping::new(original, original);
@@ -145,9 +145,9 @@ mod tests {
     fn deleted_edges_stop_before_the_next_survivor() {
         let mapping = LineMapping::new("a\nb\nc\nd\ne\nf\n", "new\na\nc\ne\n");
         let diff = mapping.comparison.as_ref().unwrap();
-        assert_eq!(project(diff, 1..2), 2..2);
-        assert_eq!(project(diff, 1..4), 2..3);
-        assert_eq!(project(diff, 5..6), 4..4);
+        assert_eq!(map_lines(diff, 1..2), 2..2);
+        assert_eq!(map_lines(diff, 1..4), 2..3);
+        assert_eq!(map_lines(diff, 5..6), 4..4);
         assert_eq!(mapping.translate([2, 2]), Some([3, 3]));
         assert_eq!(mapping.translate([2, 4]), Some([3, 3]));
         assert_eq!(mapping.translate([6, 6]), Some([4, 4]));
@@ -159,12 +159,12 @@ mod tests {
     fn moved_selection_requires_unique_complete_lines_in_both_sources() {
         let mapping = LineMapping::new("x\ny\na\nb\nc\nd\n", "a\nb\nc\nd\nx\ny\n");
         let diff = mapping.comparison.as_ref().unwrap();
-        assert_eq!(project(diff, 0..2), 4..6);
+        assert_eq!(map_lines(diff, 0..2), 4..6);
         assert_eq!(mapping.translate([1, 2]), Some([5, 6]));
         assert_eq!(unique_start("a\na\na\n", "\na\na\n"), None);
         assert_eq!(unique_start("ba\na\n", "\na\n"), Some(1));
         let repeated = LineMapping::new("x\na\nb\nc\nx\n", "a\nb\nc\nx\n");
-        assert_eq!(project(repeated.comparison.as_ref().unwrap(), 0..1), 0..0);
+        assert_eq!(map_lines(repeated.comparison.as_ref().unwrap(), 0..1), 0..0);
         assert_eq!(repeated.translate([1, 1]), Some([1, 1]));
     }
 }

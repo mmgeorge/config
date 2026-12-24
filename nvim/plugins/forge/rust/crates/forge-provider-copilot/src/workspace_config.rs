@@ -177,21 +177,21 @@ pub(super) async fn apply_exclusions(
     Ok(ids)
 }
 
-impl crate::handle::CopilotSession {
+impl crate::thread::CopilotThread {
     /// Apply resolved source exclusions and rebuild the next turn's observation.
     pub(crate) async fn change_instruction_exclusions(
         &self,
         workspace: &Path,
         excluded_paths: &BTreeSet<String>,
     ) -> Result<(), forge_provider_api::ProviderError> {
-        use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+        use forge_provider_api::{ProviderErrorKind, ProviderOperation};
         use forge_provider_runtime::error::LockUnpoisoned;
-        let ids = apply_exclusions(workspace, &self.inner, excluded_paths, true)
+        let ids = apply_exclusions(workspace, &self.sdk_session, excluded_paths, true)
             .await
             .map_err(|cause| {
                 crate::error::contextual_failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                     cause,
                 )
             })?;

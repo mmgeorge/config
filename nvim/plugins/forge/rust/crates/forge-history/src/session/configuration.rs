@@ -1,16 +1,16 @@
-//! Preserve pending cross-store configuration effects across restart.
+//! Preserve pending cross-store configuration changes across restart.
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Persist the intent before applying any settings outside history.
-pub fn stage(transaction: &Connection, id: &str, effect: &impl Serialize) -> Result<()> {
-    let effect = serde_json::to_string(effect)?;
+pub fn stage(transaction: &Connection, id: &str, settings: &impl Serialize) -> Result<()> {
+    let settings = serde_json::to_string(settings)?;
     let changed = transaction.execute(
         "UPDATE session SET configuration_operation_json = ?2
          WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
-        params![id, effect],
+        params![id, settings],
     )?;
     ensure!(changed == 1, "a configuration intent requires recovery");
 
@@ -34,10 +34,10 @@ pub fn acknowledge(connection: &mut Connection, id: &str, operation: &str) -> Re
     Ok(())
 }
 
-pub fn pending<Effect: DeserializeOwned>(
+pub fn pending<Settings: DeserializeOwned>(
     connection: &Connection,
     id: &str,
-) -> Result<Option<Effect>> {
+) -> Result<Option<Settings>> {
     let payload = connection
         .query_row(
             "SELECT configuration_operation_json FROM session WHERE id = ?1 AND deleted = 0",
@@ -49,8 +49,8 @@ pub fn pending<Effect: DeserializeOwned>(
     let Some(payload) = payload else {
         return Ok(None);
     };
-    let effect: Effect =
-        serde_json::from_str(&payload).context("decode pending configuration effect")?;
+    let settings: Settings =
+        serde_json::from_str(&payload).context("decode pending settings")?;
 
-    Ok(Some(effect))
+    Ok(Some(settings))
 }

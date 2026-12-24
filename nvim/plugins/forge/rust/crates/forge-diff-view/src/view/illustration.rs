@@ -18,7 +18,7 @@ use forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget};
 use crate::{
     cursor::DisplayCursor,
     presentation::{RowChange, summary_columns},
-    projection::{RowSyntax, append_display_row},
+    blocks::{RowSyntax, append_display_row},
 };
 
 #[derive(Default)]
@@ -57,28 +57,28 @@ impl Placement {
     }
 }
 
-/// Project populated fences, leaving empty repository links for the resolver.
-pub fn project(rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
+/// Render populated fences, leaving empty repository links for the resolver.
+pub fn render_fences(rendered: &mut RenderedMarkdown) -> Result<(), ContractError> {
     let mut placement = Placement::default();
     let mut syntax = Vec::new();
     for code in &mut rendered.code {
         if code.language == "diff" || code.language.starts_with("diff:") {
-            project_body(&mut rendered.block.metadata, code, &mut syntax, &mut placement)?;
+            render_fence(&mut rendered.block.metadata, code, &mut syntax, &mut placement)?;
         }
     }
     rendered.code.extend(syntax);
     placement.finish(rendered)
 }
 
-/// Project a newly resolved link without processing earlier fences twice.
+/// Embed a newly resolved link without processing earlier fences twice.
 pub fn embed(rendered: &mut RenderedMarkdown, mut code: MarkdownCode) -> Result<(), ContractError> {
     let mut placement = Placement::default();
-    project_body(&mut rendered.block.metadata, &mut code, &mut rendered.code, &mut placement)?;
+    render_fence(&mut rendered.block.metadata, &mut code, &mut rendered.code, &mut placement)?;
     rendered.code.push(code);
     placement.finish(rendered)
 }
 
-fn project_body(
+fn render_fence(
     metadata: &mut BlockMetadata,
     code: &mut MarkdownCode,
     syntax: &mut Vec<MarkdownCode>,
@@ -98,7 +98,7 @@ fn project_body(
             continue;
         }
         if start < index {
-            project_run(
+            render_run(
                 metadata, &mut code.row[start..index], &mut numbers[start..index],
                 language, placement, &mut sides,
             )?;
@@ -159,7 +159,7 @@ fn project_body(
     Ok(())
 }
 
-fn project_run(
+fn render_run(
     metadata: &mut BlockMetadata,
     rows: &mut [MarkdownCodeRow],
     numbers: &mut [[Option<usize>; 2]],

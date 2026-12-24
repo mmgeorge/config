@@ -184,8 +184,8 @@ impl CaptureStore<'_> {
             .keys()
             .map(|path| Ok((path.clone(), self.get(path)?)))
             .collect::<Result<RefreshUndo>>()?;
-        let journal = self.directory.join(REFRESH);
-        super::write_json_atomically(&journal, &undo)?;
+        let undo_path = self.directory.join(REFRESH);
+        super::write_json_atomically(&undo_path, &undo)?;
         let apply = || -> Result<()> {
             for (path, file) in changes {
                 super::resolution_deadline::ResolutionDeadline::check()?;
@@ -196,7 +196,7 @@ impl CaptureStore<'_> {
                 }
             }
             super::resolution_deadline::ResolutionDeadline::check()?;
-            Ok(fs::remove_file(&journal)?)
+            Ok(fs::remove_file(&undo_path)?)
         };
         if let Err(error) = apply() {
             self.recover_refresh()
@@ -207,12 +207,12 @@ impl CaptureStore<'_> {
     }
 
     pub fn recover_refresh(&self) -> Result<()> {
-        let journal = self.directory.join(REFRESH);
-        if let Some(undo) = read::<RefreshUndo>(&journal)? {
+        let undo_path = self.directory.join(REFRESH);
+        if let Some(undo) = read::<RefreshUndo>(&undo_path)? {
             for (path, record) in undo {
                 self.replace(&path, record.as_ref())?;
             }
-            fs::remove_file(journal)?;
+            fs::remove_file(undo_path)?;
         }
         Ok(())
     }
@@ -257,7 +257,7 @@ fn visit_records(
     Ok(())
 }
 
-/// Mark ordinary drafts, forks, revision-specific amendments and both recovery journals.
+/// Mark objects referenced by drafts, forks, amendments and capture recovery records.
 /// The idle collector already owns the exclusive lease, so this never opens an object store.
 pub(crate) fn visit_objects(
     state: &Path,

@@ -1,4 +1,4 @@
-use super::send_completed_result;
+use super::send_result;
 use crate::error::Result;
 use forge_protocol::{message::Request, outbound::MessageSender};
 use std::sync::Arc;
@@ -32,18 +32,18 @@ pub(super) async fn route(
                         params,
                     )
                     .await?;
-                    send_completed_result(sink, request.id, result).await?;
+                    send_result(sink, request.id, result).await?;
                 }
                 Operation::Release(params) => {
                     previews.release(params.id, params.release_generation);
-                    send_completed_result(sink, request.id, ()).await?;
+                    send_result(sink, request.id, ()).await?;
                 }
             }
         }
         Route::MarkdownSourceStyle => {
             let params = request.take_params()?;
             let result = crate::rpc::markdown_source_style::style(syntax, params).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
     }
     Ok(())

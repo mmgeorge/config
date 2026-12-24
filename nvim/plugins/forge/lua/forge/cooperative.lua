@@ -9,7 +9,7 @@ local task_by_thread = setmetatable({}, { __mode = "k" })
 ---@field maximum_ms number
 ---@field work_ms number
 ---@field maximum_prepare_ms number
----@field maximum_commit_ms number
+---@field maximum_atomic_ms number
 ---@field atomic_ms number
 ---@field atomic? boolean
 
@@ -24,7 +24,7 @@ function M.checkpoint(units)
   coroutine.yield()
 end
 
---- Commits prepared editor changes without exposing intermediate frames between checkpoints.
+--- Applies validated editor changes without exposing intermediate frames between checkpoints.
 ---@param work fun(): any
 ---@return any result
 function M.atomic(work)
@@ -39,7 +39,7 @@ function M.atomic(work)
   if started then
     local elapsed = (vim.uv.hrtime() - started) / 1e6
     task.atomic_ms = task.atomic_ms + elapsed
-    task.maximum_commit_ms = math.max(task.maximum_commit_ms, elapsed)
+    task.maximum_atomic_ms = math.max(task.maximum_atomic_ms, elapsed)
   end
   if not ok then error(result, 0) end
   return result
@@ -53,7 +53,7 @@ end
 function M.run(work, alive, done, after_slice)
   local thread = coroutine.create(work)
   local task = { alive = alive, started = 0, units = 0, slices = 0, maximum_ms = 0, work_ms = 0,
-    atomic_ms = 0, maximum_prepare_ms = 0, maximum_commit_ms = 0 }
+    atomic_ms = 0, maximum_prepare_ms = 0, maximum_atomic_ms = 0 }
   task_by_thread[thread] = task
   local advance
   advance = function()

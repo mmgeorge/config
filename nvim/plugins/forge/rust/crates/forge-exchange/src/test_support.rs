@@ -2,7 +2,7 @@
 use crate::{
     Exchange,
     checks::{CheckRun, CommandCheck},
-    timeline::TimelineOwner,
+    timeline::TimelinePlacement,
 };
 use forge_checks::CheckState;
 
@@ -10,7 +10,7 @@ use forge_checks::CheckState;
 pub fn check_run(id: &str, session_id: &str, exchange_id: &str, started_at_ms: i64) -> CheckRun {
     CheckRun {
         id: id.into(),
-        owner: Box::new(TimelineOwner::Exchange {
+        placement: Box::new(TimelinePlacement::Exchange {
             session_id: session_id.into(),
             exchange_id: exchange_id.into(),
             node_count: 0,
@@ -64,7 +64,7 @@ pub fn running_exchange(id: &str) -> Exchange {
         collection: None,
         cancellation_requested: false,
         stop_unrecorded_provider_work: false,
-        check_owner: None,
+        check_scope_id: None,
         input_message_id: None,
         provider_retry: None,
         agent_id: "session:agent:primary".into(),
@@ -78,9 +78,7 @@ pub fn running_exchange(id: &str) -> Exchange {
         phase: crate::ExchangePhase::Running,
         checkpoint_before: None,
         checkpoint_after: None,
-        attributed_diff_text: None,
         checkpoint_diff_text: None,
-        attributed_matches_checkpoint: false,
         provider_checkpoint_id: None,
         approval_resolution: Vec::new(),
         tool_timeout: Vec::new(),

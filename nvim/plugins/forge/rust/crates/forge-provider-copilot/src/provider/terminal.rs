@@ -3,7 +3,7 @@
 use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 
 impl CopilotProvider {
@@ -16,13 +16,13 @@ impl CopilotProvider {
             .binding(binding, ProviderOperation::TerminalList)
             .await?;
         let snapshot = self
-            .sessions
+            .threads
             .terminals(&state.owner)
             .await
             .map_err(|error| {
                 crate::error::contextual_failure(
                     ProviderOperation::TerminalList,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                     error,
                 )
             })?;
@@ -55,16 +55,16 @@ impl CopilotProvider {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TerminalTerminate,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })?;
-        self.sessions
+        self.threads
             .terminate(&state.owner, &native)
             .await
             .map_err(|error| {
                 crate::error::contextual_failure(
                     ProviderOperation::TerminalTerminate,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                     error,
                 )
             })?;

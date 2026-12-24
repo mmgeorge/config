@@ -1,7 +1,7 @@
 use forge_provider_api::{
     BindingId, CancelRequest, ConfiguredSession, ForkOpenRequest, ForkOutcome, ForkSource,
     InputAcceptance, ModelSelection, OpenedSession, OperationCancellation, OperationContext,
-    OperationId, PromptRequest, ProviderError, ProviderFailureKind, ProviderLaunch,
+    OperationId, PromptRequest, ProviderError, ProviderErrorKind, ProviderLaunch,
     ProviderOperation, SessionConfiguration, SessionHistory, SessionMode, SessionRequest, ThreadId,
     TurnInterruptResult,
     approval::ApprovalMode,
@@ -56,7 +56,7 @@ impl Provider for ShutdownProvider {
         if self.fail_first_termination.swap(false, Ordering::Relaxed) {
             return Err(ProviderError::failure(
                 ProviderOperation::Shutdown,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             ));
         }
         Ok(())
@@ -221,7 +221,7 @@ impl forge_provider_api::registry::InstanceProcesses for SurvivingProcess {
 
     fn stop_remaining(&self) -> Result<(), ProviderError> {
         if self.refuse_first_stop.swap(false, Ordering::AcqRel) {
-            return Err(ProviderError::failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime));
+            return Err(ProviderError::failure(ProviderOperation::Shutdown, ProviderErrorKind::Runtime));
         }
         self.running.store(false, Ordering::Release);
         Ok(())
@@ -256,7 +256,7 @@ async fn a_failed_descendant_stop_keeps_the_generation_fenced_until_retry() {
         panic!("expected both the surviving process and the failed stop");
     };
     assert!(matches!(*primary, ProviderError::MutationUnconfirmed));
-    assert_eq!(secondary[0].primary_failure().unwrap().kind(), ProviderFailureKind::Runtime);
+    assert_eq!(secondary[0].primary_failure().unwrap().kind(), ProviderErrorKind::Runtime);
     assert!(lease.invalidated() && !lease.collected());
     lease.shutdown_instance(context("retry")).await.unwrap();
     assert!(lease.collected() && !process.running.load(Ordering::Acquire));
@@ -286,12 +286,12 @@ async fn failed_fallback_preserves_both_errors_and_allows_disposal_retry() {
     };
     assert_eq!(
         primary.primary_failure().unwrap().kind(),
-        ProviderFailureKind::Timeout,
+        ProviderErrorKind::Timeout,
     );
     assert_eq!(secondary.len(), 1);
     assert_eq!(
         secondary[0].primary_failure().unwrap().kind(),
-        ProviderFailureKind::Runtime,
+        ProviderErrorKind::Runtime,
     );
     assert!(lease.invalidated());
     assert!(!lease.collected());
@@ -330,7 +330,7 @@ async fn fail_close_falls_back_to_termination_and_fences_every_lease() {
         .registered()
         .test_control()
         .unwrap()
-        .dispatch(&a.binding.thread_id, TestControlCommand::FailClose)
+        .apply_command(&a.binding.thread_id, TestControlCommand::FailClose)
         .await
         .unwrap();
     first
@@ -379,7 +379,7 @@ async fn failed_replacement_is_shared_until_an_explicit_new_acquisition() {
             if count.fetch_add(1, Ordering::Relaxed) == 1 {
                 return Err(ProviderError::failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
+                    ProviderErrorKind::Initialization,
                 ));
             }
             (REGISTRATION.create)(launch, root, Default::default())
@@ -406,7 +406,7 @@ async fn retired_session_cannot_reach_the_adapter_or_reclaim_its_binding() {
     let prepared = lease.session(&binding).thread_close(context("close"));
     lease.session(&binding).retire();
     let failure = prepared.await.unwrap_err();
-    assert_eq!(failure.primary_failure().unwrap().kind(), ProviderFailureKind::BindingClosed);
+    assert_eq!(failure.primary_failure().unwrap().kind(), ProviderErrorKind::BindingClosed);
     assert!(!lease.claim(&binding));
     assert!(lease.session(&binding).ambiguous());
 }

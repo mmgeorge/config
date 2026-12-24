@@ -1,14 +1,14 @@
 use super::{AcpProvider, runtime_unavailable};
 use crate::AcpKind;
-use crate::session::AcpSessionState;
+use crate::callbacks::AcpCallbacks;
 use agent_client_protocol::v1::schema as acp;
-use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
 use forge_provider_api::catalog::{
     McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
 };
 use forge_provider_api::retained_operation::{Interruption, without_cleanup};
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use std::sync::Arc;
@@ -28,11 +28,12 @@ impl AcpProvider {
                     .await;
             }
         };
-        let session = self.binding(&binding, ProviderOperation::ModelList)?;
-        session
-            .state
+        let thread = self.binding(&binding, ProviderOperation::ModelList)?;
+        thread
+            .native
+            .callbacks()
             .ensure_admission(ProviderOperation::ModelList)?;
-        session.conversation.models().await
+        Ok(thread.native.models().await)
     }
 
     /// Run only the bundled CLI's catalog subcommands. A custom ACP peer need not
@@ -45,20 +46,20 @@ impl AcpProvider {
     ) -> Result<Option<String>, ProviderError> {
         let output = match query {
             QueryContext::Binding(binding) => {
-                let session = self.binding(binding, operation)?;
-                session.state.ensure_admission(operation)?;
-                let Some(launch) = session.conversation.cli_launch() else {
+                let thread = self.binding(binding, operation)?;
+                thread.native.callbacks().ensure_admission(operation)?;
+                let Some(launch) = thread.native.cli_launch() else {
                     return Ok(None);
                 };
                 let output = launch
                     .query(
                         operation,
                         context,
-                        session.state.admission_closed(),
-                        &session.cleanup,
+                        thread.native.callbacks().admission_closed(),
+                        &thread.cleanup,
                     )
                     .await?;
-                session.state.ensure_admission(operation)?;
+                thread.native.callbacks().ensure_admission(operation)?;
                 output
             }
             QueryContext::Workspace(workspace) => {
@@ -77,7 +78,7 @@ impl AcpProvider {
                     workspace: &workspace.workspace,
                     profile: None,
                 };
-                let Some(launch) = launch.cli_spec() else {
+                let Some(launch) = crate::transport::AcpCliLaunch::from_acp(&launch) else {
                     return Ok(None);
                 };
                 launch
@@ -88,7 +89,7 @@ impl AcpProvider {
         output
             .map(|bytes| {
                 String::from_utf8(bytes)
-                    .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Protocol))
+                    .map_err(|_| ProviderError::failure(operation, ProviderErrorKind::Protocol))
             })
             .transpose()
     }
@@ -103,7 +104,7 @@ impl AcpProvider {
         let output = self
             .catalog_output(context, query.context(), ProviderOperation::McpList)
             .await?
-            .ok_or(UnsupportedCapability(ProviderFeature::McpCatalog))?;
+            .ok_or(UnsupportedCapabilityError(ProviderFeature::McpCatalog))?;
         let mut definitions = parse_servers(&output)?;
         if let McpQuery::Details { name, .. } = query {
             definitions.retain(|server| server.name == name);
@@ -125,7 +126,7 @@ impl AcpProvider {
             .resolve()
             .map_err(|error| runtime_unavailable(ProviderOperation::ModelList, error))?;
         let profile = cleanup.retain_profile(crate::profile::discovery(&self.runtime_root)?);
-        let requirement = crate::conversation::runtime_requirement(self.kind, &runtime.command);
+        let requirement = crate::thread::runtime_requirement(self.kind, &runtime.command);
         let connection = crate::AcpConnection::launch_retained(
             crate::AcpLaunch {
                 connector: self.connector.as_deref(),
@@ -135,7 +136,7 @@ impl AcpProvider {
                 workspace,
                 profile: (self.kind == AcpKind::Antigravity).then_some(profile.path()),
             },
-            Arc::new(AcpSessionState::new_binding(
+            Arc::new(AcpCallbacks::new_binding(
                 self.kind,
                 self.admission.clone(),
                 workspace.to_owned(),
@@ -144,26 +145,26 @@ impl AcpProvider {
         )
         .await
         .map_err(|error| {
-            crate::conversation::launch_failure(&requirement, ProviderOperation::ModelList, error)
+            crate::thread::launch_failure(&requirement, ProviderOperation::ModelList, error)
         })?;
         let result = async {
-            let initialized = crate::conversation::initialize(
+            let initialized = crate::thread::initialize(
                 &connection,
                 &requirement,
                 ProviderOperation::ModelList,
             )
             .await?;
             let parameter = acp::NewSessionRequest::new(workspace);
-            let session = connection
+            let thread = connection
                 .request_decoded("session/new", parameter)
                 .await
                 .map_err(|error| crate::error::acp(error, ProviderOperation::ModelList))?;
             let vision = initialized.agent_capabilities.prompt_capabilities.image;
-            let session = session.map_err(|source| {
-                ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol)
+            let thread = thread.map_err(|source| {
+                ProviderError::failure(ProviderOperation::ModelList, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
-            Ok(crate::conversation::decode_model_catalog(&session, vision))
+            Ok(crate::models::decode_model_catalog(&thread, vision))
         }
         .await;
         let collected = cleanup.shutdown().await;
@@ -183,7 +184,7 @@ impl AcpProvider {
 /// than treating an error message as a list of servers.
 fn parse_servers(output: &str) -> Result<Vec<McpDefinition>, ProviderError> {
     let malformed =
-        || ProviderError::failure(ProviderOperation::McpList, ProviderFailureKind::Protocol);
+        || ProviderError::failure(ProviderOperation::McpList, ProviderErrorKind::Protocol);
     let mut lines = output
         .lines()
         .map(str::trim)

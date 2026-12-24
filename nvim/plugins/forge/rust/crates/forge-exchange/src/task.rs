@@ -1,4 +1,4 @@
-//! Record task identities and outcomes without retaining the active task controller.
+//! Record task IDs and outcomes in exchange history.
 use serde::{Deserialize, Serialize};
 
 /// Identifies the workflow independently of its permission boundary.
@@ -55,9 +55,9 @@ impl TaskRevision {
     }
 }
 
-/// Identifies a task-generated provider input across delivery retries.
+/// Identifies a task-generated provider input across send retries.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
+#[serde(try_from = "String")]
 pub struct TaskInputId(String);
 
 impl TaskInputId {
@@ -73,7 +73,7 @@ impl TaskInputId {
 
 impl TryFrom<String> for TaskInputId {
     type Error = TaskInputIdentityError;
-    /// Reject missing authority while loading task/input journals or caller targets.
+    /// Reject empty task input IDs at the history boundary.
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
         if value.trim().is_empty() {
             return Err(TaskInputIdentityError);
@@ -101,7 +101,7 @@ pub struct TaskTurnId {
     pub turn_ordinal: usize,
 }
 
-/// Retains a terminal task result without retaining a task owner in the transcript.
+/// Final task result displayed in the transcript.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TaskOutcome {
     pub id: TaskId,
@@ -116,43 +116,6 @@ pub struct TaskOutcome {
 pub enum TaskOutcomeState {
     Complete,
     Cancelled,
-}
-
-/// Own the semantic input that begins an exchange independently of its provider turns.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ExchangeOpening {
-    User {
-        content: crate::input::UserInputContent,
-    },
-    /// Observe provider-native child work without claiming a Harness task or user submission.
-    NativeAgent,
-    TaskStarted {
-        start: TaskStart,
-    },
-    TaskContinuation {
-        reason: String,
-    },
-}
-
-impl Default for ExchangeOpening {
-    fn default() -> Self {
-        Self::user_text(String::new())
-    }
-}
-
-impl ExchangeOpening {
-    pub fn user_text(text: String) -> Self {
-        Self::User {
-            content: crate::input::UserInputContent::UserText { text },
-        }
-    }
-
-    pub fn task_continuation(reason: impl Into<String>) -> Self {
-        Self::TaskContinuation {
-            reason: reason.into(),
-        }
-    }
 }
 
 /// Record the task an exchange starts, independently of the text that announces it.

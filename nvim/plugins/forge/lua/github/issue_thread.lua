@@ -172,7 +172,7 @@ function M.compose(state, editing)
     return
   end
   if item and (item.posting or item.uncertain) then
-    state.notice("Wait for delivery or resolve the pending write before editing")
+    state.notice("Wait for the reply to post or resolve the pending write before editing")
     return
   end
   local target = comments.input_target(buffer, nil, true)

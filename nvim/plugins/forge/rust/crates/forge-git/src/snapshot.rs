@@ -9,7 +9,7 @@ mod count_cache;
 mod stats;
 pub use analysis::PreparedAnalysis;
 pub use collect::{
-    HeadState, IndexFileStamp, IndexStamp, MetadataStamp, ObservedPath, WorktreeStamp, read_worktree_stamp,
+    HeadState, IndexFileStamp, IndexStamp, MetadataStamp, PathSnapshot, WorktreeStamp, read_worktree_stamp,
 };
 pub(crate) use collect::{
     SettlementScope, collect_affected, collect_observation, metadata_stamp,
@@ -46,7 +46,7 @@ pub struct LineStatsTiming {
     pub skipped: bool,
     pub eligible_pairs: usize,
     pub skipped_pairs: usize,
-    pub preparation_us: u128,
+    pub conversion_setup_us: u128,
     pub verification_us: u128,
     pub source_reads: usize,
     pub fast_count_pairs: usize,
@@ -75,7 +75,7 @@ pub struct RepositoryObservation {
     pub head: HeadState,
     pub index: IndexStamp,
     pub provider: crate::reader::StatusProvider,
-    pub path: Vec<ObservedPath>,
+    pub path: Vec<PathSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -98,7 +98,7 @@ impl PlanPrompt {
         elicitation: &super::PlanElicitation,
         input: PromptInput,
     ) -> TurnInput {
-        pending(elicitation, input, PendingScope::Conversation)
+        pending(elicitation, input, PendingScope::Chat)
     }
 
     /// Revise the saved plan for the user's review comments, including comments saved on an

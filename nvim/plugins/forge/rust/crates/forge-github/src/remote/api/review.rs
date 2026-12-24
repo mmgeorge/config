@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use serde::Deserialize;
 
 use super::{ApiRequest, ApiResponse, GithubClient, GraphPageInfo, GraphResponse, remote_result};
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 use crate::review_api::{
     Check, GithubReviewRemote, ReviewPage, ReviewReadRequest, ReviewRecord, ReviewSection,
     ReviewThreadRecord, ThreadComment,
@@ -13,7 +13,7 @@ impl GithubReviewRemote for GithubClient {
     fn read_review(
         &self,
         request: ReviewReadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewPage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewPage, RemoteError>> + Send + '_>> {
         Box::pin(self.read_review_at(request))
     }
 }
@@ -30,8 +30,8 @@ enum GraphReview {
     Checks,
 }
 
-type ObjectDecoder = fn(ApiResponse) -> Result<ReviewRecord, RemoteFailure>;
-type CollectionDecoder = fn(ApiResponse) -> Result<Vec<ReviewRecord>, RemoteFailure>;
+type ObjectDecoder = fn(ApiResponse) -> Result<ReviewRecord, RemoteError>;
+type CollectionDecoder = fn(ApiResponse) -> Result<Vec<ReviewRecord>, RemoteError>;
 
 enum RestReview {
     Object(ObjectDecoder),
@@ -146,7 +146,7 @@ impl GraphReview {
 }
 
 impl RestPage {
-    fn parse(cursor: Option<&str>) -> Result<Self, RemoteFailure> {
+    fn parse(cursor: Option<&str>) -> Result<Self, RemoteError> {
         cursor
             .unwrap_or("1")
             .parse::<std::num::NonZeroU32>()
@@ -154,7 +154,7 @@ impl RestPage {
             .map_err(|_| invalid("invalid REST page cursor"))
     }
 
-    fn next(self) -> Result<Self, RemoteFailure> {
+    fn next(self) -> Result<Self, RemoteError> {
         self.0
             .checked_add(1)
             .map(Self)
@@ -174,7 +174,7 @@ struct ReviewVariables<'a> {
 fn collection<Record: serde::de::DeserializeOwned>(
     response: ApiResponse,
     wrap: fn(Record) -> ReviewRecord,
-) -> Result<Vec<ReviewRecord>, RemoteFailure> {
+) -> Result<Vec<ReviewRecord>, RemoteError> {
     Ok(response
         .into_json::<Vec<Record>>()?
         .into_iter()
@@ -186,7 +186,7 @@ impl GithubClient {
     async fn read_review_at(
         &self,
         request: ReviewReadRequest,
-    ) -> Result<ReviewPage, RemoteFailure> {
+    ) -> Result<ReviewPage, RemoteError> {
         request
             .validate()
             .map_err(|error| invalid(error.to_string()).with_source(error))?;
@@ -267,7 +267,7 @@ impl GithubClient {
 fn decode_collection(
     records: Vec<ReviewRecord>,
     page: RestPage,
-) -> Result<ReviewPage, RemoteFailure> {
+) -> Result<ReviewPage, RemoteError> {
     let next_cursor = if records.len() >= crate::review_api::REVIEW_PAGE_SIZE {
         Some(page.next()?.0.to_string())
     } else {
@@ -293,7 +293,7 @@ struct Repository<PullRequest> {
 
 fn pull_request<Fields: serde::de::DeserializeOwned>(
     response: ApiResponse,
-) -> Result<Option<Fields>, RemoteFailure> {
+) -> Result<Option<Fields>, RemoteError> {
     Ok(response
         .into_json::<GraphResponse<RepositoryQuery<Fields>>>()?
         .data
@@ -370,7 +370,7 @@ fn decode_graph(
     response: ApiResponse,
     request: &ReviewReadRequest,
     view: GraphReview,
-) -> Result<ReviewPage, RemoteFailure> {
+) -> Result<ReviewPage, RemoteError> {
     match view {
         GraphReview::ThreadComments { .. } => {
             let thread = response
@@ -423,14 +423,14 @@ fn decode_graph(
 fn graph_page<Node>(
     connection: Option<ReviewConnection<Node>>,
     wrap: fn(Node) -> ReviewRecord,
-) -> Result<ReviewPage, RemoteFailure> {
+) -> Result<ReviewPage, RemoteError> {
     let connection = connection.ok_or_else(|| invalid("GitHub review connection is missing"))?;
     let records = connection
         .nodes
         .ok_or_else(|| invalid("GitHub connection nodes are missing"))?;
     let page = connection
         .page_info
-        .ok_or_else(|| invalid("GitHub page completion is missing"))?;
+        .ok_or_else(|| invalid("GitHub page info is missing"))?;
     let next_cursor = if page.has_next_page {
         Some(
             page.end_cursor
@@ -447,8 +447,8 @@ fn graph_page<Node>(
     })
 }
 
-fn invalid(message: impl Into<String>) -> RemoteFailure {
-    RemoteFailure {
+fn invalid(message: impl Into<String>) -> RemoteError {
+    RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: message.into(),

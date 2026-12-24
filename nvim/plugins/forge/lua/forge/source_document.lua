@@ -4,8 +4,8 @@ local M = {}
 local buffer = require("forge.buffer")
 local input = require("forge.input")
 local next_document = 0
-local dispatch_diff
-local dispatch_source
+local send_diff_option
+local send_section_toggle
 local cache = {}
 local window_presentation = require("forge.window_presentation")
 
@@ -127,33 +127,33 @@ local function display_source(state, window, layout)
   position_requested(state)
 end
 
-local function apply_delivery(state, delivery)
-  if delivery.patch and delivery.patch ~= vim.NIL then
-    local applied = buffer.apply_patch(state.replica, delivery.patch)
+local function apply_source_reply(state, source_reply)
+  if source_reply.patch and source_reply.patch ~= vim.NIL then
+    local applied = buffer.apply_patch(state.replica, source_reply.patch)
     if not applied or applied.kind ~= "Applied" then return false end
   end
-  state.more = delivery.more == true
-  if delivery.diff_view and delivery.diff_view ~= vim.NIL then state.diff_view = delivery.diff_view end
+  state.more = source_reply.more == true
+  if source_reply.diff_view and source_reply.diff_view ~= vim.NIL then state.diff_view = source_reply.diff_view end
   if state.commands then state.commands.refresh() end
-  if delivery.state and (delivery.state.state == "failed" or delivery.state.state == "unavailable") then
-    state.notice(delivery.state.diagnostic)
+  if source_reply.state and (source_reply.state.state == "failed" or source_reply.state.state == "unavailable") then
+    state.notice(source_reply.state.diagnostic)
   end
   return true
 end
 
-local function dispatch_input(state, captured, done)
+local function send_source_input(state, captured, done)
   state.pending = true
-  request(state, { operation = "demand", input = captured }, function(delivery, request_failure)
+  request(state, { operation = "demand", input = captured }, function(source_reply, request_failure)
     state.pending = false
-    local applied = not request_failure and delivery and apply_delivery(state, delivery)
-    if request_failure or not delivery then state.notice(request_failure or "Missing source delivery") end
-    if done then done(applied == true and type(delivery.patch) == "table") end
+    local applied = not request_failure and source_reply and apply_source_reply(state, source_reply)
+    if request_failure or not source_reply then state.notice(request_failure or "Missing source response") end
+    if done then done(applied == true and type(source_reply.patch) == "table") end
     M.demand(state)
   end)
   return true
 end
 
-dispatch_diff = function(state)
+send_diff_option = function(state)
   if not state.diff_view or state.pending or not state.active or state.replica.status ~= "Applied" then return false end
   local action
   for _, candidate in ipairs(require("forge.shared.diff_view").controls) do
@@ -168,11 +168,11 @@ dispatch_diff = function(state)
   local captured, failure = input.capture(state.replica, view_for(state, window), action)
   if not captured then state.notice(failure) return false end
   state.diff_toggle[action] = false
-  return dispatch_input(state, captured)
+  return send_source_input(state, captured)
 end
 
 local function native_section_node(state, identity)
-  local source = state.replica.projection and state.replica.projection.source or state.replica
+  local source = state.replica.block_view and state.replica.block_view.source or state.replica
   return source.sequence and source.sequence.node[identity]
 end
 
@@ -181,13 +181,13 @@ local function source_request(state, window, action, location)
   if not captured then state.notice(failure) return false end
   if location then
     captured.block = location.block
-    captured.position = require("forge.node_projection").source_position(state.replica, location.block, location.position)
+    captured.position = require("forge.block_view").source_position(state.replica, location.block, location.position)
     captured.target = location.target
   end
-  return dispatch_input(state, captured)
+  return send_source_input(state, captured)
 end
 
-dispatch_source = function(state)
+send_section_toggle = function(state)
   if not state.active or state.pending or state.replica.status ~= "Applied" then return false end
   local window = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_get_buf(window) ~= state.replica.buffer then window = vim.fn.win_findbuf(state.replica.buffer)[1] end
@@ -202,7 +202,7 @@ dispatch_source = function(state)
       for _, target in ipairs(node.entry.metadata.target or {}) do
         if target.range.start.row == 0 and target.range.start.column == 0 then captured.target = target.id break end
       end
-      return dispatch_input(state, captured)
+      return send_source_input(state, captured)
     end
   end
   return false
@@ -226,7 +226,7 @@ local function toggle_diff_row(state)
   if state.active and not state.pending then
     local captured, failure = input.capture(state.replica, view_for(state, window), action,
       { block = block, position = { row = 0, column = 0 } })
-    if captured then dispatch_input(state, captured) else state.notice(failure) end
+    if captured then send_source_input(state, captured) else state.notice(failure) end
   end
   return true
 end
@@ -242,14 +242,14 @@ local function source_changed(state, identity, closed)
   if closed == nil then closed = require("forge.nodes").closed(state.replica, owner) end
   state.source_section = state.source_section or {}
   state.source_section[owner] = not closed
-  dispatch_source(state)
+  send_section_toggle(state)
 end
 
 function M.toggle_diff(state, action)
   if not state.diff_view then return end
   state.diff_toggle = state.diff_toggle or {}
   state.diff_toggle[action] = not state.diff_toggle[action]
-  dispatch_diff(state)
+  send_diff_option(state)
 end
 
 function M.demand(state)
@@ -260,7 +260,7 @@ function M.demand(state)
     state.scheduled = false
     if not host_current(state) then return end
     if not state.active or state.pending then return end
-    if dispatch_diff(state) or dispatch_source(state) then return end
+    if send_diff_option(state) or send_section_toggle(state) then return end
     for window in pairs(state.return_view) do
       if not vim.api.nvim_win_is_valid(window) then state.return_view[window] = nil end
     end
@@ -287,10 +287,10 @@ function M.demand(state)
         local captured, failure = input.capture(state.replica, view, "demand")
         if not captured then state.notice(failure) return end
         state.pending = true
-        request(state, { operation = "demand", input = captured }, function(delivery, request_failure)
+        request(state, { operation = "demand", input = captured }, function(source_reply, request_failure)
           state.pending = false
-          if request_failure or not delivery then state.notice(request_failure or "Missing source delivery") return end
-          apply_delivery(state, delivery)
+          if request_failure or not source_reply then state.notice(request_failure or "Missing source response") return end
+          apply_source_reply(state, source_reply)
           M.demand(state)
         end)
         return
@@ -396,7 +396,7 @@ function M.open(options)
           local captured, failure = input.capture(state.replica, view_for(state, vim.api.nvim_get_current_win()),
             require("forge.shared.diff_view").gap_action(gap), { block = block.id, position = { row = 0, column = 0 } })
           if not captured then state.notice(failure) done(false) return end
-          dispatch_input(state, captured, done)
+          send_source_input(state, captured, done)
         end,
         changed = function(identity, closed) source_changed(state, identity, closed) end,
         handler = {

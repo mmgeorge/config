@@ -11,7 +11,7 @@ use forge_github::model::GithubRepositoryId;
 use forge_github::recovery::RecoveryResource;
 use forge_github::remote::{GithubRemote, PendingReviewExpected};
 use forge_github::review_mutation::{RecoveryResolution, ReviewMutationRequest};
-use forge_github_documents::draft::DraftFields;
+use forge_github_view::draft::DraftFields;
 use forge_protocol::message::Response;
 use serde::Deserialize;
 
@@ -264,7 +264,7 @@ pub(super) async fn route(
             Response::success(
                 request.id,
                 github
-                    .review_draft::<forge_github_documents::review::ReviewFields>(params.resource)
+                    .review_draft::<forge_github_view::review::ReviewFields>(params.resource)
                     .await?,
             )?
         }

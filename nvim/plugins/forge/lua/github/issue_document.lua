@@ -2,7 +2,7 @@ local M = {}
 local buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local input = require("forge.input")
-local effects = require("forge.effects")
+local editor_actions = require("forge.editor_actions")
 local choice_popup = require("forge.infra.choice_popup")
 local issue_gutter = require("github.issue_gutter")
 local document_window = require("github.document_window")
@@ -214,7 +214,7 @@ local function request(state, operation, params, callback)
       if generation ~= require("forge.client").host_get_generation() then
         if state.generation and state.generation ~= generation then return end
         state.host_lost = true
-        callback(nil, "Issue host changed before response delivery. Local text remains available in this buffer.")
+        callback(nil, "Issue host changed before issue_reply. Local text remains available in this buffer.")
       else callback(result, failure) end
     end)
   end
@@ -385,14 +385,14 @@ local function settled(state)
 end
 
 -- The composer owns the draft until GitHub confirms it. Only an unknown
--- delivery needs a retained card after the composer is dismissed.
+-- submission outcome needs a retained card after the composer is dismissed.
 local function publish_reply(state, reply, done)
   state.saving = true
   local operation = vim.text.hexencode(assert(vim.uv.random(16)))
   request(state, "reply", { document = state.document, comment_id = reply.comment_id, body = reply.body, operation_id = operation },
     function(result, failure)
       state.saving, reply.posting = false, nil
-      if not state.active then return done("The issue closed before delivery.") end
+      if not state.active then return done("The issue closed before issue_reply.") end
       if not failure and type(result) == "table" and result.outcome == "confirmed" then
         thread.remove(state, reply, true)
         vim.bo[state.replica.buffer].modified = field_editor.dirty(state)
@@ -404,7 +404,7 @@ local function publish_reply(state, reply, done)
       if type(result) == "table" and type(result.recovery) == "table" then state.recovery = result.recovery end
       if failure or type(result) ~= "table" or result.outcome ~= "rejected" then
         reply.uncertain = true
-        reply.heading = "You • Check delivery before retrying"
+        reply.heading = "You • Check the outcome before retrying"
         if state.thread then require("forge.views.review.draft_comments").redraw(state.thread.view) end
       else
         thread.remove(state, reply)
@@ -603,7 +603,7 @@ function M.recover(state)
     table.insert(options, 1, {
       key = "n",
       value = { resolution = "not_dispatched" },
-      label = "Confirm the operation was not dispatched",
+      label = "Confirm the request was never sent",
     })
   end
   choice_popup.open({
@@ -665,15 +665,15 @@ function M.activate(state)
   end
   local captured, failure = input.capture(state.replica, view, "browse", thread.location(state))
   if not captured then report(state, failure) return false end
-  request(state, "act", { input = captured }, function(delivery, request_failure)
-    if request_failure or type(delivery) ~= "table" then
+  request(state, "act", { input = captured }, function(issue_reply, request_failure)
+    if request_failure or type(issue_reply) ~= "table" then
       report(state, request_failure or "Missing native issue action result")
       return
     end
-    if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then report(state, delivery.diagnostic) return end
+    if issue_reply.diagnostic and issue_reply.diagnostic ~= vim.NIL then report(state, issue_reply.diagnostic) return end
     if not current(state) or state.view[window] ~= view then return end
-    local outcome, effect_failure = effects.apply(state.replica, view, delivery)
-    if outcome == "Failed" then report(state, effect_failure) end
+    local outcome, action_failure = editor_actions.apply(state.replica, view, issue_reply)
+    if outcome == "Failed" then report(state, action_failure) end
   end)
   return true
 end
@@ -716,7 +716,7 @@ local function attach(state, result)
   if vim.api.nvim_buf_get_name(native_buffer) == "" then
     vim.api.nvim_buf_set_name(native_buffer, require("forge.infra.buffer_uri")("Issue", state.document))
   end
-  require("github.repo_cache").enable_user_completion(
+  require("github.repo_cache").enable_user_suggestions(
     native_buffer,
     state.repository.owner .. "/" .. state.repository.name
   )

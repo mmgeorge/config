@@ -21,10 +21,10 @@ pub enum GithubError {
     },
     /// Reports a request failure known to have occurred before sending.
     #[error("{0}")]
-    RequestNotSent(#[from] RequestNotSent),
+    RequestNotSentError(#[from] RequestNotSentError),
     /// Reports a classified failure returned by the GitHub remote.
     #[error(transparent)]
-    Remote(#[from] crate::remote::RemoteFailure),
+    Remote(#[from] crate::remote::RemoteError),
     /// Reports an input or state that violates the operation contract.
     #[error("{0}")]
     Invalid(String),
@@ -174,7 +174,7 @@ impl GithubError {
     /// Get the request category when the transport proves that no request was sent.
     pub fn request_not_sent_kind(&self) -> Option<RemoteFailureKind> {
         match self {
-            Self::RequestNotSent(error) => Some(error.kind),
+            Self::RequestNotSentError(error) => Some(error.kind),
             Self::Context { source, .. } | Self::NotStarted { source } => {
                 source.request_not_sent_kind()
             }
@@ -203,12 +203,12 @@ impl GithubError {
 
 /// Describes a request failure that happened before its bytes could reach GitHub.
 #[derive(Debug)]
-pub struct RequestNotSent {
+pub struct RequestNotSentError {
     pub(crate) kind: RemoteFailureKind,
     pub(crate) message: String,
 }
 
-impl RequestNotSent {
+impl RequestNotSentError {
     /// Create a classified failure for a request that was not sent.
     pub(crate) fn new(kind: RemoteFailureKind, message: String) -> Self {
         Self { kind, message }
@@ -220,10 +220,10 @@ impl RequestNotSent {
     }
 }
 
-impl std::fmt::Display for RequestNotSent {
+impl std::fmt::Display for RequestNotSentError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for RequestNotSent {}
+impl std::error::Error for RequestNotSentError {}

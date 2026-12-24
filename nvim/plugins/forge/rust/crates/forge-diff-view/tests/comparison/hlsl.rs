@@ -38,8 +38,8 @@ async fn point_sampler() {
 
 /// Does the previous transform move with its comment?
 #[tokio::test]
-async fn reprojection() {
-    review("hlsl/reprojection", &[Keep(5, 3), Keep(3, 4), Keep(4, 5), Keep(6, 6)]).await;
+async fn temporal_history_coordinate_order() {
+    review("hlsl/temporal_history", &[Keep(5, 3), Keep(3, 4), Keep(4, 5), Keep(6, 6)]).await;
 }
 
 /// Is the new branch a separate adjustment alongside the existing one?

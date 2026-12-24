@@ -296,12 +296,12 @@ function M.combine(session, updates, receive_body)
         if step[name] and step[name] ~= vim.NIL then delta[name] = step[name] end
       end
       local seen = {}
-      for _, delivery in ipairs(update.body) do
-        local id = delivery.file
-        assert(not seen[id] and not retired[id], "invalid status body delivery")
+      for _, body_page in ipairs(update.body) do
+        local id = body_page.file
+        assert(not seen[id] and not retired[id], "invalid status body response")
         seen[id] = true
         local value = record[id] or assert(session.file[id], "body without file").record
-        receive_body(delivery, value)
+        receive_body(body_page, value)
         record[id] = value
       end
     end

@@ -21,7 +21,7 @@ pub enum ExchangeNode {
     InstructionRead {
         /// Stable identity derived from the owning turn and full source path.
         id: String,
-        /// Preserve the provider turn that observed the read.
+        /// Preserve the provider turn that read the file.
         turn_id: String,
         /// Retain the full source path independently of its displayed filename.
         read: forge_provider_api::InstructionRead,
@@ -33,7 +33,8 @@ pub enum ExchangeNode {
         /// Provider identity of the receiving agent.
         target_id: forge_provider_api::AgentId,
         interaction: forge_provider_api::agent::AgentInteraction,
-        observed_at_ms: i64,
+        #[serde(rename = "observed_at_ms")]
+        received_at_ms: i64,
     },
     /// Retains provider context replacement separately from model text and tool calls.
     Compaction {
@@ -110,20 +111,20 @@ impl PartialEq for ExchangeNode {
                     turn_id,
                     target_id,
                     interaction,
-                    observed_at_ms,
+                    received_at_ms,
                 },
                 Self::AgentInteraction {
                     id: other_id,
                     turn_id: other_turn_id,
                     target_id: other_target_id,
                     interaction: other_interaction,
-                    observed_at_ms: other_observed_at_ms,
+                    received_at_ms: other_received_at_ms,
                 },
             ) => id == other_id
                 && turn_id == other_turn_id
                 && target_id == other_target_id
                 && interaction == other_interaction
-                && observed_at_ms == other_observed_at_ms,
+                && received_at_ms == other_received_at_ms,
             (
                 Self::Compaction { id, compaction },
                 Self::Compaction {
@@ -215,10 +216,10 @@ impl PartialEq for ExchangeNode {
     }
 }
 
-/// Prefixes the identity of a question row a question snapshot projects into an exchange.
+/// Prefixes the identity of a question row created from a question snapshot.
 ///
 /// Stored question rows take their exchange's identity as prefix, so the two never collide.
-const PROJECTED_QUESTION_PREFIX: &str = "question:";
+const QUESTION_ROW_PREFIX: &str = "question:";
 
 impl ExchangeNode {
     pub fn instruction_read(turn_id: &str, read: forge_provider_api::InstructionRead) -> Self {
@@ -237,15 +238,15 @@ impl ExchangeNode {
         }
     }
 
-    /// Create the first observed row for one exchange-owned compaction.
-    pub fn observed_compaction(
+    /// Create the first row for a compaction in this exchange.
+    pub fn compaction(
         exchange_id: &str,
         compaction: forge_provider_api::Compaction,
         now_ms: i64,
     ) -> Self {
         Self::Compaction {
             id: Self::compaction_id(exchange_id, &compaction),
-            compaction: Box::new(compaction.observed(now_ms)),
+            compaction: Box::new(compaction.with_event_time(now_ms)),
         }
     }
 
@@ -267,7 +268,7 @@ impl ExchangeNode {
         }
     }
 
-    /// Identify the complete results included in one accepted check delivery.
+    /// Identify the complete results accepted as check input.
     pub fn complete_check_results(&self) -> impl Iterator<Item = &str> {
         let results = match self {
             Self::ExchangeInput { prompt } => match &prompt.intent {
@@ -292,28 +293,28 @@ impl ExchangeNode {
     ///
     /// The row is presentation only: the exchange record never stores it, so plan event anchors,
     /// which count stored nodes, do not count it either.
-    pub fn projected_question(
+    pub fn question_row(
         question_id: &str,
         question: forge_plan::PlanQuestionSet,
         answer: Option<String>,
     ) -> Self {
         Self::QuestionPresented {
-            id: format!("{PROJECTED_QUESTION_PREFIX}{question_id}"),
+            id: format!("{QUESTION_ROW_PREFIX}{question_id}"),
             question: Arc::new(question),
             answer: answer.map(Arc::from),
         }
     }
 
-    /// Report a question row a question snapshot projected rather than the exchange stored.
-    pub fn is_projected_question(&self) -> bool {
-        matches!(self, Self::QuestionPresented { id, .. } if id.starts_with(PROJECTED_QUESTION_PREFIX))
+    /// Report a question row derived from the snapshot.
+    pub fn is_question_row(&self) -> bool {
+        matches!(self, Self::QuestionPresented { id, .. } if id.starts_with(QUESTION_ROW_PREFIX))
     }
 
     /// Report a node the exchange record does not store: planning and timeline events attached
-    /// from their own records, and projected question rows.
+    /// from their own records, and derived question rows.
     pub fn is_derived(&self) -> bool {
         matches!(self, Self::PlanEvent { .. } | Self::TimelineEvent { .. })
-            || self.is_projected_question()
+            || self.is_question_row()
     }
 
     pub fn id(&self) -> &str {
@@ -411,7 +412,7 @@ pub struct DeclarationRevision {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputIntent {
-    /// Preserve structured question content independently of its active-turn delivery route.
+    /// Preserve structured question content independently of the route used to send the answer.
     User {
         content: crate::input::UserInputContent,
     },
@@ -460,7 +461,7 @@ pub struct ExchangeInput {
 }
 
 impl PartialEq for ExchangeInput {
-    /// Compare published fields independently of resident state.
+    /// Compare published fields independently of cached state.
     fn eq(&self, other: &Self) -> bool {
         let Self {
             saved_steer_id: _,
@@ -562,7 +563,7 @@ pub struct SkillRead {
     pub tool_id: String,
 }
 
-/// Evidence of reads observed on a provider turn.
+/// Instruction and skill reads from a provider turn.
 pub enum ReadEvidence<'event> {
     Instruction(&'event forge_provider_api::InstructionRead),
     Skills(&'event [SkillRead]),

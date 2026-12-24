@@ -104,6 +104,11 @@ pub struct ToolClock {
 }
 
 impl ToolClock {
+    /// Check whether the exchange is running and its elapsed time is advancing.
+    pub fn is_ticking(&self) -> bool {
+        self.running && matches!(self.clock, ExchangeClock::Running { .. })
+    }
+
     pub fn elapsed(&self, now_ms: i64) -> u64 {
         if self.running {
             self.clock.elapsed(now_ms)
@@ -193,27 +198,22 @@ impl From<ExchangeClock> for ClockRecord {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "PhaseRecord", into = "PhaseRecord")]
-/// Couples terminal outcomes to completion evidence and keeps legacy omissions explicit.
+/// Couple terminal outcomes to their recorded history.
 pub enum ExchangePhase {
     Queued,
     Running,
     Finalizing(ExchangeOutcome),
     LegacyFinalizing,
-    Finished(Completion),
+    Finished(FinishedExchange),
 }
 
+/// Retain the outcome, history disposition, and any available finish time.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Completion {
+pub struct FinishedExchange {
     outcome: ExchangeOutcome,
-    timestamp: CompletionTimestamp,
+    completed_at_ms: Option<i64>,
     disposition: HistoryDisposition,
     finalized: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CompletionTimestamp {
-    Recorded(i64),
-    LegacyUnknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -232,16 +232,13 @@ impl ExchangePhase {
             Self::Queued => ExchangeState::Queued,
             Self::Running => ExchangeState::Running,
             Self::Finalizing(_) | Self::LegacyFinalizing => ExchangeState::Finalizing,
-            Self::Finished(completion) => completion.outcome.state(),
+            Self::Finished(exchange) => exchange.outcome.state(),
         }
     }
 
     pub fn completed_at_ms(&self) -> Option<i64> {
         match self {
-            Self::Finished(Completion {
-                timestamp: CompletionTimestamp::Recorded(timestamp),
-                ..
-            }) => Some(*timestamp),
+            Self::Finished(exchange) => exchange.completed_at_ms,
             _ => None,
         }
     }
@@ -249,33 +246,33 @@ impl ExchangePhase {
     pub fn outcome(&self) -> Option<ExchangeOutcome> {
         match self {
             Self::Finalizing(outcome) => Some(*outcome),
-            Self::Finished(completion) if completion.finalized => Some(completion.outcome),
+            Self::Finished(exchange) if exchange.finalized => Some(exchange.outcome),
             _ => None,
         }
     }
 
     pub fn disposition(&self) -> HistoryDisposition {
         match self {
-            Self::Finished(completion) => completion.disposition,
+            Self::Finished(exchange) => exchange.disposition,
             _ => HistoryDisposition::Current,
         }
     }
 
     pub fn complete(&mut self, outcome: ExchangeOutcome, timestamp: i64) {
         let finalized = matches!(self, Self::Finalizing(_) | Self::LegacyFinalizing);
-        *self = Self::Finished(Completion {
+        *self = Self::Finished(FinishedExchange {
             outcome,
-            timestamp: CompletionTimestamp::Recorded(timestamp),
+            completed_at_ms: Some(timestamp),
             disposition: HistoryDisposition::Current,
             finalized,
         });
     }
 
     pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> crate::error::Result<()> {
-        let Self::Finished(completion) = self else {
+        let Self::Finished(exchange) = self else {
             crate::error::bail!("running exchange cannot leave current history");
         };
-        completion.disposition = disposition;
+        exchange.disposition = disposition;
         Ok(())
     }
 
@@ -316,12 +313,9 @@ impl From<PhaseRecord> for ExchangePhase {
                     ExchangeState::Unknown => ExchangeOutcome::Unknown,
                     _ => ExchangeOutcome::Interrupted,
                 };
-                Self::Finished(Completion {
+                Self::Finished(FinishedExchange {
                     outcome,
-                    timestamp: record
-                        .completed_at_ms
-                        .map(CompletionTimestamp::Recorded)
-                        .unwrap_or(CompletionTimestamp::LegacyUnknown),
+                    completed_at_ms: record.completed_at_ms,
                     disposition: record.disposition,
                     finalized: record.finalization_outcome.is_some(),
                 })

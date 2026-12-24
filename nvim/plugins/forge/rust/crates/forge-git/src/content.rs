@@ -26,15 +26,15 @@ pub use forge_diff::body::DiffContent;
 
 /// Explain why a requested source cannot participate in the comparison.
 #[derive(Debug)]
-pub struct SourceUnavailable(pub String);
+pub struct SourceUnavailableError(pub String);
 
-impl std::fmt::Display for SourceUnavailable {
+impl std::fmt::Display for SourceUnavailableError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-impl std::error::Error for SourceUnavailable {}
+impl std::error::Error for SourceUnavailableError {}
 
 /// Read a comparison side, treating a missing side as empty canonical content.
 pub async fn acquire_source(
@@ -66,7 +66,7 @@ pub async fn acquire_source(
         )?),
         ContentResult::Failed(error) => Err(error),
         unavailable => {
-            Err(SourceUnavailable(format!("source unavailable: {unavailable:?}")).into())
+            Err(SourceUnavailableError(format!("source unavailable: {unavailable:?}")).into())
         }
     }
 }
@@ -410,7 +410,7 @@ fn worktree_bytes(
         .context("worktree source has no identity")?;
     let stamp = read_worktree_stamp(root, &path)?;
     let bytes = match &stamp {
-        WorktreeStamp::Unobserved => {
+        WorktreeStamp::Unchecked => {
             crate::error::bail!("content read requires inspected metadata")
         }
         WorktreeStamp::Missing => return Ok(SavedContent::Missing),

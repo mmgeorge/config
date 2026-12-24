@@ -2,7 +2,7 @@ use forge_provider_api::catalog::SkillDefinition;
 use forge_provider_runtime::profile::{ProfileError, ResourceProfile};
 use std::path::Path;
 
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 
 /// Preserve the named selection problem.
 #[test]
@@ -31,7 +31,7 @@ fn startup_diagnostic_skill_profile_rejection() {
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(
             matches!(error, ProviderError::Failure { failure, message: Some(_), .. }
-            if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation)
+            if failure.kind() == ProviderErrorKind::Rejected && failure.operation() == operation)
         );
     }
 }
@@ -47,7 +47,7 @@ fn profile_permission_denials_do_not_expose_private_paths() {
     assert!(!error.to_string().contains("/private/fixture-path"));
     assert!(
         matches!(error, ProviderError::Failure { failure, message: None, .. }
-        if failure.kind() == ProviderFailureKind::Authorization)
+        if failure.kind() == ProviderErrorKind::Authorization)
     );
 }
 

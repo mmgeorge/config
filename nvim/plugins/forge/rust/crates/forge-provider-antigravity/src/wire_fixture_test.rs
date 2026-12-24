@@ -106,7 +106,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
     for (mode, outcome) in [
         (
             "ok",
-            super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
+            super::PromptOutcome::Completed(forge_provider_api::turn::TurnEndReason::Normal),
         ),
         ("cancelled", super::PromptOutcome::Cancelled),
         ("unknown_stop", super::PromptOutcome::Unknown),
@@ -172,7 +172,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         forge_provider_api::testing::root_thread("fixture-owner"),
         "fixture-turn",
     );
-    let (dispatch, mut handoff) = forge_provider_api::submission::DispatchReporter::channel(
+    let (send, mut handoff) = forge_provider_api::submission::SendReporter::channel(
         forge_provider_api::BindingId::new("fixture-binding").unwrap(),
         scope.clone(),
         steer_receipt.id().clone(),
@@ -195,7 +195,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
         AcpSubmission::Steer,
         prompt("steer"),
         Some(steer_receipt.clone()),
-        Some(&dispatch),
+        Some(&send),
         None,
         None,
         None,
@@ -257,7 +257,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     assert_eq!(steer.outcome(), super::PromptOutcome::Cancelled);
     assert_eq!(
         root.latest(steer).outcome(),
-        super::PromptOutcome::Completed(forge_provider_api::turn::TurnCompletionReason::Normal),
+        super::PromptOutcome::Completed(forge_provider_api::turn::TurnEndReason::Normal),
     );
     fixture.connection.shutdown().await.unwrap();
 }

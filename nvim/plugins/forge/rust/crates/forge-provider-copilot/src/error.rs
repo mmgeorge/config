@@ -1,4 +1,4 @@
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 
 /// Extract the SDK message without the CLI's outer request label or response data.
 pub(super) fn sdk_message(error: &copilot_sdk::Error) -> Option<&str> {
@@ -15,11 +15,11 @@ pub(super) fn sdk_message(error: &copilot_sdk::Error) -> Option<&str> {
 /// Attach only explicitly supplied SDK text to the adapter's failure classification.
 pub(super) fn sdk_failure(
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
     error: copilot_sdk::Error,
 ) -> ProviderError {
     let message = sdk_message(&error).map(str::to_owned);
-    ProviderError::from_failure(ProviderFailure::new(operation, kind), message).with_source(error)
+    ProviderError::from_failure(ProviderOperationError::new(operation, kind), message).with_source(error)
 }
 
 /// Report a subscription collection failure without exposing native reader payloads.
@@ -32,9 +32,9 @@ pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) 
             _ => "the Copilot subscription reader could not be collected",
         };
         ProviderError::from_failure(
-            ProviderFailure::new(
+            ProviderOperationError::new(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             ),
             Some(reason.into()),
         )
@@ -45,7 +45,7 @@ pub(crate) fn subscription_cleanup_failure(error: crate::failure::CopilotError) 
 /// Project the original SDK or adapter message through an operation's context.
 pub(super) fn contextual_failure(
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
     error: crate::CopilotError,
 ) -> ProviderError {
     let message = match error.kind() {
@@ -54,7 +54,7 @@ pub(super) fn contextual_failure(
         _ => None,
     };
     ProviderError::from_failure(
-        ProviderFailure::new(operation, kind),
+        ProviderOperationError::new(operation, kind),
         message.map(str::to_owned),
     )
     .with_source(error)
@@ -69,14 +69,14 @@ pub(super) fn shutdown_failure(errors: copilot_sdk::StopErrors) -> ProviderError
         .collect::<Vec<_>>();
     let mut messages = messages.into_iter();
     let primary = ProviderError::from_failure(
-        ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
+        ProviderOperationError::new(ProviderOperation::Shutdown, ProviderErrorKind::Transport),
         messages.next().flatten(),
     )
     .with_source(errors);
     let secondary = messages
         .map(|message| {
             ProviderError::from_failure(
-                ProviderFailure::new(ProviderOperation::Shutdown, ProviderFailureKind::Transport),
+                ProviderOperationError::new(ProviderOperation::Shutdown, ProviderErrorKind::Transport),
                 message,
             )
         })
@@ -123,28 +123,28 @@ pub(super) struct SessionError<'a> {
 }
 
 /// Classify a native session failure without retaining its message, event, or payload.
-fn session_failure_kind(data: &SessionError) -> ProviderFailureKind {
+fn session_failure_kind(data: &SessionError) -> ProviderErrorKind {
     match data.error_type {
-        Some("authentication") => ProviderFailureKind::Authentication,
-        Some("authorization") => ProviderFailureKind::Authorization,
-        Some("policy") => ProviderFailureKind::Policy,
-        Some("quota") => ProviderFailureKind::Quota,
-        Some("rate_limit") => ProviderFailureKind::RateLimited,
-        Some("context_limit") => ProviderFailureKind::ContextLimit,
+        Some("authentication") => ProviderErrorKind::Authentication,
+        Some("authorization") => ProviderErrorKind::Authorization,
+        Some("policy") => ProviderErrorKind::Policy,
+        Some("quota") => ProviderErrorKind::Quota,
+        Some("rate_limit") => ProviderErrorKind::RateLimited,
+        Some("context_limit") => ProviderErrorKind::ContextLimit,
         Some("query") => match data.status_code {
-            Some(401) => ProviderFailureKind::Authentication,
-            Some(403) => ProviderFailureKind::Authorization,
-            Some(408 | 504) => ProviderFailureKind::Timeout,
-            Some(429) => ProviderFailureKind::RateLimited,
-            Some(400 | 422) => ProviderFailureKind::Rejected,
-            Some(500 | 502 | 503) => ProviderFailureKind::Transport,
-            _ => ProviderFailureKind::Unknown,
+            Some(401) => ProviderErrorKind::Authentication,
+            Some(403) => ProviderErrorKind::Authorization,
+            Some(408 | 504) => ProviderErrorKind::Timeout,
+            Some(429) => ProviderErrorKind::RateLimited,
+            Some(400 | 422) => ProviderErrorKind::Rejected,
+            Some(500 | 502 | 503) => ProviderErrorKind::Transport,
+            _ => ProviderErrorKind::Unknown,
         },
-        _ => ProviderFailureKind::Unknown,
+        _ => ProviderErrorKind::Unknown,
     }
 }
 
-/// Preserve native session failures as nonterminal observations of their mapped conversation.
+/// Preserve native session failures as nonterminal observations of their mapped thread.
 pub(crate) fn session_error(
     thread_id: forge_provider_api::ThreadId,
     contents: SessionError<'_>,
@@ -156,7 +156,7 @@ pub(crate) fn session_error(
                 .message
                 .filter(|message| !message.trim().is_empty())
                 .map(str::to_owned),
-            error: ProviderFailure::new(
+            error: ProviderOperationError::new(
                 ProviderOperation::TurnStart,
                 session_failure_kind(&contents),
             )
@@ -169,26 +169,34 @@ pub(crate) fn session_error(
 }
 
 /// Classify native tool diagnostics independently of the tool's actual output.
-pub(crate) fn tool_failure_kind(data: &crate::transport::wire::ToolEvent) -> ProviderFailureKind {
+pub(crate) fn tool_failure_kind(data: &crate::transport::wire::ToolEvent) -> ProviderErrorKind {
     match data.error.as_ref().and_then(|error| error.code) {
-        Some("denied" | "rejected") => ProviderFailureKind::Authorization,
-        Some("timeout") => ProviderFailureKind::Timeout,
-        Some("execution") => ProviderFailureKind::Runtime,
-        _ => ProviderFailureKind::Unknown,
+        Some("denied" | "rejected") => ProviderErrorKind::Authorization,
+        Some("timeout") => ProviderErrorKind::Timeout,
+        Some("execution") => ProviderErrorKind::Runtime,
+        _ => ProviderErrorKind::Unknown,
     }
+}
+
+/// Preserve SDK transport diagnostics without exposing structured response data.
+pub(crate) fn transport_failure(
+    operation: ProviderOperation,
+    error: copilot_sdk::Error,
+) -> ProviderError {
+    sdk_failure(operation, ProviderErrorKind::Transport, error)
 }
 
 /// Convert one native outcome into its normalized operation and failure category.
 pub(crate) fn native_failure(
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
 ) -> ProviderError {
     ProviderError::failure(operation, kind)
 }
 
 /// A committed input frame prevents a generic native failure from proving nonconsumption.
 /// Keep explicit no-consumption evidence and independent cleanup causes intact.
-pub(crate) fn after_input_dispatch(
+pub(crate) fn after_input_send(
     error: ProviderError,
     operation: ProviderOperation,
 ) -> ProviderError {
@@ -214,7 +222,7 @@ pub(crate) fn after_input_dispatch(
             }
         }
         ProviderError::Combined { primary, secondary } => ProviderError::Combined {
-            primary: Box::new(after_input_dispatch(*primary, operation)),
+            primary: Box::new(after_input_send(*primary, operation)),
             secondary,
         },
         retained => retained,
@@ -259,7 +267,7 @@ pub(super) fn configuration_failure(primary: ProviderError, cause: ProviderError
 }
 
 /// Preserve an existing normalized category when recording nested adapter failures.
-pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
+pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderErrorKind {
     match error.primary_cause() {
         ProviderError::Failure { failure, .. } => failure.kind(),
         ProviderError::Combined { .. }
@@ -276,7 +284,7 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderFailureKind {
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)
-        | ProviderError::Delivery(_) => ProviderFailureKind::Unknown,
+        | ProviderError::EventSend(_) => ProviderErrorKind::Unknown,
     }
 }
 
@@ -305,10 +313,10 @@ mod tests {
             );
             let cause = sdk_failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
                 error,
             );
-            let retained = after_input_dispatch(cause, ProviderOperation::TurnSteer);
+            let retained = after_input_send(cause, ProviderOperation::TurnSteer);
             assert_eq!(retained.message(), expected);
             assert!(
                 std::error::Error::source(&retained).is_some_and(|source| {
@@ -332,9 +340,9 @@ mod tests {
     #[test]
     fn provider_error_message_configuration_keeps_invalidation() {
         use forge_provider_api::{FailureDisposition, ProviderPhase};
-        let facts = ProviderFailure::new(
+        let facts = ProviderOperationError::new(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Transport,
+            ProviderErrorKind::Transport,
         );
         let invalidated =
             facts.at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated);

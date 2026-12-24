@@ -3,14 +3,15 @@ use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
 use std::sync::Arc;
 
-use super::super::{HarnessHost, InitializationMode, InitializeRequest};
+use super::super::{HarnessHost, InitializationMode, InitializeRequest, SessionHandle};
 use crate::error::Result;
+use crate::protocol::input::{ApplyInput, InputIntent};
 use forge_protocol::{
     message::{Request, Response},
     outbound::MessageSender,
 };
 
-/// Drive real owners directly, without the host router or an editor connection.
+/// Drive sessions directly without an editor connection.
 pub(crate) struct SessionFixture(HarnessHost);
 
 impl std::ops::Deref for SessionFixture {
@@ -45,24 +46,20 @@ impl SessionFixture {
     pub(crate) async fn document(
         &self,
         session: Option<String>,
-        request: crate::session::presentation::session::PresentationRequest,
+        request: crate::session::timeline::ViewRequest,
         _sink: &MessageSender,
-    ) -> Result<super::super::DocumentReply> {
-        let document = self.0.document(session).await?;
-        if let Some(result) = document.update_diff(&request).await? {
-            return Ok(super::super::DocumentReply::Diff(result));
-        }
-        document.render(request).await
+    ) -> Result<super::super::SessionViewReply> {
+        self.0.view(session, request).await
     }
 
-    pub(crate) async fn dispatch(
+    pub(crate) async fn handle_request(
         &self,
         session: Option<String>,
         request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
         let method = crate::protocol::RuntimeMethod::decode(&request.method)?;
-        Box::pin(self.0.dispatch(session, method, request, sink)).await
+        Box::pin(self.0.handle_request(session, method, request, sink)).await
     }
 }
 
@@ -76,7 +73,7 @@ pub(super) fn drain_output(
     })
 }
 
-/// Create the isolated service runtime used by owner workflows.
+/// Create the isolated service runtime used by session tests.
 pub(super) fn service() -> SessionFixture {
     service_with(&Default::default())
 }
@@ -107,4 +104,33 @@ pub(super) fn initialize(fixture: &tempfile::TempDir, command: &str) -> Initiali
     let mut request = super::super::mock_session(fixture.path(), "service-test");
     request.provider.command.push(command.into());
     request
+}
+
+
+/// Submit one user input at the queue's current control revision, as the editor does, so input
+/// submitted after a control operation such as undo resumes the suspended queue.
+pub(super) async fn submit_input(
+    service: &SessionFixture,
+    handle: &SessionHandle,
+    session_id: &str,
+    request_id: u64,
+    input_id: &str,
+    text: &str,
+    sink: &forge_protocol::outbound::MessageSender,
+) -> Result<()> {
+    let control_revision = handle.services.observer.input.snapshot()?.control_revision;
+    service
+        .handle_request(
+            Some(session_id.to_owned()),
+            forge_protocol::RpcRequest::into_request(
+                {
+                    let mut input = ApplyInput::submit(input_id, text, InputIntent::Auto)?;
+                    input.operation.control_revision = control_revision;
+                    input
+                },
+                request_id,
+            )?,
+            sink,
+        )
+        .await
 }

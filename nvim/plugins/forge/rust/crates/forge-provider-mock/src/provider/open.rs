@@ -12,7 +12,7 @@ impl MockProvider {
         let native_operation = operation.clone();
         let native = self.clone();
 
-        let cleanup_owner = request.thread_id.clone();
+        let thread_to_close = request.thread_id.clone();
         let cleanup = self.clone();
         self.operations
             .thread_open
@@ -27,14 +27,13 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::ThreadOpen);
                     Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => {
-                                cleanup.close_open_owner(&cleanup_owner).await
-                            }
+                        if needs_cleanup {
+                            cleanup.close_bound_thread(&thread_to_close).await
+                        } else {
+                            Ok(())
                         }
                     })
                 },
@@ -61,12 +60,12 @@ impl MockProvider {
         request: &SessionRequest,
         kind: ProviderOperation,
     ) -> Result<(), ProviderError> {
-        operation.admit(kind)?;
+        operation.check_admission(kind)?;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(failure(kind, ProviderFailureKind::BindingClosed));
+            return Err(failure(kind, ProviderErrorKind::BindingClosed));
         }
         validate_model_selection(&request.configuration.model)?;
         let isolated = matches!(request.history, SessionHistory::Temporary);
@@ -76,10 +75,10 @@ impl MockProvider {
                 || !request.configuration.resources.skills.is_empty()
                 || !request.configuration.resources.mcp.is_empty())
         {
-            return Err(failure(kind, ProviderFailureKind::Policy));
+            return Err(failure(kind, ProviderErrorKind::Policy));
         }
-        if self.owners.lock().await.contains_key(&request.thread_id) {
-            return Err(failure(kind, ProviderFailureKind::ResourceConflict));
+        if self.thread_bindings.lock().await.contains_key(&request.thread_id) {
+            return Err(failure(kind, ProviderErrorKind::ResourceConflict));
         }
         Ok(())
     }
@@ -118,8 +117,8 @@ impl MockProvider {
         let session = Arc::new(MockSession {
             todos: Mutex::new(Vec::new()),
             binding: binding.clone(),
-            owner: request.thread_id.clone(),
-            receipts: self.receipts.clone(),
+            thread_id: request.thread_id.clone(),
+            accepted_inputs: self.accepted_inputs.clone(),
             sink,
             _resource_lease: request.resource_lease,
             selection: Mutex::new(resources),
@@ -140,12 +139,12 @@ impl MockProvider {
             control: self.control.clone(),
         });
         let mut bindings = self.bindings.lock().await;
-        let mut owners = self.owners.lock().await;
-        operation.dispatch(kind)?;
+        let mut thread_bindings = self.thread_bindings.lock().await;
+        operation.start(kind)?;
         let identity_writer = session.sink.activity_writer();
         bindings.insert(binding_id.clone(), session);
-        owners.insert(request.thread_id, binding_id);
-        drop(owners);
+        thread_bindings.insert(request.thread_id, binding_id);
+        drop(thread_bindings);
         drop(bindings);
         if let Some(history) = &binding.provider_session_id {
             identity_writer
@@ -164,9 +163,9 @@ impl MockProvider {
     }
 
     /// Close an allocated open result after its allocation boundary has completed.
-    async fn close_open_owner(&self, owner: &ThreadId) -> Result<(), ProviderError> {
+    async fn close_bound_thread(&self, thread_id: &ThreadId) -> Result<(), ProviderError> {
         let admission = self.admission.lock().await;
-        let binding = self.owners.lock().await.get(owner).cloned();
+        let binding = self.thread_bindings.lock().await.get(thread_id).cloned();
         drop(admission);
         match binding {
             Some(binding) => self.close_binding(&binding).await,

@@ -1,14 +1,4 @@
-use forge_provider_api::{
-    BindingId, CancelRequest, CompactionRequest, CompactionResult, ConfiguredSession,
-    InputAcceptance, InputRetractOutcome, InputRetractRequest, OpenedSession, OperationContext,
-    OperationId, PromptRequestIdentity, ProviderError, ProviderForkResult, ProviderModel,
-    ProviderOperation, SessionConfiguration, SessionForkRequest, SessionRequestIdentity,
-    SteeringAcceptance, SteeringRequestIdentity, ThreadRewindRequest, TurnInterruptResult,
-    catalog::{McpDefinition, McpQuery, QueryContext, SkillDefinition},
-    retained_operation::{IdentityRegistry, Store},
-    terminal::{TerminalId, TerminalInventory},
-    usage::ProviderUsage,
-};
+use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
 use std::{
     future::Future,
     sync::{
@@ -16,92 +6,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-/// Own every typed operation record under one cross-domain identity and admission registry.
-pub(super) struct Records {
-    /// Reject cross-domain operation identity reuse and stop ordinary provider admission.
-    pub(super) registry: Arc<IdentityRegistry>,
-    /// Retain fresh or resumed opens and transfer their sole stream once.
-    pub(super) open: Store<SessionRequestIdentity, OpenedSession>,
-    /// Retain complete configuration transactions for exact binding identities.
-    pub(super) configure: Store<(BindingId, SessionConfiguration), ConfiguredSession>,
-    /// Retain durable target disposition without creating another fork on retry.
-    pub(super) fork: Store<SessionForkRequest, ProviderForkResult>,
-    /// Retain correlated compaction evidence for one context and scope.
-    pub(super) compact: Store<(BindingId, CompactionRequest), CompactionResult>,
-    /// Retain complete binding collection and cleanup retry outcomes.
-    pub(super) close: Store<BindingId, ()>,
-    /// Retain exact invocation interruption and settlement outcomes.
-    pub(super) cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
-    /// Retain input acceptance with weak callback and lease identity metadata.
-    pub(super) submit: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
-    /// Retain exact active-invocation delivery with weak authority identity.
-    pub(super) steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
-    /// Retain read-only durable delivery observations.
-    /// Retain authorized destructive history mutation dispositions.
-    pub(super) retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
-    /// Retain settled conversation rewind dispositions; repeating one is an idempotent no-op.
-    pub(super) rewind: Store<(BindingId, ThreadRewindRequest), ()>,
-    /// Retain provider-wide collection without joining peer shutdown jobs recursively.
-    pub(super) shutdown: Store<(), ()>,
-    /// Retain read-only opaque model choices.
-    pub(super) models: Store<QueryContext, Vec<ProviderModel>>,
-    /// Retain one result for each admitted account quota read.
-    pub(super) usage: Store<BindingId, Option<ProviderUsage>>,
-    /// Retain read-only skill catalog observations.
-    pub(super) skills: Store<QueryContext, Vec<SkillDefinition>>,
-    /// Retain configured or observed MCP query results.
-    pub(super) mcp: Store<McpQuery, Vec<McpDefinition>>,
-    /// Retain binding-scoped shell status observations.
-    pub(super) terminals: Store<BindingId, TerminalInventory>,
-    /// Retain exact shell termination disposition independently of foreground work.
-    pub(super) terminate: Store<(BindingId, TerminalId), ()>,
-}
-
-impl Records {
-    /// Create the typed stores without starting native processes or admitting model work.
-    pub(super) fn new() -> Self {
-        let registry = Arc::new(IdentityRegistry::new());
-        Self {
-            open: Store::registered(registry.clone()),
-            configure: Store::registered(registry.clone()),
-            fork: Store::registered(registry.clone()),
-            compact: Store::registered(registry.clone()),
-            close: Store::registered(registry.clone()),
-            cancel: Store::registered(registry.clone()),
-            submit: Store::registered(registry.clone()),
-            steer: Store::registered(registry.clone()),
-            retract: Store::registered(registry.clone()),
-            rewind: Store::registered(registry.clone()),
-            shutdown: Store::registered(registry.clone()),
-            models: Store::registered(registry.clone()),
-            usage: Store::registered(registry.clone()),
-            skills: Store::registered(registry.clone()),
-            mcp: Store::registered(registry.clone()),
-            terminals: Store::registered(registry.clone()),
-            terminate: Store::registered(registry.clone()),
-            registry,
-        }
-    }
-
-    /// Join all typed native workers and cleanup except the shutdown job which owns this collection.
-    pub(super) async fn collect_except(&self, id: &OperationId) -> Result<(), ProviderError> {
-        let mut failures = Vec::new();
-        macro_rules! collect { ($($store:ident),*) => { $(if let Err(error) = self.$store.join_all_except(id).await { failures.push(error); })* }; }
-        collect!(
-            open, configure, fork, compact, close, cancel, submit, steer, retract, rewind, models,
-            usage, skills, mcp, terminals, terminate
-        );
-        match failures.split_first() {
-            None => Ok(()),
-            Some((primary, [])) => Err(primary.clone()),
-            Some((primary, secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary.clone()),
-                secondary: secondary.to_vec(),
-            }),
-        }
-    }
-}
 
 /// Propagate the host deadline only through one retained operation's native calls.
 /// Spawned invocation/background readers intentionally own independent lifetimes after admission.

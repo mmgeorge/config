@@ -10,7 +10,7 @@ pub(super) struct SessionDirectory {
 
 impl SessionDirectory {
     /// Create a directory boundary from the SDK session's own workspace and cwd.
-    pub(super) fn from_session(session: &super::handle::CopilotSession) -> Option<Self> {
+    pub(super) fn from_session(session: &super::thread::CopilotThread) -> Option<Self> {
         let root = session.workspace_path()?;
         if !root.is_absolute() {
             return None;

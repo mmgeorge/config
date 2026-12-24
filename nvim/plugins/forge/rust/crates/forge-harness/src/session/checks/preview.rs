@@ -1,11 +1,9 @@
 use super::CheckPreview;
 use crate::error::Result;
 use forge_checks::preview::{self, PlannedTests};
-use std::path::Path;
 
 /// Preview configured checks for planned changes without binding execution arguments.
 pub(crate) async fn plan(
-    workspace: &Path,
     design: &crate::session::planning::DeclarationDesign,
 ) -> Result<Vec<CheckPreview>> {
     let Some(snapshot) = &design.check_configuration else {
@@ -41,7 +39,6 @@ pub(crate) async fn plan(
         has_files: !design.document.tests.is_empty(),
     };
     preview::planned(
-        workspace,
         &config,
         &files,
         design.document.checks.clone(),

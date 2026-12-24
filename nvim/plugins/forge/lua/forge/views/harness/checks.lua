@@ -59,7 +59,7 @@ local function definition_location(workspace, name)
   return nil
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param host table
 function Checks.open(state, host)
   if not state.session then return end
@@ -229,7 +229,7 @@ function Checks.open(state, host)
 end
 
 --- Set the session's check editing permission through its command owner.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param enabled boolean
 ---@param completed? fun(applied: boolean)
 function Checks.set_editing(state, enabled, completed)

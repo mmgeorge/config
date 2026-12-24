@@ -32,7 +32,7 @@ pub struct RepositoryStore {
     /// Diagnostic display-only bypass. Mutation settlement always collects normally.
     pub diagnostic_skip_line_stats: AtomicBool,
     pub analysis: Arc<forge_diff::cache::AnalysisStore>,
-    pub writes: crate::coordinator::MutationCoordinator,
+    pub writes: crate::write_queue::WriteQueue,
     /// Shared admission for repository reads and immutable, digest-validated checkpoint objects.
     pub reads: BlockingReadPool,
     state: Mutex<StoreState>,
@@ -50,7 +50,7 @@ impl Default for RepositoryStore {
 }
 
 impl RepositoryStore {
-    /// Resident repositories and their cached line counts, without refreshing recency.
+    /// Cached repositories and their cached line counts, without refreshing recency.
     pub fn cache_counts(&self) -> (usize, usize) {
         let repositories: Vec<_> = self
             .state
@@ -77,7 +77,7 @@ impl RepositoryStore {
         Ok(Self {
             diagnostic_skip_line_stats: AtomicBool::new(false),
             analysis: Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
-            writes: crate::coordinator::MutationCoordinator::new(64)?,
+            writes: crate::write_queue::WriteQueue::new(64)?,
             state: Mutex::new(StoreState::default()),
             branch_tips: Arc::default(),
             checkout_tips: Arc::default(),

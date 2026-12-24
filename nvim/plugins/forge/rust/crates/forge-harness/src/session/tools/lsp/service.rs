@@ -255,6 +255,7 @@ impl LspService {
         workspace: PathBuf,
         policy: Arc<CompiledPermissionDocument>,
         cancelled: watch::Receiver<bool>,
+        callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     ) -> (Arc<LspScope>, LspLease) {
         let selection = self
             .selection
@@ -275,7 +276,7 @@ impl LspService {
             protected_path: std::sync::RwLock::new(None),
             cancelled,
             active: watch::channel(true).0,
-            authority: std::sync::RwLock::new(None),
+            callback_permit,
             selection,
             generation,
         });
@@ -521,7 +522,7 @@ impl LspService {
                 let _ = sender.send(reply);
             }
             PendingReply::Mutation(sender) => {
-                let preparation = match failure {
+                let rename = match failure {
                     Some(failure) => Err(MutationError::Service(
                         crate::error::HarnessError::Rejected((failure).to_string()),
                     )),
@@ -536,7 +537,7 @@ impl LspService {
                         decoded.map_err(MutationError::Json)
                     }
                 };
-                let _ = sender.send(preparation);
+                let _ = sender.send(rename);
             }
         }
         Ok(())
@@ -556,7 +557,7 @@ pub(crate) struct LspScope {
         std::sync::RwLock<Option<Arc<crate::session::approvals::directory::DirectoryPolicy>>>,
     cancelled: watch::Receiver<bool>,
     active: watch::Sender<bool>,
-    authority: std::sync::RwLock<Option<crate::session::tasks::TaskAuthority>>,
+    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     selection: Arc<Selection>,
     generation: u64,
 }
@@ -572,13 +573,8 @@ impl LspScope {
             *self.active.borrow() && !*self.cancelled.borrow(),
             "cancelled: LSP request cancelled."
         );
-        if let Some(authority) = self
-            .authority
-            .read()
-            .map_err(|_| crate::error::HarnessError::Poisoned("LSP authority lock poisoned"))?
-            .clone()
-        {
-            authority.validate_scope()?;
+        if let Some(callback_permit) = &self.callback_permit {
+            callback_permit.validate_scope()?;
         }
         ensure!(
             self.selection.0.borrow().enabled
@@ -857,22 +853,8 @@ impl LspScope {
     }
 }
 
-/// Revokes a scope when its owner stops awaiting the provider turn.
+/// Revoke the scope when the turn stops waiting for the provider.
 pub(crate) struct LspLease(Arc<LspScope>);
-impl LspLease {
-    pub(crate) fn bind_authority(
-        &self,
-        authority: Option<crate::session::tasks::TaskAuthority>,
-    ) -> Result<()> {
-        *self
-            .0
-            .authority
-            .write()
-            .map_err(|_| crate::error::HarnessError::Poisoned("LSP authority lock poisoned"))? =
-            authority;
-        Ok(())
-    }
-}
 impl Drop for LspLease {
     fn drop(&mut self) {
         self.0.active.send_replace(false);

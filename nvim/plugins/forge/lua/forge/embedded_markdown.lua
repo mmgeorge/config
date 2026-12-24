@@ -87,11 +87,11 @@ local function parent_edit(document, edit, encoding)
   end
 end
 
-local function translate_completion(document, result, encoding)
+local function translate_suggestions(document, result, encoding)
   if not result then return nil end
   local items = {}
-  for _, completion in ipairs(result.items or result) do
-    local item = vim.deepcopy(completion)
+  for _, suggestion in ipairs(result.items or result) do
+    local item = vim.deepcopy(suggestion)
     local had_edit = item.textEdit ~= nil
     if had_edit then item.textEdit = parent_edit(document, item.textEdit, encoding) end
     if not had_edit or item.textEdit then
@@ -149,7 +149,7 @@ local function diagnostics(owner)
   vim.diagnostic.set(namespace, owner.buffer, result)
 end
 
-local function completion(owner, params, callback)
+local function request_suggestions(owner, params, callback)
   local tick = owner.tick
   if not params or not params.position or not active(owner, tick) then callback(nil, nil) return end
   local position = params.position
@@ -169,7 +169,7 @@ local function completion(owner, params, callback)
         if err or not active(owner, tick) or owner.document[document.language] ~= document then
           callback(err, nil)
         else
-          callback(nil, translate_completion(document, result, encoding))
+          callback(nil, translate_suggestions(document, result, encoding))
         end
       end, document.buffer)
       if ok then return end
@@ -179,7 +179,7 @@ local function completion(owner, params, callback)
   callback(nil, nil)
 end
 
-local function start_completion(owner)
+local function start_suggestion_client(owner)
   owner.client = vim.lsp.start({
     name = "forge-markdown-code",
     cmd = function()
@@ -191,7 +191,7 @@ local function start_completion(owner)
             if method == "initialize" then
               reply(nil, { capabilities = { positionEncoding = "utf-8", completionProvider = {} } })
             elseif method == "textDocument/completion" then
-              completion(owner, params, reply)
+              request_suggestions(owner, params, reply)
             else
               reply(nil, nil)
             end
@@ -258,7 +258,7 @@ function M.apply(owner, tick, source, anchor, result)
     end
   end
   owner.tick = tick
-  if next(owner.document) ~= nil and not owner.client then start_completion(owner) end
+  if next(owner.document) ~= nil and not owner.client then start_suggestion_client(owner) end
   diagnostics(owner)
 end
 

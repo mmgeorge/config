@@ -12,7 +12,7 @@ struct BaselineFile<'revision> {
     editable: &'revision str,
 }
 
-/// Compares submitted declaration snapshots independently of their review projection.
+/// Compares submitted declaration snapshots independently of their rendered review.
 pub struct DeclarationDelta {
     pub files: String,
     pub document: String,

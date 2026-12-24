@@ -1,6 +1,6 @@
 use forge_provider_api::{
-    AgentMessageRole, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageClassification,
-    MessageItemEvent, MessageOutcome, ProviderError, ProviderFailureKind, ProviderOperation,
+    AgentMessageRole, FinishedItem, ItemEvent, ItemId, ItemStart, MessageClassification,
+    MessageItemEvent, MessageOutcome, ProviderError, ProviderErrorKind, ProviderOperation,
     ReasoningKind, SubmissionId,
 };
 use serde::{Deserialize, Serialize};
@@ -28,13 +28,15 @@ impl MessageKind {
     }
 }
 
-/// Preserve positive prose classification separately from content completion.
+/// Describe how the message appears in the transcript.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MessageDelivery {
-    Unknown,
+pub enum MessageDisplay {
+    #[serde(rename = "unknown")]
+    Unclassified,
     Commentary,
-    Final,
+    #[serde(rename = "final")]
+    Response,
 }
 
 /// Preserve the native content boundary independently of its owning turn.
@@ -113,7 +115,7 @@ pub struct Message {
 }
 
 impl PartialEq for Message {
-    /// Compare published fields independently of resident state.
+    /// Compare published fields independently of cached state.
     fn eq(&self, other: &Self) -> bool {
         let Self {
             id,
@@ -145,14 +147,14 @@ pub struct MessageAppendUndo {
     visible: bool,
 }
 
-/// Retain the facts a classification or authoritative completion can replace.
+/// Retain the fields needed to undo classification or a final result.
 #[derive(Debug)]
 pub struct MessageLifecycleUndo {
     content: MessageContent,
     checks: Option<Vec<String>>,
     state: MessageState,
     append: MessageAppendUndo,
-    text: Option<String>,
+    pub(crate) text: Option<String>,
 }
 
 impl Message {
@@ -188,9 +190,9 @@ impl Message {
                 None,
             ),
             ItemEvent::Completed(
-                ItemCompletion::AgentMessage(completed)
-                | ItemCompletion::Reasoning(completed)
-                | ItemCompletion::UserMessage(completed),
+                FinishedItem::AgentMessage(completed)
+                | FinishedItem::Reasoning(completed)
+                | FinishedItem::UserMessage(completed),
             ) if self.state == MessageState::Streaming => (
                 None,
                 (self.text != completed.text.as_str()).then(|| self.text.clone()),
@@ -225,7 +227,7 @@ impl Message {
         item_id: &ItemId,
         started: &ItemStart,
         pending_check_results: Vec<String>,
-        observed_at_ms: i64,
+        received_at_ms: i64,
     ) -> Result<Self, ProviderError> {
         if message_ordinal == 0 {
             return Err(Self::provider_protocol_error());
@@ -242,7 +244,7 @@ impl Message {
             pending_check_results,
             state: MessageState::Streaming,
             text: text.to_owned(),
-            opened_at_ms: observed_at_ms,
+            opened_at_ms: received_at_ms,
             has_visible_text: !text.trim().is_empty(),
             append_sequence: 0,
         })
@@ -287,7 +289,7 @@ impl Message {
     }
 
     /// Classify or complete a message once its owning turn accepts the event.
-    /// A streaming completion replaces the old text. A terminal replay checks the retained text.
+    /// A final result can replace streamed text. A repeated result must match retained text.
     pub fn record_provider_lifecycle(
         &mut self,
         event: &ItemEvent,
@@ -324,21 +326,21 @@ impl Message {
                     }
                 }
             }
-            ItemEvent::Completed(completion) => {
-                let completed = match (&self.content, completion) {
-                    (MessageContent::User { .. }, ItemCompletion::UserMessage(value))
-                    | (MessageContent::Agent { .. }, ItemCompletion::AgentMessage(value))
-                    | (MessageContent::Reasoning { .. }, ItemCompletion::Reasoning(value)) => value,
+            ItemEvent::Completed(item) => {
+                let completed = match (&self.content, item) {
+                    (MessageContent::User { .. }, FinishedItem::UserMessage(value))
+                    | (MessageContent::Agent { .. }, FinishedItem::AgentMessage(value))
+                    | (MessageContent::Reasoning { .. }, FinishedItem::Reasoning(value)) => value,
                     (
                         MessageContent::User { .. }
                         | MessageContent::Agent { .. }
                         | MessageContent::Reasoning { .. },
-                        ItemCompletion::UserMessage(_)
-                        | ItemCompletion::AgentMessage(_)
-                        | ItemCompletion::Reasoning(_)
-                        | ItemCompletion::CommandExecution(_)
-                        | ItemCompletion::FileChange(_)
-                        | ItemCompletion::ToolCall(_),
+                        FinishedItem::UserMessage(_)
+                        | FinishedItem::AgentMessage(_)
+                        | FinishedItem::Reasoning(_)
+                        | FinishedItem::CommandExecution(_)
+                        | FinishedItem::FileChange(_)
+                        | FinishedItem::ToolCall(_),
                     ) => return Err(protocol()),
                 };
                 let state = match completed.outcome {
@@ -370,7 +372,7 @@ impl Message {
 
     /// Reject provider evidence that changes a message's admitted identity or lifecycle.
     pub fn provider_protocol_error() -> ProviderError {
-        ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+        ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
     }
 
     fn provider_start_evidence(start: &ItemStart) -> Result<(MessageContent, &str), ProviderError> {
@@ -478,29 +480,16 @@ impl Message {
             }
         }
     }
-    /// Get the rendering phase independently of item completion.
-    pub fn delivery(&self) -> MessageDelivery {
+    /// Get the transcript category, including commentary awaiting a child result.
+    pub fn display(&self) -> MessageDisplay {
         match &self.content {
-            MessageContent::User { .. } => MessageDelivery::Final,
-            MessageContent::Reasoning { .. } => MessageDelivery::Commentary,
-            MessageContent::Agent {
-                classification: MessageClassification::Unclassified,
-                ..
-            } => MessageDelivery::Unknown,
-            MessageContent::Agent {
-                classification: MessageClassification::Known(AgentMessageRole::Commentary),
-                ..
-            } => MessageDelivery::Commentary,
-            MessageContent::Agent {
-                classification: MessageClassification::Known(AgentMessageRole::Response),
-                awaiting_child,
-            } => {
-                if *awaiting_child {
-                    MessageDelivery::Commentary
-                } else {
-                    MessageDelivery::Final
-                }
-            }
+            MessageContent::User { .. } => MessageDisplay::Response,
+            MessageContent::Reasoning { .. } => MessageDisplay::Commentary,
+            MessageContent::Agent { .. } => match self.role() {
+                Some(AgentMessageRole::Commentary) => MessageDisplay::Commentary,
+                Some(AgentMessageRole::Response) => MessageDisplay::Response,
+                None => MessageDisplay::Unclassified,
+            },
         }
     }
     /// Get the immutable content lifecycle state.

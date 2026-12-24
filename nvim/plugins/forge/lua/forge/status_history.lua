@@ -7,7 +7,7 @@ function M.stash_sides()
   return stash_sides
 end
 
----Identify one immutable stash projection independently of the active marker.
+---Identify one immutable stash comparison independently of the active marker.
 ---@param entry ForgeStashEntry
 ---@param side string
 function M.stash_comparison_key(entry, side)
@@ -73,17 +73,17 @@ local function metadata(owner, value)
 end
 
 ---@param session ForgeStatusReplica
----@param delivery table
+---@param body_page table
 ---@return table
-function M.delivery(session, delivery)
-  if delivery.document == session.document then return delivery end
-  local owner = M.owner(session, delivery.document)
-  if not owner or not owner.snapshot then return delivery end
-  local result = vim.deepcopy(delivery)
-  result.document, result.file = session.document, M.file_key(owner, delivery.file)
-  local body_document = "body:" .. result.file .. ":" .. string.format("%.0f", delivery.generation)
+function M.namespace_body(session, body_page)
+  if body_page.document == session.document then return body_page end
+  local owner = M.owner(session, body_page.document)
+  if not owner or not owner.snapshot then return body_page end
+  local result = vim.deepcopy(body_page)
+  result.document, result.file = session.document, M.file_key(owner, body_page.file)
+  local body_document = "body:" .. result.file .. ":" .. string.format("%.0f", body_page.generation)
   if type(result.snapshot) == "table" then
-    assert(result.snapshot.document == string.format("body:%.0f:%.0f", delivery.file, delivery.generation), "commit body identity differs")
+    assert(result.snapshot.document == string.format("body:%.0f:%.0f", body_page.file, body_page.generation), "commit body identity differs")
     result.snapshot.document = body_document
     for _, block in ipairs(result.snapshot.block) do
       block.id = owner.prefix .. block.id
@@ -92,7 +92,7 @@ function M.delivery(session, delivery)
   end
   if type(result.patch) == "table" then
     local patch = result.patch
-    assert(patch.document == string.format("body:%.0f:%.0f", delivery.file, delivery.generation), "commit patch identity differs")
+    assert(patch.document == string.format("body:%.0f:%.0f", body_page.file, body_page.generation), "commit patch identity differs")
     patch.document = body_document
     for _, edit in ipairs(patch.block_edit) do
       for index, id in ipairs(edit.inserted) do edit.inserted[index] = owner.prefix .. id end
@@ -126,14 +126,14 @@ function M.input(session, captured)
 end
 
 ---@param session ForgeStatusReplica
----@param effect table
+---@param action table
 ---@return table
-function M.effect(session, effect)
-  if effect.document == session.document then return effect end
-  local owner = M.owner(session, effect.document)
-  if not owner or not owner.snapshot or effect.revision ~= owner.snapshot.revision then return effect end
+function M.rebase_action(session, action)
+  if action.document == session.document then return action end
+  local owner = M.owner(session, action.document)
+  if not owner or not owner.snapshot or action.revision ~= owner.snapshot.revision then return action end
   ---@type table
-  local result = vim.deepcopy(effect)
+  local result = vim.deepcopy(action)
   result.document, result.revision = session.document, session.revision
   if result.block then result.block = owner.prefix .. result.block end
   local location = result.location

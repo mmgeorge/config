@@ -1,5 +1,8 @@
 //! Own committed input revisions, claims and transfers for one session.
 
+mod history;
+mod stop;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -9,13 +12,30 @@ use std::{
 };
 
 use crate::error::{Context, Result, ensure};
+use crate::session::command::{
+    Command, CommandId, CommandRequest, ExecuteCommandError, InputControl,
+};
+use crate::session::command_records::{CommandRecordError, CommandRecords};
 
 use super::{
-    InputAction, InputDelivery, InputDeliveryGuard, InputDeliveryPolicy, InputDraft, InputIntent,
-    InputMessage, InputOperation, InputPurpose, InputPurposeExt, InputRejection, InputRoute,
-    InputSnapshot, InputUpdate, STOP_DRAFT_RESTORED, StopDisposition, journal,
+    InputAction, InputDraft, InputId, InputIntent, InputMatch, InputStatus,
+    InputMessage, InputOperation, InputKind, InputKindExt, InputRejectedError, InputRoute,
+    InputSnapshot, InputUpdate, STOP_DRAFT_RESTORED,
     mutation::QueueMutation, stop_draft_prefix, task_input_retirable,
 };
+
+/// Choose whether an editor input can apply before promotion.
+pub(crate) enum ProvisionalInput {
+    Draft(InputOperation),
+    Replay(InputUpdate),
+    Live,
+}
+
+/// Identify whether an input update mutated the provisional queue or replayed an earlier result.
+pub(crate) enum ProvisionalInputUpdate {
+    Applied(InputUpdate),
+    Replay(InputUpdate),
+}
 
 /// Carry the claimed message and the editor delta committed at the same revision.
 pub(crate) struct InputClaim {
@@ -23,34 +43,32 @@ pub(crate) struct InputClaim {
     pub(crate) update: Option<InputUpdate>,
 }
 
-/// The live queue predecessor and selected rows for an ownership transfer.
-pub(crate) struct SteeringTransfer<'queue> {
-    pub(crate) removed: &'queue [(usize, InputMessage)],
-    pub(crate) source_start: usize,
-}
-
-/// Own one session's accepted input and commit mutations before publishing them.
-#[derive(Default)]
+/// Keep editable drafts and pending provider inputs for a single session.
 pub(crate) struct SessionInputQueue {
     workspace: std::path::PathBuf,
     state: Mutex<InputState>,
-    journal: Option<Mutex<journal::InputJournal>>,
+    writer: crate::history::writer::HistoryWriter,
+    commands: CommandRecords,
+    session_id: String,
+    inline_discussion: bool,
+    pub(crate) pending: Arc<crate::history::pending_messages::PendingInputs>,
     provisional: AtomicBool,
-    /// Provider journal whose records an explicit discard of uncertain input retires.
-    submissions: Option<Arc<crate::session::provider::submission::SubmissionStore>>,
+    /// Provider attempts that an explicit discard of uncertain input retires.
+    submissions: Arc<crate::session::provider::submission::SubmissionStore>,
     pub changed: Arc<tokio::sync::Notify>,
 }
 
 impl SessionInputQueue {
-    /// Open an empty editor queue under the new session owner.
+    /// Open an empty queue with a fresh revision for this session.
     pub(crate) fn open(
-        root: &std::path::Path,
+        writer: crate::history::writer::HistoryWriter,
         session_id: &str,
         inline_discussion: bool,
         submissions: &Arc<crate::session::provider::submission::SubmissionStore>,
         workspace: &std::path::Path,
+        commands: CommandRecords,
     ) -> Result<Self> {
-        let journal = journal::InputJournal::open(root, session_id, inline_discussion)?;
+        let changed = Arc::default();
         let bytes = uuid::Uuid::new_v4();
         let revision = (u64::from_le_bytes(bytes.as_bytes()[..8].try_into()?) >> 16) + 1;
         let snapshot = InputSnapshot {
@@ -67,14 +85,18 @@ impl SessionInputQueue {
         Ok(Self {
             workspace: workspace.to_owned(),
             state: Mutex::new(state),
-            journal: Some(Mutex::new(journal)),
+            writer,
+            commands,
+            session_id: session_id.to_owned(),
+            inline_discussion,
+            pending: Arc::new(crate::history::pending_messages::PendingInputs::new(Arc::clone(&changed))),
             provisional: AtomicBool::new(false),
-            submissions: Some(submissions.clone()),
-            changed: Arc::default(),
+            submissions: Arc::clone(submissions),
+            changed,
         })
     }
 
-    /// Get the resident workspace used to resolve composer attachments.
+    /// Get the cached workspace used to resolve composer attachments.
     pub(crate) fn workspace(&self) -> &std::path::Path {
         &self.workspace
     }
@@ -90,10 +112,7 @@ impl SessionInputQueue {
 
     /// Materialize the retained authored inputs after the session itself commits.
     pub(crate) fn commit_provisional(&self, validate: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let mut state = self.lock()?;
         if !self.is_provisional() {
             return Ok(());
         }
@@ -101,12 +120,11 @@ impl SessionInputQueue {
         let mut snapshot = state.snapshot.clone();
         // Recover the original composer draft from the live operation, even if the
         // user edited the queued copy while the provider opened.
-        for (request, outcome) in state.operation.values() {
-            if outcome.error.is_some() {
+        for record in state.operation.values() {
+            if record.update.error.is_some() {
                 continue;
             }
-            let operation: InputOperation = serde_json::from_str(request)?;
-            if let InputAction::Submit { message } = operation.action
+            if let InputAction::Submit { message } = &record.operation.action
                 && let Some(retained) = snapshot
                     .messages
                     .iter_mut()
@@ -122,21 +140,15 @@ impl SessionInputQueue {
                 ));
             }
         }
-        if let Some(journal) = &self.journal {
-            let prompts = journal
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("input journal lock poisoned"))?
-                .save(
-                    &self.workspace,
-                    &snapshot,
-                    None,
-                    snapshot.messages.iter().map(|message| message.id.as_str()),
-                    &HashMap::new(),
-                )?;
-            let mut mutation = QueueMutation::new(&mut state.snapshot);
-            mutation.bind_authored(prompts);
-            mutation.commit();
-        }
+        let prompts = self.save(
+            &snapshot,
+            None,
+            snapshot.messages.iter().map(|message| &message.id),
+            std::iter::empty(),
+        )?;
+        let mut mutation = QueueMutation::new(&mut state.snapshot);
+        mutation.bind_prompts(prompts);
+        mutation.keep_changes();
         validate()?;
         self.provisional.store(false, Ordering::Release);
         self.changed.notify_one();
@@ -152,10 +164,7 @@ impl SessionInputQueue {
         admits: impl FnOnce() -> bool,
     ) -> Result<Option<(bool, InputSnapshot)>> {
         use crate::session::command::CancelledInputPolicy;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let mut state = self.lock()?;
         if let Some((original, stopped)) = state.provisional_stops.get(operation_id) {
             ensure!(original == request, "Stop operation identity was reused");
             return Ok(Some((*stopped, state.snapshot.clone())));
@@ -171,7 +180,7 @@ impl SessionInputQueue {
         if admits {
             let retracted = restore
                 && if let Some(index) = Self::unclaimed_submission(&state.snapshot) {
-                    self.retract_at(&mut state, index, Some(operation_id), true)?;
+                    self.restore_unsent_at(&mut state, index, Some(operation_id))?;
                     true
                 } else {
                     false
@@ -179,7 +188,7 @@ impl SessionInputQueue {
             let mut mutation = QueueMutation::new(&mut state.snapshot);
             let mut update = InputUpdate::default();
             if restore {
-                Self::discard_queued_stop_inputs(&mut mutation, &mut update, retracted);
+                stop::discard_queued(&mut mutation, &mut update, retracted);
             }
             stopped = retracted || !update.removed.is_empty() || (!restore && active);
             if stopped {
@@ -188,7 +197,7 @@ impl SessionInputQueue {
                 }
                 mutation.set_control(Some(operation_id.to_owned()));
                 mutation.advance(&mut update);
-                self.commit(mutation, None, None)?;
+                self.save_changes(mutation, None, None)?;
             }
         }
         state
@@ -224,120 +233,149 @@ impl SessionInputQueue {
     }
 
     /// Commit the ordered state and its new admission evidence before releasing the queue lock.
-    fn commit<'input>(
+    fn save_changes(
         &self,
         mut mutation: QueueMutation<'_>,
-        receipt: Option<(&str, &str, &InputUpdate)>,
-        submitted: impl IntoIterator<Item = &'input str>,
+        receipt: Option<(&InputOperation, &InputUpdate)>,
+        submitted: Option<&InputId>,
     ) -> Result<()> {
-        if !self.is_provisional()
-            && let Some(journal) = &self.journal
-        {
-            let prompts = journal
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("input journal lock poisoned"))?
-                .save(
-                    &self.workspace,
-                    mutation.snapshot(),
-                    receipt,
-                    submitted,
-                    &mutation.removed_submissions(),
-                )?;
-            mutation.bind_authored(prompts);
+        if !self.is_provisional() {
+            let prompts = self.save(
+                mutation.snapshot(),
+                receipt,
+                submitted,
+                mutation.removed_ids(),
+            )?;
+            mutation.bind_prompts(prompts);
         }
-        mutation.commit();
+        mutation.keep_changes();
         Ok(())
     }
 
     pub(crate) fn has_pending(&self) -> Result<(u64, bool)> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let state = self.lock()?;
         Ok((
             state.snapshot.revision,
             state.snapshot.messages.iter().any(|message| {
                 !message.is_stop_return()
                     && !matches!(
-                        message.delivery(),
-                        InputDelivery::Delivering | InputDelivery::Accepted
+                        message.status(),
+                        InputStatus::Sending | InputStatus::Accepted
                     )
             }),
         ))
     }
 
+    /// Read the current resume revision without copying pending messages.
+    pub(crate) fn control_revision(&self) -> Result<u64> {
+        Ok(self.lock()?.snapshot.control_revision)
+    }
+
+    /// Copy the admitted action once and resolve the command's queue controls.
+    pub(crate) fn command_input(&self, request: &CommandRequest) -> Result<InputOperation> {
+        Ok(self.lock()?.command_input(request))
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, InputState>> {
+        self.state.lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))
+    }
+
     pub fn snapshot(&self) -> Result<InputSnapshot> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let state = self.lock()?;
         Ok(state.snapshot.clone())
     }
 
+    /// Copy the selected sending input while its claim or receipt still matches.
+    pub(super) fn sending_message(
+        &self,
+        id: &str,
+        claim: InputMatch<'_>,
+    ) -> Result<Option<InputMessage>> {
+        let state = self.lock()?;
+        Ok(state
+            .snapshot
+            .messages
+            .iter()
+            .find(|message| {
+                message.id.as_str() == id
+                    && message.status() == InputStatus::Sending
+                    && claim.admits(message)
+            })
+            .cloned())
+    }
+
+    /// Read the selected input's status and whether the queue is suspended.
+    pub(super) fn status(&self, id: &str) -> Result<(Option<InputStatus>, bool)> {
+        let state = self.lock()?;
+        let status = state
+            .snapshot
+            .messages
+            .iter()
+            .find(|message| message.id.as_str() == id)
+            .map(InputMessage::status);
+        Ok((status, state.snapshot.suspended))
+    }
+
+    /// Check whether a Stop still holds ordinary queued input.
+    pub(super) fn is_suspended(&self) -> Result<bool> {
+        let state = self.lock()?;
+        Ok(state.snapshot.suspended)
+    }
+
     pub fn operation(&self, id: &str) -> Result<Option<InputUpdate>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let state = self.lock()?;
         Ok(state
             .operation
             .get(id)
-            .map(|(_, receipt)| receipt.replay(&state.snapshot)))
+            .map(|record| record.update.replay(&state.snapshot)))
     }
 
-    /// Check whether the current delivery control resumed the specified recovery hold.
+    /// Check whether the queue resumed from the specified Stop.
     pub(crate) fn resumed_recovery_hold(&self, hold: &str) -> Result<bool> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let state = self.lock()?;
         let snapshot = &state.snapshot;
         if snapshot.suspended || snapshot.control_operation_id.as_deref() != Some(hold) {
             return Ok(false);
         }
         // Resume advances the revision while preserving the Stop identity used by delayed Send.
-        for (request, receipt) in state.operation.values() {
-            if receipt.control_revision == snapshot.control_revision
-                && receipt.error.is_none()
-                && receipt.error_code.is_none()
+        for record in state.operation.values() {
+            let InputRecord { operation, update, .. } = record;
+            if update.control_revision == snapshot.control_revision
+                && update.error.is_none()
+                && update.error_code.is_none()
+                && matches!(operation.action, InputAction::Resume)
+                && operation.control_revision.checked_add(1) == Some(snapshot.control_revision)
             {
-                let request: InputOperation = serde_json::from_str(request)?;
-                if matches!(request.action, InputAction::Resume)
-                    && request.control_revision.checked_add(1) == Some(snapshot.control_revision)
-                {
-                    return Ok(true);
-                }
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
     /// Remove internal task or check inputs whose originating authority is no longer current.
-    /// Only unreserved revisions outside delivery are removed; see [`task_input_retirable`].
+    /// Only unreserved revisions outside status are removed; see [`task_input_retirable`].
     pub(crate) fn retire_internal_input(
         &self,
-        retired: &[(String, u64)],
+        retired: &[(InputId, u64)],
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let mut retained = self.lock()?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
         for index in (0..mutation.messages().len()).rev() {
             let message = &mutation.messages()[index];
             let remove = matches!(
-                message.purpose,
-                InputPurpose::TaskEntry { .. }
-                    | InputPurpose::TaskContinuation { .. }
-                    | InputPurpose::CheckResult { .. }
+                message.kind,
+                InputKind::TaskEntry { .. }
+                    | InputKind::TaskContinuation { .. }
+                    | InputKind::CheckResult { .. }
             ) && task_input_retirable(message)
                 && message.reservation().is_none()
                 && retired
                     .iter()
-                    .any(|(id, revision)| *id == message.id && *revision == message.revision);
+                    .any(|(id, revision)| id == &message.id && *revision == message.revision);
             if remove {
-                update.removed.push(mutation.remove(index).id.clone());
+                update.removed.push(mutation.remove(index).id.as_str().to_owned());
             }
         }
         if update.removed.is_empty() {
@@ -345,77 +383,120 @@ impl SessionInputQueue {
         }
         update.removed.reverse();
         mutation.advance(&mut update);
-        self.commit(mutation, None, None)?;
+        self.save_changes(mutation, None, None)?;
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))
     }
 
     /// A restoring Stop passed this submit before it could mutate the queue. Retain the
-    /// same live receipt as a removal, without inserting the message or resuming delivery.
+    /// same live receipt as a removal, without inserting the message or resuming status.
     pub(crate) fn discard_before_apply(
         &self,
         request: &crate::session::command::CommandRequest,
-        input: &str,
+        input: &InputId,
     ) -> Result<u64> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("input queue lock poisoned"))?;
+        let mut state = self.lock()?;
         ensure!(!state.retired, "input recipient is offline");
-        let operation = request.input_operation(&state.snapshot);
-        let serialized = serde_json::to_string(&operation)?;
+        let operation = state.command_input(request);
         let revision = state.snapshot.revision;
         let receipt = InputUpdate {
             operation_id: Some(operation.id.clone()),
             revision,
             suspended: state.snapshot.suspended,
             control_revision: state.snapshot.control_revision,
-            removed: vec![input.to_owned()],
+            removed: vec![input.as_str().to_owned()],
             ..Default::default()
         };
-        state.submitted.insert(input.to_owned());
-        state.operation.insert(operation.id, (serialized, receipt));
+        state.submitted.insert(input.clone());
+        state
+            .operation
+            .insert(operation.id.clone(), InputRecord {
+                operation,
+                update: receipt,
+                identity: InputIdentity::Live,
+            });
         Ok(revision)
     }
 
     /// Apply one editing or retry operation against the current live queue.
     pub fn apply(&self, operation: InputOperation) -> Result<InputUpdate> {
-        let retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
-        self.apply_locked(operation, retained)
+        let retained = self.lock()?;
+        self.apply_locked(operation, InputIdentity::Live, retained)
     }
 
-    /// Admit before the session row commits. The queue lock also serializes this
-    /// with promotion, so a racing command can use the normal owner path instead.
+    /// Get the previous result or choose the path for a new input under the promotion lock.
+    pub(crate) fn provisional_input(&self, request: &CommandRequest) -> Result<ProvisionalInput> {
+        let state = self.lock()?;
+        if let Some(update) = state.replay_provisional(request)? {
+            return Ok(ProvisionalInput::Replay(update));
+        }
+        if !self.is_provisional() {
+            return Ok(ProvisionalInput::Live);
+        }
+        Ok(ProvisionalInput::Draft(state.command_input(request)))
+    }
+
+    /// Reject a legacy input command whose ID belongs to a provisional editor request.
+    pub(crate) fn check_provisional_id(
+        &self,
+        id: &CommandId,
+    ) -> std::result::Result<(), ExecuteCommandError> {
+        let state = self.lock().map_err(|_| ExecuteCommandError::SessionClosed)?;
+        if state.operation.get(id.as_str()).is_some_and(|record| {
+            !matches!(record.identity, InputIdentity::Live)
+        }) {
+            return Err(ExecuteCommandError::IdentityConflict);
+        }
+        Ok(())
+    }
+
+    /// Apply a scanned draft before promotion. Recheck identity after the scan so a
+    /// concurrent retry can observe either the first result or the live queue.
     pub(crate) fn apply_provisional(
         &self,
+        request: &CommandRequest,
         operation: InputOperation,
-    ) -> Result<Option<InputUpdate>> {
-        let retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+    ) -> Result<Option<ProvisionalInputUpdate>> {
+        let retained = self.lock()?;
+        if let Some(update) = retained.replay_provisional(request)? {
+            return Ok(Some(ProvisionalInputUpdate::Replay(update)));
+        }
         if !self.is_provisional() {
             return Ok(None);
         }
-        self.apply_locked(operation, retained).map(Some)
+        let Command::Input { action, .. } = &request.command else {
+            unreachable!("only input commands mutate the input queue")
+        };
+        let identity = if action == &operation.action {
+            InputIdentity::Provisional
+        } else {
+            InputIdentity::FilteredProvisional(Box::new(action.clone()))
+        };
+        self.apply_locked(operation, identity, retained)
+            .map(|update| Some(ProvisionalInputUpdate::Applied(update)))
     }
 
     fn apply_locked(
         &self,
         operation: InputOperation,
+        identity: InputIdentity,
         mut retained: std::sync::MutexGuard<'_, InputState>,
     ) -> Result<InputUpdate> {
         ensure!(
             !operation.id.is_empty(),
             "input operation identity is required"
         );
-        let request = serde_json::to_string(&operation)?;
         ensure!(!retained.retired, "input recipient is offline");
-        if let Some((original, receipt)) = retained.operation.get(&operation.id) {
-            ensure!(original == &request, "input operation identity was reused");
-            return Ok(receipt.replay(&retained.snapshot));
+        if let Some(record) = retained.operation.get(&operation.id) {
+            if !record.matches(
+                &operation.action,
+                operation.control_revision,
+                operation.after_control.as_deref(),
+            ) {
+                return Err(CommandRecordError::IdentityConflict.into());
+            }
+            return Ok(record.update.replay(&retained.snapshot));
         }
         let mut update = InputUpdate {
             operation_id: Some(operation.id.clone()),
@@ -424,17 +505,17 @@ impl SessionInputQueue {
         // Validate the complete edit before changing any message in the queue.
         let channel_valid = !matches!(
             &operation.action,
-            InputAction::Submit { message } if matches!(message.purpose, InputPurpose::CheckResult { .. })
+            InputAction::Submit { message } if matches!(message.kind, InputKind::CheckResult { .. })
         );
         let submitted = operation.action.submitted_id();
         let validation = if !channel_valid {
-            Err(InputRejection::WrongChannel)
+            Err(InputRejectedError::WrongChannel)
         } else if submitted.is_some_and(|id| retained.submitted.contains(id)) {
-            Err(InputRejection::AlreadySubmitted)
+            Err(InputRejectedError::AlreadySubmitted)
         } else {
             Self::validate(&retained.snapshot, &operation)
         };
-        let submitted = submitted.filter(|_| validation.is_ok()).map(str::to_owned);
+        let submitted = submitted.filter(|_| validation.is_ok()).cloned();
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let needs_snapshot = match validation {
             Err(error) => {
@@ -444,21 +525,21 @@ impl SessionInputQueue {
             }
             Ok(()) => Self::apply_action(
                 &mut mutation,
-                operation.action,
+                &operation.action,
                 operation.control_revision,
                 operation.after_control.as_deref(),
                 &mut update,
             ),
         };
         mutation.advance(&mut update);
-        self.commit(
-            mutation,
-            Some((&operation.id, &request, &update)),
-            submitted.as_deref(),
-        )?;
+        self.save_changes(mutation, Some((&operation, &update)), submitted.as_ref())?;
         retained
             .operation
-            .insert(operation.id, (request, update.clone()));
+            .insert(operation.id.clone(), InputRecord {
+                operation,
+                update: update.clone(),
+                identity,
+            });
         if let Some(id) = submitted {
             retained.submitted.insert(id);
         }
@@ -473,20 +554,20 @@ impl SessionInputQueue {
     fn validate(
         snapshot: &InputSnapshot,
         operation: &InputOperation,
-    ) -> Result<(), InputRejection> {
+    ) -> Result<(), InputRejectedError> {
         match &operation.action {
             InputAction::Retry { id, revision } => {
                 let message = Self::editable(snapshot, id, *revision)?;
-                if message.delivery() != InputDelivery::Failed {
-                    return Err(InputRejection::DeliveryUnconfirmed);
+                if message.status() != InputStatus::Failed {
+                    return Err(InputRejectedError::SendUnconfirmed);
                 }
                 if message.reservation().is_some() {
-                    return Err(InputRejection::EditInProgress);
+                    return Err(InputRejectedError::EditInProgress);
                 }
             }
             InputAction::Resume => {
                 if snapshot.control_revision != operation.control_revision {
-                    return Err(InputRejection::ControlChanged);
+                    return Err(InputRejectedError::ControlChanged);
                 }
             }
             InputAction::Submit { message } => {
@@ -494,7 +575,7 @@ impl SessionInputQueue {
                     && message.attachments.is_empty()
                     && message.config.is_none()
                 {
-                    return Err(InputRejection::MissingContent);
+                    return Err(InputRejectedError::MissingContent);
                 }
             }
             InputAction::Compact { .. } => {}
@@ -503,29 +584,26 @@ impl SessionInputQueue {
                 revision,
                 reservation,
             } => {
-                if reservation.is_empty() {
-                    return Err(InputRejection::MissingEditIdentity);
-                }
                 let message = Self::editable(snapshot, id, *revision)?;
-                if matches!(message.purpose, InputPurpose::Compact) {
-                    return Err(InputRejection::WrongChannel);
+                if matches!(message.kind, InputKind::Compact) {
+                    return Err(InputRejectedError::WrongChannel);
                 }
                 if message
                     .reservation()
-                    .is_some_and(|owner| owner != reservation)
+                    .is_some_and(|held| held != reservation.as_str())
                 {
-                    return Err(InputRejection::EditOwned);
+                    return Err(InputRejectedError::EditOwned);
                 }
             }
             InputAction::Commit { reservation, edits } => {
                 let mut seen = std::collections::HashSet::new();
                 for edit in edits {
                     if !seen.insert(&edit.id) {
-                        return Err(InputRejection::DuplicateEdit);
+                        return Err(InputRejectedError::DuplicateEdit);
                     }
                     let message = Self::editable(snapshot, &edit.id, edit.revision)?;
                     if message.reservation() != Some(reservation.as_str()) {
-                        return Err(InputRejection::EditExpired);
+                        return Err(InputRejectedError::EditExpired);
                     }
                 }
             }
@@ -534,13 +612,10 @@ impl SessionInputQueue {
                 Self::editable(snapshot, id, *revision)?;
             }
         }
-        if let Some(id) = operation.action.submitted_id() {
-            if id.is_empty() {
-                return Err(InputRejection::MissingContent);
-            }
-            if snapshot.messages.iter().any(|entry| entry.id == id) {
-                return Err(InputRejection::AlreadyQueued);
-            }
+        if let Some(id) = operation.action.submitted_id()
+            && snapshot.messages.iter().any(|entry| &entry.id == id)
+        {
+            return Err(InputRejectedError::AlreadyQueued);
         }
         Ok(())
     }
@@ -556,12 +631,12 @@ impl SessionInputQueue {
         for index in 0..mutation.messages().len() {
             let message = &mutation.messages()[index];
             if !(message.intent == InputIntent::Auto
-                && matches!(message.purpose, InputPurpose::User)
-                && message.delivery() == InputDelivery::Queued)
+                && matches!(message.kind, InputKind::User)
+                && message.status() == InputStatus::Queued)
             {
                 continue;
             }
-            let message = mutation.delivery_mut(index);
+            let message = mutation.status_mut(index);
             message.intent = InputIntent::Queue;
             message.revision += 1;
             update.upsert.push(message.clone());
@@ -570,7 +645,7 @@ impl SessionInputQueue {
 
     fn apply_action(
         mutation: &mut QueueMutation<'_>,
-        action: InputAction,
+        action: &InputAction,
         control_revision: u64,
         after_control: Option<&str>,
         update: &mut InputUpdate,
@@ -580,27 +655,27 @@ impl SessionInputQueue {
                 let index = mutation
                     .messages()
                     .iter()
-                    .position(|message| message.id == id)
+                    .position(|message| &message.id == id)
                     .expect("validated message");
-                let message = mutation.delivery_mut(index);
+                let message = mutation.status_mut(index);
                 message.queue();
                 message.revision += 1;
                 update.upsert.push(message.clone());
                 // A retry asks to send this message now. A paused queue would hold it with
-                // nothing left to resume delivery, so the retry resumes the queue as well.
+                // nothing left to resume status, so the retry resumes the queue as well.
                 if mutation.snapshot().suspended {
                     Self::resume_held(mutation, update);
                 }
             }
             InputAction::Resume => Self::resume_held(mutation, update),
             InputAction::Submit { message } => {
-                let mut message = *message;
-                // The serialized operation carries the source draft into the admission transaction.
+                let mut message = (**message).clone();
+                // The operation retains the authored draft for the history.
                 drop(message.take_authored_draft());
                 message.revision = 1;
                 message.queue();
                 let resume = message.intent == InputIntent::Auto
-                    && !matches!(message.purpose, InputPurpose::CheckResult { .. })
+                    && !matches!(message.kind, InputKind::CheckResult { .. })
                     && (control_revision == mutation.snapshot().control_revision
                         || after_control.is_some()
                             && after_control
@@ -623,7 +698,7 @@ impl SessionInputQueue {
                         .iter()
                         .position(|entry| {
                             entry.intent == InputIntent::Queue
-                                || entry.delivery() == InputDelivery::Failed
+                                || entry.status() == InputStatus::Failed
                         })
                         .unwrap_or(mutation.messages().len())
                 } else {
@@ -639,9 +714,9 @@ impl SessionInputQueue {
             }
             InputAction::Compact { id } => {
                 let mut message = InputMessage::queued(InputDraft {
-                    id,
+                    id: id.clone(),
                     text: "/compact".into(),
-                    purpose: InputPurpose::Compact,
+                    kind: InputKind::Compact,
                     attachments: Vec::new(),
                     config: None,
                     intent: InputIntent::Queue,
@@ -656,11 +731,11 @@ impl SessionInputQueue {
                 let index = mutation
                     .messages()
                     .iter()
-                    .position(|message| message.id == id)
+                    .position(|message| &message.id == id)
                     .expect("validated message");
-                let message = mutation.delivery_mut(index);
+                let message = mutation.status_mut(index);
                 message
-                    .reserve(Some(reservation))
+                    .reserve(Some(reservation.as_str().to_owned()))
                     .expect("validated edit reservation");
                 message.revision += 1;
                 update.upsert.push(message.clone());
@@ -677,28 +752,33 @@ impl SessionInputQueue {
                         && edit.config.is_none()
                     {
                         mutation.remove(index);
-                        update.removed.push(edit.id);
+                        update.removed.push(edit.id.as_str().to_owned());
                     } else {
-                        mutation.replace_content(index, edit.text, edit.attachments, edit.config);
-                        let message = mutation.delivery_mut(index);
+                        mutation.replace_content(
+                            index,
+                            edit.text.clone(),
+                            edit.attachments.clone(),
+                            edit.config.clone(),
+                        );
+                        let message = mutation.status_mut(index);
                         message.queue();
                         message.revision += 1;
                         update.upsert.push(message.clone());
                     }
                 }
-                Self::release(mutation, &reservation, None, update);
+                Self::release(mutation, reservation.as_str(), None, update);
             }
             InputAction::Release { reservation, id } => {
-                Self::release(mutation, &reservation, id.as_deref(), update)
+                Self::release(mutation, reservation.as_str(), id.as_ref(), update)
             }
             InputAction::Remove { id, .. } => {
                 let index = mutation
                     .messages()
                     .iter()
-                    .position(|message| message.id == id)
+                    .position(|message| &message.id == id)
                     .expect("validated message");
                 mutation.remove(index);
-                update.removed.push(id);
+                update.removed.push(id.as_str().to_owned());
             }
         }
         false
@@ -708,13 +788,13 @@ impl SessionInputQueue {
     fn release(
         mutation: &mut QueueMutation<'_>,
         reservation: &str,
-        id: Option<&str>,
+        id: Option<&InputId>,
         update: &mut InputUpdate,
     ) {
         for index in 0..mutation.messages().len() {
             let message = &mutation.messages()[index];
-            if message.reservation() == Some(reservation) && id.is_none_or(|id| message.id == id) {
-                let message = mutation.delivery_mut(index);
+            if message.reservation() == Some(reservation) && id.is_none_or(|id| &message.id == id) {
+                let message = mutation.status_mut(index);
                 message.reserve(None).expect("reserved input is editable");
                 message.revision += 1;
                 update.upsert.push(message.clone());
@@ -723,46 +803,29 @@ impl SessionInputQueue {
     }
 
     pub fn suspend(&self, suspended: bool, operation_id: Option<&str>) -> Result<InputUpdate> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         mutation.set_suspended(suspended);
         mutation.set_control(operation_id.map(str::to_owned));
         let mut update = InputUpdate::default();
         mutation.advance(&mut update);
-        self.commit(mutation, None, None)?;
+        self.save_changes(mutation, None, None)?;
         drop(retained);
         self.changed.notify_one();
         Ok(update)
     }
 
-    /// Pause automatic delivery and preserve any user input whose receipt could not settle.
-    ///
-    /// `unproven` names the input whose accepted receipt proves nothing, because the Stop ends
-    /// the provider process before the provider showed that it took the input. That input is
-    /// queued for resend like a send of unknown delivery.
-    ///
-    /// `interrupted` names the send that the Stop's interrupt settles: the stopped turn's own
-    /// send, when the Stop keeps the provider. The provider can still acknowledge it, so a
-    /// copy queued for it is marked unsettled until [`Self::settle_stop_resend`] decides it.
-    pub(crate) fn suspend_for_stop(
-        &self,
-        operation_id: &str,
-        unproven: Option<&str>,
-        interrupted: Option<&forge_provider_api::SubmissionId>,
-    ) -> Result<InputUpdate> {
-        self.commit_stop(operation_id, unproven, interrupted, false)
+    /// Pause automatic input and retire the sends that Stop interrupted.
+    pub(crate) fn suspend_for_stop(&self, operation_id: &str) -> Result<InputUpdate> {
+        self.stop_sends(operation_id, false)
     }
 
-    /// Discard queued user input while retiring active send receipts for Stop.
+    /// Pause automatic input and discard queued user drafts while retiring interrupted sends.
     pub(crate) fn suspend_and_discard_stop_inputs(
         &self,
         operation_id: &str,
-        unproven: Option<&str>,
-        interrupted: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<InputUpdate> {
-        self.commit_stop(operation_id, unproven, interrupted, true)
+        self.stop_sends(operation_id, true)
     }
 
     /// Discard queued follow-ups and steers without interrupting a provider.
@@ -770,40 +833,22 @@ impl SessionInputQueue {
         &self,
         operation_id: &str,
     ) -> Result<Option<InputUpdate>> {
-        let mut state = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut state = self.lock()?;
         let mut update = InputUpdate {
             operation_id: Some(operation_id.to_owned()),
             ..Default::default()
         };
         let mut mutation = QueueMutation::new(&mut state.snapshot);
-        Self::discard_queued_stop_inputs(&mut mutation, &mut update, false);
+        stop::discard_queued(&mut mutation, &mut update, false);
         if update.removed.is_empty() {
             return Ok(None);
         }
         mutation.set_control(Some(operation_id.to_owned()));
         mutation.advance(&mut update);
-        self.commit(mutation, None, std::iter::empty())?;
+        self.save_changes(mutation, None, None)?;
         drop(state);
         self.changed.notify_one();
         Ok(Some(update))
-    }
-
-    fn discard_queued_stop_inputs(
-        mutation: &mut QueueMutation<'_>,
-        update: &mut InputUpdate,
-        had_active_work: bool,
-    ) {
-        for index in (0..mutation.messages().len()).rev() {
-            let message = &mutation.messages()[index];
-            if message.purpose.is_composer_input()
-                && message.delivery() == InputDelivery::Queued
-                && (had_active_work || !message.is_direct_prompt())
-            {
-                update.removed.push(mutation.remove(index).id.clone());
-            }
-        }
     }
 
     /// Move unsent steers into the exchange, or discard them and report a failed transfer.
@@ -811,24 +856,13 @@ impl SessionInputQueue {
         &self,
         operation_id: &str,
         exchange: &mut crate::session::Exchange,
-        input_ids: &[crate::session::command::InputId],
+        input_ids: &[InputId],
     ) -> Result<InputUpdate> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         ensure!(
             !retained.snapshot.suspended && exchange.is_waiting(),
             "steering transfer no longer eligible"
         );
-        let mut journal = self
-            .journal
-            .as_ref()
-            .map(|journal| {
-                journal.lock().map_err(|_| {
-                    crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned())
-                })
-            })
-            .transpose()?;
         let mut update = InputUpdate::default();
         let mut selected = std::collections::BTreeSet::new();
         let mut retire_attempts = Vec::new();
@@ -838,7 +872,7 @@ impl SessionInputQueue {
                 .snapshot
                 .messages
                 .iter()
-                .position(|message| message.id == id.as_str())
+                .position(|message| &message.id == id)
             else {
                 continue;
             };
@@ -846,10 +880,10 @@ impl SessionInputQueue {
                 continue;
             }
             let message = &retained.snapshot.messages[index];
-            if message.reservation().is_some() || !matches!(message.purpose, InputPurpose::User) {
+            if message.reservation().is_some() || !matches!(message.kind, InputKind::User) {
                 continue;
             }
-            if let Some(row) = exchange.input_node(&message.id) {
+            if let Some(row) = exchange.input_node(message.id.as_str()) {
                 ensure!(
                     row.text == message.text,
                     "selected steering changed content"
@@ -857,7 +891,7 @@ impl SessionInputQueue {
             } else {
                 if !message.is_pending_steering() {
                     ensure!(
-                        message.delivery() != InputDelivery::Accepted,
+                        message.status() != InputStatus::Accepted,
                         "accepted steer has no exchange row"
                     );
                     continue;
@@ -880,7 +914,7 @@ impl SessionInputQueue {
                 )?);
             }
             selected.insert(index);
-            update.removed.push(message.id.clone());
+            update.removed.push(message.id.as_str().to_owned());
         }
         let source_start = exchange.source_node_count();
         let revision = retained.snapshot.revision;
@@ -892,12 +926,8 @@ impl SessionInputQueue {
             .checked_add(1)
             .context("input control revision exhausted")?;
         for submission in retire_attempts {
-            let store = self
-                .submissions
-                .as_ref()
-                .context("missing steering journal")?;
-            // Fence late workers before removing the queue revisions they could dispatch.
-            store
+            // Fence late sends before removing their queued revisions.
+            self.submissions
                 .submission(submission)?
                 .retire_for_steering_transfer()?;
         }
@@ -908,19 +938,10 @@ impl SessionInputQueue {
         let removed = selected
             .into_iter()
             .rev()
-            .map(|index| (index, snapshot.messages.remove(index)))
+            .map(|index| snapshot.messages.remove(index))
             .collect::<Vec<_>>();
         let result: Result<()> = exchange.commit_unsent_steering(rows, |staged| {
-            if let Some(journal) = journal.as_mut() {
-                journal.save_steering_transfer(
-                    staged,
-                    SteeringTransfer {
-                        removed: &removed,
-                        source_start,
-                    },
-                )?;
-            }
-            Ok(())
+            self.transfer_steering(staged, &removed, source_start)
         });
         if let Err(error) = result {
             update.error = Some(format!("Could not save steering transfer: {error:#}"));
@@ -941,20 +962,14 @@ impl SessionInputQueue {
         if unsent.is_empty() {
             return Ok(());
         }
-        let mut state = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut state = self.lock()?;
         let mut mutation = QueueMutation::new(&mut state.snapshot);
         let mut update = InputUpdate::default();
         let mut restored = Vec::new();
         let reason = format!("The steer was not sent: {cause}");
         for message in unsent {
             if let Some(submission) = message.submission_id() {
-                let store = self
-                    .submissions
-                    .as_ref()
-                    .context("missing steering journal")?;
-                if store.submission(submission)?.retire_prepared_for_queue()?
+                if self.submissions.submission(submission)?.retire_prepared_for_queue()?
                     != crate::session::provider::submission::SubmissionRetirement::Cancelled
                 {
                     continue;
@@ -972,24 +987,17 @@ impl SessionInputQueue {
                 }
                 mutation.remove(index);
             }
-            let draft = message
-                .recoverable_copy(format!("steering-retry:{}", uuid::Uuid::new_v4()), &reason);
-            restored.push((message.id.as_str(), draft.id.clone()));
+            let id = InputId::new(format!("steering-retry:{}", uuid::Uuid::new_v4()))?;
+            let draft = message.retry_copy(id, &reason);
+            restored.push((&message.id, draft.id.clone()));
             mutation.insert(mutation.messages().len(), draft);
         }
         if restored.is_empty() {
             return Ok(());
         }
         mutation.advance(&mut update);
-        if let Some(journal) = &self.journal {
-            journal
-                .lock()
-                .map_err(|_| {
-                    crate::error::HarnessError::Rejected("input journal lock poisoned".to_owned())
-                })?
-                .retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
-        }
-        mutation.commit();
+        self.retire_unsent_steering(restored.iter().map(|(id, _)| *id))?;
+        mutation.keep_changes();
         state
             .submitted
             .extend(restored.into_iter().map(|(_, id)| id));
@@ -998,147 +1006,41 @@ impl SessionInputQueue {
         Ok(())
     }
 
-    /// Retire prior sends and pause the queue in one commit.
-    fn commit_stop(
+    /// Retire interrupted sends and save the suspended queue together.
+    fn stop_sends(
         &self,
         operation_id: &str,
-        unproven: Option<&str>,
-        _interrupted: Option<&forge_provider_api::SubmissionId>,
         discard_queued: bool,
     ) -> Result<InputUpdate> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         let mut update = InputUpdate::default();
-        if let Some(submissions) = &self.submissions {
-            // The Stop pauses the task, and resuming it schedules a new input. A task input
-            // whose send the provider never accepted would otherwise settle as delivery
-            // unknown, which no user action on a task input resolves and which blocks the
-            // resume's own input.
-            let mut stopped = Vec::new();
-            for (index, message) in mutation.messages().iter().enumerate() {
-                if !matches!(
-                    message.purpose,
-                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-                ) || !matches!(message.delivery(), InputDelivery::Delivering)
-                {
-                    continue;
-                }
-                let Some(id) = message.submission_id() else {
-                    continue;
-                };
-                let record = submissions.submission(id)?.retire_for_stop()?;
-                if !matches!(
-                    record.delivery,
-                    crate::session::provider::submission::SendAttemptState::Accepted { .. }
-                ) {
-                    stopped.push(index);
-                }
-            }
-            for index in stopped.into_iter().rev() {
-                update.removed.push(mutation.remove(index).id.clone());
-            }
-            update.removed.reverse();
-        }
+        stop::retire_task_inputs(&mut mutation, &mut update, &self.submissions)?;
         if discard_queued {
-            Self::discard_queued_stop_inputs(&mut mutation, &mut update, true);
+            stop::discard_queued(&mut mutation, &mut update, true);
         }
-        if let Some(submissions) = &self.submissions {
-            let mut delivered = Vec::new();
-            for index in 0..mutation.messages().len() {
-                let message = &mutation.messages()[index];
-                if !message.purpose.is_composer_input() {
-                    continue;
-                }
-                let unproven = unproven == Some(message.id.as_str());
-                // Only a send in flight has a receipt for the Stop to retire.
-                let submission = match message.delivery() {
-                    InputDelivery::Delivering => message
-                        .submission_id()
-                        .map(|id| submissions.submission(id))
-                        .transpose()?,
-                    InputDelivery::Accepted if unproven => message
-                        .submission_id()
-                        .map(|id| submissions.submission(id))
-                        .transpose()?,
-                    InputDelivery::Queued | InputDelivery::Accepted | InputDelivery::Failed => None,
-                };
-                let record = submission
-                    .as_ref()
-                    .map(|submission| {
-                        if unproven {
-                            submission.retire_unproven_for_stop()
-                        } else {
-                            submission.retire_for_stop()
-                        }
-                    })
-                    .transpose()?;
-                let disposition = StopDisposition::of(message.delivery(), record.as_ref());
-                let message = match disposition {
-                    StopDisposition::QueuedUnsent if discard_queued => {
-                        delivered.push(index);
-                        continue;
-                    }
-                    StopDisposition::QueuedUnsent => {
-                        let message = mutation.delivery_mut(index);
-                        message.intent = InputIntent::Queue;
-                        message.queue();
-                        message
-                    }
-                    StopDisposition::KeptInExchange => {
-                        delivered.push(index);
-                        continue;
-                    }
-                    StopDisposition::Held
-                        if discard_queued && message.route() == Some(InputRoute::Steering) =>
-                    {
-                        delivered.push(index);
-                        continue;
-                    }
-                    StopDisposition::Held | StopDisposition::AwaitsRetry => continue,
-                };
-                message.revision = message
-                    .revision
-                    .checked_add(1)
-                    .context("input message revision exhausted")?;
-            }
-            for index in delivered.into_iter().rev() {
-                update.removed.push(mutation.remove(index).id.clone());
-            }
-        }
+        stop::retire_composer_inputs(&mut mutation, &mut update, &self.submissions, discard_queued)?;
         mutation.set_suspended(true);
         mutation.set_control(Some(operation_id.to_owned()));
         mutation.advance(&mut update);
-        self.commit(mutation, None, std::iter::empty())?;
+        self.save_changes(mutation, None, None)?;
         update.snapshot = Some(retained.snapshot.clone());
         drop(retained);
         self.changed.notify_one();
         Ok(update)
     }
 
-    /// Retract the newest user prompt that no owner has claimed yet.
-    ///
-    /// A cancel can run before the owner claims a just-submitted prompt. That cancel
-    /// finds no foreground work to stop, so without retraction the prompt would start
-    /// right after the user interrupted it. Retracting it returns the draft to the composer
-    /// as a cancel of started work does, through the unsent copy [`Self::retract`] describes.
-    /// The caller discards queued follow-ups when it commits Stop.
-    ///
-    /// A paused queue starts nothing, so it has no such prompt. An automatic prompt waiting
-    /// there is one an earlier Stop held, such as a steer that Stop found unclaimed, and it
-    /// already shows as a queue entry. A cancel with nothing running leaves it in place.
-    pub(crate) fn retract_unclaimed_submission(
+    /// Restore the newest prompt if Stop arrived before the session could claim it.
+    /// A suspended queue already shows its held drafts and leaves them in place.
+    pub(crate) fn restore_unclaimed_prompt(
         &self,
         operation_id: &str,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let Some(index) = Self::unclaimed_submission(&retained.snapshot) else {
             return Ok(None);
         };
-        let update = self.retract_at(&mut retained, index, Some(operation_id), true)?;
+        let update = self.restore_unsent_at(&mut retained, index, Some(operation_id))?;
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))
@@ -1149,99 +1051,76 @@ impl SessionInputQueue {
             return None;
         }
         snapshot.messages.iter().rposition(|message| {
-            matches!(message.purpose, InputPurpose::User)
+            matches!(message.kind, InputKind::User)
                 && message.intent == InputIntent::Auto
-                && message.delivery() == InputDelivery::Queued
+                && message.status() == InputStatus::Queued
                 && message.reservation().is_none()
                 && message.submission_id().is_none()
         })
     }
 
-    /// Retire a retracted input while its original authority still matches.
-    ///
-    /// Keep an unsent user prompt in this editor's queue until its composer adopts the draft.
-    pub(crate) fn retract(
+    /// Restore an unsent input only if its revision or send attempt still matches.
+    /// Stop puts a user prompt back in the composer. Other retries stay in the queue.
+    pub(crate) fn restore_unsent(
         &self,
         id: &str,
-        guard: InputDeliveryGuard<'_>,
-    ) -> Result<Option<InputUpdate>> {
-        self.retract_guarded(id, guard, None)
-    }
-
-    /// Return a provably unsent opening through this Stop's durable composer reply.
-    pub(crate) fn retract_for_stop(
-        &self,
-        id: &str,
-        guard: InputDeliveryGuard<'_>,
-        operation: &str,
-    ) -> Result<Option<InputUpdate>> {
-        self.retract_guarded(id, guard, Some(operation))
-    }
-
-    fn retract_guarded(
-        &self,
-        id: &str,
-        guard: InputDeliveryGuard<'_>,
+        guard: InputMatch<'_>,
         stop: Option<&str>,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let Some(index) = retained
             .snapshot
             .messages
             .iter()
-            .position(|message| message.id == id)
+            .position(|message| message.id.as_str() == id)
         else {
             return Ok(None);
         };
         if !guard.admits(&retained.snapshot.messages[index]) {
             return Ok(None);
         }
-        let update = self.retract_at(&mut retained, index, stop, stop.is_some())?;
+        let update = self.restore_unsent_at(&mut retained, index, stop)?;
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))
     }
 
-    /// Remove the retracted message at `index`, queue its unsent copy, and describe the change.
-    ///
-    /// Harness-produced input carries no user text, and its task or question keeps the authority
-    /// to produce it again, so only a user prompt leaves a copy behind.
-    ///
-    /// The copy of a message that [`InputMessage::keeps_queue_place`] replaces it at `index`.
-    /// The copy of an automatic prompt goes to the back of the queue.
-    fn retract_at(
+    /// Keep a queued prompt at its original position and put an automatic retry last.
+    /// The task or question can regenerate its own input, so it needs no copy.
+    fn restore_unsent_at(
         &self,
         state: &mut InputState,
         index: usize,
         operation_id: Option<&str>,
-        restore_to_composer: bool,
     ) -> Result<InputUpdate> {
         let mut mutation = QueueMutation::new(&mut state.snapshot);
         let retracted = mutation.remove(index);
         let mut update = InputUpdate {
             operation_id: operation_id.map(str::to_owned),
-            removed: vec![retracted.id.clone()],
-            retracted: Some(retracted.id.clone()),
+            removed: vec![retracted.id.as_str().to_owned()],
+            retracted: Some(retracted.id.as_str().to_owned()),
             ..InputUpdate::default()
         };
         let mut admitted = None;
-        let needs_snapshot = match &retracted.purpose {
-            InputPurpose::User if restore_to_composer => {
-                let prefix =
-                    stop_draft_prefix(operation_id.context("missing opening Stop operation")?);
-                let draft = retracted
-                    .recoverable_copy(format!("{prefix}{}", retracted.id), STOP_DRAFT_RESTORED);
+        let needs_snapshot = match (&retracted.kind, operation_id) {
+            (InputKind::User, Some(operation)) => {
+                let prefix = stop_draft_prefix(operation);
+                let id = InputId::new(format!("{prefix}{}", retracted.id.as_str()))?;
+                let draft = retracted.retry_copy(id, STOP_DRAFT_RESTORED);
                 admitted = Some(draft.id.clone());
                 update.upsert.push(draft.clone());
                 mutation.insert(0, draft);
                 true
             }
-            InputPurpose::User | InputPurpose::Compact => {
-                let unsent =
-                    retracted.retracted_copy(format!("retracted:{}", uuid::Uuid::new_v4()));
-                let keeps_place = retracted.keeps_queue_place();
+            (InputKind::User | InputKind::Compact, _) => {
+                let id = InputId::new(format!("retracted:{}", uuid::Uuid::new_v4()))?;
+                let reason = if matches!(retracted.kind, InputKind::Compact) {
+                    "Compaction was interrupted. Retry to compact again."
+                } else {
+                    "Interrupted before the model replied. Retry to send it again."
+                };
+                let unsent = retracted.retry_copy(id, reason);
+                let keeps_place = retracted.intent == InputIntent::Queue;
                 admitted = Some(unsent.id.clone());
                 let previous_count = mutation.messages().len();
                 update.upsert.push(unsent.clone());
@@ -1257,18 +1136,10 @@ impl SessionInputQueue {
                     false
                 }
             }
-            InputPurpose::CheckResult { .. }
-            | InputPurpose::ChildResults { .. }
-            | InputPurpose::Clarification { .. }
-            | InputPurpose::Question { .. }
-            | InputPurpose::ExplicitQuestionContinuation { .. }
-            | InputPurpose::QuestionContinuation { .. }
-            | InputPurpose::TaskEntry { .. }
-            | InputPurpose::TaskNotice { .. }
-            | InputPurpose::TaskContinuation { .. } => false,
+            _ => false,
         };
         mutation.advance(&mut update);
-        self.commit(mutation, None, admitted.as_deref())?;
+        self.save_changes(mutation, None, admitted.as_ref())?;
         if let Some(id) = admitted {
             state.submitted.insert(id);
         }
@@ -1282,7 +1153,7 @@ impl SessionInputQueue {
         self.claim_with_order(id, revision, route, route == InputRoute::Steering)
     }
 
-    /// Claim the next user steer for a native turn in its parked check exchange.
+    /// Claim the next steer for a native turn while its exchange waits for checks.
     pub(crate) fn claim_steering_turn(
         &self,
         id: &str,
@@ -1298,9 +1169,7 @@ impl SessionInputQueue {
         route: InputRoute,
         steering_order: bool,
     ) -> Result<Option<InputClaim>> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let snapshot = &retained.snapshot;
         if retained.retired || self.is_provisional() {
             return Ok(None);
@@ -1308,15 +1177,15 @@ impl SessionInputQueue {
         let Some(index) = snapshot
             .messages
             .iter()
-            .position(|message| message.id == id)
+            .position(|message| message.id.as_str() == id)
         else {
             return Ok(None);
         };
         let message = &snapshot.messages[index];
-        if (snapshot.suspended && !message.purpose.runs_while_queue_paused())
+        if (snapshot.suspended && !message.kind.runs_while_queue_paused())
             || message.revision != revision
             || message.reservation().is_some()
-            || message.delivery() != InputDelivery::Queued
+            || message.status() != InputStatus::Queued
         {
             return Ok(None);
         }
@@ -1325,30 +1194,30 @@ impl SessionInputQueue {
         } else {
             snapshot.messages[..index].iter().any(|previous| {
                 let input_precedes_task = matches!(
-                    previous.purpose,
-                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
+                    previous.kind,
+                    InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
                 ) && (message.is_direct_prompt()
-                    || previous.error().is_some() && message.purpose.is_composer_input()
+                    || previous.error().is_some() && message.kind.is_composer_input()
                     || matches!(
-                        message.purpose,
-                        InputPurpose::Question { .. }
-                            | InputPurpose::Clarification { .. }
-                            | InputPurpose::QuestionContinuation { .. }
-                            | InputPurpose::ExplicitQuestionContinuation { .. }
+                        message.kind,
+                        InputKind::Question { .. }
+                            | InputKind::Clarification { .. }
+                            | InputKind::QuestionContinuation { .. }
+                            | InputKind::ExplicitQuestionContinuation { .. }
                     ));
                 let user_precedes_result =
-                    matches!(previous.purpose, InputPurpose::CheckResult { .. })
-                        && (message.purpose.is_composer_input()
+                    matches!(previous.kind, InputKind::CheckResult { .. })
+                        && (message.kind.is_composer_input()
                             || matches!(
-                                message.purpose,
-                                InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
+                                message.kind,
+                                InputKind::Question { .. } | InputKind::Clarification { .. }
                             ));
                 let previous_is_paused =
-                    snapshot.suspended && !previous.purpose.runs_while_queue_paused();
+                    snapshot.suspended && !previous.kind.runs_while_queue_paused();
                 let task_precedes_follow_up = matches!(
-                    message.purpose,
-                    InputPurpose::TaskEntry { .. } | InputPurpose::TaskContinuation { .. }
-                ) && previous.purpose.is_composer_input()
+                    message.kind,
+                    InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+                ) && previous.kind.is_composer_input()
                     && (previous.intent == InputIntent::Queue
                         || previous.error().is_some()
                         || previous.reservation().is_some());
@@ -1358,8 +1227,8 @@ impl SessionInputQueue {
                     || task_precedes_follow_up
                     || previous.is_stop_return()
                     || matches!(
-                        previous.delivery(),
-                        InputDelivery::Delivering | InputDelivery::Accepted
+                        previous.status(),
+                        InputStatus::Sending | InputStatus::Accepted
                     ))
             })
         };
@@ -1367,13 +1236,13 @@ impl SessionInputQueue {
             return Ok(None);
         }
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
-        let message = mutation.delivery_mut(index);
+        let message = mutation.status_mut(index);
         message.claim(route);
         message.revision += 1;
         let claimed = message.clone();
         let mut update = InputUpdate::default();
         mutation.advance(&mut update);
-        self.commit(mutation, None, None)?;
+        self.save_changes(mutation, None, None)?;
         drop(retained);
         self.changed.notify_one();
         update.upsert.push(claimed.clone());
@@ -1384,63 +1253,61 @@ impl SessionInputQueue {
     }
 
     #[cfg(test)]
-    pub fn delivery(
+    pub fn set_status(
         &self,
         id: &str,
-        delivery: Option<InputDelivery>,
+        status: Option<InputStatus>,
         submission_id: Option<String>,
         error: Option<String>,
     ) -> Result<InputUpdate> {
-        self.delivery_matching(id, None, delivery, submission_id, error, None)?
-            .context("unconditional input delivery must produce an update")
+        self.update_matching_status(id, None, status, submission_id, error, None)?
+            .context("unconditional input change must produce an update")
     }
 
-    /// Commit a delivery fact only while its original input/receipt authority still matches.
-    pub(crate) fn delivery_if_current(
+    /// Set the status or remove the input while the original claim or receipt still matches.
+    pub(crate) fn set_status_if_current(
         &self,
         id: &str,
-        guard: InputDeliveryGuard<'_>,
-        delivery: Option<InputDelivery>,
+        guard: InputMatch<'_>,
+        status: Option<InputStatus>,
         submission_id: Option<String>,
         error: Option<String>,
     ) -> Result<Option<InputUpdate>> {
-        self.delivery_matching(id, Some(guard), delivery, submission_id, error, None)
+        self.update_matching_status(id, Some(guard), status, submission_id, error, None)
     }
 
     /// Restore an unsent steer as an independent follow-up under its existing input identity.
     pub(crate) fn follow_up_if_current(
         &self,
         id: &str,
-        guard: InputDeliveryGuard<'_>,
+        guard: InputMatch<'_>,
     ) -> Result<Option<InputUpdate>> {
-        self.delivery_matching(
+        self.update_matching_status(
             id,
             Some(guard),
-            Some(InputDelivery::Queued),
+            Some(InputStatus::Queued),
             None,
             None,
             Some(InputIntent::Queue),
         )
     }
 
-    /// Check authority and commit the queue mutation within the same journal lock.
-    fn delivery_matching(
+    /// Check the input match and commit the change under one queue lock.
+    fn update_matching_status(
         &self,
         id: &str,
-        guard: Option<InputDeliveryGuard<'_>>,
-        delivery: Option<InputDelivery>,
+        guard: Option<InputMatch<'_>>,
+        status: Option<InputStatus>,
         submission_id: Option<String>,
         error: Option<String>,
         intent: Option<InputIntent>,
     ) -> Result<Option<InputUpdate>> {
-        let mut retained = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("input queue lock poisoned".to_owned())
-        })?;
+        let mut retained = self.lock()?;
         let Some(index) = retained
             .snapshot
             .messages
             .iter()
-            .position(|message| message.id == id)
+            .position(|message| message.id.as_str() == id)
         else {
             if guard.is_some() {
                 return Ok(None);
@@ -1455,8 +1322,8 @@ impl SessionInputQueue {
             return Ok(None);
         }
         let mut update = InputUpdate::default();
-        if retained.snapshot.messages[index].delivery() == InputDelivery::Accepted
-            && delivery.is_some()
+        if retained.snapshot.messages[index].status() == InputStatus::Accepted
+            && status.is_some()
         {
             return Ok(Some(InputUpdate {
                 revision: retained.snapshot.revision,
@@ -1465,26 +1332,26 @@ impl SessionInputQueue {
             }));
         }
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
-        if let Some(delivery) = delivery {
-            let message = mutation.delivery_mut(index);
+        if let Some(status) = status {
+            let message = mutation.status_mut(index);
             if let Some(intent) = intent {
                 message.intent = intent;
             }
-            message.set_delivery(delivery, submission_id, error)?;
+            message.set_status(status, submission_id, error)?;
             message.revision += 1;
             update.upsert.push(message.clone());
             // A failed user prompt stays first and blocks every later follow-up until it is
             // retried, so the queue is paused and says so, as restart recovery leaves it. A newer
             // automatic prompt enters ahead of it and resumes the queue, as after an interrupt.
-            if delivery == InputDelivery::Failed && message.purpose.is_composer_input() {
+            if status == InputStatus::Failed && message.kind.is_composer_input() {
                 mutation.set_suspended(true);
             }
         } else {
-            mutation.remove_with_submission(index, submission_id);
+            mutation.remove(index);
             update.removed.push(id.into());
         }
         mutation.advance(&mut update);
-        self.commit(mutation, None, None)?;
+        self.save_changes(mutation, None, None)?;
         drop(retained);
         self.changed.notify_one();
         Ok(Some(update))
@@ -1493,22 +1360,22 @@ impl SessionInputQueue {
     /// Validate the selected input and revision before permitting content mutation.
     fn editable<'state>(
         snapshot: &'state InputSnapshot,
-        id: &str,
+        id: &InputId,
         revision: u64,
-    ) -> Result<&'state InputMessage, InputRejection> {
+    ) -> Result<&'state InputMessage, InputRejectedError> {
         let message = snapshot
             .messages
             .iter()
-            .find(|entry| entry.id == id)
-            .ok_or(InputRejection::InputMissing)?;
+            .find(|entry| &entry.id == id)
+            .ok_or(InputRejectedError::InputMissing)?;
         if message.revision != revision {
-            return Err(InputRejection::RevisionChanged);
+            return Err(InputRejectedError::RevisionChanged);
         }
         if !matches!(
-            message.delivery(),
-            InputDelivery::Queued | InputDelivery::Failed
+            message.status(),
+            InputStatus::Queued | InputStatus::Failed
         ) {
-            return Err(InputRejection::DeliveryStarted);
+            return Err(InputRejectedError::SendStarted);
         }
         Ok(message)
     }
@@ -1517,10 +1384,76 @@ impl SessionInputQueue {
 #[derive(Default)]
 struct InputState {
     snapshot: InputSnapshot,
-    submitted: std::collections::HashSet<String>,
-    operation: HashMap<String, (String, InputUpdate)>,
+    submitted: std::collections::HashSet<InputId>,
+    operation: HashMap<String, InputRecord>,
     provisional_stops: HashMap<String, (crate::session::command::CancelExchangeRequest, bool)>,
     retired: bool,
+}
+
+impl InputState {
+    fn replay_provisional(&self, request: &CommandRequest) -> Result<Option<InputUpdate>> {
+        let Some(record) = self.operation.get(request.id.as_str()) else {
+            return Ok(None);
+        };
+        if matches!(record.identity, InputIdentity::Live) {
+            return Ok(None);
+        }
+        let Command::Input {
+            action,
+            control: InputControl::Revision { revision, after },
+        } = &request.command else {
+            return Err(CommandRecordError::IdentityConflict.into());
+        };
+        if !record.matches(action, *revision, after.as_ref().map(|id| id.as_str())) {
+            return Err(CommandRecordError::IdentityConflict.into());
+        }
+        Ok(Some(record.update.replay(&self.snapshot)))
+    }
+
+    fn command_input(&self, request: &CommandRequest) -> InputOperation {
+        let Command::Input { action, control } = &request.command else {
+            unreachable!("only input commands mutate the input queue")
+        };
+        let (control_revision, after_control) = match control {
+            InputControl::Revision { revision, after } => {
+                (*revision, after.as_ref().map(|id| id.as_str().to_owned()))
+            }
+            InputControl::Current => (
+                self.snapshot.control_revision,
+                self.snapshot.control_operation_id.clone(),
+            ),
+        };
+        InputOperation {
+            id: request.id.as_str().to_owned(),
+            action: action.clone(),
+            control_revision,
+            after_control,
+        }
+    }
+}
+
+struct InputRecord {
+    operation: InputOperation,
+    update: InputUpdate,
+    identity: InputIdentity,
+}
+
+enum InputIdentity {
+    Live,
+    Provisional,
+    FilteredProvisional(Box<InputAction>),
+}
+
+impl InputRecord {
+    fn matches(&self, action: &InputAction, revision: u64, after: Option<&str>) -> bool {
+        let original = match &self.identity {
+            InputIdentity::FilteredProvisional(original) => original.as_ref(),
+            InputIdentity::Live | InputIdentity::Provisional => &self.operation.action,
+        };
+        original == action
+            && self.operation.control_revision == revision
+            && self.operation.after_control.as_deref() == after
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 local M = {}
 local editable = require("forge.editable")
-local snapshot_transfer = require("forge.snapshot")
 local BlockSequence = require("forge.block_sequence")
 local nodes = require("forge.nodes")
 local node_contract = require("forge.node_contract")
@@ -307,11 +306,11 @@ local function validate_order(order, block, row_count, read_row)
   return region_seen
 end
 
---- Creates a native replica. before_commit runs immediately before view capture and mutation,
---- after preparation. after_commit runs after view restoration. Both callbacks run without yielding
+--- Creates a native replica. before_update runs immediately before view capture and mutation,
+--- after validating the update. after_update runs after view restoration. Both callbacks run without yielding
 --- inside the same publication and must not schedule work.
 ---@param document string
----@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_projected?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_screen_row?: boolean, preserve_topline?: boolean, show_exchange_timestamps?: boolean, retain_removed_position?: boolean, before_commit?: fun(), after_commit?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
+---@param options? {buffer?: integer, physical?: boolean, generated?: boolean, source_layout?: boolean, expected_changedtick?: integer, filetype?: string, preserve_view?: boolean, preserve_screen_row?: boolean, preserve_topline?: boolean, show_exchange_timestamps?: boolean, retain_removed_position?: boolean, before_update?: fun(), after_update?: fun(), editable?: table, recover?: fun(), notice?: fun(message: string)}
 function M.open(document, options)
   options = options or {}
   identity(document)
@@ -335,15 +334,15 @@ function M.open(document, options)
     vim.bo[buffer].modifiable = false
   end
   local session = {
-    source_projected = options.source_projected == true,
+    source_layout = options.source_layout == true,
     physical = physical, generated = generated, previous_native = previous_native,
     preserve_view = options.preserve_view == true or options.preserve_screen_row == true,
     preserve_screen_row = options.preserve_screen_row,
     preserve_topline = options.preserve_topline == true,
     show_exchange_timestamps = options.show_exchange_timestamps ~= false,
     retain_removed_position = options.retain_removed_position == true,
-    before_commit = options.before_commit,
-    after_commit = options.after_commit,
+    before_update = options.before_update,
+    after_update = options.after_update,
     expected_changedtick = generated and options.expected_changedtick or nil,
     generated_filetype = options.filetype or "forge",
     document = document, buffer = buffer, namespace = vim.api.nvim_create_namespace(""),
@@ -354,7 +353,6 @@ function M.open(document, options)
     changedtick = vim.api.nvim_buf_get_changedtick(buffer), status = "Desynchronized",
     editable = editable.new(document), recover = options.recover, notice = options.notice,
     edit_options = options.editable,
-    transfer = snapshot_transfer.new(document),
   }
   session.lifecycle_autocmd = vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true, callback = function()
     session.lifecycle_autocmd = nil
@@ -592,7 +590,7 @@ function M.preflight(session, patch, options)
       node_contract.validate(session.sequence, changed, retired, session)
     end)
     if valid and keep_sequence then
-      session.sequence:commit()
+      session.sequence:keep_changes()
     else
       session.sequence:rollback()
     end
@@ -604,7 +602,7 @@ function M.preflight(session, patch, options)
 end
 
 local function install_layout(session, id, entry, row, locate)
-  if locate and session.project_source and not session.projection.mapping[id] then return {} end
+  if locate and session.refresh_source_view and not session.block_view.mapping[id] then return {} end
   local marks = require("forge.content_layout").install(session.buffer, session.namespace,
     row, entry, locate, session.materialized_prefix)
   if session.timestamps then session.timestamps[id] = nil end
@@ -714,8 +712,8 @@ local function sync_clock_loop(session)
 end
 
 local function install_metadata(session, prepared, replace_all)
-  local physical_row = prepared.source_projected and session.physical_row or nil
-  local layout_row = prepared.source_projected and session.source_layout_row or physical_row
+  local physical_row = prepared.source_layout and session.physical_row or nil
+  local layout_row = prepared.source_layout and session.source_layout_row or physical_row
   node_contract.update(session, prepared, replace_all)
   if replace_all then
     vim.api.nvim_buf_clear_namespace(session.buffer, session.namespace, 0, -1)
@@ -753,7 +751,7 @@ local function install_metadata(session, prepared, replace_all)
       end
       -- A source renderer that paints its visible rows owns their highlights and conceal marks.
       -- Hidden rows have no physical byte columns at which canonical marks could be installed.
-      local row_marks = prepared.source_projected and session.projection_owns_row_marks and {} or entry.metadata
+      local row_marks = prepared.source_layout and session.layout_owns_row_marks and {} or entry.metadata
       local function install_range(range, options)
         local first, last = start_row + range.start.row, start_row + range["end"].row
         if physical_row then
@@ -793,7 +791,7 @@ local function install_metadata(session, prepared, replace_all)
   sync_clock_loop(session)
 end
 
----Reanchor source layout and release row marks owned by the local projection.
+---Reanchor source layout and release row marks owned by the local layout.
 ---@param session table
 ---@param locate fun(row: integer): integer? Returns nil for hidden source rows.
 function M.refresh_source_layout(session, locate)
@@ -809,7 +807,7 @@ function M.refresh_source_layout(session, locate)
     local retained = {}
     for _, handle in ipairs(session.marks[node.id] or {}) do
       if not previous[handle] then
-        if session.projection_owns_row_marks then
+        if session.layout_owns_row_marks then
           vim.api.nvim_buf_del_extmark(session.buffer, session.namespace, handle)
         else
           retained[#retained + 1] = handle
@@ -923,7 +921,7 @@ function M.apply_text_edits(buffer, edits, empty, diff)
   end
 end
 
-local function commit_patch(session, patch)
+local function validate_and_apply_patch(session, patch)
   if editable.suspend_generated_text(session.editable) then
     return { kind = "Deferred", edit_sequence = session.editable.sequence }
   end
@@ -962,7 +960,7 @@ local function commit_patch(session, patch)
   checkpoint("preflight")
   if not ok then finish("preflight_failed") return M.fail_apply(session, prepared) end
   return cooperative.atomic(function()
-    if session.before_commit then session.before_commit() end
+    if session.before_update then session.before_update() end
     local retained_view = prepared.retained_view
     checkpoint("view_capture")
     prepared.retain_folds = true
@@ -1014,8 +1012,8 @@ local function commit_patch(session, patch)
       decorations.attach(session)
       checkpoint("decorations")
       buffer_view.restore(session, retained_view)
-      if session.show_first_timestamp then require("forge.timestamps").after_commit(session) end
-      if session.after_commit then session.after_commit() end
+      if session.show_first_timestamp then require("forge.timestamps").refresh_first_timestamp(session) end
+      if session.after_update then session.after_update() end
       checkpoint("view_restore")
     end)
     if not ok then finish("presentation_failed") return M.fail_apply(session, prepared.failure) end
@@ -1024,15 +1022,15 @@ local function commit_patch(session, patch)
   end)
 end
 
-function M.apply_projected_patch(session, patch)
+function M.apply_buffer_patch(session, patch)
   if session.status == "Closed" then return { kind = "Closed" } end
-  if session.local_projection then return { kind = "Deferred" } end
+  if session.defer_host_patches then return { kind = "Deferred" } end
   if editable.suspend_generated_text(session.editable) then return { kind = "Deferred" } end
-  return commit_patch(session, patch)
+  return validate_and_apply_patch(session, patch)
 end
 
----Validate and index a projected snapshot without publishing it into the editor.
-function M.prepare_projected_snapshot(session, snapshot)
+---Validate and index a buffer snapshot without publishing it into the editor.
+function M.prepare_buffer_snapshot(session, snapshot)
     assert(vim.api.nvim_buf_is_valid(session.buffer), "native buffer is invalid")
     assert(session.status ~= "Closed", "document is closed")
     assert(snapshot.document == session.document, "snapshot document differs")
@@ -1050,7 +1048,7 @@ function M.prepare_projected_snapshot(session, snapshot)
     local region = validate_order(order, block, #text, function(row) return text[row + 1] end)
     if session.physical then
       local native = vim.api.nvim_buf_get_lines(session.buffer, 0, -1, true)
-      assert(vim.deep_equal(native, #text == 0 and { "" } or text), "physical buffer differs from projected source")
+      assert(vim.deep_equal(native, #text == 0 and { "" } or text), "physical buffer differs from the supplied source")
       assert(next(region) == nil, "physical buffer edits retain file ownership")
     end
     local entries, changed, position, region_owner = {}, {}, {}, {}
@@ -1070,11 +1068,11 @@ function M.prepare_projected_snapshot(session, snapshot)
       position = position, region_owner = region_owner, retired = {} }
 end
 
----@param render_source? fun() Synchronously renders projected text after snapshot validation.
+---@param render_source? fun() Synchronously renders buffer text after snapshot validation.
 ---@param mark_phase? fun(field: string) Record completed phases of a timed snapshot.
 ---@param displaced? fun(id: string, before: ForgeBlockSequence, after: ForgeBlockSequence): boolean Whether a retained block left its original section.
-function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase, displaced, candidate)
-  assert(not render_source or session.source_projected, "source rendering requires a projected document")
+function M.apply_buffer_snapshot(session, snapshot, render_source, mark_phase, displaced, candidate)
+  assert(not render_source or session.source_layout, "source rendering requires a source layout")
   if session.status == "Closed" then return { kind = "Closed" } end
   if session.expected_changedtick ~= nil and vim.api.nvim_buf_is_valid(session.buffer)
     and vim.api.nvim_buf_get_changedtick(session.buffer) ~= session.expected_changedtick
@@ -1085,11 +1083,11 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
     return { kind = "Deferred", edit_sequence = session.editable.sequence }
   end
   local ok, prepared = true, candidate
-  if not prepared then ok, prepared = pcall(M.prepare_projected_snapshot, session, snapshot) end
+  if not prepared then ok, prepared = pcall(M.prepare_buffer_snapshot, session, snapshot) end
   if not ok then return M.fail_apply(session, prepared) end
   if mark_phase then mark_phase("preflight_ms") end
   return cooperative.atomic(function()
-    if session.before_commit then session.before_commit() end
+    if session.before_update then session.before_update() end
     local retained_view = buffer_view.capture(session, function(id)
       local survives = prepared.block[id] ~= nil and prepared.block[id].row_count > 0
       return survives, displaced and displaced(id, session.sequence, prepared.sequence)
@@ -1123,7 +1121,7 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
         else vim.api.nvim_buf_set_lines(session.buffer, 0, -1, true, prepared.text) end
         vim.bo[session.buffer].modifiable = false
       end
-      prepared.source_projected = render_source ~= nil
+      prepared.source_layout = render_source ~= nil
       install_metadata(session, prepared, true)
       if prepared.collapsed_signs then
         local options = { sign_text = "▸", sign_hl_group = "Normal", priority = 200, right_gravity = true, strict = true }
@@ -1149,8 +1147,8 @@ function M.apply_projected_snapshot(session, snapshot, render_source, mark_phase
     ok, prepared.failure = pcall(function()
       decorations.attach(session)
       buffer_view.restore(session, retained_view)
-      if session.show_first_timestamp then require("forge.timestamps").after_commit(session) end
-      if session.after_commit then session.after_commit() end
+      if session.show_first_timestamp then require("forge.timestamps").refresh_first_timestamp(session) end
+      if session.after_update then session.after_update() end
     end)
     if not ok then return M.fail_apply(session, prepared.failure) end
     return { kind = "Applied", revision = session.revision }
@@ -1168,7 +1166,7 @@ function M.apply_async(session, update, alive, done)
   if type(update) ~= "table" then done(M.fail_apply(session, "Native update requires a snapshot or patch object")) return end
   local token = {}
   local readonly = vim.bo[session.buffer].readonly
-  local observed_tick = vim.api.nvim_buf_get_changedtick(session.buffer)
+  local expected_tick = vim.api.nvim_buf_get_changedtick(session.buffer)
   session.update_pending = token
   -- Set when the caller's `alive` ends the work between slices. The owner withdrew the update, so
   -- the replica keeps its last applied state instead of being marked desynchronized.
@@ -1194,7 +1192,7 @@ function M.apply_async(session, update, alive, done)
   end, function()
     if session.update_pending ~= token or session.status == "Closed"
       or not vim.api.nvim_buf_is_valid(session.buffer)
-      or vim.api.nvim_buf_get_changedtick(session.buffer) ~= observed_tick then return false end
+      or vim.api.nvim_buf_get_changedtick(session.buffer) ~= expected_tick then return false end
     if alive() then return true end
     withdrawn = true
     return false
@@ -1203,7 +1201,7 @@ function M.apply_async(session, update, alive, done)
     session.update_pending = nil
     session.applying = nil
     session.update_timing = { slices = timing.slices, maximum_ms = timing.maximum_ms,
-      maximum_prepare_ms = timing.maximum_prepare_ms, maximum_commit_ms = timing.maximum_commit_ms }
+      maximum_prepare_ms = timing.maximum_prepare_ms, maximum_commit_ms = timing.maximum_atomic_ms }
     if failure then
       session.applying = nil
       if session.status ~= "Closed" and vim.api.nvim_buf_is_valid(session.buffer) then
@@ -1215,7 +1213,7 @@ function M.apply_async(session, update, alive, done)
     require("forge.infra.perf").event("harness", "ui.document.slices", {
       document = session.document, revision = update.revision or update.next,
       slices = timing.slices, maximum_ms = timing.maximum_ms,
-      maximum_prepare_ms = timing.maximum_prepare_ms, maximum_commit_ms = timing.maximum_commit_ms,
+      maximum_prepare_ms = timing.maximum_prepare_ms, maximum_commit_ms = timing.maximum_atomic_ms,
       status = result and result.kind or "Failed",
     })
     done(result)
@@ -1223,7 +1221,7 @@ function M.apply_async(session, update, alive, done)
     require("forge.infra.command_line_redraw").request()
   end, function()
     if vim.api.nvim_buf_is_valid(session.buffer) then
-      observed_tick = vim.api.nvim_buf_get_changedtick(session.buffer)
+      expected_tick = vim.api.nvim_buf_get_changedtick(session.buffer)
     end
   end)
 end
@@ -1250,7 +1248,6 @@ local function release(session, preserve_buffer)
       vim.api.nvim_buf_delete(session.buffer, { force = true })
     end
   end
-  session.transfer.active = nil
   session.local_patch, session.gutter_selection, session.edit_options = nil, nil, nil
   session.editable.region, session.editable.suspended = {}, false
   session.marks, session.block, session.region_owner = {}, {}, {}
@@ -1275,14 +1272,6 @@ function M.invalidate(session)
   release(session, true)
 end
 
-function M.apply_snapshot_part(session, part)
-  if session.status == "Closed" then return { kind = "Closed" } end
-  local snapshot, failure, status = snapshot_transfer.accept(session.transfer, part)
-  if failure then return M.fail_apply(session, failure) end
-  if not snapshot then return { kind = status } end
-  return M.apply_snapshot(session, snapshot)
-end
-
 --- Select the first matching target in native metadata order at an exact source position.
 ---@param targets {id: string, range: {start: {row: integer, column: integer}, ["end"]: {row: integer, column: integer}}}[]
 ---@param position {row: integer, column: integer}
@@ -1299,7 +1288,7 @@ end
 ---@param row integer
 ---@param column integer
 ---@return {block: string, position: {row: integer, column: integer}, target: string?, display_indent?: integer}?
-local function projected_location(session, row, column)
+local function block_location(session, row, column)
   local native = session.editable and session.editable.native
   if native then
     local low, high = 0, session.sequence:count() - 1
@@ -1327,13 +1316,13 @@ end
 ---Resolve a position in the displayed block, never an action's source coordinates.
 function M.display_location(session, row, column)
   if session.decoration_location then return session.decoration_location(row) end
-  return projected_location(session, row, column)
+  return block_location(session, row, column)
 end
 
 ---Resolve a command target, which may use unfiltered source coordinates.
 function M.locate(session, row, column)
   if session.locate then return session.locate(row, column) end
-  return projected_location(session, row, column)
+  return block_location(session, row, column)
 end
 
 ---@param session table
@@ -1414,12 +1403,12 @@ function M.fragment(snapshot, editable_source, previous)
   return fragment
 end
 
----Prepare the visible review entries before any projected rows are measured or drawn.
+---Prepare the visible review entries before any visible rows are measured or drawn.
 ---@param session table
 ---@return table snapshot
 function M.prepare_source_view(session)
-  local owner = session.projection
-  local snapshot, mapping = require("forge.node_projection").render(owner)
+  local owner = session.block_view
+  local snapshot, mapping = require("forge.block_view").render(owner)
   for _, block in ipairs(snapshot.block) do
     local entry = session.block[block.id]
     decorations.prepare_display(entry)
@@ -1428,62 +1417,62 @@ function M.prepare_source_view(session)
   return snapshot
 end
 
-local function publish_projection(session)
-  local projection = require("forge.node_projection")
-  projection.committed_blocks(session)
-  local snapshot, mapping = projection.render(session.projection)
-  local owner = session.projection
-  session.next_projection_mapping = mapping
+local function publish_block_view(session)
+  local block_view = require("forge.block_view")
+  block_view.rendered_blocks(session)
+  local snapshot, mapping = block_view.render(session.block_view)
+  local owner = session.block_view
+  session.pending_row_mapping = mapping
   local result
   if session.render_folded then
-    result = M.apply_projected_snapshot(session, snapshot, function() session.render_folded(snapshot) end)
+    result = M.apply_buffer_snapshot(session, snapshot, function() session.render_folded(snapshot) end)
   -- A full snapshot can introduce the first folds after a flat header.
-  -- Until this projection has committed blocks there is no base for a patch.
+  -- Until the view has committed blocks there is no base for a patch.
   elseif session.revision == nil or session.status ~= "Applied" or #owner.blocks == 0 then
-    result = M.apply_projected_snapshot(session, snapshot)
+    result = M.apply_buffer_snapshot(session, snapshot)
   else
-    local patch = projection.patch(session, snapshot)
+    local patch = block_view.patch(session, snapshot)
     patch.next = patch.base + 1
-    result = M.apply_projected_patch(session, patch)
+    result = M.apply_buffer_patch(session, patch)
   end
   if result.kind == "Applied" then
     session.revision = owner.source.revision
     result.revision = session.revision
     owner.blocks, owner.mapping = snapshot.block, mapping
   end
-  session.next_projection_mapping = nil
+  session.pending_row_mapping = nil
   return result
 end
 
----@param render_source? fun() Synchronously renders a source-projected snapshot without replacing the full buffer.
+---@param render_source? fun() Synchronously renders a snapshot with custom source layout without replacing the full buffer.
 ---@param mark_phase? fun(field: string)
 function M.apply_snapshot(session, snapshot, render_source, mark_phase)
-  if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_snapshot(session, snapshot, render_source, mark_phase) end
+  if session.physical or session.source_layout and not session.render_folded then return M.apply_buffer_snapshot(session, snapshot, render_source, mark_phase) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
-  local nested = session.projection ~= nil
+  local nested = session.block_view ~= nil
   for _, block in ipairs(snapshot.block) do nested = nested or block.metadata.import_row or block.metadata.type_row or #(block.metadata.fold or {}) > 0
     or session.diff_filter_controls and #(block.metadata.gutter or {}) > 0 end
-  if not nested then return M.apply_projected_snapshot(session, snapshot) end
-  local ok, source = pcall(M.fragment, snapshot, true, session.projection and session.projection.source)
+  if not nested then return M.apply_buffer_snapshot(session, snapshot) end
+  local ok, source = pcall(M.fragment, snapshot, true, session.block_view and session.block_view.source)
   if not ok then return M.fail_apply(session, source) end
   source.editable_source = true
-  local owner = session.projection or require("forge.node_projection").new(source)
+  local owner = session.block_view or require("forge.block_view").new(source)
   owner.inline_removals = session.inline_removals
   owner.source = source
-  session.projection = owner
-  local applied, result = pcall(publish_projection, session)
-  if not applied then session.next_projection_mapping = nil return M.fail_apply(session, result) end
+  session.block_view = owner
+  local applied, result = pcall(publish_block_view, session)
+  if not applied then session.pending_row_mapping = nil return M.fail_apply(session, result) end
   return result
 end
 
 function M.apply_patch(session, patch)
-  if session.physical or session.source_projected and not session.render_folded then return M.apply_projected_patch(session, patch) end
+  if session.physical or session.source_layout and not session.render_folded then return M.apply_buffer_patch(session, patch) end
   if editable.suspend_generated_text(session.editable) then return {kind="Deferred"} end
-  if not session.projection then
+  if not session.block_view then
     local nested = false
     for _, edit in ipairs(patch.metadata_edit or {}) do nested = nested or edit.metadata.import_row or edit.metadata.type_row or #(edit.metadata.fold or {}) > 0
       or session.diff_filter_controls and #(edit.metadata.gutter or {}) > 0 end
-    if not nested then return M.apply_projected_patch(session, patch) end
+    if not nested then return M.apply_buffer_patch(session, patch) end
     local snapshot = {document=session.document,revision=session.revision,block={}}
     for index=0,session.sequence:count()-1 do
       local node=session.sequence:at(index)
@@ -1492,19 +1481,19 @@ function M.apply_patch(session, patch)
         text=vim.api.nvim_buf_get_lines(session.buffer,start,start+node.entry.row_count,true)}
     end
     local source=M.fragment(snapshot,true)
-    session.projection=require("forge.node_projection").new(source)
-    session.projection.blocks=snapshot.block
+    session.block_view=require("forge.block_view").new(source)
+    session.block_view.blocks=snapshot.block
   end
-  local owner = session.projection
-  if not owner then return M.fail_apply(session, "document projection requires a snapshot") end
+  local owner = session.block_view
+  if not owner then return M.fail_apply(session, "updating visible blocks requires a snapshot") end
   local ok, failure = pcall(function()
     local source = owner.source
     local prepared = M.prepare_fragment_patch(source, patch)
     M.apply_fragment_patch(source, patch, prepared)
   end)
   if not ok then return M.fail_apply(session, failure) end
-  local applied, result = pcall(publish_projection, session)
-  if not applied then session.next_projection_mapping = nil return M.fail_apply(session, result) end
+  local applied, result = pcall(publish_block_view, session)
+  if not applied then session.pending_row_mapping = nil return M.fail_apply(session, result) end
   return result
 end
 
@@ -1512,8 +1501,8 @@ local function publish_fold_choices(session, owner, previous)
   local preserve_view = session.preserve_view
   session.preserve_view = true
   local ok, result = pcall(function()
-    if session.project_source then return session.project_source() end
-    return publish_projection(session)
+    if session.refresh_source_view then return session.refresh_source_view() end
+    return publish_block_view(session)
   end)
   session.preserve_view = preserve_view
   if not ok then result = M.fail_apply(session, result) end
@@ -1522,10 +1511,10 @@ local function publish_fold_choices(session, owner, previous)
 end
 
 function M.toggle_diff_filter(session, category)
-  local owner = session.projection
+  local owner = session.block_view
   if not owner then return end
   local previous = vim.tbl_extend("force", {}, owner.choice)
-  if category == "imports" then require("forge.node_projection").toggle_imports(owner.choice)
+  if category == "imports" then require("forge.block_view").toggle_imports(owner.choice)
   else owner.choice[category] = not owner.choice[category] end
   owner.choice.excluded_files = nil
   local applied = publish_fold_choices(session, owner, previous)
@@ -1534,7 +1523,7 @@ function M.toggle_diff_filter(session, category)
 end
 
 function M.set_file_exclusions(session, excluded)
-  local owner = session.projection
+  local owner = session.block_view
   if not owner or vim.deep_equal(owner.choice.excluded_files or {}, excluded) then return end
   local previous = vim.tbl_extend("force", {}, owner.choice)
   owner.choice.excluded_files = excluded
@@ -1542,12 +1531,12 @@ function M.set_file_exclusions(session, excluded)
 end
 
 function M.set_expansion(session, id, expanded)
-  if not session.projection then return false end
+  if not session.block_view then return false end
   if session.expand_region then
     local applied = session.expand_region(id, expanded)
     if applied ~= nil then return applied end
   end
-  local owner = session.projection
+  local owner = session.block_view
   local previous = vim.tbl_extend("force", {}, owner.choice)
   owner.choice[id] = not expanded
   local source = owner.source
@@ -1603,7 +1592,7 @@ function M.prepare_fragment_patch(fragment, patch)
   return prepared
 end
 
---- Adopts a validated source patch without changing its visible projection.
+--- Adopts a validated source patch without changing its visible blocks.
 ---@param fragment ForgeBufferFragment
 ---@param patch table
 ---@param prepared table
@@ -1618,15 +1607,9 @@ function M.apply_fragment_patch(fragment, patch, prepared)
   fragment.revision, fragment.row_count = patch.next, patch.next_rows
 end
 
----@param session table
----@param prepared table Body metadata with positions resolved into the owning buffer.
-function M.install_fragment_metadata(session, prepared)
-  install_metadata(session, prepared, false)
-end
-
 ---Publish the metadata for rows already rendered by the source owner.
-function M.commit_source_patch(session, fragment, prepared)
-  prepared.source_projected = true
+function M.apply_validated_source_patch(session, fragment, prepared)
+  prepared.source_layout = true
   prepared.retain_folds = true
   nodes.update(session, prepared, false)
   install_metadata(session, prepared, false)

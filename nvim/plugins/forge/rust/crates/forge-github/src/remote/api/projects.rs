@@ -10,7 +10,7 @@ use super::{
     ApiRequest, ApiResponse, GithubClient, GraphFailures, GraphQuery, GraphResponse, remote_result,
 };
 use crate::model::GithubRepositoryId;
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 
 const FIELDS: &str = r"
   ... on ProjectV2FieldCommon { id name dataType }
@@ -76,7 +76,7 @@ pub struct Project {
 }
 
 impl Project {
-    pub(crate) fn field(&self, field_id: &str) -> Result<&Field, RemoteFailure> {
+    pub(crate) fn field(&self, field_id: &str) -> Result<&Field, RemoteError> {
         self.fields
             .iter()
             .find(|field| field.id == field_id)
@@ -104,10 +104,10 @@ pub struct Field {
 impl Field {
     pub(crate) fn same_value(
         &self,
-        observed: Option<&FieldValue>,
+        remote_value: Option<&FieldValue>,
         baseline: Option<&FieldValue>,
     ) -> bool {
-        match (&self.kind, observed, baseline) {
+        match (&self.kind, remote_value, baseline) {
             (Kind::Number, Some(FieldValue::Scalar(left)), Some(FieldValue::Scalar(right))) => left
                 .parse::<f64>()
                 .ok()
@@ -118,7 +118,7 @@ impl Field {
                 Some(FieldValue::Multiple(left)),
                 Some(FieldValue::Multiple(right)),
             ) => left.iter().collect::<HashSet<_>>() == right.iter().collect::<HashSet<_>>(),
-            _ => observed == baseline,
+            _ => remote_value == baseline,
         }
     }
 }
@@ -278,7 +278,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         number: u64,
-    ) -> Result<Projects, RemoteFailure> {
+    ) -> Result<Projects, RemoteError> {
         self.read_projects(repository, number, ProjectRead::Picker)
             .await
     }
@@ -288,7 +288,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         number: u64,
-    ) -> Result<Projects, RemoteFailure> {
+    ) -> Result<Projects, RemoteError> {
         self.read_projects(repository, number, ProjectRead::WriteEvidence)
             .await
     }
@@ -298,7 +298,7 @@ impl GithubClient {
         repository: &GithubRepositoryId,
         number: u64,
         purpose: ProjectRead,
-    ) -> Result<Projects, RemoteFailure> {
+    ) -> Result<Projects, RemoteError> {
         if number == 0 || i32::try_from(number).is_err() {
             return Err(invalid("Invalid GitHub issue or pull request number"));
         }
@@ -377,7 +377,7 @@ impl GithubClient {
                 .ok_or_else(|| invalid("GitHub omitted the issue or PR identity"))?
             }
         };
-        let missing = || RemoteFailure {
+        let missing = || RemoteError {
             kind: RemoteFailureKind::NotFound,
             message: format!("GitHub returned no issue or PR #{number}"),
             source: None,
@@ -497,7 +497,7 @@ impl GithubClient {
         item_id: Option<String>,
         mut values: HashMap<String, ValueNode>,
         purpose: ProjectRead,
-    ) -> Result<Project, RemoteFailure> {
+    ) -> Result<Project, RemoteError> {
         self.complete_connection(
             host,
             &project.id,
@@ -574,7 +574,7 @@ impl FieldNode {
 fn require_complete_nodes<T>(
     purpose: ProjectRead,
     nodes: &[Option<T>],
-) -> Result<(), RemoteFailure> {
+) -> Result<(), RemoteError> {
     if purpose == ProjectRead::WriteEvidence && nodes.iter().any(Option::is_none) {
         return Err(invalid("GitHub returned an incomplete project page"));
     }
@@ -611,7 +611,7 @@ pub(super) fn unsupported_multi_select(response: &ApiResponse) -> bool {
 }
 
 /// Keep visible projects on a partial permission failure. A rejected document needs an ID-only lookup.
-fn decode(response: ApiResponse) -> Result<Option<Data>, RemoteFailure> {
+fn decode(response: ApiResponse) -> Result<Option<Data>, RemoteError> {
     let denied = response.status.is_success()
         && serde_json::from_slice::<GraphFailures>(&response.body).is_ok_and(|result| {
             !result.errors.is_empty()

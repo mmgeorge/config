@@ -1,10 +1,10 @@
-//! Handle host requests that do not need an active session controller.
+//! Handle host requests that do not need an open session.
 use super::*;
 use crate::protocol::settings::{
     FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
 };
 use crate::protocol::thread::{ArchiveThread, GetThreadStatus, OpenThread, OpenedThread};
-use crate::session::state::observation::saved;
+use crate::session::observation::saved;
 use forge_provider_api::capability::CapabilityId;
 
 use crate::protocol::session::{
@@ -12,7 +12,7 @@ use crate::protocol::session::{
     SessionPin,
 };
 
-pub(super) async fn dispatch(
+pub(super) async fn handle_host_request(
     runtime: &HarnessHost,
     registry: Arc<SessionRegistry>,
     session_id: Option<String>,
@@ -52,7 +52,7 @@ pub(super) async fn dispatch(
                 .unwrap_or_default(),
             Some(request.id),
             request.params.get("attachment"),
-            crate::session::state::ForkTarget::Conversation,
+            crate::session::ForkTarget::Session,
             message_sink,
         )
         .await?;
@@ -90,9 +90,9 @@ pub(super) async fn dispatch(
     if method == RuntimeMethod::ThreadStatusGet {
         let params: GetThreadStatus = request.decode_params()?;
         let id = session_id.context("discussion status requires a fork ID")?;
-        let controller = registry.controller_by_id.read().await.get(&id).cloned();
-        let status = match controller {
-            Some(controller) => controller.observer.inline_thread_status(&params.width)?,
+        let handle = registry.get(&id).await;
+        let status = match handle {
+            Some(handle) => handle.services.observer.inline_thread_status(&params.width)?,
             None => None,
         };
         message_sink
@@ -103,9 +103,9 @@ pub(super) async fn dispatch(
     if saved::handles(method) {
         let active = if method == RuntimeMethod::ThreadExchangeList
             && let Some(id) = session_id.as_deref()
-            && let Some(controller) = registry.controller_by_id.read().await.get(id).cloned()
+            && let Some(handle) = registry.get(id).await
         {
-            controller.observer.live_thread_exchange()?
+            handle.services.observer.live_thread_exchange()?
         } else {
             None
         };
@@ -122,7 +122,7 @@ pub(super) async fn dispatch(
                 &root,
                 Some(&workspace),
                 session_id.as_deref(),
-                crate::session::state::observation::saved_request(method, &request)?,
+                crate::session::observation::saved_request(method, &request)?,
                 active.as_ref().map(|(id, state)| (id.as_str(), *state)),
             )
         })
@@ -144,7 +144,7 @@ pub(super) async fn dispatch(
     }
     if let Some(id) = &session_id {
         ensure!(
-            crate::history::HistoryReader::current(
+            crate::history::ReadStore::current(
                 PathBuf::from(&registry.initialize.data_root).as_path()
             )?
             .load_session(id)?
@@ -220,7 +220,7 @@ pub(super) async fn dispatch(
             let root = PathBuf::from(&registry.initialize.data_root);
             let result = tokio::task::spawn_blocking(move || {
                 let now_ms = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
-                crate::history::HistoryReader::current(&root)?
+                crate::history::ReadStore::current(&root)?
                     .model_performance(&session_id, now_ms)
             })
             .await??;
@@ -257,10 +257,10 @@ pub(super) async fn dispatch(
                             Response::success(request.id, SessionArchive { archived })?,
                         )
                     };
-                let store = crate::history::HistoryReader::current(&root)?;
+                let store = crate::history::ReadStore::current(&root)?;
                 let eligible = match store.load_session(&session_id)? {
                     Some(session) if !session.background => match session.purpose {
-                        crate::session::SessionPurpose::Conversation => true,
+                        crate::session::SessionPurpose::Chat => true,
                         crate::session::SessionPurpose::InlineDiscussion => {
                             method == RuntimeMethod::SessionArchiveSet
                                 && store.thread_has_opening(&session_id)?
@@ -287,7 +287,7 @@ pub(super) async fn dispatch(
     }
 }
 
-/// Archive an existing card without opening its session or following a link to another owner.
+/// Archive the selected discussion without opening its session.
 async fn archive_thread(
     registry: &SessionRegistry,
     id: String,
@@ -301,19 +301,19 @@ async fn archive_thread(
         ArchiveThread::Discussion {} => None,
         ArchiveThread::ChangeRequest { input_id } => Some(input_id),
     };
-    let controller = registry.controller_by_id.read().await.get(&id).cloned();
-    let foreground = match &controller {
-        Some(controller) => cancellation::thread_foreground(controller, input.as_deref())?,
+    let handle = registry.get(&id).await;
+    let foreground = match &handle {
+        Some(handle) => cancellation::thread_foreground(handle, input.as_deref())?,
         None => None,
     };
     let (root, id) = tokio::task::spawn_blocking(move || {
-        crate::history::HistoryReader::current(&root)?
+        crate::history::ReadStore::current(&root)?
             .validate_thread_archive(&id, input.as_deref())?;
         Ok::<_, crate::HarnessError>((root, id))
     })
     .await??;
-    if let (Some(controller), Some(foreground)) = (controller, foreground) {
-        cancellation::stop_thread(&controller, foreground, messages).await?;
+    if let (Some(handle), Some(foreground)) = (handle, foreground) {
+        cancellation::stop_thread(&handle, foreground, messages).await?;
     }
     tokio::task::spawn_blocking(move || SessionListPreference::Archived.set(&root, &id, true))
         .await??;
@@ -353,7 +353,7 @@ fn new_session_request(
     Ok(initialize)
 }
 
-/// Reserve a discussion or reopen the owner of the matching persisted reservation.
+/// Reserve a discussion or reopen its previously reserved session.
 async fn open_thread(
     registry: Arc<SessionRegistry>,
     origin_session_id: Option<String>,
@@ -374,7 +374,7 @@ async fn open_thread(
     let range = opening.reservation.anchor.range();
     let admission = registry.thread_open.lock().await;
     let existing = {
-        let store = crate::history::HistoryReader::current(&root)?;
+        let store = crate::history::ReadStore::current(&root)?;
         let existing = store.load_session(&fork_session_id)?;
         if let Some(child) = &existing {
             ensure!(
@@ -407,7 +407,7 @@ async fn open_thread(
             },
             None,
             None,
-            crate::session::state::ForkTarget::InlineDiscussion {
+            crate::session::ForkTarget::InlineDiscussion {
                 id: opening.fork_session_id,
                 reservation: opening.reservation,
             },
@@ -424,8 +424,8 @@ async fn open_thread(
         };
         let initialize = new_session_request(&registry, opening.provider.as_deref(), workspace)?;
         let runtime = Arc::clone(&registry.runtime);
-        let session_state = tokio::task::spawn_blocking(move || {
-            SessionState::initialize_inline_discussion(
+        let live = tokio::task::spawn_blocking(move || {
+            Session::initialize_inline_discussion(
                 initialize,
                 runtime,
                 opening.fork_session_id,
@@ -435,18 +435,19 @@ async fn open_thread(
         })
         .await
         .context("standalone discussion initialization worker failed")??;
-        let child = SessionControl::start(session_state)?;
+        let child = SessionHandle::start(live)?;
         registry
-            .controller_by_id
+            .sessions
             .write()
             .await
+            .handles
             .insert(fork_session_id.clone(), Arc::clone(&child));
         drop(admission);
         message_sink
             .send_event(SessionEvent::new(
                 fork_session_id.clone(),
                 forge_protocol::contract::SessionEventName::SessionCreated,
-                child.observer.snapshot()?.session,
+                child.services.observer.snapshot()?.session,
             )?)
             .await?;
         child.start_provider(message_sink).await;
@@ -509,12 +510,12 @@ async fn settings(
         Import(ApplyImport),
     }
     let query = GetSettings::deserialize(&request.params).unwrap_or_default();
-    let controller = match &session_id {
-        Some(id) => Some(registry.owner(id).await?),
+    let handle = match &session_id {
+        Some(id) => Some(registry.open_session(id).await?),
         None => None,
     };
-    let workspace = if let Some(controller) = &controller {
-        controller.provider.catalog.read().await.workspace.clone()
+    let workspace = if let Some(handle) = &handle {
+        handle.services.provider.catalog.read().await.workspace.clone()
     } else {
         let path = query
             .target
@@ -530,9 +531,9 @@ async fn settings(
     };
     // The empty storage key selects no session layer and never resolves a session.
     let session_key = session_id.as_deref().unwrap_or_default();
-    let session_provider = controller
+    let session_provider = handle
         .as_ref()
-        .map(|controller| controller.provider_handle().descriptor().kind.clone());
+        .map(|handle| handle.provider_handle().descriptor().kind.clone());
     let provider = query
         .target
         .provider
@@ -763,7 +764,7 @@ async fn settings(
             settings = restored;
             let resource = preview.select(&apply.fingerprint, &apply.selected)?;
             commit_resource_settings(
-                controller.as_deref(),
+                handle.as_deref(),
                 resource
                     .iter()
                     .map(|resource| match resource {
@@ -807,7 +808,7 @@ async fn settings(
                                 .workspace_mcp_read_only;
                         query_catalog(
                             &registry,
-                            controller.as_deref(),
+                            handle.as_deref(),
                             provider,
                             &workspace,
                             |adapter, context| async move {
@@ -868,7 +869,7 @@ async fn settings(
             if previous.skill != desired.skill {
                 changes.push(CapabilityId::SkillMutation);
             }
-            commit_resource_settings(controller.as_deref(), changes, || {
+            commit_resource_settings(handle.as_deref(), changes, || {
                 settings.update_operation(
                     revision,
                     crate::settings::SettingTarget {
@@ -885,7 +886,7 @@ async fn settings(
         }
     };
     drop(settings);
-    if let Some(controller) = controller {
+    if let Some(handle) = handle {
         #[derive(serde::Serialize)]
         #[serde(tag = "action", rename_all = "snake_case")]
         enum Command {
@@ -910,7 +911,7 @@ async fn settings(
                 },
             },
         )?;
-        native_settings::apply(&controller, &request, message_sink).await?;
+        native_settings::apply(&handle, &request, message_sink).await?;
         return Ok(());
     }
     message_sink
@@ -928,13 +929,13 @@ async fn settings(
 
 /// Protect a session edit before saving. Detached requests save defaults for future opens.
 async fn commit_resource_settings<T>(
-    controller: Option<&SessionControl>,
+    handle: Option<&SessionHandle>,
     changes: Vec<CapabilityId>,
     commit: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if let Some(controller) = controller.filter(|_| !changes.is_empty()) {
-        let request = controller.provider.catalog.read().await.clone();
-        return controller
+    if let Some(handle) = handle.filter(|_| !changes.is_empty()) {
+        let request = handle.services.provider.catalog.read().await.clone();
+        return handle
             .provider_handle()
             .commit_resource_settings(request, &changes, commit)
             .await;
@@ -945,7 +946,7 @@ async fn commit_resource_settings<T>(
 /// Keep workspace probes disposable and reject replies from a replaced binding.
 pub(super) async fn query_catalog<T, F>(
     registry: &SessionRegistry,
-    controller: Option<&SessionControl>,
+    handle: Option<&SessionHandle>,
     provider: &str,
     workspace: &str,
     read: impl FnOnce(Arc<crate::session::provider::Provider>, forge_provider_api::QueryContext) -> F,
@@ -953,13 +954,13 @@ pub(super) async fn query_catalog<T, F>(
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    let (adapter, query) = if let Some(controller) = controller {
-        let adapter = controller.provider_handle();
+    let (adapter, query) = if let Some(handle) = handle {
+        let adapter = handle.provider_handle();
         ensure!(
             adapter.descriptor().kind.as_str() == provider,
             "session provider changed"
         );
-        let request = controller.provider.catalog.read().await.clone();
+        let request = handle.services.provider.catalog.read().await.clone();
         let query = adapter.query_context(&request).await?;
         (adapter, query)
     } else {
@@ -974,10 +975,10 @@ where
     )
     .await
     .context("provider discovery exceeded 30 seconds");
-    if let Some(controller) = controller {
-        let request = controller.provider.catalog.read().await.clone();
+    if let Some(handle) = handle {
+        let request = handle.services.provider.catalog.read().await.clone();
         ensure!(
-            Arc::ptr_eq(&adapter, &controller.provider_handle())
+            Arc::ptr_eq(&adapter, &handle.provider_handle())
                 && adapter.query_context(&request).await? == query,
             "provider changed during discovery"
         );
@@ -996,16 +997,16 @@ async fn profiles(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let controller = match &session_id {
-        Some(id) => Some(registry.owner(id).await?),
+    let handle = match &session_id {
+        Some(id) => Some(registry.open_session(id).await?),
         None => None,
     };
-    let provider = controller
+    let provider = handle
         .as_ref()
-        .map(|owner| owner.provider_handle().descriptor().kind.clone())
+        .map(|handle| handle.provider_handle().descriptor().kind.clone())
         .unwrap_or_else(|| registry.initialize.provider.kind.clone());
-    let workspace = match &controller {
-        Some(owner) => owner.provider.catalog.read().await.workspace.clone(),
+    let workspace = match &handle {
+        Some(handle) => handle.services.provider.catalog.read().await.workspace.clone(),
         None => registry.initialize.workspace.clone(),
     };
     let change = (method == RuntimeMethod::AgentProfileSave)
@@ -1014,7 +1015,7 @@ async fn profiles(
     let needs_models = change.as_ref().is_some_and(|edit| edit.needs_models());
     let (mut roles, models) = query_catalog(
         &registry,
-        controller.as_deref(),
+        handle.as_deref(),
         provider.as_str(),
         &workspace,
         |adapter, query| async move {
@@ -1040,8 +1041,8 @@ async fn profiles(
             role.controls = Default::default();
         }
     }
-    let parent_model = if needs_models && let Some(owner) = &controller {
-        let session = owner.observer.client_snapshot()?.session;
+    let parent_model = if needs_models && let Some(handle) = &handle {
+        let session = handle.services.observer.client_snapshot()?.session;
         Some(session.resolved_model.unwrap_or(session.model))
     } else {
         None
@@ -1212,16 +1213,17 @@ async fn list_sessions(
         .workspace
         .as_deref()
         .unwrap_or_else(|| Path::new(&registry.initialize.workspace));
-    let store = crate::history::HistoryReader::current(
+    let store = crate::history::ReadStore::current(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
     let live_queue_by_session = registry
-        .controller_by_id
+        .sessions
         .read()
         .await
+        .handles
         .iter()
-        .map(|(session_id, controller)| {
-            let queue = controller.input.snapshot()?;
+        .map(|(session_id, handle)| {
+            let queue = handle.services.observer.input.snapshot()?;
             Ok((session_id.clone(), !queue.messages.is_empty()))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
@@ -1230,7 +1232,7 @@ async fn list_sessions(
         .into_iter()
         .map(|mut listed| {
             let queued = live_queue_by_session.get(&listed.session.id);
-            listed.has_conversation |= queued.copied().unwrap_or(false);
+            listed.has_content |= queued.copied().unwrap_or(false);
             SessionListEntry {
                 active: queued.is_some(),
                 listed,
@@ -1242,32 +1244,26 @@ async fn list_sessions(
 
 /// Refuse to fork a source chat that is doing anything, and hold its idle permit.
 ///
-/// A resident source must have no running turn (its execution permit is free), no queued or
+/// A live source must have no running turn (its execution permit is free), no queued or
 /// suspended input, and no pending or running check. For a closed source, the storage
 /// transaction checks its saved exchanges and checks. The returned permit keeps a turn
 /// from starting until creation commits.
 async fn require_idle_source(
     registry: &SessionRegistry,
     source_id: &str,
-) -> Result<Option<crate::session::receipts::ExecutionPermit>> {
-    let Some(controller) = registry
-        .controller_by_id
-        .read()
-        .await
-        .get(source_id)
-        .cloned()
-    else {
+) -> Result<Option<crate::session::provider_slot::ProviderPermit>> {
+    let Some(handle) = registry.get(source_id).await else {
         return Ok(None);
     };
-    let permit = controller.execution.try_acquire().map_err(|_| {
+    let permit = handle.services.provider_slot.try_acquire().map_err(|_| {
         crate::error::HarnessError::Rejected("cannot fork to another provider while the chat is working; wait for it to finish or stop it".to_string())
     })?;
     ensure!(
-        !controller.input.has_pending()?.1,
+        !handle.services.observer.input.has_pending()?.1,
         "cannot fork to another provider while the chat has queued input; send or clear it first"
     );
     ensure!(
-        controller.checks.active()?.is_none(),
+        handle.services.observer.check_runner.active()?.is_none(),
         "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
     );
     Ok(Some(permit))
@@ -1333,7 +1329,7 @@ pub(super) async fn create_session(
         crate::workspace::WorkspaceKind::Git(path)
         | crate::workspace::WorkspaceKind::Untracked(path) => path.to_string_lossy(),
     };
-    let model = crate::session::state::NewSessionModel::resolve(
+    let model = crate::session::NewSessionModel::resolve(
         || {
             registry
                 .runtime
@@ -1354,35 +1350,36 @@ pub(super) async fn create_session(
     };
     let runtime = registry.runtime.clone();
     let interactive = request.params.get("attachment").is_some();
-    let session_state = tokio::task::spawn_blocking(move || {
-        use crate::session::state::NewSessionOpening;
+    let live = tokio::task::spawn_blocking(move || {
+        use crate::session::NewSessionOpening;
         let opening = match (forking, source.as_ref()) {
             (true, Some(source)) => NewSessionOpening::Continue(source),
             (true, None) => unreachable!("fork source validated before opening"),
             (false, source) if interactive => NewSessionOpening::Attached(source),
             (false, source) => NewSessionOpening::Immediate(source),
         };
-        SessionState::initialize_new_session(initialize, runtime, opening, model)
+        Session::initialize_new_session(initialize, runtime, opening, model)
     })
     .await
     .context("new session initialization worker failed")??;
     drop(idle);
-    let controller = SessionControl::start(session_state)?;
-    let session_id = controller.observer.session_id().to_owned();
+    let handle = SessionHandle::start(live)?;
+    let session_id = handle.services.observer.session_id().to_owned();
     registry
-        .controller_by_id
+        .sessions
         .write()
         .await
-        .insert(session_id, controller.clone());
-    let publication = controller.publications.live_boundary();
-    let snapshot = controller.attachment_snapshot()?;
+        .handles
+        .insert(session_id, handle.clone());
+    let publication = handle.services.publications.live_boundary();
+    let snapshot = handle.attachment_snapshot()?;
     let session = snapshot.session.clone();
     let attachment = request.params.get("attachment");
-    controller
+    handle
         .send_attached(request.id, publication, snapshot, attachment, message_sink)
         .await?;
     if attachment.is_none() {
-        controller.start_provider(message_sink).await;
+        handle.start_provider(message_sink).await;
     }
     message_sink
         .send_event(SessionEvent::new(

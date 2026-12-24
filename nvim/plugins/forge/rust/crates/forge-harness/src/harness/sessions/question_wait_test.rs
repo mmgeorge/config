@@ -1,14 +1,14 @@
 use super::question_event_test::{context, creation, fixture};
 use super::*;
 
-/// Commit a decision through production owner intake without running a native provider turn.
+/// Submit a question decision through the session command queue.
 async fn answer(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     question: &crate::session::questions::QuestionId,
     message: &str,
 ) -> Result<()> {
-    controller
-        .executor
+    handle
+        .sender
         .question_events()
         .change(crate::session::QuestionChange::user(
             crate::session::questions::QuestionCommand {
@@ -27,13 +27,13 @@ async fn answer(
     Ok(())
 }
 
-/// Observe the reply recovered after the owner retires an abandoned wait.
-async fn await_outbox(controller: &SessionControl, message: &str) -> Result<()> {
-    let mut changed = controller.questions.changed.subscribe();
+/// Wait for the reply recovered after the session releases an abandoned wait.
+async fn await_outbox(handle: &SessionHandle, message: &str) -> Result<()> {
+    let mut changed = handle.services.observer.questions.changed.subscribe();
     loop {
-        if controller
-            .questions
-            .outbox()?
+        if handle
+            .services.observer.questions
+            .pending_replies()?
             .iter()
             .any(|reply| reply.id == message)
         {
@@ -46,26 +46,26 @@ async fn await_outbox(controller: &SessionControl, message: &str) -> Result<()> 
 /// Recover a suppressed answer once when its observer disappears after reconciliation.
 #[tokio::test]
 async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result<()> {
-    let (_root, controller, exchange) = fixture().await?;
-    let wait = controller
-        .executor
+    let (_root, handle, exchange) = fixture().await?;
+    let wait = handle
+        .sender
         .question_events()
         .begin_wait(creation(
-            &context(&controller, &exchange),
+            &context(&handle, &exchange),
             &exchange,
             "abandoned-wait",
         )?)
         .await?;
     let question = wait.question_ids()[0].clone();
-    answer(&controller, &question, "answer-before-abandonment").await?;
-    controller.executor.reconcile_questions(None).await?;
-    assert!(controller.questions.outbox()?.is_empty());
-    assert!(controller.input.snapshot()?.messages.is_empty());
+    answer(&handle, &question, "answer-before-abandonment").await?;
+    handle.sender.reconcile_questions(None).await?;
+    assert!(handle.services.observer.questions.pending_replies()?.is_empty());
+    assert!(handle.services.observer.input.snapshot()?.messages.is_empty());
     drop(wait);
-    await_outbox(&controller, "answer-before-abandonment").await?;
-    controller.executor.reconcile_questions(None).await?;
-    assert_eq!(controller.questions.outbox()?.len(), 1);
-    assert!(controller.input.snapshot()?.messages.is_empty());
-    controller.finish_exchange_owner().await?;
+    await_outbox(&handle, "answer-before-abandonment").await?;
+    handle.sender.reconcile_questions(None).await?;
+    assert_eq!(handle.services.observer.questions.pending_replies()?.len(), 1);
+    assert!(handle.services.observer.input.snapshot()?.messages.is_empty());
+    handle.finish_session_task().await?;
     Ok(())
 }

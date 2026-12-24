@@ -1,4 +1,4 @@
-//! Read complete repository collections for issue and pull request completion.
+//! Read complete repository collections for issue and pull request field suggestions.
 
 use serde::Deserialize;
 
@@ -6,7 +6,7 @@ use super::review_mutation::invalid;
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::metadata::{RepositoryUser, validate_user};
 use crate::model::GithubRepositoryId;
-use crate::remote::{ChoiceField, RemoteFailure, RemoteFailureKind};
+use crate::remote::{ChoiceField, RemoteError, RemoteFailureKind};
 
 #[derive(Deserialize)]
 struct Team {
@@ -32,7 +32,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         field: ChoiceField,
-    ) -> Result<Vec<String>, RemoteFailure> {
+    ) -> Result<Vec<String>, RemoteError> {
         let collection = match field {
             ChoiceField::Assignees => "assignees?per_page=100",
             ChoiceField::Reviewers => "collaborators?affiliation=all&per_page=100",
@@ -76,7 +76,7 @@ impl GithubClient {
             // GitHub can deny team discovery even when it lists collaborators.
             // Preserve rate limits, decoding errors and failed connections.
             let pages = match teams {
-                Ok(Err(RemoteFailure {
+                Ok(Err(RemoteError {
                     kind: RemoteFailureKind::NotFound | RemoteFailureKind::Transport,
                     ..
                 })) => Vec::new(),
@@ -93,7 +93,7 @@ impl GithubClient {
             .iter()
             .any(|value| value.is_empty() || value.contains(['\r', '\n', '\0']))
         {
-            return Err(invalid("GitHub supplied an invalid field completion"));
+            return Err(invalid("GitHub supplied an invalid field choice"));
         }
         Ok(values)
     }

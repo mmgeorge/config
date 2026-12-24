@@ -37,6 +37,7 @@ local function text_to_lines(text)
 end
 
 local function native_request(cwd, ref, ignored, callback, is_current, on_model)
+  local utility_settings = require("forge.integrations.background_settings").utility
   local lifetime = M._states
   local cancelled, cancel_request = false, nil
   local function receive(result, failure)
@@ -57,8 +58,8 @@ local function native_request(cwd, ref, ignored, callback, is_current, on_model)
   local function resolved(snapshot, failure)
     if cancelled or M._states ~= lifetime or (is_current and not is_current()) then return end
     if not snapshot then callback(nil, failure) return end
-    local generation = require("forge.integrations.generation")
-    local selection, choice = require("forge.integrations.commit_settings").selection(snapshot)
+    local text_generation = require("forge.integrations.text_generation")
+    local selection, choice = utility_settings.selection(snapshot)
     local function publish_model(label)
       local speed = choice.service_tier
       on_model((label:match("[^\r\n]*") or label) .. (speed and speed ~= "default" and (" · " .. speed) or ""))
@@ -69,10 +70,10 @@ local function native_request(cwd, ref, ignored, callback, is_current, on_model)
       ignored_paths = ignored or {} }
     if M._provider and M._provider.request_async then cancel_request = M._provider.request_async(params, receive)
     else
-      cancel_request = generation.request(params, receive, publish_model, selection)
+      cancel_request = text_generation.request(params, receive, publish_model, selection)
     end
   end
-  require("forge.integrations.commit_settings").request(nil, nil, function(...)
+  utility_settings.request(nil, nil, function(...)
     local ok, failure = pcall(resolved, ...)
     if not ok then callback(nil, tostring(failure)) end
   end, { workspace = cwd })

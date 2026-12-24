@@ -236,7 +236,7 @@ end
 ---
 ---The list is empty when the row is outside the description, when its text
 ---differs from the styled text, or when `reveal_cursor` reveals it in this
----window. Highlights come from `decorations.project_row`, conceal marks hide
+---window. Highlights come from `decorations.build_row_mark`, conceal marks hide
 ---their source range, and overlays draw `decorations.overlay_chunks`.
 ---@param handle ForgeDescriptionMarkdown
 ---@param window integer
@@ -255,7 +255,7 @@ function M.marks(handle, window, row)
   local entry = handle.style.row_marks[relative]
   if not entry then return marks end
   for _, highlight in ipairs(entry.source_highlight) do
-    local mark, padding = decorations.project_row(highlight, relative, row, #text, 0)
+    local mark, padding = decorations.build_row_mark(highlight, relative, row, #text, 0)
     if mark then marks[#marks + 1] = mark end
     if padding then marks[#marks + 1] = padding end
   end

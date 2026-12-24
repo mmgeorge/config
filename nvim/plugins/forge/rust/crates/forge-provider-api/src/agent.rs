@@ -102,7 +102,7 @@ pub struct AgentCapability {
 /// Identify the existing parent turn that initiated a child delegation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentDelegation {
-    /// Identify the parent conversation.
+    /// Identify the parent thread.
     pub parent_thread_id: crate::ThreadId,
     /// Identify the original delegating turn.
     pub parent_turn_id: crate::TurnId,
@@ -123,7 +123,7 @@ pub struct AgentDescription {
     pub parent_agent_id: Option<AgentId>,
     /// Attribute delegation only to its original known parent turn.
     pub delegation: Option<AgentDelegation>,
-    /// Identify the child's own normalized conversation when known.
+    /// Identify the child's own normalized thread when known.
     pub thread_id: Option<crate::ThreadId>,
     /// Profile name or its resolution state.
     #[serde(default)]
@@ -213,13 +213,14 @@ pub struct AgentInteraction {
     pub detail: Option<String>,
 }
 
-/// Associate an agent with its own conversation and native lifecycle.
+/// Associate an agent with its own thread and native lifecycle.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentEvent {
     Interaction(AgentInteraction),
-    /// Associate this agent with its own normalized conversation.
-    ConversationResolved { thread_id: crate::ThreadId },
+    /// Associate this agent with its own normalized thread.
+    #[serde(rename = "conversation_resolved")]
+    ThreadResolved { thread_id: crate::ThreadId },
     /// Preserve a typed active or terminal lifecycle observation.
     Lifecycle { event: AgentLifecycleEvent },
 }
@@ -245,7 +246,7 @@ pub enum AgentOutcome {
     /// Preserve normal native completion.
     Completed,
     /// Preserve the classified native failure.
-    Failed(crate::ProviderFailure),
+    Failed(crate::ProviderOperationError),
     /// Preserve a stop without normal completion.
     Interrupted,
     /// Preserve explicit child closure.

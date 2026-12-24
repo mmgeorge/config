@@ -14,7 +14,7 @@ use crate::{
     identity::discover_repository,
     store::RepositoryStore,
     validate_path,
-    writer::{GitWriteAction, GitWriteService, TargetCompletion},
+    writer::{GitWriteAction, GitWriteService, WriteTargetState},
 };
 
 mod copy;
@@ -135,7 +135,7 @@ impl CheckoutRevision {
     }
 }
 
-/// Exact branch selection, including the object observed before prompting.
+/// Exact branch selection, including the object captured before prompting.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Base {
@@ -656,7 +656,7 @@ async fn write(
         .first()
         .context("missing worktree write result")?;
     ensure!(
-        target.completion == TargetCompletion::Completed,
+        target.state == WriteTargetState::Completed,
         "{}",
         target
             .diagnostic

@@ -1,5 +1,5 @@
 local M = {}
-local replica = require("forge.buffer")
+local buffer_document = require("forge.buffer")
 local namespace = vim.api.nvim_create_namespace("ForgeHarnessStickyPrompt")
 
 ---@class ForgeStickyPrompt
@@ -31,7 +31,7 @@ local function opening(document, window)
     if vim.api.nvim_win_get_cursor(window)[1] == top then return end
     if vim.fn.mode():find("^[vV\22sS\19]") and vim.fn.line("v") <= top then return end
   end
-  local location = replica.locate(document, top - 1, 0)
+  local location = buffer_document.locate(document, top - 1, 0)
   local block = location and document.block[location.block]
   local exchange = block and block.metadata.transcript_exchange
   if type(exchange) ~= "string" then return end
@@ -43,7 +43,7 @@ local function opening(document, window)
   local marker = layout and layout ~= vim.NIL and layout.marker
   if not marker or marker == vim.NIL or marker.capture ~= "ForgeHarnessPrompt" then return end
   local _, start = document.sequence:position(id)
-  local row = replica.physical_row(document, start)
+  local row = buffer_document.physical_row(document, start)
   if not row or row >= top - 1 then return end
   local text = metadata.prompt_preview or vim.api.nvim_buf_get_lines(document.buffer, row, row + 1, false)[1]
   if type(text) ~= "string" then return end
@@ -94,7 +94,7 @@ local function show(window, header, text, highlight)
 end
 
 ---Keep a separate header for each visible transcript window. Scroll events and
----document commits can arrive together, so read the viewport only at publication.
+---document updates can arrive together, so read the viewport only at publication.
 ---@param document table
 ---@param group integer
 ---@param enabled boolean

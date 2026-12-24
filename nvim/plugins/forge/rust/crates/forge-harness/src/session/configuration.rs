@@ -1,16 +1,16 @@
 //! Commit local configuration only when its command reaches the session owner.
 
 use super::command::{Command, ConfigurationChange, ConfigurationOutcome, PermissionChange};
-use super::queue::QueuedCommand;
-use super::services::ExecutionServices;
+use super::command_queue::QueuedCommand;
+use super::services::SessionServices;
 
 /// Commit a validated local policy without taking native execution or cleanup ownership.
 pub(super) fn apply_configuration(
     command: &QueuedCommand,
-    services: &ExecutionServices,
-    session_state: &mut crate::session::state::SessionState,
+    services: &SessionServices,
+    live: &mut crate::session::Session,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-    let outcome = commit_configuration(command, services, session_state)?;
+    let outcome = commit_configuration(command, services, live)?;
     let snapshot = services
         .observer
         .snapshot()
@@ -23,7 +23,7 @@ pub(super) fn apply_configuration(
                 forge_protocol::contract::SessionEventName::SessionConfigured,
                 crate::session::notification::Notification::Configuration {
                     snapshot: &snapshot,
-                    operation_id: command.record.request.id.as_str(),
+                    operation_id: command.request.id.as_str(),
                 },
             )
             .expect("session notification is serializable"),
@@ -32,18 +32,19 @@ pub(super) fn apply_configuration(
     Ok(outcome)
 }
 
-/// Apply the local policy before publishing its complete committed projection.
+/// Apply the local policy before publishing its complete committed view.
 fn commit_configuration(
     command: &QueuedCommand,
-    services: &ExecutionServices,
-    session_state: &mut crate::session::state::SessionState,
+    services: &SessionServices,
+    live: &mut crate::session::Session,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-    let change = match &command.record.request.command {
+    let observer = &services.observer;
+    let change = match &command.request.command {
         Command::ConfigureSession(change) => change,
         Command::Task(_)
         | Command::CancelExchange(_)
         | Command::CompactContext(_)
-        | Command::Input(_)
+        | Command::Input { .. }
         | Command::Rollback(_)
         | Command::ContinueWorkflow(_) => {
             unreachable!("configuration effects require an active configuration command")
@@ -51,7 +52,7 @@ fn commit_configuration(
     };
     match change {
         ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled }) => {
-            session_state
+            live
                 .set_check_editing(*enabled)
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::CheckEditing {
@@ -60,8 +61,7 @@ fn commit_configuration(
             })
         }
         ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
-            let enabled = services
-                .observer
+            let enabled = observer
                 .toggle_tui_test()
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::TuiTest { enabled })
@@ -72,39 +72,38 @@ fn commit_configuration(
         }
         ConfigurationChange::CheckPreferences(patch) => {
             if let Some(selection) = patch.overrides() {
-                use super::command::ConfigurationRejection;
+                use super::command::ConfigurationError;
                 let current = services
                     .tasks
                     .current()
                     .map_err(ConfigurationCommitError::Session)?;
                 if !selection.scope().validate(current.as_ref()) {
                     return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationRejection::CheckTaskChanged,
+                        ConfigurationError::CheckTaskChanged,
                     ));
                 }
-                let session = crate::history::HistoryReader::current(&services.root)
+                let session = crate::history::ReadStore::current(&observer.data_root)
                     .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                    .load_session(services.observer.session_id())
+                    .load_session(observer.session_id())
                     .map_err(ConfigurationCommitError::Session)?
                     .ok_or(ConfigurationCommitError::MissingSession)?;
                 let configuration = crate::session::checks::load_effective(
                     std::path::Path::new(&session.workspace),
-                    &services.root,
+                    &observer.data_root,
                 )
                 .map_err(ConfigurationCommitError::CheckPolicy)?;
                 if configuration.digest != selection.configuration() {
                     return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationRejection::CheckDefinitionsChanged,
+                        ConfigurationError::CheckDefinitionsChanged,
                     ));
                 }
-                if services
-                    .checks
+                if observer.check_runner
                     .active()
                     .map_err(ConfigurationCommitError::CheckPolicy)?
                     .is_some()
                 {
                     return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationRejection::CheckRunActive,
+                        ConfigurationError::CheckRunActive,
                     ));
                 }
                 let values = selection.values();
@@ -120,19 +119,18 @@ fn commit_configuration(
                         .iter()
                         .find(|definition| &definition.id == id)
                         .ok_or(ConfigurationCommitError::Rejected(
-                            ConfigurationRejection::CheckUnknown,
+                            ConfigurationError::CheckUnknown,
                         ))?;
                     if let Some(scope) = values.scopes.get(id) {
                         let supported = scope.supports(definition.category);
                         if !supported {
                             return Err(ConfigurationCommitError::Rejected(
-                                ConfigurationRejection::CheckCoverageUnavailable,
+                                ConfigurationError::CheckCoverageUnavailable,
                             ));
                         }
                     }
                 }
-                services
-                    .checks
+                observer.check_runner
                     .set_overrides(selection.scope().task_id(), values.clone())
                     .map_err(ConfigurationCommitError::CheckPolicy)?;
                 return Ok(ConfigurationOutcome::CheckOverrides {
@@ -141,12 +139,12 @@ fn commit_configuration(
                     configuration: Box::new(configuration),
                 });
             }
-            let session = crate::history::HistoryReader::current(&services.root)
+            let session = crate::history::ReadStore::current(&observer.data_root)
                 .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                .load_session(services.observer.session_id())
+                .load_session(observer.session_id())
                 .map_err(ConfigurationCommitError::Session)?
                 .ok_or(ConfigurationCommitError::MissingSession)?;
-            let mut settings = crate::settings::SettingsStore::open(&services.root)
+            let mut settings = crate::settings::SettingsStore::open(&observer.data_root)
                 .map_err(ConfigurationCommitError::Settings)?;
             settings
                 .patch(
@@ -186,7 +184,7 @@ pub(super) enum ConfigurationCommitError {
     Snapshot(#[source] crate::error::HarnessError),
     /// Validated policy could not apply to its captured scope or available definitions.
     #[error(transparent)]
-    Rejected(super::command::ConfigurationRejection),
+    Rejected(super::command::ConfigurationError),
     /// Session authority could not be read from the existing storage API.
     #[error("configuration session read failed: {0}")]
     Session(#[source] crate::error::HarnessError),

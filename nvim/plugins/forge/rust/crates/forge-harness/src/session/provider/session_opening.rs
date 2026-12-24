@@ -1,9 +1,9 @@
-use crate::session::provider::ScopeOwner;
+use crate::session::provider::ThreadScope;
 use std::sync::{Arc, Mutex};
 
 use forge_provider_api::{
-    FailureDisposition, OpenedSession, OperationContext, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderOperation, ProviderPhase, SessionRequest,
+    FailureDisposition, OpenedSession, OperationContext, ProviderError, ProviderOperationError,
+    ProviderErrorKind, ProviderOperation, ProviderPhase, SessionRequest,
 };
 
 use forge_provider_bindings::binding::BindingCollection;
@@ -40,7 +40,7 @@ struct PendingOpen {
 }
 
 impl SessionOpening {
-    /// Get the original resource selection while its native open can still be observed.
+    /// Get the original resource selection while its native open can still be result.
     pub(super) fn pending_resources(&self) -> Option<Arc<crate::settings::SessionResources>> {
         let state = self
             .state
@@ -63,7 +63,7 @@ impl SessionOpening {
             .as_ref()
             .map(|opened| opened.binding.id.clone())
     }
-    /// Resolve retained opening work before the owner can report its session collected.
+    /// Resolve any retained native open so the caller can collect its binding.
     pub(super) async fn collect(
         &self,
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
@@ -105,13 +105,12 @@ impl SessionOpening {
         let Some((operation, request)) = pending else {
             return Ok(None);
         };
-        let owner = request.owner().clone();
         let result = super::operation::observe(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
             forge_provider_api::EventScope::Binding {
-                thread_id: owner.thread_id(),
+                thread_id: request.thread().thread_id(),
             },
             None,
             collection.opener()?.thread_open(operation.clone(), request),
@@ -156,13 +155,12 @@ impl SessionOpening {
         collection: Arc<BindingCollection>,
     ) -> Result<(OpenedSession, Arc<crate::settings::SessionResources>), ProviderError> {
         let (operation, request, resources) = self.begin(request, resources)?;
-        let owner = request.owner().clone();
         let result = super::operation::observe(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
             forge_provider_api::EventScope::Binding {
-                thread_id: owner.thread_id(),
+                thread_id: request.thread().thread_id(),
             },
             None,
             collection.opener()?.thread_open(operation.clone(), request),
@@ -193,11 +191,11 @@ impl SessionOpening {
         &self,
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
         operation: &OperationContext,
-        observed: Result<OpenedSession, ProviderError>,
+        result: Result<OpenedSession, ProviderError>,
         collection: &BindingCollection,
         fork_history: Option<&forge_provider_api::ProviderSessionId>,
     ) -> Result<OpenedSession, ProviderError> {
-        let opened = match observed {
+        let opened = match result {
             Ok(opened) => opened,
             Err(error) => return Err(error),
         };
@@ -211,7 +209,7 @@ impl SessionOpening {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
             let conflict =
-                ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
+                ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
             return Err(conflict);
         }
         let registered = match fork_history {
@@ -219,7 +217,7 @@ impl SessionOpening {
                 core.bind_fork_open(operation.id(), &opened.binding)
             }
             Some(_) => Err(ProviderError::Execution(
-                forge_provider_api::ExecutionFault::ownership_conflict(),
+                forge_provider_api::ExecutionError::ownership_conflict(),
             )),
             None => core.bind_open(operation.id(), opened.binding.id.clone()),
         };
@@ -291,7 +289,7 @@ impl SessionOpening {
                     return Ok(());
                 }
                 return Err(ProviderError::Execution(
-                    forge_provider_api::ExecutionFault::ownership_conflict(),
+                    forge_provider_api::ExecutionError::ownership_conflict(),
                 ));
             }
             let closing = collection.session(&binding).thread_close(context.clone());
@@ -361,9 +359,9 @@ impl SessionOpening {
                 pending.request.clone(),
                 pending.resources.clone(),
             )),
-            OpenState::Closed(_) => Err(ProviderFailure::new(
+            OpenState::Closed(_) => Err(ProviderOperationError::new(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             )
             .at_phase(ProviderPhase::Admission, FailureDisposition::Invalidated)
             .into()),

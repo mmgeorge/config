@@ -252,7 +252,7 @@ impl ReviewProgress {
         }
     }
 
-    /// Project one canonical file subtree into section-specific occurrences.
+    /// Expand one canonical file subtree into section-specific occurrences.
     /// Changed and comment rows keep their identity. Only shared headings receive a second identity.
     pub fn split(&self, file: &str, blocks: Vec<BufferBlock>) -> [Vec<BufferBlock>; 2] {
         let default = self.whole.contains(file);

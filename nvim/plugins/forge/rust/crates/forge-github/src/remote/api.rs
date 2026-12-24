@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{
-    GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
+    GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
 };
-use crate::error::RequestNotSent;
+use crate::error::RequestNotSentError;
 use crate::model::{
     ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, ProjectValue,
     ProjectValueKind, SyncScope,
@@ -231,7 +231,7 @@ impl ApiResponse {
     ///
     /// A non-success status, or a GraphQL response that reports errors, becomes a classified
     /// failure that keeps GitHub's diagnostic text.
-    pub(super) fn into_success(self) -> std::result::Result<Vec<u8>, RemoteFailure> {
+    pub(super) fn into_success(self) -> std::result::Result<Vec<u8>, RemoteError> {
         let graph_failure = if self.graphql {
             serde_json::from_slice::<GraphFailures>(&self.body)
                 .map(|response| response.errors)
@@ -253,7 +253,7 @@ impl ApiResponse {
         } else {
             append_graph_failures(&mut message, &graph_failure);
         }
-        Err(RemoteFailure {
+        Err(RemoteError {
             source: None,
             kind: classify_failure(self.status, &self.headers, &graph_failure),
             message,
@@ -263,8 +263,8 @@ impl ApiResponse {
     /// Decodes a successful JSON body.
     pub(super) fn into_json<Decoded: serde::de::DeserializeOwned>(
         self,
-    ) -> std::result::Result<Decoded, RemoteFailure> {
-        serde_json::from_slice(&self.into_success()?).map_err(|failure| RemoteFailure {
+    ) -> std::result::Result<Decoded, RemoteError> {
+        serde_json::from_slice(&self.into_success()?).map_err(|failure| RemoteError {
             kind: RemoteFailureKind::InvalidResponse,
             message: diagnostic(&format!("GitHub returned invalid JSON: {failure}")),
             source: Some(std::sync::Arc::new(failure)),
@@ -311,7 +311,7 @@ struct GraphConnection<T> {
 }
 
 impl<T> GraphConnection<T> {
-    fn next_cursor(&self) -> std::result::Result<Option<String>, RemoteFailure> {
+    fn next_cursor(&self) -> std::result::Result<Option<String>, RemoteError> {
         if !self.page_info.has_next_page {
             return Ok(None);
         }
@@ -319,7 +319,7 @@ impl<T> GraphConnection<T> {
             Some(cursor) if !cursor.is_empty() && !self.nodes.is_empty() => {
                 Ok(Some(cursor.clone()))
             }
-            _ => Err(RemoteFailure {
+            _ => Err(RemoteError {
                 source: None,
                 kind: RemoteFailureKind::InvalidResponse,
                 message: "GitHub issue pagination omits a valid next cursor or records".into(),
@@ -589,14 +589,14 @@ impl GithubClient {
 
     /// Sends one request and decodes its response.
     ///
-    /// The outer error reports a transport failure. It is a [`RequestNotSent`] only when the
+    /// The outer error reports a transport failure. It is a [`RequestNotSentError`] only when the
     /// request provably never reached GitHub. The inner result is the decoder's verdict on a
     /// complete response.
     pub(super) async fn send<Response>(
         &self,
         request: ApiRequest,
-        decode: impl FnOnce(ApiResponse) -> std::result::Result<Response, RemoteFailure>,
-    ) -> Result<std::result::Result<Response, RemoteFailure>> {
+        decode: impl FnOnce(ApiResponse) -> std::result::Result<Response, RemoteError>,
+    ) -> Result<std::result::Result<Response, RemoteError>> {
         let _permit = self.admit().await?;
         Ok(decode(self.exchange(&request, request.url()).await?))
     }
@@ -605,7 +605,7 @@ impl GithubClient {
     async fn pages<Page: serde::de::DeserializeOwned>(
         &self,
         request: ApiRequest,
-    ) -> Result<std::result::Result<Vec<Page>, RemoteFailure>> {
+    ) -> Result<std::result::Result<Vec<Page>, RemoteError>> {
         let _permit = self.admit().await?;
         let api_root = rest_prefix(&request.hostname);
         let mut pages = Vec::new();
@@ -631,7 +631,7 @@ impl GithubClient {
     }
 
     async fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let not_sent = RequestNotSent::new;
+        let not_sent = RequestNotSentError::new;
         if self.closed.load(Ordering::SeqCst) {
             return Err(not_sent(
                 RemoteFailureKind::Busy,
@@ -673,7 +673,7 @@ impl GithubClient {
             let response = match builder.send().await {
                 Ok(response) => response,
                 Err(failure) if failure.is_connect() || failure.is_builder() => {
-                    return Err(RequestNotSent {
+                    return Err(RequestNotSentError {
                         kind: RemoteFailureKind::Transport,
                         message: diagnostic(&format!("GitHub request was not sent: {failure}")),
                     }
@@ -728,7 +728,7 @@ impl GithubRemote for GithubClient {
         repository: crate::model::GithubRepositoryId,
         number: u64,
         node_id: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteFailure>> + Send + '_>>
+    ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteError>> + Send + '_>>
     {
         Box::pin(async move {
             self.read_header_at(&repository, number, node_id.as_deref())
@@ -742,7 +742,7 @@ impl GithubRemote for GithubClient {
         repository: crate::model::GithubRepositoryId,
         number: u64,
         edit: crate::header::HeaderEdit,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
         Box::pin(async move {
             self.prepare_header(&repository, number, &edit, None)
                 .await
@@ -755,7 +755,7 @@ impl GithubRemote for GithubClient {
         repository: crate::model::GithubRepositoryId,
     ) -> Pin<
         Box<
-            dyn Future<Output = std::result::Result<super::RemoteActor, RemoteFailure>> + Send + '_,
+            dyn Future<Output = std::result::Result<super::RemoteActor, RemoteError>> + Send + '_,
         >,
     > {
         Box::pin(self.read_actor_at(repository))
@@ -766,7 +766,7 @@ impl GithubRemote for GithubClient {
         target: PullRequestTarget,
         include_text: bool,
     ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteFailure>> + Send + '_>,
+        Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteError>> + Send + '_>,
     > {
         Box::pin(self.read_pr(target, include_text))
     }
@@ -785,7 +785,7 @@ impl GithubRemote for GithubClient {
     ) -> Pin<
         Box<
             dyn Future<
-                    Output = std::result::Result<crate::metadata::RepositoryUsers, RemoteFailure>,
+                    Output = std::result::Result<crate::metadata::RepositoryUsers, RemoteError>,
                 > + Send
                 + '_,
         >,
@@ -796,7 +796,7 @@ impl GithubRemote for GithubClient {
     fn read_issues(
         &self,
         request: IssuePageRequest,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<IssuePage, RemoteFailure>> + Send + '_>>
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<IssuePage, RemoteError>> + Send + '_>>
     {
         Box::pin(async move { remote_result(self.read_page(request).await) })
     }
@@ -804,7 +804,7 @@ impl GithubRemote for GithubClient {
     fn read_issue_detail(
         &self,
         request: IssueDetailRequest,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<IssueDetail, RemoteFailure>> + Send + '_>>
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<IssueDetail, RemoteError>> + Send + '_>>
     {
         Box::pin(async move { remote_result(self.read_detail(request).await) })
     }
@@ -814,7 +814,7 @@ impl GithubClient {
     async fn read_page(
         &self,
         request: IssuePageRequest,
-    ) -> Result<std::result::Result<IssuePage, RemoteFailure>> {
+    ) -> Result<std::result::Result<IssuePage, RemoteError>> {
         ensure!(
             request
                 .cursor
@@ -870,10 +870,10 @@ impl GithubClient {
 
 /// Converts a transport failure into a remote failure, keeping the not-sent failure's category.
 fn remote_result<Response>(
-    result: Result<std::result::Result<Response, RemoteFailure>>,
-) -> std::result::Result<Response, RemoteFailure> {
+    result: Result<std::result::Result<Response, RemoteError>>,
+) -> std::result::Result<Response, RemoteError> {
     result.unwrap_or_else(|failure| {
-        Err(RemoteFailure {
+        Err(RemoteError {
             kind: failure
                 .request_not_sent_kind()
                 .unwrap_or(RemoteFailureKind::Transport),
@@ -889,16 +889,16 @@ async fn decode_page(
     request: &IssuePageRequest,
     project: &str,
     fields: &str,
-) -> std::result::Result<IssuePage, RemoteFailure> {
+) -> std::result::Result<IssuePage, RemoteError> {
     let repository = request.repository.repository_name();
     let hostname = request.repository.hostname();
     let response: GraphResponse = response.into_json()?;
-    let data = response.data.ok_or_else(|| RemoteFailure {
+    let data = response.data.ok_or_else(|| RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: "GitHub returned no GraphQL data".into(),
     })?;
-    let connection = data.repository.ok_or_else(|| RemoteFailure {
+    let connection = data.repository.ok_or_else(|| RemoteError {
         source: None,
         kind: RemoteFailureKind::NotFound,
         message: "GitHub returned no repository".into(),
@@ -906,7 +906,7 @@ async fn decode_page(
     let mut open = connection.open_issues;
     let closed = connection.closed_issues;
     if open.is_some() != request.include_open || closed.is_some() != request.include_closed {
-        return Err(RemoteFailure {
+        return Err(RemoteError {
             source: None,
             kind: RemoteFailureKind::InvalidResponse,
             message: "GitHub returned incomplete issue connections".into(),
@@ -927,7 +927,7 @@ async fn decode_page(
         .map(|page| page.total_count + closed.as_ref().map_or(0, |page| page.total_count));
     for issue in open.iter_mut().flat_map(|page| &mut page.nodes) {
         let Some(id) = issue.id.as_deref() else {
-            return Err(RemoteFailure {
+            return Err(RemoteError {
                 source: None,
                 kind: RemoteFailureKind::InvalidResponse,
                 message: "Missing issue node ID".into(),
@@ -1078,12 +1078,12 @@ mod tests {
 
     #[test]
     fn remote_error_keeps_local_source_out_of_serialized_result() {
-        let failure = RequestNotSent::new(RemoteFailureKind::Busy, "request queue full".into());
+        let failure = RequestNotSentError::new(RemoteFailureKind::Busy, "request queue full".into());
         let remote = remote_result::<()>(Err(failure.into())).unwrap_err();
         assert!(matches!(
             std::error::Error::source(&remote)
                 .and_then(|error| error.downcast_ref::<GithubError>()),
-            Some(GithubError::RequestNotSent(_))
+            Some(GithubError::RequestNotSentError(_))
         ));
         assert_eq!(
             serde_json::to_value(&remote).unwrap(),

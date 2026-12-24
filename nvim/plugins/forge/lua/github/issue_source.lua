@@ -1,4 +1,4 @@
----@class GithubIssueCompletionSource
+---@class GithubIssueSuggestionSource
 local source = {}
 
 ---@class GithubIssueSourceMatch
@@ -50,7 +50,7 @@ end
 ---@return GithubIssueSourceMatch?
 local function current_match()
   local repo_cache = require("github.repo_cache")
-  if not repo_cache.user_completion_enabled(0) then return nil end
+  if not repo_cache.user_suggestions_enabled(0) then return nil end
 
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local cursor_col = vim.api.nvim_win_get_cursor(0)[2]
@@ -82,7 +82,7 @@ end
 ---@param match GithubIssueSourceMatch
 ---@param index integer
 ---@return table
-local function completion_item(item, match, index)
+local function suggestion_item(item, match, index)
   local number = "#" .. tostring(item.number)
   local title = vim.trim(tostring(item.title or ""))
   local label = title ~= "" and (number .. " " .. title) or number
@@ -119,11 +119,11 @@ function source:get_completions(ctx, callback)
   end
 
   local repo_cache = require("github.repo_cache")
-  local repo = repo_cache.completion_repo(0)
+  local repo = repo_cache.active_repo(0)
   if not repo then
     notify_once(
       "missing-repo:" .. tostring(vim.api.nvim_get_current_buf()),
-      "GitHub issue completion has no repo context for this buffer",
+      "GitHub issue suggestion has no repo context for this buffer",
       vim.log.levels.WARN
     )
     callback({ items = {}, is_incomplete_backward = true, is_incomplete_forward = true })
@@ -137,19 +137,19 @@ function source:get_completions(ctx, callback)
     local raw_items = require("github.issue_index").search(repo, match.query, { limit = 20 })
     local items = {}
     for index, item in ipairs(raw_items) do
-      items[#items + 1] = completion_item(item, match, index)
+      items[#items + 1] = suggestion_item(item, match, index)
     end
     callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
   end)
 end
 
 ---@param context { bufnr: integer }
----@param item { textEdit: ForgeCompletionEdit }
+---@param item { textEdit: ForgeSuggestionTextEdit }
 ---@param callback fun()
 ---@param default_implementation fun()
 function source:execute(context, item, callback, default_implementation)
   default_implementation()
-  require("forge.shared.accepted_completion").mark(context.bufnr, item.textEdit)
+  require("forge.shared.accepted_suggestion").mark(context.bufnr, item.textEdit)
   callback()
 end
 

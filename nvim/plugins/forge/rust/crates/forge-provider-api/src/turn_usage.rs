@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct TurnUsageReport {
     report_id: crate::identity::UsageReportId,
     model_call_id: Option<crate::identity::ModelCallId>,
-    observed_at_ms: i64,
+    #[serde(rename = "observed_at_ms")]
+    reported_at_ms: i64,
     usage: Option<crate::usage::TokenUsage>,
     cumulative: Option<crate::usage::TokenUsage>,
     cumulative_total: Option<u64>,
@@ -21,7 +22,8 @@ pub struct TurnUsageReport {
 struct ReportWire {
     report_id: crate::identity::UsageReportId,
     model_call_id: Option<crate::identity::ModelCallId>,
-    observed_at_ms: i64,
+    #[serde(rename = "observed_at_ms")]
+    reported_at_ms: i64,
     usage: Option<crate::usage::TokenUsage>,
     cumulative: Option<crate::usage::TokenUsage>,
     cumulative_total: Option<u64>,
@@ -54,13 +56,13 @@ impl TurnUsageReport {
     /// Create one identified token and timing observation without inventing absent measurements.
     pub fn accounting(
         report_id: crate::identity::UsageReportId,
-        observed_at_ms: i64,
+        reported_at_ms: i64,
         usage: Option<crate::usage::TokenUsage>,
         reported_duration_ms: Option<u64>,
     ) -> Result<Self, UsageReportError> {
         ReportWire {
             report_id,
-            observed_at_ms,
+            reported_at_ms,
             usage,
             reported_duration_ms,
             model_call_id: None,
@@ -76,14 +78,14 @@ impl TurnUsageReport {
     pub fn call(
         report_id: crate::identity::UsageReportId,
         model_call_id: Option<crate::identity::ModelCallId>,
-        observed_at_ms: i64,
+        reported_at_ms: i64,
         usage: Option<crate::usage::TokenUsage>,
         reported_duration_ms: Option<u64>,
     ) -> Result<Self, UsageReportError> {
         ReportWire {
             report_id,
             model_call_id,
-            observed_at_ms,
+            reported_at_ms,
             usage,
             reported_duration_ms,
             cumulative: None,
@@ -97,14 +99,14 @@ impl TurnUsageReport {
     pub fn interval(
         report_id: crate::identity::UsageReportId,
         model_call_id: Option<crate::identity::ModelCallId>,
-        observed_at_ms: i64,
+        reported_at_ms: i64,
         started_at_ms: Option<i64>,
         completed_at_ms: Option<i64>,
     ) -> Result<Self, UsageReportError> {
         ReportWire {
             report_id,
             model_call_id,
-            observed_at_ms,
+            reported_at_ms,
             started_at_ms,
             completed_at_ms,
             usage: None,
@@ -119,7 +121,7 @@ impl TurnUsageReport {
     pub fn tokens(
         report_id: crate::identity::UsageReportId,
         model_call_id: Option<crate::identity::ModelCallId>,
-        observed_at_ms: i64,
+        reported_at_ms: i64,
         usage: Option<crate::usage::TokenUsage>,
         cumulative: Option<crate::usage::TokenUsage>,
         cumulative_total: Option<u64>,
@@ -127,7 +129,7 @@ impl TurnUsageReport {
         ReportWire {
             report_id,
             model_call_id,
-            observed_at_ms,
+            reported_at_ms,
             usage,
             cumulative,
             cumulative_total,
@@ -163,12 +165,12 @@ impl TurnUsageReport {
     /// Create an identified timing report without inventing token counts.
     pub fn timing(
         report_id: crate::identity::UsageReportId,
-        observed_at_ms: i64,
+        reported_at_ms: i64,
         duration_ms: u64,
     ) -> Self {
         Self {
             report_id,
-            observed_at_ms,
+            reported_at_ms,
             reported_duration_ms: Some(duration_ms),
             model_call_id: None,
             usage: None,
@@ -189,9 +191,9 @@ impl TurnUsageReport {
         &self.model_call_id
     }
 
-    /// Get the observed at ms.
-    pub fn observed_at_ms(&self) -> &i64 {
-        &self.observed_at_ms
+    /// Get the report timestamp in Unix milliseconds.
+    pub fn reported_at_ms(&self) -> &i64 {
+        &self.reported_at_ms
     }
 
     /// Get the usage.
@@ -233,7 +235,7 @@ impl TryFrom<ReportWire> for TurnUsageReport {
         let ReportWire {
             report_id,
             model_call_id,
-            observed_at_ms,
+            reported_at_ms,
             usage,
             cumulative,
             cumulative_total,
@@ -259,7 +261,7 @@ impl TryFrom<ReportWire> for TurnUsageReport {
         let report = Self {
             report_id,
             model_call_id,
-            observed_at_ms,
+            reported_at_ms,
             usage,
             cumulative,
             cumulative_total,

@@ -42,6 +42,11 @@ pub struct HistoryConnection {
 }
 
 impl HistoryConnection {
+    /// Sample commits by other connections. Compare samples from this connection only.
+    pub fn data_version(&self) -> Result<i64, rusqlite::Error> {
+        self.connection.query_row("PRAGMA main.data_version", [], |row| row.get(0))
+    }
+
     /// Resolve the data root owning this version's state lease.
     pub fn data_root(&self) -> &Path {
         self._lease

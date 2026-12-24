@@ -274,7 +274,7 @@ async fn prompts_run_after_a_rewind_restart() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// One persisted transcript chain entry of the modelled CLI conversation.
+/// One persisted transcript chain entry of the modelled CLI thread.
 #[derive(Clone, Debug, PartialEq)]
 enum NativeEntry {
     /// The user entry that starts a turn.
@@ -425,13 +425,13 @@ async fn rewind(
 
 fn assert_only_first_turn_remains(chain: &NativeChain) {
     let entries = chain.lock().unwrap();
-    let conversation = entries
+    let thread = entries
         .iter()
         .filter(|entry| !matches!(entry, NativeEntry::Note(_)))
         .collect::<Vec<_>>();
     assert!(
         matches!(
-            conversation.as_slice(),
+            thread.as_slice(),
             [NativeEntry::Prompt(_), NativeEntry::Answer(_)]
         ),
         "{entries:?}"
@@ -479,7 +479,7 @@ async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// Fork a live binding into a separately owned target conversation.
+/// Fork a live binding into a separately owned target thread.
 async fn fork_binding(
     provider: &ClaudeProvider,
     binding: &forge_provider_api::BindingId,
@@ -771,7 +771,7 @@ fn branching_transcript_peer(unanswered_request: usize) -> (Arc<PeerLauncher>, S
     (launcher, transcripts)
 }
 
-/// Fork the conversation at a checkpoint into a separately owned target, as a session fork does.
+/// Fork the thread at a checkpoint into a separately owned target, as a session fork does.
 async fn fork_checkpoint(
     provider: &ClaudeProvider,
     provider_session_id: forge_provider_api::ProviderSessionId,

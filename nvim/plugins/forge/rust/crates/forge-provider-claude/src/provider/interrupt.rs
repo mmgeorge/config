@@ -3,14 +3,18 @@
 use super::error::unanswered_interrupt;
 use super::history::{append_note, commit_truncation, reconcile_or_release_stopped_input};
 use super::{ClaudeBinding, ClaudeProvider};
-use crate::process::SessionStart;
+use crate::process::ThreadLaunch;
+use crate::stopped_input::{self, RepairIntent};
+use crate::thread_events::TurnEnd;
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, InvocationScope, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure, with_cleanup};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 impl ClaudeProvider {
     pub(super) async fn interrupt_turn(
@@ -36,29 +40,17 @@ impl ClaudeProvider {
                     provider
                         .cancel_invocation(&binding, request.clone())
                         .await?;
-                    let session = provider.binding(&binding, ProviderOperation::TurnInterrupt)?;
+                    let bound = provider.binding(&binding, ProviderOperation::TurnInterrupt)?;
+                    let watermark = bound
+                        .settlements
+                        .record(&request.scope, ProviderOperation::TurnInterrupt)?
+                        .watermark()?;
                     Ok(forge_provider_api::TurnInterruptResult {
                         withdrawn: None,
                         operation_id,
-                        thread_id: request.scope.thread_id.clone(),
-                        turn_id: request.scope.turn_id().map_err(|error| {
-                            failure(
-                                ProviderOperation::TurnInterrupt,
-                                ProviderFailureKind::Protocol,
-                            )
-                            .with_source(error)
-                        })?,
-                        watermark: session
-                            .collection_watermarks
-                            .lock_unpoisoned()
-                            .get(&request.scope)
-                            .copied()
-                            .ok_or_else(|| {
-                                failure(
-                                    ProviderOperation::TurnInterrupt,
-                                    ProviderFailureKind::Protocol,
-                                )
-                            })?,
+                        thread_id: request.scope.thread_id,
+                        turn_id: request.scope.turn_id,
+                        watermark,
                     })
                 },
                 move |interruption| {
@@ -80,13 +72,13 @@ impl ClaudeProvider {
         let provider = self.clone();
         let observation = interruption.failure(operation, phase, FailureDisposition::Invalidated);
         let cause = observation.clone();
-        if let Ok(session) = self.binding(&binding, operation) {
-            session.state.close_admission();
+        if let Ok(bound) = self.binding(&binding, operation) {
+            bound.events.close_admission();
         }
         Interruption::new(observation, async move {
-            let session = provider.binding(&binding, operation)?;
-            session.invalidate(cause).await;
-            provider.close_session(&binding).await
+            let bound = provider.binding(&binding, operation)?;
+            bound.invalidate(cause).await;
+            provider.close_binding(&binding).await
         })
     }
 
@@ -126,7 +118,7 @@ impl ClaudeProvider {
         {
             Ok(_) => Ok(()),
             Err(ProviderError::Failure { failure, .. })
-                if failure.kind() == ProviderFailureKind::WrongInvocation =>
+                if failure.kind() == ProviderErrorKind::WrongInvocation =>
             {
                 Ok(())
             }
@@ -140,22 +132,14 @@ impl ClaudeProvider {
         request: forge_provider_api::CancelRequest,
     ) -> Result<(), ProviderError> {
         self.pending_inputs.cancel(binding, &request.scope).await;
-        let session = self.binding(binding, ProviderOperation::TurnInterrupt)?;
-        let record = session
+        let bound = self.binding(binding, ProviderOperation::TurnInterrupt)?;
+        let record = bound
             .settlements
-            .lock_unpoisoned()
-            .get(&request.scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        if let Some(result) = record.result.lock().await.clone() {
+            .record(&request.scope, ProviderOperation::TurnInterrupt)?;
+        if let Some(result) = record.result() {
             return forge_provider_runtime::turn_runner::interrupt_outcome(result);
         }
-        let task = session
+        let task = bound
             .active
             .lock_unpoisoned()
             .as_ref()
@@ -164,22 +148,100 @@ impl ClaudeProvider {
         if let Some(task) = task {
             task.interrupt().await?;
         }
-        match tokio::time::timeout(
-            INTERRUPT_SETTLEMENT_GRACE,
-            session.settlement(&request.scope),
-        )
-        .await
-        {
+        match tokio::time::timeout(INTERRUPT_SETTLEMENT_GRACE, record.wait()).await {
             Ok(settlement) => forge_provider_runtime::turn_runner::interrupt_outcome(settlement),
             Err(_) => {
                 // Every wait the interrupt reaches is bounded, so a turn still unsettled here is
                 // held by something the adapter cannot name. Invalidating the binding fails the
                 // stop, and Harness restarts the provider instead of staying `Stopping`.
-                session.invalidate(unanswered_interrupt()).await;
+                bound.invalidate(unanswered_interrupt()).await;
                 Err(unanswered_interrupt())
             }
         }
     }
+}
+
+/// Wait for the native result and send a native interrupt if cancellation wins the race.
+pub(super) async fn await_turn_end(
+    bound: &ClaudeBinding,
+    scope: &InvocationScope,
+    cancellation: &CancellationToken,
+    follows: Option<&str>,
+    mut ended: oneshot::Receiver<Result<TurnEnd, ProviderError>>,
+) -> Result<TurnEnd, ProviderError> {
+    let result = tokio::select! {
+        biased;
+        ended = &mut ended => ended,
+        _ = cancellation.cancelled() => {
+            let _operation = bound.operation.lock().await;
+            bound.events.mark_interrupting(scope).await;
+            record_interrupt_intent(bound, scope, follows).await?;
+            let interrupted = async {
+                if let Err(error) = bound.thread.interrupt().await {
+                    bound.invalidate(error).await;
+                }
+                (&mut ended).await
+            };
+            match tokio::time::timeout(INTERRUPT_GRACE, interrupted).await {
+                Ok(ended) => ended,
+                Err(_) => {
+                    bound.invalidate(unanswered_interrupt()).await;
+                    ended.await
+                }
+            }
+        }
+    };
+    result.map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport))?
+}
+
+/// Reconcile a saved stop record after the original turn's terminal frame.
+pub(super) async fn repair_stopped_input(
+    bound: &ClaudeBinding,
+    end: &TurnEnd,
+) -> Result<bool, ProviderError> {
+    const OPERATION: ProviderOperation = ProviderOperation::TurnInterrupt;
+    let Some(repair) = bound.repair.as_ref() else { return Ok(false) };
+    let Some(mut intent) = repair.load().map_err(|error| stopped_input::failure(OPERATION, error))?
+    else { return Ok(false) };
+    if end.outcome != forge_provider_api::turn::TurnOutcome::Interrupted || !end.unanswered {
+        repair.clear().map_err(|error| stopped_input::failure(OPERATION, error))?;
+        return Ok(false);
+    }
+    intent.unanswered = true;
+    if let Some(checkpoint) = end.checkpoint.as_deref() {
+        intent.retained = uuid::Uuid::parse_str(checkpoint).ok();
+    }
+    repair.save(&intent).map_err(|error| stopped_input::failure(OPERATION, error))?;
+    if let Err(error) = reconcile_or_release_stopped_input(&bound.thread, repair, OPERATION).await {
+        bound.invalidate(error.clone()).await;
+        return Err(error);
+    }
+    Ok(true)
+}
+
+async fn record_interrupt_intent(
+    bound: &ClaudeBinding,
+    scope: &InvocationScope,
+    follows: Option<&str>,
+) -> Result<(), ProviderError> {
+    const OPERATION: ProviderOperation = ProviderOperation::TurnInterrupt;
+    let Some(repair) = bound.repair.as_ref() else { return Ok(()) };
+    let _steering = bound.steering.write().await;
+    let commands = bound.events.interrupt_commands(scope).await;
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let inputs = commands
+        .iter()
+        .map(|command| uuid::Uuid::parse_str(command))
+        .collect::<Result<_, _>>()
+        .map_err(|error| stopped_input::failure(OPERATION, error.into()))?;
+    repair.save(&RepairIntent {
+        scope: scope.clone(),
+        unanswered: false,
+        inputs,
+        retained: follows.and_then(|id| uuid::Uuid::parse_str(id).ok()),
+    }).map_err(|error| stopped_input::failure(OPERATION, error))
 }
 
 /// How long an interrupted turn may take to end before its process is treated as wedged.
@@ -201,7 +263,7 @@ const REMOVED_REQUEST_NOTE: &str =
 const WITHDRAWN_REQUEST_NOTE: &str = "[Forge: the user stopped the request above before it was \
      answered and withdrew it; respond only to the messages that follow]";
 
-/// Remove an interrupted request the CLI never answered before the conversation continues.
+/// Remove an interrupted request the CLI never answered before the thread continues.
 ///
 /// The CLI keeps an interrupted prompt, and its `[Request interrupted by user]` marker, as user
 /// entries, and the API joins consecutive user entries into one message. The next prompt then
@@ -218,13 +280,13 @@ const WITHDRAWN_REQUEST_NOTE: &str = "[Forge: the user stopped the request above
 ///
 /// The caller holds the binding's operation lock while the CLI is idle.
 pub(super) async fn withdraw_unanswered_request(
-    session: &ClaudeBinding,
+    bound: &ClaudeBinding,
     operation: ProviderOperation,
 ) -> Result<(), ProviderError> {
-    if let Some(journal) = session.repair.as_ref() {
-        reconcile_or_release_stopped_input(&session.conversation, journal, operation).await?;
+    if let Some(journal) = bound.repair.as_ref() {
+        reconcile_or_release_stopped_input(&bound.thread, journal, operation).await?;
     }
-    let mut ledger = session.ledger.lock().await;
+    let mut ledger = bound.ledger.lock().await;
     let Some(unanswered) = ledger.last().filter(|turn| turn.unanswered) else {
         return Ok(());
     };
@@ -239,30 +301,30 @@ pub(super) async fn withdraw_unanswered_request(
             .zip(unanswered.follows.clone())
             .filter(|(kept, follows)| ledger[*kept].resume_point() == Some(follows.as_str())),
     };
-    let session_id = session.conversation.id().to_owned();
+    let session_id = bound.thread.id().to_owned();
     if let Some((kept, resume_at)) = resume {
-        let resumed = session
-            .conversation
+        let resumed = bound
+            .thread
             .restart(
-                SessionStart::Resume {
+                ThreadLaunch::Resume {
                     session_id: session_id.clone(),
                     resume_at: Some(resume_at),
                     drops_turn: None,
                 },
-                &session.cleanup,
+                &bound.cleanup,
             )
             .await;
         let noted = match resumed {
-            Ok(()) => append_note(session, REMOVED_REQUEST_NOTE, operation).await,
+            Ok(()) => append_note(bound, REMOVED_REQUEST_NOTE, operation).await,
             Err(error) => Err(error),
         };
         match noted {
             Ok(note) => {
-                commit_truncation(session, operation).await?;
+                commit_truncation(bound, operation).await?;
                 ledger.truncate(kept + 1);
                 ledger[kept].rewind_note = Some(note);
                 ledger[kept].unanswered = false;
-                *session.fork_point.lock_unpoisoned() = ledger[kept]
+                *bound.fork_point.lock_unpoisoned() = ledger[kept]
                     .checkpoint
                     .clone()
                     .map(super::HistoryTip::Rewound);
@@ -270,15 +332,15 @@ pub(super) async fn withdraw_unanswered_request(
             }
             Err(error) => {
                 // A refused or unpersisted resume leaves the transcript unchanged.
-                let restored = session
-                    .conversation
+                let restored = bound
+                    .thread
                     .restart(
-                        SessionStart::Resume {
+                        ThreadLaunch::Resume {
                             session_id,
                             resume_at: None,
                             drops_turn: None,
                         },
-                        &session.cleanup,
+                        &bound.cleanup,
                     )
                     .await;
                 if let Err(restore) = restored {
@@ -291,13 +353,13 @@ pub(super) async fn withdraw_unanswered_request(
                         ),
                         vec![restore],
                     );
-                    session.invalidate(cause.clone()).await;
+                    bound.invalidate(cause.clone()).await;
                     return Err(cause);
                 }
             }
         }
     }
-    let note = append_note(session, WITHDRAWN_REQUEST_NOTE, operation).await?;
+    let note = append_note(bound, WITHDRAWN_REQUEST_NOTE, operation).await?;
     // The ledger lock is held throughout, so the unanswered turn is still the newest one.
     let Some(withdrawn) = ledger.last_mut() else {
         return Ok(());

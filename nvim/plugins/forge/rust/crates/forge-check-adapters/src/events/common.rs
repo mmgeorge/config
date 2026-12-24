@@ -62,7 +62,7 @@ impl JsonLines {
         Ok(())
     }
 
-    /// Reject an unterminated final record after the owner has drained the file.
+    /// Reject an unterminated record after reading the file to its end.
     pub fn finish(self) -> Result<(), AdapterError> {
         if !self.pending.is_empty() {
             return Err(AdapterError::Protocol(

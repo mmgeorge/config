@@ -15,7 +15,7 @@ pub struct ProviderRetry {
     pub retry_at_ms: Option<i64>,
 }
 
-/// Retain which invocation exceeded its deadline after the watchdog that observed it is gone.
+/// Retain the invocation and deadline needed to display a tool timeout.
 ///
 /// Providers report a stopped invocation as interrupted, which says nothing about why it stopped,
 /// so the exchange keeps this record to mark the tool failed and to show the reason in its
@@ -27,7 +27,8 @@ pub struct ToolTimeoutRecord {
     pub item_id: forge_provider_api::ItemId,
     pub title: String,
     pub timeout_ms: u64,
-    pub observed_at_ms: i64,
+    #[serde(rename = "observed_at_ms")]
+    pub timed_out_at_ms: i64,
 }
 
 impl ToolTimeoutRecord {
@@ -113,13 +114,13 @@ pub enum ExchangeActivity {
     Settled,
 }
 
-/// Retain cleanup reporting independently of native completion and execution admission.
+/// Track Stop cleanup after the session has acknowledged cancellation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExchangeCollection {
-    /// The owner is waiting for native work and callbacks to settle.
+    /// Native work and callbacks are still active.
     Pending,
-    /// Native work has ended; the owner is draining or committing host settlement.
+    /// Native work ended. The session is saving the result.
     Settling,
     /// The response deadline expired while cleanup still owns its resources.
     TimedOut,
@@ -157,7 +158,7 @@ pub enum ExchangeState {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Records rollback disposition independently from execution completion.
+/// Records rollback disposition independently from the final exchange outcome.
 pub enum HistoryDisposition {
     #[default]
     /// The exchange still belongs to the current workspace history.

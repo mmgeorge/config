@@ -122,7 +122,7 @@ fn adapter(category: CheckCategory, config: AdapterConfig) -> Check {
             label: None,
             inputs: None,
             input: false,
-            prepare: false,
+            edits_sources: false,
             after: vec![],
         },
     }
@@ -183,7 +183,7 @@ fn adapters_reject_ambiguous_or_category_incompatible_configuration() {
             ..base.action.clone()
         },
         Action {
-            prepare: true,
+            edits_sources: true,
             ..base.action.clone()
         },
         Action {

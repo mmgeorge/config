@@ -1,14 +1,14 @@
 //! Drive the service through its public protocol while retaining unrelated frames.
 use crate::initialize;
 use forge_harness::error::{Context, Result};
-use forge_harness::history::SqliteStore;
+use forge_harness::history::HistoryStore;
 use forge_harness::protocol::input::{
     ApplyInput, CancelReceipt, CancelTurn, GetInput, GetState, InputIntent, InputSnapshot,
 };
-use forge_harness::session::presentation::session::PresentationRequest;
-use forge_harness::session::presentation::{NodeAction, NodeRequest};
+use forge_harness::session::timeline::ViewRequest;
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
-use forge_harness::session::state::InitializeRequest;
+use forge_harness::session::InitializeRequest;
 use forge_harness_service::HarnessService;
 use forge_protocol::{
     RpcRequest,
@@ -67,29 +67,29 @@ impl Client {
         self.response(id).await
     }
 
-    /// Dispatch without draining interleaved notifications or replies.
+    /// Send a request without draining interleaved notifications or replies.
     pub async fn send_rpc<R: RpcRequest>(
         &mut self,
         session: Option<&str>,
         request: R,
     ) -> Result<u64> {
-        self.dispatch(session, request.into_request(self.next_id)?)
+        self.send_request(session, request.into_request(self.next_id)?)
             .await
     }
 
-    async fn dispatch(&mut self, session: Option<&str>, request: Request) -> Result<u64> {
+    async fn send_request(&mut self, session: Option<&str>, request: Request) -> Result<u64> {
         let id = request.id;
         self.next_id += 1;
         let method = request.method.clone();
         self.service
-            .dispatch(
+            .handle_request(
                 session.map(str::to_owned),
                 forge_harness::protocol::RuntimeMethod::decode(&request.method)?,
                 request,
                 &self.sink,
             )
             .await
-            .with_context(|| format!("dispatch {method}"))?;
+            .with_context(|| format!("send {method}"))?;
         Ok(id)
     }
 
@@ -178,12 +178,12 @@ impl Client {
     }
 
     /// Open a live mock session with a separate reader for persisted outcomes.
-    pub async fn open_session(&self, root: &tempfile::TempDir) -> Result<(String, SqliteStore)> {
+    pub async fn open_session(&self, root: &tempfile::TempDir) -> Result<(String, HistoryStore)> {
         crate::checks::empty_config(root)?;
         self.open_with(initialize(root)?).await
     }
 
-    pub async fn open_with(&self, options: InitializeRequest) -> Result<(String, SqliteStore)> {
+    pub async fn open_with(&self, options: InitializeRequest) -> Result<(String, HistoryStore)> {
         let data_root = std::path::PathBuf::from(&options.data_root);
         let opened = self.service.open_session(1, options).await?;
         let snapshot: forge_harness::protocol::session::SessionSnapshot =
@@ -197,7 +197,7 @@ impl Client {
             clippy::disallowed_methods,
             reason = "observe saved history from an independent reader"
         )]
-        let store = SqliteStore::read_only(&data_root)?;
+        let store = HistoryStore::read_only(&data_root)?;
         Ok((session, store))
     }
 
@@ -220,7 +220,7 @@ impl Client {
     /// Submit at the revision the client sees after a stop or undo.
     pub async fn submit(&mut self, session: &str, id: &str, text: &str) -> Result<()> {
         let queue = self.rpc(Some(session), GetInput {}).await?;
-        let mut request = ApplyInput::submit(id, text, InputIntent::Auto);
+        let mut request = ApplyInput::submit(id, text, InputIntent::Auto)?;
         request.operation.control_revision = queue.control_revision;
         let receipt = self.rpc(Some(session), request).await?;
         if let Some(error) = receipt.error {
@@ -244,7 +244,7 @@ impl Client {
         let result = self
             .rpc(
                 Some(session),
-                ApplyInput::submit(id, text, InputIntent::Queue),
+                ApplyInput::submit(id, text, InputIntent::Queue)?,
             )
             .await?;
         if let Some(error) = result.error {
@@ -329,7 +329,7 @@ impl Client {
         let view = ViewId("owner-view".into());
         let width = WidthProfile::default();
         let call = |request| self.service.document(Some(session.to_owned()), request);
-        call(PresentationRequest::Open {
+        call(ViewRequest::Open {
             document: document.clone(),
             view: view.clone(),
             width: width.clone(),
@@ -338,7 +338,7 @@ impl Client {
         let mut opened = std::collections::HashSet::new();
         let mut sequence = 0;
         let text = loop {
-            let reply = call(PresentationRequest::Snapshot {
+            let reply = call(ViewRequest::Snapshot {
                 document: document.clone(),
             })
             .await?;
@@ -366,7 +366,7 @@ impl Client {
                     .join("\n");
             };
             sequence += 1;
-            call(PresentationRequest::Node {
+            call(ViewRequest::Node {
                 request: NodeRequest {
                     document: document.clone(),
                     view: view.clone(),
@@ -380,7 +380,7 @@ impl Client {
             })
             .await?;
         };
-        call(PresentationRequest::Close { document }).await?;
+        call(ViewRequest::Close { document }).await?;
         Ok(text)
     }
 }

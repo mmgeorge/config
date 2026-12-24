@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct ToolDiagnostic {
     /// Carry a normalized failure class, without native codes or verbatim messages.
-    pub kind: crate::error::ProviderFailureKind,
+    pub kind: crate::error::ProviderErrorKind,
     /// Preserve useful host or adapter text after native detail has been sanitized.
     pub message: crate::diagnostic::SanitizedMessage,
 }
@@ -199,7 +199,7 @@ pub enum ToolItemEvent {
 
 /// Freeze the tool's outcome and independently available final snapshots.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ToolCompletion {
+pub struct ToolSnapshot {
     /// Preserve the actual native operation result.
     pub outcome: ToolOutcome,
     /// Replace the prior descriptor only when a final snapshot was reported.

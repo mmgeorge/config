@@ -1,4 +1,4 @@
-use super::{reply, send_completed_result, status_anchor};
+use super::{reply, send_result, status_anchor};
 use crate::error::{Result, ensure};
 use crate::rpc::git::receipt;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -192,7 +192,7 @@ pub(super) async fn route(
         Route::RepositoryStatusNavigate => {
             let params: StatusNavigationParams = request.take_params()?;
             let result = status.navigate(params.input, params.forward).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::RepositoryStatusContext => {
             let params: StatusContextRequest = request.take_params()?;
@@ -480,9 +480,9 @@ pub(super) async fn route(
                             }
                             Response::success(request.id, value)?
                         }
-                        forge_status::StatusAction::Projection(patch) => Response::success(
+                        forge_status::StatusAction::Delta(patch) => Response::success(
                             request.id,
-                            reply::Projection {
+                            reply::StatusPatch {
                                 success: true,
                                 patch,
                             },
@@ -519,10 +519,10 @@ async fn watch_status(
     sink: &MessageSender,
 ) -> Result<()> {
     let target = document.clone();
-    let delivery = sink.clone();
+    let reply_sink = sink.clone();
     status
         .watch_worktree(document, move |failure| {
-            let sink = delivery.clone();
+            let sink = reply_sink.clone();
             let document = target.0.clone();
             async move {
                 let Ok(event) = DocumentEvent::new(

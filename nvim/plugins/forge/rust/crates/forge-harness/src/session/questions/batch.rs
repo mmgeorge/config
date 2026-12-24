@@ -1,4 +1,4 @@
-//! Validate an indivisible set of user decisions before owner admission.
+//! Validate an indivisible set of user decisions before the session queues them.
 
 use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ impl QuestionBatch {
 impl TryFrom<AnswerBatch> for QuestionBatch {
     type Error = crate::error::HarnessError;
 
-    /// Reject incomplete and ambiguous batches before entering the owner queue.
+    /// Reject incomplete and ambiguous batches before entering the session queue.
     fn try_from(request: AnswerBatch) -> Result<Self> {
         ensure!(
             !request.operation_id.trim().is_empty(),

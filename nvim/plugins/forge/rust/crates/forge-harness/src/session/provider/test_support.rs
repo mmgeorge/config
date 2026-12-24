@@ -11,7 +11,7 @@ use super::ProviderEvent;
 /// Attach a fixture adapter to the bridge backed by the host's own history and permissions.
 pub(crate) fn host_fixture_provider(
     root: &Path,
-    permissions: Arc<super::approval::PermissionCoordinator>,
+    permissions: Arc<super::approval::Approvals>,
     native: Arc<EventFixtureProvider>,
 ) -> Arc<super::Provider> {
     Arc::new(super::Provider::new(

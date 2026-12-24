@@ -42,12 +42,17 @@ async fn tracked_steers_report_consumption_before_their_answer() {
         let binding = opened.binding.id.clone();
         let scope = start_prompt(&provider, &binding, "turn-1").await;
         until_message(&mut opened.events).await;
-        steer(
-            &provider,
-            &binding,
-            tracked_steering(scope, "more", "steer"),
-        )
-        .await;
+        let mut request = tracked_steering(scope.clone(), "more", "steer");
+        let receipt = request.source.receipt().expect("tracked steer");
+        let (reporter, handoff) = forge_provider_api::submission::SendReporter::channel(
+            binding.clone(),
+            scope,
+            receipt.id().clone(),
+            receipt.attempt_id().unwrap(),
+        );
+        request.send = Some(reporter);
+        steer(&provider, &binding, request).await;
+        assert!(handoff.current().unwrap().is_some());
         let (events, completed) = until_completed(&mut opened.events).await;
         assert_eq!(
             consumption_trace(&events),

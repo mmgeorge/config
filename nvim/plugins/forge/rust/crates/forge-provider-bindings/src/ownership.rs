@@ -1,10 +1,10 @@
 //! Resolve normalized identities to their immutable host invocation before delivery.
 use forge_provider_api::agent::{AgentEvent, AgentId, AgentLifecycleEvent};
-use forge_provider_api::events::EventDeliveryError;
+use forge_provider_api::events::EventSendError;
 use forge_provider_api::{
     BindingId, EventScope, InvocationScope, ItemId, ProviderEvent, ThreadId, TurnEvent, TurnId,
 };
-use forge_thread_identity::{ScopeOwner, ThreadOwner};
+use forge_thread_identity::{ThreadScope, ThreadIdentity};
 use std::collections::HashMap;
 
 /// Distinguish retained provenance from a generation still authorized to mutate session metadata.
@@ -16,11 +16,11 @@ pub enum NativeBindingStatus {
 
 /// Prove one observed native child belongs to its original registered delegation and generation.
 #[derive(Clone, Debug)]
-pub struct ObservedAgentAssociation {
+pub struct ChildAgentBinding {
     binding_id: BindingId,
     turn: InvocationScope,
 }
-impl ObservedAgentAssociation {
+impl ChildAgentBinding {
     /// Get the exact original native binding generation.
     pub fn binding_id(&self) -> &BindingId {
         &self.binding_id
@@ -36,10 +36,10 @@ pub struct OwnershipRegistry {
     binding: BindingId,
     retired: bool,
     operations: std::sync::Arc<super::operation::OperationRegistry>,
-    owner: ThreadOwner,
+    owner: ThreadIdentity,
     threads: HashMap<ThreadId, EventScope>,
     turns: HashMap<TurnId, RegisteredTurn>,
-    child_owners: HashMap<ThreadId, ThreadOwner>,
+    child_owners: HashMap<ThreadId, ThreadIdentity>,
     items: HashMap<(TurnId, ItemId), RegisteredItem>,
     agents: HashMap<AgentId, EventScope>,
     agent_threads: HashMap<AgentId, ThreadId>,
@@ -50,7 +50,7 @@ impl OwnershipRegistry {
     /// Create the ownership boundary for one native binding generation.
     pub(crate) fn new(
         binding: BindingId,
-        owner: ThreadOwner,
+        owner: ThreadIdentity,
         operations: std::sync::Arc<super::operation::OperationRegistry>,
     ) -> Self {
         let mut threads = HashMap::new();
@@ -82,9 +82,9 @@ impl OwnershipRegistry {
     /// Validate original owner and thread before permitting mutable session metadata.
     pub fn source_status(
         &self,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
         thread: Option<&ThreadId>,
-    ) -> Result<NativeBindingStatus, EventDeliveryError> {
+    ) -> Result<NativeBindingStatus, EventSendError> {
         if owner != &self.owner || thread.is_some_and(|id| id != &owner.thread_id()) {
             return Err(conflict());
         }
@@ -95,11 +95,11 @@ impl OwnershipRegistry {
         })
     }
     /// Resolve one child by its exact registered thread and original turn.
-    pub fn observed_child(
+    pub fn child_binding(
         &self,
         thread: &ThreadId,
         turn: &TurnId,
-    ) -> Result<ObservedAgentAssociation, EventDeliveryError> {
+    ) -> Result<ChildAgentBinding, EventSendError> {
         let agent = self
             .agent_threads
             .iter()
@@ -110,10 +110,10 @@ impl OwnershipRegistry {
             .and_then(EventScope::invocation)
             .ok_or_else(|| conflict())?;
         let original = self.turns.get(turn).ok_or_else(|| conflict())?;
-        if thread != &original.thread_id {
+        if thread != &original.scope.thread_id {
             return Err(conflict());
         }
-        Ok(ObservedAgentAssociation {
+        Ok(ChildAgentBinding {
             binding_id: self.binding.clone(),
             turn: original.scope.clone(),
         })
@@ -125,23 +125,22 @@ impl OwnershipRegistry {
         &self,
         parent: &InvocationScope,
         child: &forge_provider_api::TurnAddress,
-    ) -> Result<ObservedAgentAssociation, EventDeliveryError> {
+    ) -> Result<ChildAgentBinding, EventSendError> {
         if self.retired
-            || parent.owner() != self.owner
-            || child.scope.owner().thread_id() != child.thread_id
-            || child.scope.turn_id().map_err(|_| conflict())? != child.turn_id
+            || parent.thread() != self.owner
+            || !child.scope.matches_turn(&child.thread_id, &child.turn_id)
         {
             return Err(conflict());
         }
-        let proof = self.observed_child(&child.thread_id, &child.turn_id)?;
+        let proof = self.child_binding(&child.thread_id, &child.turn_id)?;
         if proof.turn() != &child.scope {
             return Err(conflict());
         }
         let mut scope = &child.scope;
         let mut seen = std::collections::HashSet::new();
         loop {
-            let id = scope.turn_id().map_err(|_| conflict())?;
-            let turn = self.turns.get(&id).ok_or_else(|| conflict())?;
+            let id = &scope.turn_id;
+            let turn = self.turns.get(id).ok_or_else(|| conflict())?;
             if turn.completed || &turn.scope != scope || !seen.insert(id) {
                 return Err(conflict());
             }
@@ -151,7 +150,7 @@ impl OwnershipRegistry {
             let agent = self
                 .agent_threads
                 .iter()
-                .find_map(|(agent, thread)| (thread == &turn.thread_id).then_some(agent))
+                .find_map(|(agent, thread)| (thread == &turn.scope.thread_id).then_some(agent))
                 .ok_or_else(|| conflict())?;
             if self.retired_agents.contains(agent) {
                 return Err(conflict());
@@ -165,37 +164,34 @@ impl OwnershipRegistry {
     }
 
     /// Register an invocation before the adapter may dispatch native work.
-    pub fn register_turn(&mut self, scope: InvocationScope) -> Result<(), EventDeliveryError> {
-        if scope.owner() != self.owner {
+    pub fn register_turn(&mut self, scope: InvocationScope) -> Result<(), EventSendError> {
+        if scope.thread() != self.owner {
             return Err(conflict());
         }
-        let turn_id = scope.turn_id().map_err(|_| conflict())?;
-        let thread_id = scope.owner().thread_id();
-        if let Some(existing) = self.turns.get(&turn_id) {
+        if let Some(existing) = self.turns.get(&scope.turn_id) {
             if existing.completed {
                 return Err(conflict());
             }
-            if existing.thread_id == thread_id && existing.scope == scope {
+            if existing.scope == scope {
                 return Ok(());
             }
             return Err(conflict());
         }
         self.turns.insert(
-            turn_id,
+            scope.turn_id.clone(),
             RegisteredTurn {
-                thread_id,
                 scope,
                 completed: false,
             },
         );
         Ok(())
     }
-    /// Learn a child conversation owner only from its immutable native registration.
+    /// Learn a child thread owner only from its immutable native registration.
     pub fn learn_thread_owner(
         &mut self,
         thread: &ThreadId,
-        owner: ThreadOwner,
-    ) -> Result<(), EventDeliveryError> {
+        owner: ThreadIdentity,
+    ) -> Result<(), EventSendError> {
         if thread == &self.owner.thread_id() {
             return if owner == self.owner {
                 Ok(())
@@ -221,12 +217,12 @@ impl OwnershipRegistry {
     }
 
     /// Admit an adapter-registered child turn only after its trusted parent association is known.
-    pub fn admit_observed(
+    pub fn admit_child(
         &mut self,
         address: forge_provider_api::TurnAddress,
-    ) -> Result<(), EventDeliveryError> {
+    ) -> Result<(), EventSendError> {
         if let Some(existing) = self.turns.get(&address.turn_id) {
-            if existing.thread_id == address.thread_id && existing.scope == address.scope {
+            if existing.scope.thread_id == address.thread_id && existing.scope == address.scope {
                 return Ok(());
             }
             return Err(conflict());
@@ -236,27 +232,25 @@ impl OwnershipRegistry {
             .get(&address.thread_id)
             .and_then(EventScope::invocation)
             .ok_or_else(|| conflict())?;
-        if address.thread_id != address.scope.owner().thread_id()
+        if !address.scope.matches_turn(&address.thread_id, &address.turn_id)
             || address.thread_id == self.owner.thread_id()
-            || address.scope.owner().session_id() != self.owner.session_id()
+            || address.scope.thread().session_id() != self.owner.session_id()
             || address.scope.exchange_id != original.exchange_id
-            || address.scope.turn_id().map_err(|_| conflict())? != address.turn_id
         {
             return Err(conflict());
         }
         if self
             .child_owners
             .get(&address.thread_id)
-            .is_some_and(|owner| owner != &address.scope.owner())
+            .is_some_and(|owner| owner != &address.scope.thread())
         {
             return Err(conflict());
         }
         self.child_owners
-            .insert(address.thread_id.clone(), address.scope.owner().clone());
+            .insert(address.thread_id.clone(), address.scope.thread());
         self.turns.insert(
             address.turn_id,
             RegisteredTurn {
-                thread_id: address.thread_id,
                 scope: address.scope,
                 completed: false,
             },
@@ -268,7 +262,7 @@ impl OwnershipRegistry {
         &mut self,
         binding: &BindingId,
         event: &ProviderEvent,
-    ) -> Result<EventScope, EventDeliveryError> {
+    ) -> Result<EventScope, EventSendError> {
         if binding != &self.binding {
             return Err(conflict());
         }
@@ -292,7 +286,7 @@ impl OwnershipRegistry {
                     },
             } => {
                 let turn = self.turns.get(turn_id).ok_or_else(conflict)?;
-                if &turn.thread_id != thread_id {
+                if &turn.scope.thread_id != thread_id {
                     return Err(conflict());
                 }
                 Ok(turn.scope.clone().into())
@@ -317,7 +311,7 @@ impl OwnershipRegistry {
                 event,
             } => {
                 let turn = self.turns.get_mut(turn_id).ok_or_else(|| conflict())?;
-                if &turn.thread_id != thread_id {
+                if &turn.scope.thread_id != thread_id {
                     return Err(conflict());
                 }
                 match event {
@@ -340,7 +334,7 @@ impl OwnershipRegistry {
                 event,
             } => {
                 let turn = self.turns.get(turn_id).ok_or_else(|| conflict())?;
-                if &turn.thread_id != thread_id {
+                if &turn.scope.thread_id != thread_id {
                     return Err(conflict());
                 }
                 let kind = item_kind(event);
@@ -406,7 +400,7 @@ impl OwnershipRegistry {
     fn warning_scope(
         &self,
         scope: &forge_provider_api::WarningScope,
-    ) -> Result<EventScope, EventDeliveryError> {
+    ) -> Result<EventScope, EventSendError> {
         use forge_provider_api::WarningScope;
         match scope {
             WarningScope::Provider => Ok(EventScope::Binding {
@@ -428,7 +422,7 @@ impl OwnershipRegistry {
             }
             WarningScope::Turn { thread_id, turn_id } => {
                 let turn = self.turns.get(turn_id).ok_or_else(|| conflict())?;
-                if &turn.thread_id != thread_id {
+                if &turn.scope.thread_id != thread_id {
                     return Err(conflict());
                 }
                 Ok(turn.scope.clone().into())
@@ -439,7 +433,7 @@ impl OwnershipRegistry {
                 item_id,
             } => {
                 let turn = self.turns.get(turn_id).ok_or_else(|| conflict())?;
-                if &turn.thread_id != thread_id
+                if &turn.scope.thread_id != thread_id
                     || !self.items.contains_key(&(turn_id.clone(), item_id.clone()))
                 {
                     return Err(conflict());
@@ -460,14 +454,14 @@ impl OwnershipRegistry {
         &mut self,
         agent_id: &AgentId,
         event: &AgentEvent,
-    ) -> Result<EventScope, EventDeliveryError> {
+    ) -> Result<EventScope, EventSendError> {
         match event {
             AgentEvent::Interaction(interaction) => {
                 let turn = self
                     .turns
                     .get(&interaction.turn_id)
                     .ok_or_else(|| conflict())?;
-                if turn.thread_id != interaction.thread_id {
+                if turn.scope.thread_id != interaction.thread_id {
                     return Err(conflict());
                 }
                 Ok(turn.scope.clone().into())
@@ -483,7 +477,7 @@ impl OwnershipRegistry {
                         .turns
                         .get(&delegation.parent_turn_id)
                         .ok_or_else(|| conflict())?;
-                    if turn.thread_id != delegation.parent_thread_id {
+                    if turn.scope.thread_id != delegation.parent_thread_id {
                         return Err(conflict());
                     }
                     if let Some(item_id) = &delegation.parent_item_id
@@ -524,7 +518,7 @@ impl OwnershipRegistry {
                     }
                     if parent_id != self.owner.agent_id() {
                         let parent = self.agents.get(parent_id).ok_or_else(|| conflict())?;
-                        if parent.owner().session_id() != scope.owner().session_id() {
+                        if parent.thread().session_id() != scope.thread().session_id() {
                             return Err(conflict());
                         }
                         if let Some(delegation) = &agent.delegation
@@ -585,7 +579,7 @@ impl OwnershipRegistry {
                 }
                 Ok(scope)
             }
-            AgentEvent::ConversationResolved { thread_id } => {
+            AgentEvent::ThreadResolved { thread_id } => {
                 if self
                     .agent_threads
                     .get(agent_id)
@@ -618,7 +612,6 @@ impl OwnershipRegistry {
     }
 }
 struct RegisteredTurn {
-    thread_id: ThreadId,
     scope: InvocationScope,
     completed: bool,
 }
@@ -637,7 +630,7 @@ enum ItemKind {
 }
 /// Read the immutable item kind from admission or final snapshots.
 fn item_kind(event: &forge_provider_api::message::ItemEvent) -> Option<ItemKind> {
-    use forge_provider_api::message::{ItemCompletion, ItemEvent, ItemStart};
+    use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart};
     match event {
         ItemEvent::Started(start) => Some(match start {
             ItemStart::UserMessage(_) => ItemKind::UserMessage,
@@ -647,19 +640,19 @@ fn item_kind(event: &forge_provider_api::message::ItemEvent) -> Option<ItemKind>
             ItemStart::FileChange(_) => ItemKind::FileChange,
             ItemStart::ToolCall(_) => ItemKind::ToolCall,
         }),
-        ItemEvent::Completed(completion) => Some(match completion {
-            ItemCompletion::UserMessage(_) => ItemKind::UserMessage,
-            ItemCompletion::AgentMessage(_) => ItemKind::AgentMessage,
-            ItemCompletion::Reasoning(_) => ItemKind::Reasoning,
-            ItemCompletion::CommandExecution(_) => ItemKind::CommandExecution,
-            ItemCompletion::FileChange(_) => ItemKind::FileChange,
-            ItemCompletion::ToolCall(_) => ItemKind::ToolCall,
+        ItemEvent::Completed(snapshot) => Some(match snapshot {
+            FinishedItem::UserMessage(_) => ItemKind::UserMessage,
+            FinishedItem::AgentMessage(_) => ItemKind::AgentMessage,
+            FinishedItem::Reasoning(_) => ItemKind::Reasoning,
+            FinishedItem::CommandExecution(_) => ItemKind::CommandExecution,
+            FinishedItem::FileChange(_) => ItemKind::FileChange,
+            FinishedItem::ToolCall(_) => ItemKind::ToolCall,
         }),
         ItemEvent::Message { .. } | ItemEvent::Tool { .. } => None,
     }
 }
 /// Reject foreign or stale associations without reassigning their ownership.
 #[track_caller]
-fn conflict() -> EventDeliveryError {
-    EventDeliveryError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
+fn conflict() -> EventSendError {
+    EventSendError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
 }

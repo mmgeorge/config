@@ -3,17 +3,34 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use forge_exchange::question::{
-    QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessage, QuestionRecord,
-    QuestionRequirement, QuestionResolution,
-};
-use forge_exchange::task::TaskPhase;
+use forge_exchange::question::{QuestionId, QuestionMessage, QuestionRecord, QuestionSnapshot};
 
 use super::identity::{read_id, row_id};
-use super::{exchange::ExchangeOwner, state_code::StateCode};
+use super::{exchange::ExchangeKey, state_code::StateCode};
 
 pub mod display;
 pub mod interaction;
+mod transaction;
+
+pub use transaction::{QuestionTransaction, SavedOperation};
+
+/// Read the session revision and questions in a single snapshot.
+pub fn snapshot(connection: &Connection, session_id: &str) -> Result<QuestionSnapshot> {
+    let read = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()?;
+    let connection = read.as_deref().unwrap_or(connection);
+    let revision = connection.query_row(
+        "SELECT question_revision FROM session WHERE id = ?1 AND deleted = 0",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(QuestionSnapshot {
+        revision,
+        questions: records(connection, session_id, None)?,
+    })
+}
 
 /// Find the newest local exchange eligible for an explicit continuation.
 pub fn latest_exchange(connection: &Connection, session_id: &str) -> Result<Option<String>> {
@@ -92,23 +109,6 @@ pub fn retain_plan_answer(
     Ok(())
 }
 
-/// Bind the original native address to the newly admitted question.
-pub fn attach_tool(
-    connection: &Connection,
-    session: &str,
-    id: &QuestionId,
-    turn: &forge_provider_api::TurnId,
-    native_item: &forge_provider_api::ItemId,
-    saved_tool_id: Option<i64>,
-) -> Result<()> {
-    require_transaction(connection)?;
-    connection.execute(
-        "UPDATE question SET asking_turn_id = ?2, asking_item_id = ?3, asking_tool_call_id = ?4 WHERE id = ?1",
-        params![display::stored_id(session, id), row_id(turn.as_str())?, native_item.as_str(), saved_tool_id],
-    )?;
-    Ok(())
-}
-
 /// Restore the Stop fence for answers that must wait for a later invocation.
 pub fn stopped_sources(
     connection: &Connection,
@@ -182,89 +182,10 @@ pub fn record(
     display::record(connection, session_id, id)
 }
 
-/// Find a question by its exact owner and operation-derived key.
-pub fn has_owned_question(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM question WHERE id = ?1 AND exchange_id = ?2)",
-        params![display::stored_id(session_id, id), row_id(exchange_id)?],
-        |row| row.get(0),
-    )?)
-}
-
-/// Append a discussion message under its original question owner.
-pub fn discuss(
-    connection: &Connection,
-    session_id: &str,
-    question: &QuestionRecord,
-    message: &QuestionMessage,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    save_display_message(
-        connection,
-        session_id,
-        &question.id,
-        message,
-        question.content.revision,
-        occurred_at_ms,
-    )
-}
-
-/// Retain the originating workflow and the first revision of a question.
-#[derive(Debug)]
-pub struct Opening {
-    pub task_id: Option<String>,
-    pub phase: Option<TaskPhase>,
-    pub requirement: QuestionRequirement,
-    pub delivery: QuestionDelivery,
-    pub content: QuestionContent,
-}
-
-/// Introduce a question under its validated session and exchange.
-pub fn open(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-    opening: &Opening,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    require_transaction(connection)?;
-    ensure!(
-        opening.content.revision == 1,
-        "question must open at revision 1"
-    );
-    save_display_opening(
-        connection,
-        session_id,
-        exchange_id,
-        id,
-        opening,
-        occurred_at_ms,
-    )?;
-    connection.execute(
-        "UPDATE question SET task_id = ?2, task_phase = ?3, delivery = ?4 WHERE id = ?1",
-        params![
-            display::stored_id(session_id, id),
-            opening.task_id,
-            opening
-                .phase
-                .map(|phase| serde_json::to_string(&phase))
-                .transpose()?,
-            StateCode(opening.delivery)
-        ],
-    )?;
-    Ok(())
-}
-
 /// Attach questions to the exact native tool row as it commits.
 pub fn position_for_tool(
     connection: &Connection,
-    turn: super::turn::TurnOwner<'_>,
+    turn: super::turn::TurnKey<'_>,
     native_item: &str,
     tool_call_id: i64,
 ) -> Result<()> {
@@ -283,77 +204,24 @@ pub fn position_for_tool(
     Ok(())
 }
 
-/// Persist a revised question and retain its previous wording for prepared replies.
-pub fn revise(connection: &Connection, session_id: &str, question: &QuestionRecord) -> Result<()> {
-    display::revise(connection, session_id, &question.id, &question.content)?;
-    connection.execute(
-        "UPDATE question SET previous_content_json = ?2 WHERE id = ?1",
-        params![
-            display::stored_id(session_id, &question.id),
-            serde_json::to_string(&question.previous)?
-        ],
-    )?;
-    Ok(())
-}
-
-/// Resolve a guarded pending question row after its answer message commits.
-pub fn settle(connection: &Connection, session_id: &str, question: &QuestionRecord) -> Result<()> {
-    let resolution = match &question.resolution {
-        QuestionResolution::Pending => crate::bail!("question resolution is still pending"),
-        QuestionResolution::Answered { answer, message_id } => {
-            let selected_option_id = match answer {
-                QuestionAnswer::Selected {
-                    option_id,
-                    feedback,
-                } => {
-                    connection.execute(
-                        "UPDATE question SET answer_feedback = ?2 WHERE id = ?1",
-                        params![display::stored_id(session_id, &question.id), feedback],
-                    )?;
-                    Some(option_id.clone())
-                }
-                QuestionAnswer::Other { .. } => None,
-            };
-            display::Resolution::Answered {
-                source: display::ResolutionSource::User,
-                selected_option_id,
-                answer_message_id: message_id.clone(),
-                opening_exchange_id: None,
-            }
-        }
-        QuestionResolution::Dismissed => {
-            display::Resolution::Dismissed(display::ResolutionSource::User)
-        }
-        QuestionResolution::Withdrawn { reason } => display::Resolution::Withdrawn(reason.clone()),
-        QuestionResolution::Retired { reason } => display::Resolution::Retired(reason.clone()),
-    };
-    display::resolve(
-        connection,
-        session_id,
-        &question.id,
-        question.content.revision,
-        &resolution,
-    )
-}
-
 /// Retire the pending questions and interaction gate of the addressed exchange.
 pub fn retire_for_exchange(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
     reason: &str,
 ) -> Result<()> {
     require_transaction(connection)?;
-    let exchange_id = row_id(owner.exchange_id)?;
+    let exchange_id = row_id(exchange_key.exchange_id)?;
     let cleared = connection.execute(
         "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
          WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
-        params![owner.session_id, exchange_id],
+        params![exchange_key.session_id, exchange_id],
     )?;
     let retired = display::retire_pending_for_exchange(connection, exchange_id, reason)?;
     if cleared != 0 || retired != 0 {
         connection.execute(
             "UPDATE session SET question_revision = question_revision + 1 WHERE id = ?1",
-            [owner.session_id],
+            [exchange_key.session_id],
         )?;
     }
     Ok(())
@@ -381,31 +249,6 @@ pub fn require_transaction(connection: &Connection) -> Result<()> {
         "question mutation requires a write transaction"
     );
     Ok(())
-}
-
-fn save_display_opening(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-    opening: &Opening,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    let (question_set_id, ordinal) = id.operation_group().unwrap_or((id.as_str(), 0));
-    display::open(
-        connection,
-        display::QuestionOpening {
-            session_id,
-            exchange_id: row_id(exchange_id)?,
-            id,
-            question_set_id,
-            ordinal,
-            display_at_ms: occurred_at_ms,
-            requirement: opening.requirement,
-            allow_freeform: true,
-            content: &opening.content,
-        },
-    )
 }
 
 fn save_display_message(
@@ -440,6 +283,9 @@ fn save_display_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_exchange::question::{
+        AnswerRoute, QuestionContent, QuestionRequirement, QuestionResolution,
+    };
 
     #[test]
     fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
@@ -447,16 +293,18 @@ mod tests {
         let transaction = connection.transaction()?;
         let exchange = fixture_exchange(&transaction)?;
         let id = QuestionId::try_from("required".to_owned())?;
-        open(
-            &transaction,
-            "source",
-            exchange.as_str(),
-            &id,
-            &Opening {
+        let questions = QuestionTransaction::new(transaction, "source");
+        questions.add_question(
+            &QuestionRecord {
+                id: id.clone(),
+                exchange_id: exchange,
+                previous: Vec::new(),
+                discussion: Vec::new(),
+                resolution: QuestionResolution::Pending,
                 task_id: Some("task".to_owned()),
                 phase: None,
                 requirement: QuestionRequirement::Required,
-                delivery: QuestionDelivery::ToolResult,
+                answer_route: AnswerRoute::ToolResult,
                 content: QuestionContent {
                     revision: 1,
                     header: "Scope".to_owned(),
@@ -466,6 +314,8 @@ mod tests {
             },
             2,
         )?;
+        questions.commit()?;
+        let transaction = connection.transaction()?;
         assert!(
             record(&transaction, "source", &id)?
                 .context("missing pending question")?
@@ -473,7 +323,7 @@ mod tests {
         );
         retire_task_questions(&transaction, "source", "task")?;
         let retired = record(&transaction, "source", &id)?.context("missing retired question")?;
-        assert_eq!(retired.delivery, QuestionDelivery::ToolResult);
+        assert_eq!(retired.answer_route, AnswerRoute::ToolResult);
         assert!(matches!(
             retired.resolution,
             QuestionResolution::Retired { .. }

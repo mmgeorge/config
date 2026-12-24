@@ -15,8 +15,8 @@ function M.new(workspace, current, changed)
   local rows = {}
   local failure
   local revision = 0
-  ---@class ForgeProviderFeatureController
-  local controller = {}
+  ---@class ForgeProviderFeatures
+  local features = {}
 
   local function finish(problem)
     if not current() then return end
@@ -25,7 +25,7 @@ function M.new(workspace, current, changed)
     changed()
   end
 
-  function controller.load()
+  function features.load()
     revision = revision + 1
     local request = revision
     rpc.settings_get(nil, { workspace = workspace, provider_features_only = true }, function(result, problem)
@@ -36,7 +36,7 @@ function M.new(workspace, current, changed)
   end
 
   ---@param page ForgePickerPage
-  function controller.populate(page)
+  function features.populate(page)
     page.empty_text = failure or "Loading provider settings…"
     for _, row in ipairs(rows) do
       local feature = row.feature
@@ -47,7 +47,7 @@ function M.new(workspace, current, changed)
       local toggle = type(value) == "boolean"
       if not toggle then value = tostring(value) end
       local status = ("Saved %s · Running %s"):format(display(row.saved), display(row.running))
-      local timing = managed and "The provider manages this feature." or "Changes take effect after restarting the Forge host."
+      local timing = managed and "The provider manages this feature." or "Restart the Forge host to use the saved setting."
       page.option_list[#page.option_list + 1] = {
         id = id, label = feature.label, section = row.section,
         fields = { {
@@ -60,7 +60,7 @@ function M.new(workspace, current, changed)
     end
   end
 
-  return controller
+  return features
 end
 
 return M

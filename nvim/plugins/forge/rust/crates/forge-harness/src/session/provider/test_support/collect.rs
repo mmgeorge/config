@@ -41,14 +41,14 @@ impl ProviderTestSession {
             )?,
         ));
         let permissions = Arc::new(
-            crate::session::provider::approval::PermissionCoordinator::new(permission_store),
+            crate::session::provider::approval::Approvals::new(permission_store),
         );
         Self::with_permissions(registration, permissions, directory)
     }
 
     fn with_permissions(
         registration: forge_provider_api::registry::RegisteredProvider,
-        permissions: Arc<crate::session::provider::approval::PermissionCoordinator>,
+        permissions: Arc<crate::session::provider::approval::Approvals>,
         directory: Arc<tempfile::TempDir>,
     ) -> crate::error::Result<Self> {
         let provider = Arc::new(crate::session::provider::Provider::new(
@@ -63,12 +63,7 @@ impl ProviderTestSession {
         })
     }
 
-    /// Get the production provider interface for journal reconciliation.
-    pub fn as_provider(&self) -> &crate::session::provider::Provider {
-        self.provider.as_ref()
-    }
-
-    /// Clone the production bridge for service or controller test constructors.
+    /// Share the provider with the session under test.
     pub fn provider_handle(&self) -> Arc<crate::session::provider::Provider> {
         self.provider.clone()
     }

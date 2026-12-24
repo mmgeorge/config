@@ -21,6 +21,12 @@ impl From<QuestionId> for String {
     }
 }
 
+impl std::borrow::Borrow<str> for QuestionId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl QuestionId {
     /// Get the transport representation of this identity.
     pub fn as_str(&self) -> &str {

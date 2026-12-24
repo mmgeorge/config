@@ -8,7 +8,7 @@ use forge_provider_api::{
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     provider::Provider,
     session::{ModelSelection, PromptRequest, SessionRequest},
-    turn_control::{HostTurnStatus, TurnControl},
+    turn_control::TurnControl,
 };
 use std::sync::{
     Arc,
@@ -53,18 +53,8 @@ impl TurnControl for Authority {
     ) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        std::future::pending().await
-    }
-    async fn status(
-        &self,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<HostTurnStatus, ProviderError> {
-        Ok(HostTurnStatus {
-            replay_safe: true,
-            cancelled: false,
-            error: None,
-        })
+    fn is_cancelled(&self, _: &forge_provider_api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -81,7 +71,7 @@ pub(crate) fn context(id: &str) -> OperationContext {
 
 pub(crate) struct AcceptedReceipt {
     pub(crate) id: forge_provider_api::SubmissionId,
-    pub(crate) attempt: forge_provider_api::DeliveryAttemptId,
+    pub(crate) attempt: forge_provider_api::SendAttemptId,
     pub(crate) accepted: AtomicU64,
 }
 
@@ -90,7 +80,7 @@ impl forge_provider_api::submission::InputReceipt for AcceptedReceipt {
     fn id(&self) -> &forge_provider_api::SubmissionId {
         &self.id
     }
-    fn attempt_id(&self) -> Result<forge_provider_api::DeliveryAttemptId, ProviderError> {
+    fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
         Ok(self.attempt.clone())
     }
     async fn record_sending(
@@ -120,7 +110,7 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
     configuration: SessionConfiguration,
     receipt: Arc<R>,
 ) -> PromptRequest {
-    let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
+    let (send, _) = forge_provider_api::submission::SendReporter::channel(
         binding.clone(),
         scope.clone(),
         receipt.id().clone(),
@@ -128,11 +118,8 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
     );
     let authority = Arc::new(Authority);
     PromptRequest {
-        thread_id: (scope).thread_id.clone(),
-        turn_id: (scope)
-            .turn_id()
-            .expect("admitted scope has a nonempty host turn identity"),
-
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id.clone(),
         scope,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
@@ -149,7 +136,7 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
         input: forge_provider_api::forge::TurnInput::user(forge_provider_api::PromptInput::Text(
             "never dispatch".into(),
         )),
-        dispatch,
+        send,
         recovered_inputs: Vec::new(),
         context: Default::default(),
         attachments: Default::default(),

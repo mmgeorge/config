@@ -205,7 +205,7 @@ fn capability() -> ProviderCapability {
         },
         native_steer: true,
         native_turn_rollback: true,
-        native_conversation_rewind: true,
+        native_thread_rewind: true,
         model_selection: true,
         effort_selection: true,
         permission_control: true,

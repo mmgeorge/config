@@ -2,7 +2,8 @@
 
 use crate::Result;
 use crate::ensure;
-use forge_provider_api::{Compaction, CompactionState, ProviderFailureKind, ProviderPhase};
+use forge_exchange::timeline::compaction::{compaction_context_tokens, compaction_detail};
+use forge_provider_api::{Compaction, CompactionState, ProviderErrorKind, ProviderPhase};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::super::{
@@ -10,7 +11,7 @@ use super::super::{
     identity::{read_optional_id, row_id},
     state_code::StateCode,
 };
-use super::ExistingCompactionOwner;
+use super::CompactionConflictError;
 use super::Scope;
 use sha2::{Digest, Sha256};
 
@@ -86,11 +87,11 @@ pub(super) fn open(
     scope: Scope<'_>,
     item_id: &str,
     compaction: &Compaction,
-    observed_at_ms: i64,
+    event_at_ms: i64,
     turn_restarted: bool,
 ) -> Result<i64> {
     validate(connection, compaction)?;
-    let facts = Facts::prepare(scope, item_id, None, compaction)?;
+    let facts = CompactionColumns::encode(scope, item_id, None, compaction)?;
     let (tokens_before, tokens_after) = facts.context_tokens.unzip();
     let changed = connection.execute(
         "INSERT INTO compaction (session_id, exchange_id, turn_id, item_id,
@@ -108,7 +109,7 @@ pub(super) fn open(
             item_id,
             compaction.thread_id,
             compaction.id,
-            observed_at_ms,
+            event_at_ms,
             compaction.started_at_ms,
             compaction.completed_at_ms,
             StateCode(compaction.state),
@@ -127,7 +128,7 @@ pub(super) fn open(
             facts.summary.as_ref().map(|body| &body.1),
         ],
     )?;
-    ensure!(changed == 1, ExistingCompactionOwner);
+    ensure!(changed == 1, CompactionConflictError);
     Ok(connection.last_insert_rowid())
 }
 
@@ -137,7 +138,7 @@ pub(super) fn update(
     scope: Scope<'_>,
     previous: &Compaction,
     compaction: &Compaction,
-    observed_at_ms: i64,
+    event_at_ms: i64,
     turn_restarted: bool,
 ) -> Result<()> {
     validate(connection, compaction)?;
@@ -149,7 +150,7 @@ pub(super) fn update(
         return Ok(());
     }
     let stream_key = format!("{}:{}", compaction.thread_id, compaction.id);
-    let facts = Facts::prepare(scope, &stream_key, Some(previous), compaction)?;
+    let facts = CompactionColumns::encode(scope, &stream_key, Some(previous), compaction)?;
     let (tokens_before, tokens_after) = facts.context_tokens.unzip();
     let changed = connection.execute(
         "UPDATE compaction SET observed_at_ms = MAX(observed_at_ms, ?5), started_at_ms = ?6,
@@ -164,7 +165,7 @@ pub(super) fn update(
            AND started_at_ms IS ?21 AND completed_at_ms IS ?22",
         params![
             scope.session_id, scope.exchange_id.map(row_id).transpose()?, compaction.thread_id,
-            compaction.id, observed_at_ms, compaction.started_at_ms, compaction.completed_at_ms,
+            compaction.id, event_at_ms, compaction.started_at_ms, compaction.completed_at_ms,
             StateCode(compaction.state), compaction.manual, turn_restarted, facts.result_json,
             facts.visible, tokens_before, tokens_after, facts.provider_explanation,
             facts.detail.as_ref().map(|body| &body.0.stream_id),
@@ -183,7 +184,7 @@ pub(super) fn update(
     Ok(())
 }
 
-struct Facts {
+struct CompactionColumns {
     result_json: String,
     visible: bool,
     context_tokens: Option<(u64, u64)>,
@@ -192,14 +193,13 @@ struct Facts {
     summary: Option<(StreamRange, String)>,
 }
 
-impl Facts {
-    fn prepare(
+impl CompactionColumns {
+    fn encode(
         scope: Scope<'_>,
         stream_key: &str,
         previous: Option<&Compaction>,
         compaction: &Compaction,
     ) -> Result<Self> {
-        let display = (scope.capture)(compaction);
         let mut result = compaction.result.clone();
         let summary = result.summary_content.take();
         let summary = if previous
@@ -215,15 +215,20 @@ impl Facts {
             visible: scope.exchange_id.is_none()
                 || compaction.state != CompactionState::Unconfirmed
                 || !result.error.is_some_and(|error| {
-                    error.kind() == ProviderFailureKind::Cancelled
+                    error.kind() == ProviderErrorKind::Cancelled
                         && error.phase() == ProviderPhase::Interruption
                 }),
-            context_tokens: display.context_tokens,
+            context_tokens: compaction_context_tokens(compaction),
             provider_explanation: result
                 .provider_explanation
                 .as_ref()
                 .map(ToString::to_string),
-            detail: retain_text(scope.session_id, stream_key, "detail", display.detail),
+            detail: retain_text(
+                scope.session_id,
+                stream_key,
+                "detail",
+                compaction_detail(compaction),
+            ),
             summary,
         })
     }

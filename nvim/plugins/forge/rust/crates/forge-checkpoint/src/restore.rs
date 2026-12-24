@@ -254,12 +254,11 @@ pub struct RestoreJournal {
 ///
 /// A restore writes its journal before the first file changes and marks it complete only after
 /// the conversation rewind commits, so an incomplete journal alone cannot tell a running restore
-/// from one that stopped part-way. A session's owner lives in one process, so a claim held in this
-/// process is the evidence that its restore is still running.
+/// from one that stopped part-way. A session runs in one process. A restore claim in that process shows the restore is still active.
 static RUNNING_RESTORE_CLAIMS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
     LazyLock::new(Default::default);
 
-/// Mark one session's restore journal as owned by a restore that is still running.
+/// Keep the session's restore journal marked active while the restore runs.
 ///
 /// The restore holds the claim from before its first file write until its outcome commits or
 /// fails; dropping it leaves an incomplete journal to read as interrupted.

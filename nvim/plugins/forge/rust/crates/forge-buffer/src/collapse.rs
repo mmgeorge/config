@@ -1,4 +1,4 @@
-//! Projects compact container signatures as real text while retaining source block identities.
+//! Collapse container bodies while preserving source block identities.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,7 @@ use crate::text::BufferText;
 
 /// Applies body visibility to folds with a compact suffix and repairs enclosing native endpoints.
 /// Container rows must occupy individual blocks. Explicit choices override the fold's default.
-pub fn project(
+pub fn apply(
     mut block: Vec<BufferBlock>,
     state: &HashMap<FoldId, bool>,
 ) -> Result<Vec<BufferBlock>, ContractError> {
@@ -19,8 +19,8 @@ pub fn project(
         .map(|(index, block)| (block.id.clone(), index))
         .collect();
     let mut container = Vec::new();
-    for (opening, owner) in block.iter().enumerate() {
-        for fold in &owner.metadata.fold {
+    for (opening, header) in block.iter().enumerate() {
+        for fold in &header.metadata.fold {
             let Some(suffix) = &fold.collapsed_suffix else {
                 continue;
             };
@@ -34,7 +34,7 @@ pub fn project(
                 .and_then(|anchor| index.get(&anchor.block))
                 .copied()
                 .unwrap_or(opening);
-            if owner.text.row_count() != 1 || opening >= boundary || heading > opening {
+            if header.text.row_count() != 1 || opening >= boundary || heading > opening {
                 return Err(ContractError(
                     "collapse requires individual ordered container rows",
                 ));
@@ -49,7 +49,7 @@ pub fn project(
                     id: fold.id.clone(),
                     closed,
                     opening: BlockAnchor {
-                        block: owner.id.clone(),
+                        block: header.id.clone(),
                         position: fold.start,
                     },
                 },
@@ -60,14 +60,14 @@ pub fn project(
     container.sort_by_key(|(heading, _, end, _, collapse)| (end - heading, collapse.id.clone()));
     let mut retained = vec![true; block.len()];
     for (heading, opening, boundary, suffix, collapse) in &container {
-        for owner in &mut block[*heading..*boundary] {
-            owner.metadata.collapse.push(collapse.clone());
+        for block in &mut block[*heading..*boundary] {
+            block.metadata.collapse.push(collapse.clone());
         }
         if collapse.closed {
             retained[opening + 1..*boundary].fill(false);
-            let owner = &mut block[*opening];
-            let text = format!("{}{}", owner.text.row(0).unwrap_or(""), suffix);
-            owner.text = BufferText::from_rows([text.as_str()])?;
+            let header = &mut block[*opening];
+            let text = format!("{}{}", header.text.row(0).unwrap_or(""), suffix);
+            header.text = BufferText::from_rows([text.as_str()])?;
         }
     }
     let mut previous = Vec::with_capacity(block.len());
@@ -80,23 +80,23 @@ pub fn project(
     }
     let endpoint: Vec<_> = block
         .iter()
-        .map(|owner| BlockAnchor {
-            block: owner.id.clone(),
+        .map(|block| BlockAnchor {
+            block: block.id.clone(),
             position: TextPosition {
-                row: owner.text.row_count(),
+                row: block.text.row_count(),
                 column: 0,
             },
         })
         .collect();
-    for (position, owner) in block.iter_mut().enumerate() {
+    for (position, block) in block.iter_mut().enumerate() {
         if !retained[position] {
             continue;
         }
-        owner
+        block
             .metadata
             .fold
             .retain(|fold| fold.collapsed_suffix.is_none());
-        for fold in &mut owner.metadata.fold {
+        for fold in &mut block.metadata.fold {
             let end = index[&fold.end.block] + usize::from(fold.end.position.row > 0);
             let Some(last) = end.checked_sub(1).and_then(|end| previous[end]) else {
                 return Err(ContractError("native fold has no visible endpoint"));

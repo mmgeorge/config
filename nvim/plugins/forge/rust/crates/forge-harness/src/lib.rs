@@ -22,7 +22,7 @@ pub use error::HarnessError;
 /// Typed file attachments captured independently of prompt text.
 pub mod attachment;
 
-pub mod generation;
+pub mod background;
 
 pub(crate) use forge_protocol::codec;
 

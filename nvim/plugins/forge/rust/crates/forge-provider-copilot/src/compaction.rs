@@ -1,4 +1,3 @@
-use super::turn::CopilotTurnEvent;
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderEventSink, SanitizedMessage};
 use forge_provider_api::{Compaction, CompactionState};
 use std::sync::Arc;
@@ -64,7 +63,7 @@ impl CompactionSubscription {
     }
 }
 
-/// Owns the SDK notification reader and its active and background delivery lanes.
+/// Own the SDK subscription that publishes compaction notifications.
 pub struct CompactionMonitor {
     /// Maps manual RPC results and native notifications onto their owning row.
     pub manual: Arc<Mutex<ManualCompactionMap>>,
@@ -75,9 +74,8 @@ pub struct CompactionMonitor {
 impl CompactionMonitor {
     /// Subscribe before the owning session begins processing prompts.
     pub fn new(
-        session: &std::sync::Arc<super::handle::CopilotSession>,
+        session: &std::sync::Arc<super::thread::CopilotThread>,
         subscription_state: CompactionSubscription,
-        turn_event: Arc<CopilotTurnEvent>,
         harness_session_id: String,
     ) -> Self {
         let subscription = crate::events::stream::SessionEventStream::new(
@@ -85,24 +83,20 @@ impl CompactionMonitor {
             |event| {
                 crate::events::decode::compaction_event(event)
             },
-            harness_session_id.clone(),
+            harness_session_id,
         );
         Self::from_stream(
             subscription,
-            session.inner.id().to_string(),
+            session.sdk_session.id().to_string(),
             subscription_state,
-            turn_event,
-            harness_session_id,
         )
     }
 
-    /// Own subscription delivery and collection independently of the native session handle.
+    /// Own the subscription reader independently of the native session handle.
     fn from_stream(
         mut subscription: crate::events::stream::SessionEventStream,
-        thread_id: String,
+        native_session_id: String,
         subscription_state: CompactionSubscription,
-        _turn_event: Arc<CopilotTurnEvent>,
-        _harness_session_id: String,
     ) -> Self {
         let manual = Arc::clone(&subscription_state.manual);
         let correlation = Arc::clone(&manual);
@@ -114,8 +108,8 @@ impl CompactionMonitor {
                     let event = match subscription.recv().await {
                         Ok(event) => event,
                         Err(_) => {
-                            sink.fail(forge_provider_api::events::EventDeliveryError::Execution(
-                                forge_provider_api::ExecutionFault::EventStreamClosed,
+                            sink.fail(forge_provider_api::events::EventSendError::Execution(
+                                forge_provider_api::ExecutionError::EventStreamClosed,
                             ));
                             return;
                         }
@@ -126,7 +120,7 @@ impl CompactionMonitor {
                     if event.agent_id.is_some() {
                         continue;
                     }
-                    let event_thread = thread_id.as_str();
+                    let event_thread = native_session_id.as_str();
                     let mut state = subscription_state.state.lock().await;
                     let previous = state.get(event_thread);
                     let update = if event.event_type == "session.compaction_summarized" {
@@ -181,7 +175,7 @@ impl CompactionMonitor {
             subscription.close().await.map_err(|_| {
                 native_failure(
                     forge_provider_api::ProviderOperation::ThreadClose,
-                    forge_provider_api::ProviderFailureKind::Runtime,
+                    forge_provider_api::ProviderErrorKind::Runtime,
                 )
             })
         });
@@ -192,7 +186,7 @@ impl CompactionMonitor {
         }
     }
 
-    /// Stop delivery and join both the monitor and its owned SDK subscription reader.
+    /// Stop publishing and join the monitor and its SDK subscription reader.
     pub async fn shutdown(&mut self) -> Result<(), ProviderError> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -203,7 +197,7 @@ impl CompactionMonitor {
         let result = task.await.map_err(|_| {
             native_failure(
                 forge_provider_api::ProviderOperation::ThreadClose,
-                forge_provider_api::ProviderFailureKind::Runtime,
+                forge_provider_api::ProviderErrorKind::Runtime,
             )
         });
         self.task.take();
@@ -221,7 +215,7 @@ impl Drop for CompactionMonitor {
 
 fn native_failure(
     operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderFailureKind,
+    kind: forge_provider_api::ProviderErrorKind,
 ) -> ProviderError {
-    ProviderError::from(forge_provider_api::ProviderFailure::new(operation, kind))
+    ProviderError::from(forge_provider_api::ProviderOperationError::new(operation, kind))
 }

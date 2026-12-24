@@ -58,9 +58,9 @@ T["issue_snapshot"] = function()
   eq(load(path), nil)
 
   local original_open, original_stat, original_decode = vim.uv.fs_open, vim.uv.fs_stat, vim.json.decode
-  vim.uv.fs_open = function() error("completion opened a file") end
-  vim.uv.fs_stat = function() error("completion performed a filesystem stat") end
-  vim.json.decode = function() error("completion decoded JSON") end
+  vim.uv.fs_open = function() error("suggestion opened a file") end
+  vim.uv.fs_stat = function() error("suggestion performed a filesystem stat") end
+  vim.json.decode = function() error("suggestion decoded JSON") end
   local query_ok, query_failure = pcall(function()
     local items = index.search(repo, "first")
     assert(#items == 1 and items[1].number == 7)
@@ -74,7 +74,7 @@ T["issue_snapshot"] = function()
   assert(query_ok, query_failure)
 
   publish(path, "Watcher replacement")
-  wait_until(function() return #index.search(repo, "watcher") == 1 end, "atomic publication did not reload completion", { timeout_ms = 2000 })
+  wait_until(function() return #index.search(repo, "watcher") == 1 end, "atomic publication did not reload suggestion", { timeout_ms = 2000 })
   eq(index.cached_title(repo, 7), "Watcher replacement")
   local temporary = path .. ".next"
   vim.fn.writefile({ "invalid JSON" }, temporary)

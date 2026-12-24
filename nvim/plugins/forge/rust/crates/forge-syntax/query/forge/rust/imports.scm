@@ -3,7 +3,7 @@
   argument: (_) @import.tree
   (#set! qualified)
   (#set! summary.ignore)
-  (#set! projection.group)
+  (#set! overview.group)
   (#set! contract.public_only)
   (#set! group_self "self")) @import
 
@@ -26,7 +26,7 @@
   name: (identifier) @import.name @import.position
   alias: (identifier)? @import.alias
   (#set! index.namespace)
-  (#set! contract.ignore) (#set! projection.group)) @import @import.leaf
+  (#set! contract.ignore) (#set! overview.group)) @import @import.leaf
 
 (mod_item name: (identifier) @module.name body: (_)? @module.body) @module
 

@@ -37,7 +37,8 @@ pub struct HostInitialize {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_config_cache_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub status_delivery_timing: bool,
+    #[serde(rename = "status_delivery_timing")]
+    pub status_send_timing: bool,
 }
 
 impl HostInitialize {
@@ -95,7 +96,7 @@ pub struct InitializeSession {
     #[serde(default, deserialize_with = "services_only")]
     pub services_only: bool,
     #[serde(flatten)]
-    pub initialize: forge_harness::session::state::InitializeRequest,
+    pub initialize: forge_harness::session::InitializeRequest,
 }
 
 impl RpcRequest for InitializeSession {
@@ -106,7 +107,7 @@ impl RpcRequest for InitializeSession {
 /// Service-only initialization may succeed without opening a session.
 #[derive(Deserialize)]
 pub struct SessionOpening {
-    pub session: Option<forge_harness::session::HarnessSession>,
+    pub session: Option<forge_harness::session::SessionInfo>,
 }
 
 /// Request the first page or continue the same repository revision snapshot.

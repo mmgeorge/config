@@ -14,7 +14,7 @@ end
 
 ---Restore the initial virtual line after the replica restores its saved viewport.
 ---@param session table
-function M.after_commit(session)
+function M.refresh_first_timestamp(session)
   if not session.show_first_timestamp then return end
   session.show_first_timestamp = nil
   for _, window in ipairs(vim.fn.win_findbuf(session.buffer)) do M.show_first(window) end
@@ -69,7 +69,7 @@ function M.set_visible(session, enabled)
   end
   if not session.timestamps or not next(session.timestamps) or not vim.api.nvim_buf_is_valid(session.buffer) then return end
   refresh(session)
-  M.after_commit(session)
+  M.refresh_first_timestamp(session)
   watch(session)
 end
 

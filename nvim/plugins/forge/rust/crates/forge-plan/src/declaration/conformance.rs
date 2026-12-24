@@ -126,11 +126,11 @@ pub fn declaration_mismatch(
     path: &str,
     name: &str,
     expected: &str,
-    observed: &str,
+    implemented: &str,
     finding: &str,
 ) -> Result<crate::verification::DeclarationMismatch> {
     let mut patch = Vec::new();
-    crate::revision::write_file(path, path, Some(expected), Some(observed), &mut patch)?;
+    crate::revision::write_file(path, path, Some(expected), Some(implemented), &mut patch)?;
     Ok(crate::verification::DeclarationMismatch {
         path: path.into(),
         name: name.into(),

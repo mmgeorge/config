@@ -65,8 +65,8 @@ local M = {}
 ---@field diff_view? ForgeGithubDiffViewOptions
 ---@field more boolean
 
----@alias ForgeRepoSourceDelivery {diff_view?:ForgeGithubDiffViewOptions, patch?:ForgeGithubBufferPatch, state:ForgeRepoBodyState, more:boolean}
----@alias ForgeRepoSourceResult ForgeRepoSourceOpen|ForgeRepoSourceDelivery|ForgeRepoSourceSnapshot|{closed:boolean}
+---@alias ForgeRepoSourceReply {diff_view?:ForgeGithubDiffViewOptions, patch?:ForgeGithubBufferPatch, state:ForgeRepoBodyState, more:boolean}
+---@alias ForgeRepoSourceResult ForgeRepoSourceOpen|ForgeRepoSourceReply|ForgeRepoSourceSnapshot|{closed:boolean}
 
 ---@alias ForgeRepoWalkthroughRequest
 ---| {operation:"open", document:string, workspace:string, inventory?:boolean}
@@ -316,8 +316,8 @@ local M = {}
 ---| {operation:"about_message", document:string, text:string}
 ---@alias ForgeRepoContextResult {kind:"commit", oid:string}|{kind:"pull_request"|"about"}|{kind:"issues", text:string}|ForgeRepoWriteReceipt|ForgeRepoSourceOpen|ForgeWorktreeList|ForgeCheckout|ForgeWorktreeRemoval
 ---@alias ForgeRepoNavigation {input:ForgeRepoStatusInput, forward:boolean}
----@alias ForgeRepoNavigationEffect {document:string, revision:integer, view:string, sequence:integer, id:string, kind:string, location:ForgeRepoLocation}
----@alias ForgeRepoNavigationResult {effect?:ForgeRepoNavigationEffect, body?:ForgeRepoBody, more:boolean}
+---@alias ForgeRepoCursorMove {document:string, revision:integer, view:string, sequence:integer, id:string, kind:string, location:ForgeRepoLocation}
+---@alias ForgeRepoNavigationResult {effect?:ForgeRepoCursorMove, body?:ForgeRepoBody, more:boolean}
 
 ---@alias ForgeRepoThreadScope
 ---| {kind:"status", workspace:string, base:string, checkout?:string}

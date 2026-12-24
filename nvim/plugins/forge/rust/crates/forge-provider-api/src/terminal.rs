@@ -29,7 +29,7 @@ impl std::error::Error for TerminalInventoryError {}
 
 /// Provider-owned shells whose lifetime is independent of a Harness exchange.
 ///
-/// A provider without terminal inventory reports `UnsupportedCapability` instead of an
+/// A provider without terminal inventory reports `UnsupportedCapabilityError` instead of an
 /// inventory, so unsupported, opening, empty, and failed reads stay distinguishable.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct TerminalInventory {
@@ -41,7 +41,7 @@ pub struct TerminalInventory {
 
 impl TerminalInventory {
     /// Report a complete inventory of the observed shells.
-    pub fn observed(terminal: Vec<BackgroundTerminal>) -> Self {
+    pub fn complete(terminal: Vec<BackgroundTerminal>) -> Self {
         Self {
             terminal,
             complete: true,

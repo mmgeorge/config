@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::projects::{FieldValue as ObservedValue, Projects};
+use super::projects::{FieldValue, Projects};
 use super::review_mutation::invalid;
 use super::{
     ApiRequest, ApiResponse, GithubClient, GraphQuery, GraphResponse, MutationVariables,
@@ -12,7 +12,7 @@ use super::{
 };
 use crate::model::GithubRepositoryId;
 use crate::queue::{RemoteOperation, RemoteScope};
-use crate::remote::RemoteFailure;
+use crate::remote::RemoteError;
 
 const TARGET: &str = "query($id: ID!) {
   node(id: $id) {
@@ -46,16 +46,9 @@ enum Kind {
     Iteration,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SubmittedValue {
-    Scalar(String),
-    Options(Vec<String>),
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum FieldValue {
+enum FieldUpdate {
     Text(String),
     Number(f64),
     Date(String),
@@ -64,10 +57,10 @@ enum FieldValue {
     IterationId(String),
 }
 
-impl FieldValue {
-    fn matches(&self, observed: Option<&ObservedValue>) -> bool {
-        match (self, observed) {
-            (Self::Number(wanted), Some(ObservedValue::Scalar(value))) => {
+impl FieldUpdate {
+    fn matches(&self, remote_value: Option<&FieldValue>) -> bool {
+        match (self, remote_value) {
+            (Self::Number(wanted), Some(FieldValue::Scalar(value))) => {
                 value.parse::<f64>().ok() == Some(*wanted)
             }
             (
@@ -75,17 +68,17 @@ impl FieldValue {
                 | Self::Date(wanted)
                 | Self::SingleSelectOptionId(wanted)
                 | Self::IterationId(wanted),
-                Some(ObservedValue::Scalar(value)),
+                Some(FieldValue::Scalar(value)),
             ) => wanted == value,
-            (Self::MultiSelectOptionIds(wanted), Some(ObservedValue::Multiple(value))) => {
+            (Self::MultiSelectOptionIds(wanted), Some(FieldValue::Multiple(value))) => {
                 wanted.iter().collect::<HashSet<_>>() == value.iter().collect::<HashSet<_>>()
             }
             _ => false,
         }
     }
 
-    fn parse(kind: Kind, value: SubmittedValue) -> Result<Self, &'static str> {
-        use SubmittedValue::{Options, Scalar};
+    fn parse(kind: Kind, value: FieldValue) -> Result<Self, &'static str> {
+        use FieldValue::{Multiple, Scalar};
         match (kind, value) {
             (Kind::Text, Scalar(value)) => Ok(Self::Text(value)),
             (Kind::Number, Scalar(value)) => value
@@ -103,7 +96,7 @@ impl FieldValue {
                 Ok(Self::SingleSelectOptionId(identifier(value)?))
             }
             (Kind::Iteration, Scalar(value)) => Ok(Self::IterationId(identifier(value)?)),
-            (Kind::MultiSelect, Options(options)) => {
+            (Kind::MultiSelect, Multiple(options)) => {
                 let ids = options
                     .into_iter()
                     .map(identifier)
@@ -116,7 +109,7 @@ impl FieldValue {
             (Kind::MultiSelect, Scalar(_)) => {
                 Err("Project multi-select requires an array of option IDs")
             }
-            (_, Options(_)) => Err("This project field requires a scalar value"),
+            (_, Multiple(_)) => Err("This project field requires a scalar value"),
         }
     }
 }
@@ -133,7 +126,7 @@ enum Operation {
     Set {
         item_id: String,
         field_id: String,
-        value: FieldValue,
+        value: FieldUpdate,
     },
     Clear {
         item_id: String,
@@ -214,7 +207,7 @@ impl TryFrom<ChangeRequest> for ProjectChange {
             (Action::Set, Some(item), Some(field), Some(kind), Some(value)) => Operation::Set {
                 item_id: identifier(item)?,
                 field_id: identifier(field)?,
-                value: FieldValue::parse(kind, value)?,
+                value: FieldUpdate::parse(kind, value)?,
             },
             (Action::Clear, Some(item), Some(field), _, None) => Operation::Clear {
                 item_id: identifier(item)?,
@@ -260,7 +253,7 @@ struct ChangeRequest {
     action: Action,
     field_id: Option<String>,
     kind: Option<Kind>,
-    value: Option<SubmittedValue>,
+    value: Option<FieldValue>,
 }
 
 #[derive(Serialize)]
@@ -321,7 +314,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         change: &ProjectChange,
-    ) -> Result<u64, RemoteFailure> {
+    ) -> Result<u64, RemoteError> {
         let target = GraphQuery {
             query: TARGET,
             variables: NodeVariables {
@@ -374,7 +367,7 @@ impl GithubClient {
             .await
         {
             Ok(Ok(result)) => {
-                owner.complete(crate::queue::RemoteCompletion::Confirmed)?;
+                owner.finish_known();
                 Ok(result)
             }
             Ok(Err(failure)) => Err(failure.into()),
@@ -402,18 +395,18 @@ impl ProjectChange {
         }
     }
 
-    pub(crate) fn retained_bytes(&self, baseline: Option<&ObservedValue>) -> usize {
+    pub(crate) fn retained_bytes(&self, baseline: Option<&FieldValue>) -> usize {
         let value_bytes = match &self.operation {
             Operation::Set {
-                value: FieldValue::MultiSelectOptionIds(ids),
+                value: FieldUpdate::MultiSelectOptionIds(ids),
                 ..
             } => ids.iter().map(|id| id.len()).sum(),
             Operation::Set {
                 value:
-                    FieldValue::Text(value)
-                    | FieldValue::Date(value)
-                    | FieldValue::SingleSelectOptionId(value)
-                    | FieldValue::IterationId(value),
+                    FieldUpdate::Text(value)
+                    | FieldUpdate::Date(value)
+                    | FieldUpdate::SingleSelectOptionId(value)
+                    | FieldUpdate::IterationId(value),
                 ..
             } => value.len(),
             Operation::Add { content_id } => content_id.len(),
@@ -424,8 +417,8 @@ impl ProjectChange {
             + value_bytes
             + self.operation.item_id().map_or(0, str::len)
             + match baseline {
-                Some(ObservedValue::Scalar(value)) => value.len(),
-                Some(ObservedValue::Multiple(ids)) => ids.iter().map(|id| id.len()).sum(),
+                Some(FieldValue::Scalar(value)) => value.len(),
+                Some(FieldValue::Multiple(ids)) => ids.iter().map(|id| id.len()).sum(),
                 None => 0,
             }
     }
@@ -433,8 +426,8 @@ impl ProjectChange {
     pub(crate) fn observe(
         &self,
         projects: &Projects,
-        baseline: Option<&ObservedValue>,
-    ) -> Result<ProjectEditOutcome, RemoteFailure> {
+        baseline: Option<&FieldValue>,
+    ) -> Result<ProjectEditOutcome, RemoteError> {
         use ProjectEditOutcome::{Applied, Conflict, Unchanged};
         if projects.content_id != self.content_id {
             return Err(invalid(
@@ -472,24 +465,24 @@ impl ProjectChange {
         projects: &Projects,
         item_id: &str,
         field_id: &str,
-        desired: Option<&FieldValue>,
-        baseline: Option<&ObservedValue>,
-    ) -> Result<ProjectEditOutcome, RemoteFailure> {
+        desired: Option<&FieldUpdate>,
+        baseline: Option<&FieldValue>,
+    ) -> Result<ProjectEditOutcome, RemoteError> {
         use ProjectEditOutcome::{Applied, Conflict, Unchanged};
-        let Some((project, observed_item)) = projects.membership(&self.project_id) else {
+        let Some((project, remote_item_id)) = projects.membership(&self.project_id) else {
             return Ok(Conflict);
         };
-        if item_id != observed_item {
+        if item_id != remote_item_id {
             return Ok(Conflict);
         }
         let field = project.field(field_id)?;
-        let observed = field.value.as_ref();
-        if desired.map_or(observed.is_none(), |value| value.matches(observed)) {
+        let remote_value = field.value.as_ref();
+        if desired.map_or(remote_value.is_none(), |value| value.matches(remote_value)) {
             return Ok(Applied {
                 item_id: item_id.to_owned(),
             });
         }
-        Ok(if field.same_value(observed, baseline) {
+        Ok(if field.same_value(remote_value, baseline) {
             Unchanged
         } else {
             Conflict
@@ -500,7 +493,7 @@ impl ProjectChange {
         &self,
         repository: &GithubRepositoryId,
         response: ApiResponse,
-    ) -> Result<u64, RemoteFailure> {
+    ) -> Result<u64, RemoteError> {
         let subject = if let Some(item_id) = self.operation.item_id() {
             let item = project_data::<Target<Item<Subject>>>(response)?.node;
             if item.id != item_id || item.project.id != self.project_id {
@@ -529,7 +522,7 @@ impl ProjectChange {
         &self,
         mutation_id: &str,
         receipt: Receipt,
-    ) -> Result<ProjectChangeResult, RemoteFailure> {
+    ) -> Result<ProjectChangeResult, RemoteError> {
         if receipt.client_mutation_id != mutation_id {
             return Err(invalid("GitHub did not confirm this project mutation"));
         }
@@ -552,7 +545,7 @@ impl ProjectChange {
     }
 }
 
-fn project_data<T: serde::de::DeserializeOwned>(response: ApiResponse) -> Result<T, RemoteFailure> {
+fn project_data<T: serde::de::DeserializeOwned>(response: ApiResponse) -> Result<T, RemoteError> {
     response
         .into_json::<GraphResponse<T>>()?
         .data

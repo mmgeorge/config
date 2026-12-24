@@ -19,7 +19,7 @@ pub struct AdapterProcesses {
     cancelled: watch::Receiver<bool>,
     deadline: Instant,
     output: crate::LiveCheckOutput,
-    owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
+    process_owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
     collection: Option<CheckCollection>,
 }
 
@@ -41,7 +41,7 @@ impl AdapterProcesses {
             cancelled,
             deadline,
             output: crate::LiveCheckOutput::new(),
-            owner: None,
+            process_owner: None,
             collection: None,
         }
     }
@@ -51,17 +51,13 @@ impl AdapterProcesses {
         &self.watchdog
     }
 
-    /// Attach the admitted source owner before any native process can start.
-    pub fn owner_bind(
+    /// Track each spawned child tree with the check that must collect it.
+    pub fn track_processes(
         mut self,
-        owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
+        process_owner: std::sync::Arc<dyn forge_process::process::ProcessOwner>,
+        collection: CheckCollection,
     ) -> Self {
-        self.owner = owner;
-        self
-    }
-
-    /// Report process tree cleanup to the containing check supervisor.
-    pub fn collection_bind(mut self, collection: CheckCollection) -> Self {
+        self.process_owner = Some(process_owner);
         self.collection = Some(collection);
         self
     }
@@ -77,7 +73,7 @@ impl AdapterProcesses {
         self.output.combined(text.as_bytes());
     }
 
-    /// Start an owned process with concurrent stdin delivery and stdout/stderr drainage.
+    /// Spawn a child and concurrently write stdin and read stdout and stderr.
     pub async fn spawn(&self, spec: ProcessSpec<'_>) -> Result<AdapterProcess, AdapterError> {
         self.spawn_with_stdout_format(spec, OutputFormat::default())
             .await
@@ -111,7 +107,7 @@ impl AdapterProcesses {
             .stderr(Stdio::piped());
         self.active()?;
         let mut child =
-            CheckChild::spawn_tracked(command, self.owner.clone(), self.collection.as_ref())
+            CheckChild::spawn_tracked(command, self.process_owner.clone(), self.collection.as_ref())
                 .map_err(AdapterError::Launch)?;
         let stdin = child.stdin.take();
         let mut stdout = child
@@ -215,7 +211,7 @@ impl AdapterProcesses {
         })
     }
 
-    /// Reject new work after the owner's cancellation or deadline.
+    /// Reject new processes after check cancellation or its deadline.
     pub(super) fn active(&self) -> Result<(), AdapterError> {
         if *self.cancelled.borrow() {
             return Err(AdapterError::Cancelled);
@@ -376,7 +372,7 @@ impl Drop for AdapterProcess {
     }
 }
 
-/// Observe owner cancellation or an abandoned process handle without polling.
+/// Wait for check cancellation or an abandoned process handle.
 async fn cancellation(cancelled: &mut watch::Receiver<bool>, stopped: &mut watch::Receiver<bool>) {
     loop {
         if *cancelled.borrow_and_update() || *stopped.borrow_and_update() {
@@ -484,7 +480,7 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let cancelled = cancellation(&mut receiver, &mut stopped);
         tokio::pin!(cancelled);
-        tokio::select! { biased; _ = &mut cancelled => panic!("owner has not cancelled"), _ = std::future::ready(()) => {} }
+        tokio::select! { biased; _ = &mut cancelled => panic!("check has not cancelled"), _ = std::future::ready(()) => {} }
         stop.send_replace(true);
         cancelled.await;
     }

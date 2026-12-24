@@ -9,10 +9,10 @@ mod objects;
 mod restore;
 
 pub use capture::{
-    GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths, text_patch, visit_cached_objects,
+    GitCheckpoint, checkpoint_diff, text_patch, visit_cached_objects,
 };
 pub use directory::capture_directory;
-pub use failure::CheckpointFailure;
+pub use failure::CheckpointCaptureError;
 pub use manifest::{CheckpointFile, CheckpointRecord};
 pub use objects::{
     FileStamp, ObjectLease, ObjectStore, handle_stamp, object_path, read_immutable_file,

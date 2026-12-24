@@ -10,7 +10,7 @@ use crate::writer::{GitWriteAction, GitWriteIntent, GitWriteService};
 pub struct WriteReservation {
     /// Single-use token scoped to the issuing writer.
     pub intent: String,
-    /// Operation identity assigned by the coordinator.
+    /// Operation identity assigned by the queue.
     pub operation_id: u64,
     /// Reservation timings including repository discovery.
     pub timing_us: BTreeMap<&'static str, u128>,
@@ -47,7 +47,7 @@ impl WriteReservations {
             .await?
             .context("workspace is not a Git repository")?;
         let repository_open_us = opening.elapsed().as_micros();
-        let intent = writer.prepare(repository, action).await?;
+        let intent = writer.reserve_with_preconditions(repository, action).await?;
         let mut state = self.lock();
         state.check_admission()?;
         state.sequence = state
@@ -55,7 +55,7 @@ impl WriteReservations {
             .checked_add(1)
             .context("prepared intent sequence exhausted")?;
         let token = format!("{}:{}", self.epoch, state.sequence);
-        let mut timing_us = intent.preparation_timing().clone();
+        let mut timing_us = intent.capture_timing_us().clone();
         timing_us.insert("repository_open", repository_open_us);
         let operation_id = intent.operation().value();
         state.intent.insert(token.clone(), intent);

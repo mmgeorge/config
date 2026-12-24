@@ -766,7 +766,7 @@ async fn successive_ignores_from_one_revision_move_both_selected_paths() {
             .act(input(&snapshot, name, sequence, "ignore"), None)
             .await
             .unwrap();
-        let forge_status::StatusAction::Projection(Some(delta)) = action else {
+        let forge_status::StatusAction::Delta(Some(delta)) = action else {
             panic!("missing marker update")
         };
         assert_eq!(delta.file.len(), 1);
@@ -1040,8 +1040,8 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
                 && outcome
                     .target
                     .iter()
-                    .all(|target| target.completion
-                        == forge_git::writer::TargetCompletion::Completed),
+                    .all(|target| target.state
+                        == forge_git::writer::WriteTargetState::Completed),
             "{outcome:?}"
         );
         assert_eq!(
@@ -1159,8 +1159,8 @@ async fn queued_unstage_all_checks_root_coverage_at_execution() {
         assert!(outcome.settlement_diagnostic.is_none(), "{outcome:?}");
         assert_eq!(outcome.target.len(), 1);
         assert_eq!(
-            outcome.target[0].completion,
-            forge_git::writer::TargetCompletion::Completed
+            outcome.target[0].state,
+            forge_git::writer::WriteTargetState::Completed
         );
         assert_eq!(
             git(root, &["diff", "--cached", "--name-only"]),
@@ -1227,7 +1227,7 @@ async fn individual_lfs_file_stages_and_unstages_without_touching_its_neighbor()
         assert!(
             outcome.settlement_diagnostic.is_none()
                 && outcome.target.len() == 1
-                && outcome.target[0].completion == forge_git::writer::TargetCompletion::Completed,
+                && outcome.target[0].state == forge_git::writer::WriteTargetState::Completed,
             "{outcome:?}"
         );
         assert_eq!(
@@ -1273,11 +1273,11 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
             "forge-test-filter-must-not-run",
         );
         let index = std::fs::read(root.join(".git/index")).unwrap();
-        let delivery = service
+        let update = service
             .demand(input(&snapshot, "sample.spec.ts", 2, "demand"))
             .await
             .unwrap();
-        let loaded = delivery.snapshot.as_ref().unwrap();
+        let loaded = update.snapshot.as_ref().unwrap();
         let text = rows(loaded).join("\n");
         assert!(
             text.contains("value = 2") && !text.contains("value = 1"),
@@ -1338,11 +1338,11 @@ async fn separated_lfs_text_edits_unstage_together_from_a_body_row() {
         .await
         .unwrap();
     let file = file(&snapshot, "source.lfs", Some(StatusSection::Staged));
-    let delivery = service
+    let update = service
         .demand(input(&snapshot, "source.lfs", 1, "demand"))
         .await
         .unwrap();
-    let body = delivery.snapshot.unwrap();
+    let body = update.snapshot.unwrap();
     assert_eq!(
         body.block
             .iter()
@@ -1762,11 +1762,11 @@ async fn status_gap_rejects_stale_requests_and_expands_from_both_ends() {
         let mut stale = gap.clone();
         stale.remaining += 1;
         assert!(service.expand_gap(input.clone(), stale).await.is_err());
-        let delivery = service
+        let update = service
             .expand_gap(input.clone(), gap.clone())
             .await
             .unwrap();
-        assert_eq!(delivery.patch.unwrap().base, loaded.revision);
+        assert_eq!(update.patch.unwrap().base, loaded.revision);
         assert!(service.expand_gap(input, gap).await.is_err());
     }
     let expanded = body(&service, &snapshot, record).await;
@@ -2124,17 +2124,17 @@ async fn visual_selection_leaves_other_group_members_in_place() {
     };
     ticket.finish().await.unwrap();
     assert_eq!(git(path, &["show", ":sample.txt"]), b"old\nsecond\n");
-    let mut observed = false;
+    let mut received_acceptance = false;
     while let Ok(event) = events.try_recv() {
         if event.operation_id == accepted.operation_id {
             assert_eq!(
                 event.origin.is_some(),
                 event.document == id && event.phase == "accepted"
             );
-            observed |= event.document == other.document && event.phase == "accepted";
+            received_acceptance |= event.document == other.document && event.phase == "accepted";
         }
     }
-    assert!(observed);
+    assert!(received_acceptance);
 }
 
 #[tokio::test]
@@ -2690,14 +2690,14 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
             .snapshot
             .is_none()
     );
-    let delivery = service
+    let update = service
         .demand(input(&snapshot, "sample.txt", 1, "demand"))
         .await
         .unwrap();
-    assert_eq!(delivery.state, BodyState::Ready);
-    assert!(delivery.patch.is_none());
+    assert_eq!(update.state, BodyState::Ready);
+    assert!(update.patch.is_none());
     assert_eq!(
-        rows(&delivery.snapshot.unwrap()),
+        rows(&update.snapshot.unwrap()),
         vec!["@@ +1 -1", "old", "new"]
     );
     let loaded = service.snapshot(&snapshot.document).await.unwrap();
@@ -2975,16 +2975,16 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
         .unwrap();
     let mut first = None;
     for sequence in 1..=2 {
-        let delivery = service
+        let update = service
             .demand(input(&snapshot, "added.txt", sequence, "demand"))
             .await
             .unwrap();
         if sequence == 1 {
-            let snapshot = delivery.snapshot.unwrap();
+            let snapshot = update.snapshot.unwrap();
             assert_eq!(rows(&snapshot).len(), 129);
             first = Some(snapshot.block[1].clone());
         } else {
-            let patch = delivery.patch.unwrap();
+            let patch = update.patch.unwrap();
             patch.validate().unwrap();
             assert!(
                 patch
@@ -2994,9 +2994,9 @@ async fn body_continuation_is_bounded_and_loaded_blocks_remain() {
                     .sum::<usize>()
                     <= 3
             );
-            assert!(delivery.snapshot.is_none());
+            assert!(update.snapshot.is_none());
         }
-        assert_eq!(delivery.more, sequence == 1);
+        assert_eq!(update.more, sequence == 1);
     }
     let loaded = body(&service, &snapshot, file(&snapshot, "added.txt", None)).await;
     assert_eq!(rows(&loaded).len(), 131);
@@ -3191,9 +3191,9 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
     struct StatusRecording {
         initial: forge_status::StatusSnapshot,
         child_initial: forge_status::StatusSnapshot,
-        full: [forge_status::BodyDelivery; 2],
+        full: [forge_status::FileBodyUpdate; 2],
         semantic: Vec<forge_status::StatusUpdate>,
-        expanded: forge_status::BodyDelivery,
+        expanded: forge_status::FileBodyUpdate,
         public: Vec<forge_status::StatusUpdate>,
         public_full: Vec<forge_status::StatusUpdate>,
         all_full: Vec<forge_status::StatusUpdate>,

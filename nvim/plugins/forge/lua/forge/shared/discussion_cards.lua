@@ -16,7 +16,7 @@ local M = {}
 ---@field owns_annotation? boolean The renderer has no authored head at this placement.
 
 ---@class ForgeDiscussionCards
----@field project fun(scope: ForgeReviewThreadScope?, state: ForgeDraftCommentState, locate: fun(anchor: ForgeRepoThreadAnchor, source_scope: ForgeRepoThreadScope): integer?, ForgeDraftComment?)
+---@field attach fun(scope: ForgeReviewThreadScope?, state: ForgeDraftCommentState, locate: fun(anchor: ForgeRepoThreadAnchor, source_scope: ForgeRepoThreadScope): integer?, ForgeDraftComment?)
 ---@field add fun(scope: ForgeReviewThreadScope, thread: ForgeReviewThread, discussion?: ForgeInlineThread, collapsed?: boolean): ForgeDraftComment?
 ---@field find fun(annotation: ForgeDraftComment?): ForgeDiscussionCard?
 ---@field archive_at_cursor fun(window: integer): boolean
@@ -171,10 +171,10 @@ function M.attach(notice)
     return true
   end
 
-  function owner.project(next_scope, next_state, next_locate)
+  function owner.attach(next_scope, next_state, next_locate)
     local same_scope = vim.deep_equal(scope, next_scope)
-    local same_projection = state == next_state
-    if same_scope and same_projection then
+    local same_comment_editor = state == next_state
+    if same_scope and same_comment_editor then
       locate = next_locate
       owner.reposition()
       return

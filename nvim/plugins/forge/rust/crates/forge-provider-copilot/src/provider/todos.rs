@@ -2,7 +2,7 @@
 
 use super::{CopilotProvider, InterruptedResource};
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 
 impl CopilotProvider {
@@ -16,7 +16,7 @@ impl CopilotProvider {
         let provider = self.clone();
         let binding = binding.clone();
         self.observe(
-            &self.operations.todos,
+            &self.copilot_operations.todos,
             context,
             operation,
             binding.clone(),
@@ -25,10 +25,10 @@ impl CopilotProvider {
                 crate::operation::check()?;
                 let state = provider.binding(&binding, operation).await?;
                 let session = provider
-                    .sessions
+                    .threads
                     .active(&state.owner)
                     .await
-                    .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))?;
+                    .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))?;
                 crate::operation::check()?;
                 tokio::select! {
                     biased;

@@ -9,16 +9,16 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
+    BodyState,
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{BlockMetadata, BufferBlock},
-    delivery::BodyState,
     document::BufferDocument,
     identity::{BlockId, DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     patch::{BufferPatch, BufferSnapshot},
     text::BufferText,
 };
-use forge_diff_view::projection::{append_syntax_row, optional_syntax};
+use forge_diff_view::blocks::{append_syntax_row, optional_syntax};
 use forge_git::{
     RepositoryPath,
     content::{ContentSource, acquire_source},
@@ -47,8 +47,9 @@ pub struct SourceOpen {
     pub syntax_diagnostic: Option<String>,
 }
 
+/// Source document state and its optional buffer patch.
 #[derive(Debug, Serialize)]
-pub struct SourceDelivery {
+pub struct SourceDocumentUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub patch: Option<BufferPatch>,
@@ -233,7 +234,7 @@ impl SourceDocumentService {
             input: HashMap::new(),
             _admission: admission,
         };
-        document.deliver()?;
+        document.append_page()?;
         if kind == "diff" && document.buffer.block_count() == 0 {
             document.buffer.edit(
                 0..0,
@@ -345,11 +346,11 @@ impl SourceDocumentService {
                 document.retained += source.retained_bytes();
                 document.source = Some(source);
                 document.state = BodyState::Partial;
-                document.deliver()?;
+                document.append_page()?;
             }
             Err(error) => {
                 document.state =
-                    if matches!(error.kind(), forge_git::GitError::SourceUnavailable(_)) {
+                    if matches!(error.kind(), forge_git::GitError::SourceUnavailableError(_)) {
                         BodyState::Unavailable(format!("{error:#}"))
                     } else {
                         BodyState::Failed(format!("{error:#}"))
@@ -380,7 +381,7 @@ impl SourceDocumentService {
         Ok(output)
     }
 
-    pub async fn demand(&self, input: DocumentInput) -> Result<SourceDelivery> {
+    pub async fn demand(&self, input: DocumentInput) -> Result<SourceDocumentUpdate> {
         input.validate()?;
         ensure!(
             matches!(
@@ -445,7 +446,7 @@ impl SourceDocumentService {
             return Ok(result);
         }
         document.input.insert(input.view, input.sequence);
-        document.deliver()
+        document.append_page()
     }
 
     pub async fn snapshot_state(&self, id: &DocumentId) -> Result<SourceSnapshot> {
@@ -503,7 +504,7 @@ impl SourceDocument {
     fn change_diff_view(
         &mut self,
         action: forge_diff_view::view::DiffViewAction,
-    ) -> Result<SourceDelivery> {
+    ) -> Result<SourceDocumentUpdate> {
         self._admission.check()?;
         let request = self
             .diff_view
@@ -551,23 +552,13 @@ impl SourceDocument {
             }
         };
         assert!(view.commit(request), "validated source diff request");
-        Ok(SourceDelivery {
-            patch,
-            state: self.state.clone(),
-            more: self.state == BodyState::Partial,
-            diff_view: self.diff_view.as_ref().map(|view| view.committed()),
-        })
+        Ok(self.editor_update(patch))
     }
 
-    fn deliver(&mut self) -> Result<SourceDelivery> {
+    fn append_page(&mut self) -> Result<SourceDocumentUpdate> {
         self._admission.check()?;
         if self.state != BodyState::Partial {
-            return Ok(SourceDelivery {
-                diff_view: self.diff_view.as_ref().map(|view| view.committed()),
-                patch: None,
-                state: self.state.clone(),
-                more: false,
-            });
+            return Ok(self.editor_update(None));
         }
         let source = self
             .source
@@ -640,11 +631,15 @@ impl SourceDocument {
         if self.offset == source.bytes().len() {
             self.state = BodyState::Ready;
         }
-        Ok(SourceDelivery {
+        Ok(self.editor_update(patch))
+    }
+
+    fn editor_update(&self, patch: Option<BufferPatch>) -> SourceDocumentUpdate {
+        SourceDocumentUpdate {
             diff_view: self.diff_view.as_ref().map(|view| view.committed()),
             patch,
             state: self.state.clone(),
             more: self.state == BodyState::Partial,
-        })
+        }
     }
 }

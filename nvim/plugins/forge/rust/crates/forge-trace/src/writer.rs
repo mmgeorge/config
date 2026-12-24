@@ -100,7 +100,7 @@ pub enum TraceError {
     #[error("Harness trace writer failed during thread collection")]
     Panicked {
         #[source]
-        source: WriterPanic,
+        source: WriterPanicError,
     },
     /// A preceding write failed; the original typed cause remains available.
     #[error("Harness trace writer failed: {0}")]
@@ -117,9 +117,9 @@ pub enum TraceError {
 /// Retain an owned thread panic without printing its private payload.
 #[derive(thiserror::Error)]
 #[error("trace writer thread panicked")]
-pub struct WriterPanic(std::sync::Mutex<Box<dyn std::any::Any + Send>>);
+pub struct WriterPanicError(std::sync::Mutex<Box<dyn std::any::Any + Send>>);
 
-impl WriterPanic {
+impl WriterPanicError {
     /// Inspect the payload type without exposing its contents to diagnostics.
     pub fn is<T: 'static>(&self) -> bool {
         self.0
@@ -129,9 +129,9 @@ impl WriterPanic {
     }
 }
 
-impl std::fmt::Debug for WriterPanic {
+impl std::fmt::Debug for WriterPanicError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("WriterPanic")
+        formatter.write_str("WriterPanicError")
     }
 }
 
@@ -444,7 +444,7 @@ impl TraceWriter {
         combine_trace_results(
             result,
             task.join().map_err(|payload| TraceError::Panicked {
-                source: WriterPanic(std::sync::Mutex::new(payload)),
+                source: WriterPanicError(std::sync::Mutex::new(payload)),
             }),
         )
     }

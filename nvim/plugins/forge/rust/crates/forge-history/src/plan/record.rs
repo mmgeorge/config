@@ -1,16 +1,17 @@
-//! Scalar plan metadata and its typed v108 lifecycle.
+//! Store plan metadata and read its review state in the same snapshot.
 
 use std::collections::HashMap;
 
-use crate::ensure;
-use crate::{Context, Result};
+use crate::{Context, Result, ensure};
+use forge_protocol::codec;
 use rusqlite::{Connection, Row, params};
+use serde::de::DeserializeOwned;
 
 use super::{PlanRow, PlanState};
 use crate::state_code::StateCode;
 
-/// Get plan metadata by ID without opening its files.
-pub fn get(connection: &Connection, id: &str) -> Result<Option<PlanRow>> {
+/// Get indexed metadata without loading review data or opening files.
+pub fn metadata(connection: &Connection, id: &str) -> Result<Option<PlanRow>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, session_id, title, state, draft_revision, submitted_revision, accepted_revision
          FROM plan WHERE id = ?1",
@@ -19,18 +20,56 @@ pub fn get(connection: &Connection, id: &str) -> Result<Option<PlanRow>> {
     rows.next()?.map(decode).transpose()
 }
 
-/// List the saved plans of one session in stable ID order.
-pub fn list(connection: &Connection, session_id: &str) -> Result<Vec<PlanRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT id, session_id, title, state, draft_revision, submitted_revision, accepted_revision
-         FROM plan WHERE session_id = ?1 ORDER BY id",
-    )?;
-    let mut rows = statement.query([session_id])?;
-    let mut plans = Vec::new();
-    while let Some(row) = rows.next()? {
-        plans.push(decode(row)?);
+/// A plan's indexed fields, review state and frozen version from one database row.
+#[derive(Debug)]
+pub struct SavedPlan<Runtime> {
+    pub metadata: PlanRow,
+    pub runtime: Runtime,
+    pub submitted_version: Option<u64>,
+}
+
+const SAVED_PLAN: &str = r#"SELECT id, session_id, title, state, draft_revision,
+    submitted_revision, accepted_revision, runtime_json,
+    CASE WHEN submitted_revision IS NOT NULL THEN
+        json_extract(frozen_revisions_json, '$."' || submitted_revision || '"')
+    END
+    FROM plan"#;
+
+impl<Runtime: DeserializeOwned> SavedPlan<Runtime> {
+    /// Load one plan without opening its working or submitted files.
+    pub fn load(connection: &Connection, id: &str) -> Result<Option<Self>> {
+        let mut statement = connection.prepare_cached(&format!("{SAVED_PLAN} WHERE id = ?1"))?;
+        let mut rows = statement.query([id])?;
+        rows.next()?.map(Self::decode).transpose()
     }
-    Ok(plans)
+
+    /// List a session's plans in stable ID order with one query.
+    pub fn list(connection: &Connection, session_id: &str) -> Result<Vec<Self>> {
+        let sql = format!("{SAVED_PLAN} WHERE session_id = ?1 ORDER BY id");
+        let mut statement = connection.prepare_cached(&sql)?;
+        let mut rows = statement.query([session_id])?;
+        let mut plans = Vec::new();
+        while let Some(row) = rows.next()? {
+            plans.push(Self::decode(row)?);
+        }
+        Ok(plans)
+    }
+
+    fn decode(row: &Row<'_>) -> Result<Self> {
+        let metadata = decode(row)?;
+        let runtime = codec::from_str(&row.get::<_, String>(7)?)
+            .context("decode committed plan review state")?;
+        let submitted_version = row.get::<_, Option<u64>>(8)?;
+        ensure!(
+            metadata.submitted_revision.is_none() || submitted_version.is_some(),
+            "submitted plan has no frozen revision"
+        );
+        Ok(Self {
+            metadata,
+            runtime,
+            submitted_version,
+        })
+    }
 }
 
 /// Commit validated lifecycle metadata with the associated workflow mutation.
@@ -119,7 +158,7 @@ fn decode(row: &Row<'_>) -> Result<PlanRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state_code::UnknownStateCode;
+    use crate::state_code::UnknownStateCodeError;
 
     #[test]
     fn plan_metadata_round_trips_review_state_and_revisions() -> Result<()> {
@@ -142,16 +181,23 @@ mod tests {
             accepted_revision: Some(2),
         };
         save(&transaction, &plan, None)?;
-        let saved = get(&transaction, &plan.id)?.context("missing saved plan")?;
+        let saved = metadata(&transaction, &plan.id)?.context("missing saved plan")?;
         assert_eq!(saved, plan);
-        assert_eq!(list(&transaction, "owner")?, [saved]);
+        type Plan = SavedPlan<HashMap<String, String>>;
+        let missing = Plan::list(&transaction, "owner").unwrap_err();
+        assert!(missing.to_string().contains("submitted plan has no frozen revision"));
+        crate::plan::freeze_version(&transaction, &plan, 4, 8)?;
+        let listed = Plan::list(&transaction, "owner")?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].metadata, saved);
+        assert_eq!(listed[0].submitted_version, Some(8));
         assert_eq!(counts(&transaction)?.get("owner"), Some(&1));
         plan.session_id = "foreign".into();
         assert!(save(&transaction, &plan, None).is_err());
 
         transaction.execute("UPDATE plan SET state = 256", [])?;
         assert!(counts(&transaction)?.is_empty());
-        let error = get(&transaction, &plan.id).unwrap_err();
+        let error = metadata(&transaction, &plan.id).unwrap_err();
         let crate::StorageError::Context { message, source } = error else {
             crate::bail!("missing plan state context");
         };
@@ -162,8 +208,8 @@ mod tests {
             crate::bail!("expected SQLite conversion failure");
         };
         assert_eq!(
-            source.downcast_ref::<UnknownStateCode>(),
-            Some(&UnknownStateCode::new("PlanState", 256)),
+            source.downcast_ref::<UnknownStateCodeError>(),
+            Some(&UnknownStateCodeError::new("PlanState", 256)),
         );
         Ok(())
     }

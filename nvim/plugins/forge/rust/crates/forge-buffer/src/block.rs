@@ -101,7 +101,8 @@ pub struct BlockAnchor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceAnchor {
     /// Stable comparison scope that prevents navigation into another file or excerpt.
-    pub owner: String,
+    #[serde(rename = "owner")]
+    pub scope: String,
     /// Zero-based, half-open lines represented from the comparison's previous source.
     pub before: Option<std::ops::Range<usize>>,
     /// Zero-based, half-open lines represented from the comparison's successor source.
@@ -122,11 +123,11 @@ pub struct SourceLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// Identifies a projected container whose body can be hidden independently of native folds.
+/// Identifies a rendered container whose body can be hidden independently of native folds.
 pub struct Collapse {
     /// Stable identity shared by the container's heading and body rows.
     pub id: FoldId,
-    /// Whether the projection currently hides the body.
+    /// Whether the view currently hides the body.
     pub closed: bool,
     /// Source row retained when the body is collapsed.
     pub opening: BlockAnchor,
@@ -253,7 +254,7 @@ pub struct ContentLayout {
     /// Optional marker occupying the final two cells before content.
     pub marker: Option<TextChunk>,
     #[serde(default)]
-    /// Projection-owned indentation already present in the physical text.
+    /// Renderer-supplied indentation already present in the physical text.
     pub source_indent: usize,
 }
 
@@ -366,7 +367,7 @@ pub struct BlockMetadata {
     /// Immediate node owning this content block, including non-heading output chunks.
     pub content_node: Option<FoldId>,
     pub section: Vec<DeferredSection>,
-    /// Enclosing projected containers ordered from innermost to outermost.
+    /// Enclosing rendered containers ordered from innermost to outermost.
     pub collapse: Vec<Collapse>,
     pub layout: Option<ContentLayout>,
     /// Override the visible marker highlight while retaining its semantic capture.
@@ -716,7 +717,7 @@ impl BlockMetadata {
             + self
                 .source_anchor
                 .as_ref()
-                .map_or(0, |anchor| anchor.owner.capacity())
+                .map_or(0, |anchor| anchor.scope.capacity())
             + self.source_lines.capacity() * size_of::<SourceLine>()
             + self.source_lines.iter().map(|line| line.path.capacity()).sum::<usize>()
             + self.node.as_ref().map_or(0, |node| {
@@ -859,7 +860,7 @@ impl BufferBlock {
             }
         }
         if let Some(anchor) = &self.metadata.source_anchor
-            && (anchor.owner.is_empty()
+            && (anchor.scope.is_empty()
                 || anchor.before.is_none() && anchor.after.is_none()
                 || anchor
                     .before
@@ -868,7 +869,7 @@ impl BufferBlock {
                     .any(|range| range.start >= range.end))
         {
             return Err(ContractError(
-                "source navigation requires an owner and nonempty line bounds",
+                "source navigation requires a comparison scope and nonempty line bounds",
             ));
         }
         if self
@@ -958,7 +959,7 @@ impl BufferBlock {
                 || segment.source.start > segment.source.end
                 || !segment.join.chars().all(char::is_whitespace)
             {
-                return Err(ContractError("invalid Markdown projection segment"));
+                return Err(ContractError("invalid Markdown view segment"));
             }
             previous = segment.display.end;
         }

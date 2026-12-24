@@ -10,7 +10,7 @@ local metadata = { fold = empty, gutter = gutter, target = empty, editable_regio
 local attributes = { row_count = 1, kind = "file", compact = true, metadata = metadata,
   row_layout = empty, source_overlay_row = empty, prefix_sign = sign }
 
--- Keep the final file of each section in the ordinary projection: section ends
+-- Keep the final file of each section in the visible blocks: section ends
 -- then remain valid when the other one-row headings are inserted before it.
 ---@param snapshot table Native Status inventory.
 ---@param session ForgeStatusReplica
@@ -36,7 +36,7 @@ function M.skeleton(snapshot, session)
       local previous = session.file[id]
       local key = "file:" .. string.format("%.0f", id)
       if id == last or previous and (previous.body and previous.record.generation == value.generation
-        or session.projection and session.projection.choice[key] == false) then
+        or session.block_view and session.block_view.choice[key] == false) then
         anchors[key], run = run, {}
         file[#file + 1], endpoints[#endpoints + 1] = value, id
       end
@@ -83,7 +83,7 @@ function M.factory(header_text)
   end
 end
 
----Insert validated file headings into the same row indexes used by body delivery.
+---Insert validated file headings into the same row indexes used by file body pages.
 ---@param snapshot table
 ---@param prepared table
 ---@param initial table

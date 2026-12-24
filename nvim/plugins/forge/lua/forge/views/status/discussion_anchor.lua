@@ -183,7 +183,7 @@ function M.attach(replica, current, redraw)
   return mapping
 end
 
--- Index source coordinates only. Folds and card redraws change the projection
+-- Index source coordinates only. Folds and card redraws move buffer rows
 -- independently of the loaded body and never participate in source matching.
 ---@param model ForgeStatusFileModel
 function M.rows(model)

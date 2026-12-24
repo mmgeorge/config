@@ -176,7 +176,7 @@ impl CountStamp {
             }),
             WorktreeStamp::Missing => Some(Self::Missing),
             WorktreeStamp::Directory(_) | WorktreeStamp::Other(_) => Some(Self::Other),
-            WorktreeStamp::Unobserved => None,
+            WorktreeStamp::Unchecked => None,
         }
     }
 }

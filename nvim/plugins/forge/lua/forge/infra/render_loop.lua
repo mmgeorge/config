@@ -13,7 +13,7 @@ local active = {}
 local timer
 ---@type integer?
 local armed
-local dispatching = false
+local rendering = false
 local arm
 
 local function draw_due()
@@ -24,7 +24,7 @@ local function draw_due()
   end
   -- Drawing can subscribe, unsubscribe or replace other views. Recheck membership
   -- and skip missed frames without shifting the next deadline.
-  dispatching = true
+  rendering = true
   for _, animation in ipairs(due) do
     if active[animation] then
       animation.due = now + animation.interval - (now - animation.due) % animation.interval
@@ -35,12 +35,12 @@ local function draw_due()
       end
     end
   end
-  dispatching = false
+  rendering = false
   arm()
 end
 
 arm = function()
-  if dispatching then return end
+  if rendering then return end
   local earliest
   for animation in pairs(active) do
     if not earliest or animation.due < earliest then earliest = animation.due end

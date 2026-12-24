@@ -20,7 +20,7 @@ function M.notice(state)
     return { text = host_notice.text, animated = host_notice.animated, failed = host_notice.failed,
       waiting = host_notice.waiting, outlives_host = true }
   end
-  local notice = state.presentation and diagnostic.get(state.presentation, "failure", "error")
+  local notice = state.transcript_view and diagnostic.get(state.transcript_view, "failure", "error")
     -- A failed provider switch left this view on its own session; the notification fades, so
     -- the reason stays here until the next switch.
     or diagnostic.get(state, "switch_failure", "error")
@@ -28,7 +28,7 @@ function M.notice(state)
     or diagnostic.get(state, "queue_notice", "info")
     or diagnostic.get(state, "connection_error", "info")
     or diagnostic.get(state, "sync_error", "info")
-    or state.presentation and diagnostic.get(state.presentation, "sync_failure", "info")
+    or state.transcript_view and diagnostic.get(state.transcript_view, "sync_failure", "info")
   if notice then return { text = notice.text, animated = notice.animated, failed = notice.failed, waiting = notice.waiting } end
   -- A confirmed rollback can wait seconds on the provider's native rewind before the host answers.
   local rollback = state.restore_applying

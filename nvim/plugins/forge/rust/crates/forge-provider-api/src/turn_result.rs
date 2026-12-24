@@ -5,18 +5,18 @@ use std::{sync::Arc, time::Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::turn::TurnOutcome;
-use crate::{CheckpointId, DeliveryAttemptId, SubmissionId, TurnUsageReport, UsageReportError};
+use crate::{CheckpointId, SendAttemptId, SubmissionId, TurnUsageReport, UsageReportError};
 
 /// Identify the exact journaled input attempt accounted for by native terminal evidence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CoveredInput {
     submission_id: SubmissionId,
-    attempt_id: DeliveryAttemptId,
+    attempt_id: SendAttemptId,
 }
 
 impl CoveredInput {
     /// Create coverage from the journal's already validated identities.
-    pub fn new(submission_id: SubmissionId, attempt_id: DeliveryAttemptId) -> Self {
+    pub fn new(submission_id: SubmissionId, attempt_id: SendAttemptId) -> Self {
         Self {
             submission_id,
             attempt_id,
@@ -29,7 +29,7 @@ impl CoveredInput {
     }
 
     /// Get the delivery attempt covered by this response cycle.
-    pub fn attempt_id(&self) -> &DeliveryAttemptId {
+    pub fn attempt_id(&self) -> &SendAttemptId {
         &self.attempt_id
     }
 }

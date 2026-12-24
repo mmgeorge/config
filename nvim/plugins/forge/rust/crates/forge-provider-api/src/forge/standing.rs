@@ -1,7 +1,7 @@
 //! Standing sections: context that stays in effect until Harness sends a newer copy.
 //!
-//! Harness tracks each section per native conversation and sends it again only when its value
-//! changes or the conversation may have lost it, so these types derive `PartialEq` for change
+//! Harness tracks each section per native thread and sends it again only when its value
+//! changes or the thread may have lost it, so these types derive `PartialEq` for change
 //! detection.
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ pub struct Permissions {
     pub read: ReadAccess,
     /// Directories the model may write.
     pub write: WriteAccess,
-    /// Toolsets that can change during a conversation, in display order.
+    /// Toolsets that can change during a thread, in display order.
     pub toolsets: Vec<Toolset>,
 }
 
@@ -49,7 +49,7 @@ pub enum WriteAccess {
     PlanningDirectory { directories: Vec<String> },
 }
 
-/// One toolset that can be turned on or off during a conversation.
+/// One toolset that can be turned on or off during a thread.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Toolset {
     /// Prefix the toolset's tools share, such as `lsp_*`, or its single tool name.
@@ -144,7 +144,7 @@ pub struct ChildAgent {
     pub parent: String,
     /// Instructions from the agent's profile; empty when the profile has none.
     pub profile_instructions: String,
-    /// Whether the conversation inherited the parent's finished history.
+    /// Whether the thread inherited the parent's finished history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forked: bool,
 }

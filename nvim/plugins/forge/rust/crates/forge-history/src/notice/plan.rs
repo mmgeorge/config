@@ -1,4 +1,4 @@
-use super::{NoticeKind, NoticeOwner, NoticeRowWrite, PlanNotice, insert_row};
+use super::{NoticeKind, NoticeLocation, NoticeRowWrite, PlanNotice, insert_row};
 use std::path::Path;
 
 use crate::artifact::record::{ArtifactId, artifact_get, artifact_put};
@@ -72,14 +72,14 @@ pub fn record_plan_row(
         PlanLifecycleKind::QuestionAnswered => PlanNotice::QuestionAnswered,
         PlanLifecycleKind::QuestionWithdrawn => PlanNotice::QuestionWithdrawn,
     };
-    let owner = if let Some(anchor) = &event.anchor {
-        NoticeOwner::Exchange {
+    let location = if let Some(anchor) = &event.anchor {
+        NoticeLocation::Exchange {
             session_id: &event.session_id,
             exchange_id: crate::identity::row_id(&anchor.exchange_id)?,
             turn_id,
         }
     } else {
-        NoticeOwner::Session(&event.session_id)
+        NoticeLocation::Session(&event.session_id)
     };
     let review = if event.overall_comment.is_some()
         || !event.annotation.is_empty()
@@ -111,7 +111,7 @@ pub fn record_plan_row(
     insert_row(
         connection,
         NoticeRowWrite {
-            owner,
+            location,
             item_id: Some(&event.id),
             detail_json: Some(&detail),
             display_at_ms: event.created_at_ms,
@@ -158,7 +158,7 @@ pub fn record_amendment_row(
     insert_row(
         connection,
         NoticeRowWrite {
-            owner: NoticeOwner::invocation(session_id, &anchor.exchange_id, amendment.turn_id)?,
+            location: NoticeLocation::invocation(session_id, &anchor.exchange_id, amendment.turn_id)?,
             item_id: Some(&item_id),
             detail_json: None,
             display_at_ms: amendment.lifecycle.occurred_at_ms,

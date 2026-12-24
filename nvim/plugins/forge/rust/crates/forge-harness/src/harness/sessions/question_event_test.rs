@@ -1,26 +1,26 @@
 use super::*;
 
-/// Initialize the actual question owner without a native provider protocol.
-pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionControl>)> {
+/// Start a session that can process questions without a native provider.
+pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<SessionHandle>)> {
     let root = tempfile::tempdir()?;
-    let session_state = SessionState::initialize(
+    let live = Session::initialize(
         forge_provider_fixtures::catalog(),
-        mock_session(root.path(), "question-owner-events"),
+        mock_session(root.path(), "question-events"),
     )?;
-    let controller = SessionControl::start(session_state)?;
-    Ok((root, controller))
+    let handle = SessionHandle::start(live)?;
+    Ok((root, handle))
 }
 
-/// Admit an unfinished root exchange to the live presentation used by question intake.
-pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControl>, String)> {
-    let (root, controller) = controller_fixture().await?;
-    let session = controller.observer.session_id();
+/// Admit an unfinished root exchange to the session timeline used by question intake.
+pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, String)> {
+    let (root, handle) = question_session().await?;
+    let session = handle.services.observer.session_id();
     let exchange = crate::session::Exchange {
         finalization_error: None,
         collection: None,
         cancellation_requested: false,
         stop_unrecorded_provider_work: false,
-        check_owner: None,
+        check_scope_id: None,
         input_message_id: None,
         provider_retry: None,
         agent_id: forge_thread_identity::primary_agent_id(session),
@@ -34,9 +34,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControl>,
         phase: crate::session::ExchangePhase::Running,
         checkpoint_before: None,
         checkpoint_after: None,
-        attributed_diff_text: None,
         checkpoint_diff_text: None,
-        attributed_matches_checkpoint: false,
         provider_checkpoint_id: None,
         approval_resolution: Vec::new(),
         tool_timeout: Vec::new(),
@@ -55,32 +53,32 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControl>,
         question: crate::session::ExchangeQuestion::None,
         clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
     };
-    let mut store = SqliteStore::open(&controller.data_root)?;
-    store.save_event_exchange_opening(&exchange)?;
+    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
+    store.save_exchange_opening(&exchange)?;
     let id = exchange.id.clone();
-    controller
-        .presentation
+    handle
+        .services.observer.timeline
         .lock()
         .map_err(|_| {
             crate::error::HarnessError::Rejected(
-                "question fixture presentation unavailable".to_owned(),
+                "question fixture timeline unavailable".to_owned(),
             )
         })?
         .update_live(
             Some(exchange),
-            crate::session::state_machine::SessionPhase::Idle,
+            crate::session::phase::SessionPhase::Idle,
             false,
         )?;
-    Ok((root, controller, id))
+    Ok((root, handle, id))
 }
 
-fn settle_fixture(controller: &SessionControl, exchange_id: &str) -> Result<()> {
-    let mut store = SqliteStore::open(&controller.data_root)?;
+fn settle_fixture(handle: &SessionHandle, exchange_id: &str) -> Result<()> {
+    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
     let exchange = store
         .load_exchange(exchange_id)?
         .context("missing question fixture exchange")?;
     close_fixture_exchange(
-        controller,
+        handle,
         &mut store,
         exchange,
         crate::session::ExchangeOutcome::Interrupted,
@@ -88,39 +86,39 @@ fn settle_fixture(controller: &SessionControl, exchange_id: &str) -> Result<()> 
 }
 
 fn close_fixture_exchange(
-    controller: &SessionControl,
-    store: &mut SqliteStore,
+    handle: &SessionHandle,
+    store: &mut HistoryStore,
     mut exchange: crate::session::Exchange,
     outcome: crate::session::ExchangeOutcome,
 ) -> Result<()> {
     let now = crate::session::provider::retry::now_ms();
     exchange.begin_finalization(outcome, now)?;
-    store.save_event_finalization(&exchange, now)?;
+    store.begin_exchange_close(&exchange, now)?;
     exchange.finish(outcome, now)?;
-    store.save_event_exchange_close(&exchange)?;
-    controller
-        .presentation
+    store.save_exchange_close(&exchange, &[])?;
+    handle
+        .services.observer.timeline
         .lock()
         .map_err(|_| {
             crate::error::HarnessError::Rejected(
-                "question fixture presentation unavailable".to_owned(),
+                "question fixture timeline unavailable".to_owned(),
             )
         })?
         .update_live(
             Some(exchange),
-            crate::session::state_machine::SessionPhase::Idle,
+            crate::session::phase::SessionPhase::Idle,
             false,
         )?;
     Ok(())
 }
 
 #[tokio::test]
-async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue() -> Result<()> {
+async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Result<()> {
     use crate::session::provider::mock_response::MockResponseCommand;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    let (_root, controller, exchange_id) = fixture().await?;
-    let session = controller.observer.session_id();
-    let ids = controller.questions.ask(
+    let (_root, handle, exchange_id) = fixture().await?;
+    let session = handle.services.observer.session_id();
+    let ids = handle.services.observer.questions.ask(
         "automatic-continuation",
         &exchange_id,
         crate::session::questions::QuestionOrigin::Chat,
@@ -131,8 +129,8 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             options: Vec::new(),
         }],
     )?;
-    controller
-        .questions
+    handle
+        .services.observer.questions
         .apply(crate::session::questions::QuestionCommand {
             operation_id: "automatic-answer".into(),
             attachments: Vec::new(),
@@ -144,14 +142,14 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
                 },
             },
         })?;
-    controller.questions.admitted("automatic-answer")?;
-    settle_fixture(&controller, &exchange_id)?;
-    let script = controller
+    handle.services.observer.questions.admitted("automatic-answer")?;
+    settle_fixture(&handle, &exchange_id)?;
+    let script = handle
         .provider_handle()
         .mock_response_control()
         .context("missing mock controls")?;
     let held = script
-        .dispatch(
+        .apply_command(
             session,
             MockResponseCommand::Hold {
                 mode: None,
@@ -168,7 +166,7 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         Ok::<(), crate::error::HarnessError>(())
     });
     {
-        let history = crate::history::HistoryReader::current(&controller.data_root)?;
+        let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
         let connection = crate::history::test::fixture_connection(&history);
         connection.flush_prepared_statement_cache();
         connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -179,46 +177,54 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             _ => Authorization::Allow,
         }))?;
     }
-    controller.attach_input(&sink).await?;
+    handle.attach_input(&sink).await?;
     let continued = script
-        .dispatch(session, MockResponseCommand::Wait { id: id.clone() })
+        .apply_command(session, MockResponseCommand::Wait { id: id.clone() })
         .await?;
     assert!(
         matches!(continued, crate::session::provider::mock_response::MockReply::Pending { prompt, .. }
             if prompt.contains("Clarify the workspace"))
     );
     {
-        let history = crate::history::HistoryReader::current(&controller.data_root)?;
+        let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
         crate::history::test::fixture_connection(&history)
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
-    let admitted = crate::session::input::has_admitted_input(
-        &controller.input,
-        &format!("question-continuation:{exchange_id}"),
+    let continuation_id = format!("question-continuation:{exchange_id}");
+    let admitted_before_release = crate::session::input::has_admitted_input(
+        &handle.services.observer.input,
+        &continuation_id,
     )?;
     script
-        .dispatch(session, MockResponseCommand::Release { id })
+        .apply_command(session, MockResponseCommand::Release { id })
         .await?;
-    controller.finish_exchange_owner().await?;
+    handle.finish_session_task().await?;
     reader.abort();
     assert!(
-        !admitted,
-        "question continuation entered the shared input queue"
+        !admitted_before_release,
+        "continuation entered the shared input queue before provider release"
+    );
+    assert!(
+        !crate::session::input::has_admitted_input(
+            &handle.services.observer.input,
+            &continuation_id,
+        )?,
+        "continuation entered the shared input queue while the session finished"
     );
     Ok(())
 }
 
-/// Capture the real owner event handle and task authority used by a tool callback.
+/// Build a tool context with the session's questions, event sender and task access.
 pub(super) fn context(
-    controller: &Arc<SessionControl>,
+    handle: &Arc<SessionHandle>,
     exchange: &str,
 ) -> crate::session::tools::ControlTurnContext {
     let mut context = crate::session::tools::ControlTurnContext::inactive(
         crate::session::provider::PromptMode::Chat,
     );
-    context.bind_test_task_controller(controller.task_controller.clone());
-    context.questions = Some(controller.questions.clone());
-    context.question_events = Some(controller.executor.question_events());
+    context.bind_test_tasks(handle.services.tasks.clone());
+    context.questions = Some(handle.services.observer.questions.clone());
+    context.question_events = Some(handle.sender.question_events());
     context.question_exchange_id = Some(exchange.into());
     context
 }
@@ -240,6 +246,6 @@ pub(super) fn creation(
             options: Vec::new(),
         }],
         crate::session::QuestionCreationOrigin::Workflow,
-        context.task_authority().unwrap(),
+        context.callback_permit().unwrap(),
     )?)
 }

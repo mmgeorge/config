@@ -80,7 +80,7 @@ local function method_name(operation)
   return require("forge.rpc").method_name(operation)
 end
 
----A handler owns delivery and can keep the request for a later reply.
+---A handler sends the response and can keep the request for a later reply.
 ---@param operation MockOperation
 ---@param handler fun(request: ScriptedRequest)
 function Client:handle(operation, handler)
@@ -188,7 +188,7 @@ function Client:reconnect()
 end
 
 ---Install after entering a mini.test case. No default RPC responses or domain state.
----@param options? {wrap_callback?: fun(callback: function): function} Encode document deliveries at the client boundary.
+---@param options? {wrap_callback?: fun(callback: function): function} Encode document responses at the client boundary.
 ---@return ScriptedClient
 function mock_client.new(options)
   local client = require("forge.client")

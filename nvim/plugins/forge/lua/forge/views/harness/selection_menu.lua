@@ -73,7 +73,7 @@ local function activate(current, action)
   local document = require("forge.document_selection")
   local lines, source
   if current.transcript then
-    lines = document.selection_lines(state.presentation and state.presentation.transcript)
+    lines = document.selection_lines(state.transcript_view and state.transcript_view.transcript)
   else
     lines, source = editor.selection(vim.api.nvim_get_current_buf())
   end

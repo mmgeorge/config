@@ -369,7 +369,7 @@ function M.request(workspace, arguments, authorize, receive, budget, readiness)
         for _, item in ipairs(value or {}) do location(item, client, item.name) end
       elseif arguments.operation == "calls" then
         for index, item in ipairs(value or {}) do
-          if index > 50 then warnings[#warnings + 1] = "Call preparation limited to 50 symbols" break end
+          if index > 50 then warnings[#warnings + 1] = "Call hierarchy lookup limited to 50 symbols" break end
           local incoming = arguments.direction == "incoming"
           local call_root = item.uri .. ":" .. item.selectionRange.start.line .. ":" .. item.selectionRange.start.character
           location(item, client, item.name, call_root, true)

@@ -14,7 +14,7 @@ impl PermissionInputError {
     }
 }
 /// Project independent path, shell and permission evidence from one native request.
-/// Each untagged projection reads named fields only, so positional arrays cannot authorize work.
+/// Each untagged input form reads named fields only, so positional arrays cannot authorize work.
 #[derive(Default, Deserialize)]
 pub struct PermissionInput {
     #[serde(flatten)]

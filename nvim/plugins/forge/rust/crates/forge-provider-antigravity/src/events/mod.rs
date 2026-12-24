@@ -565,10 +565,10 @@ pub(super) enum Reported<T> {
 }
 
 impl<T> Reported<T> {
-    pub(super) fn checked(&self) -> Result<&T, MalformedEvidence> {
+    pub(super) fn checked(&self) -> Result<&T, InvalidEvidenceError> {
         match self {
             Self::Valid(value) => Ok(value),
-            Self::Malformed(_) => Err(MalformedEvidence),
+            Self::Malformed(_) => Err(InvalidEvidenceError),
         }
     }
 }
@@ -576,7 +576,7 @@ impl<T> Reported<T> {
 /// Identify a malformed ACP evidence value retained for display and authorization checks.
 #[derive(Debug, thiserror::Error)]
 #[error("malformed ACP tool evidence")]
-pub(super) struct MalformedEvidence;
+pub(super) struct InvalidEvidenceError;
 
 /// Display can use individual valid rows even when other evidence is malformed.
 pub(super) fn display_rows<T>(

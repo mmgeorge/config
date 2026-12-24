@@ -2,7 +2,7 @@ use crate::error::CodexError;
 use crate::transport::connection::CodexConnection;
 use forge_process::process;
 use forge_provider_api::{
-    ProviderError, error::RuntimeLaunchFailure, registry::InstanceLossReporter,
+    ProviderError, error::RuntimeLaunchError, registry::InstanceLossReporter,
 };
 use process_wrap::tokio::ChildWrapper;
 use std::net::TcpListener;
@@ -402,9 +402,9 @@ impl CodexRuntime {
                 provider: crate::REGISTRATION.identity(),
                 runtime: program.into(),
                 failure: match error.kind() {
-                    std::io::ErrorKind::NotFound => RuntimeLaunchFailure::NotFound,
-                    std::io::ErrorKind::PermissionDenied => RuntimeLaunchFailure::PermissionDenied,
-                    _ => RuntimeLaunchFailure::Unavailable,
+                    std::io::ErrorKind::NotFound => RuntimeLaunchError::NotFound,
+                    std::io::ErrorKind::PermissionDenied => RuntimeLaunchError::PermissionDenied,
+                    _ => RuntimeLaunchError::Unavailable,
                 },
             }
             .with_source(error)

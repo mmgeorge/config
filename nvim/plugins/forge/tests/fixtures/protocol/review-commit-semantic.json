@@ -4371,7 +4371,7 @@
   "transition": [
     {
       "action": "toggle_presentation",
-      "delivery": {
+      "reply": {
         "diff_view": {
           "visibility": "all",
           "presentation": "semantic"
@@ -8287,7 +8287,7 @@
     },
     {
       "action": "source_expand",
-      "delivery": {
+      "reply": {
         "patch": [
           {
             "document": "review-00000000-0000-0000-0000-000000000001-1",
@@ -11662,7 +11662,7 @@
     },
     {
       "action": "toggle_visibility",
-      "delivery": {
+      "reply": {
         "diff_view": {
           "visibility": "public",
           "presentation": "semantic"
@@ -14071,7 +14071,7 @@
     },
     {
       "action": "toggle_presentation",
-      "delivery": {
+      "reply": {
         "diff_view": {
           "visibility": "public",
           "presentation": "full"
@@ -18907,7 +18907,7 @@
     },
     {
       "action": "toggle_visibility",
-      "delivery": {
+      "reply": {
         "diff_view": {
           "visibility": "all",
           "presentation": "full"

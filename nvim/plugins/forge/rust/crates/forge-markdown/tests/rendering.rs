@@ -8,7 +8,7 @@ use forge_markdown::markdown::{
     LinkedCodeFence, MarkdownLinkKind, MarkdownRenderer, RenderedMarkdown, stream::MarkdownStream,
 };
 use forge_markdown::suggestion::{
-    SuggestionFence, SuggestionOutcome, SuggestionTarget, interpret, project,
+    SuggestionFence, SuggestionOutcome, SuggestionTarget, interpret, embed_preview,
 };
 use std::collections::HashMap;
 
@@ -103,7 +103,7 @@ fn wrapped_table_maps_each_visible_cell_and_wrap_join() -> Result<(), ContractEr
 }
 
 #[test]
-fn formatted_projection_preserves_nested_styles_and_literal_stars() -> Result<(), ContractError> {
+fn formatted_text_preserves_nested_styles_and_literal_stars() -> Result<(), ContractError> {
     let source = r"[**the diff**](https://example.com) \* 3 * 5 and `x*y`";
     let rendered =
         MarkdownRenderer::render(BlockId("inline".into()), source, &WidthProfile::default())?;
@@ -496,7 +496,7 @@ fn rejected_fence_keeps_code_and_adds_reason() {
     let mut rendered = render(source);
     assert!(render("```suggestion 3-3\na\n").suggestion_fence.is_empty());
     let before = rendered.block.text.row_count();
-    project(&mut rendered, &target(), |_, _| unreachable!()).unwrap();
+    embed_preview(&mut rendered, &target(), |_, _| unreachable!()).unwrap();
     assert!(rendered.suggestion.is_none());
     assert_eq!(rendered.block.text.row_count(), before + 1);
     assert!(

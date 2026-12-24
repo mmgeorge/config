@@ -1,26 +1,26 @@
 use super::*;
 use forge_provider_api::InvocationScope;
-use forge_thread_identity::ThreadOwner;
+use forge_thread_identity::ThreadIdentity;
 
 fn address(exchange_id: &str, turn_id: &str) -> TurnAddress {
-    let owner = if exchange_id == "other" {
-        ThreadOwner::new(
+    let thread = if exchange_id == "other" {
+        ThreadIdentity::new(
             "other".into(),
             forge_provider_api::AgentId::new("other-agent").unwrap(),
         )
         .unwrap()
     } else {
-        ThreadOwner::root("accounting")
+        ThreadIdentity::root("accounting")
     };
     let scope = InvocationScope {
-        thread_id: owner.thread_id(),
+        thread_id: thread.thread_id(),
         exchange_id: exchange_id.into(),
         turn_id: forge_provider_api::TurnId::new(format!("{exchange_id}:invocation:{turn_id}"))
             .unwrap(),
     };
     TurnAddress {
-        thread_id: scope.owner().thread_id(),
-        turn_id: scope.turn_id().unwrap(),
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id.clone(),
         scope,
     }
 }
@@ -44,14 +44,14 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         metrics.usage_report(turn, &cumulative_report(id, time, cumulative)?)?;
         assert_matches_full_reduction(&metrics)?;
     }
-    let mut projected = metrics.clone();
+    let mut replayed = metrics.clone();
     let (changes, mutation) =
         metrics.usage_report(&second, &cumulative_report("second", 20, 20)?)?;
-    let (_, _, projected_changes) = projected.project_usage(mutation.unwrap()).unwrap();
-    assert_eq!(projected.usage(), metrics.usage());
-    assert_matches_full_reduction(&projected)?;
+    let (_, _, replayed_changes) = replayed.apply_usage(mutation.unwrap()).unwrap();
+    assert_eq!(replayed.usage(), metrics.usage());
+    assert_matches_full_reduction(&replayed)?;
     assert_eq!(
-        projected_changes.into_iter().collect::<HashMap<_, _>>(),
+        replayed_changes.into_iter().collect::<HashMap<_, _>>(),
         changes.iter().cloned().collect::<HashMap<_, _>>()
     );
     assert_eq!(
@@ -134,23 +134,23 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
         Some(12),
     )?;
     let mut batch = before.clone();
-    let mut projected = before;
-    let result = completion(Some(23), vec![invalid_alone, reset])?;
-    let receipt = batch.prepare_usage_completion(&middle, &result)?;
-    let totals = batch.completion_measurements(&receipt);
-    assert_eq!(receipt.records().count(), 2);
-    assert_eq!(receipt.duration(), Some((0, Some(23))));
+    let mut replayed = before;
+    let result = turn_result(Some(23), vec![invalid_alone, reset])?;
+    let update = batch.prepare_turn_usage(&middle, &result)?;
+    let totals = batch.updated_usage_measurements(&update);
+    assert_eq!(update.records().count(), 2);
+    assert_eq!(update.duration(), Some((0, Some(23))));
     assert!(batch.turn_usage(&middle).is_none());
-    assert!(projected.project_usage_completion(&receipt).is_some());
-    assert!(projected.project_usage_completion(&receipt).is_none());
-    assert!(batch.project_usage_completion(&receipt).is_some());
+    assert!(replayed.apply_turn_usage(&update).is_some());
+    assert!(replayed.apply_turn_usage(&update).is_none());
+    assert!(batch.apply_turn_usage(&update).is_some());
     assert_eq!(totals.tokens, batch.usage());
     assert_eq!(totals.response_duration_ms, batch.reported_response_ms);
-    assert_eq!(projected.usage(), batch.usage());
-    assert_matches_full_reduction(&projected)?;
+    assert_eq!(replayed.usage(), batch.usage());
+    assert_matches_full_reduction(&replayed)?;
     assert_eq!(batch.turn_usage(&last).unwrap().cached_input, Some(1));
-    let replay = batch.prepare_usage_completion(&middle, &result)?;
-    assert!(batch.project_usage_completion(&replay).unwrap().is_empty());
+    let replay = batch.prepare_turn_usage(&middle, &result)?;
+    assert!(batch.apply_turn_usage(&replay).unwrap().is_empty());
     assert_matches_full_reduction(&batch)?;
     let reopened = serde_json::from_slice(&serde_json::to_vec(&batch)?)?;
     assert_matches_full_reduction(&reopened)?;
@@ -162,9 +162,9 @@ fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()
     let exchange = "accounting";
     let mut metrics = ExchangeMetrics::default();
     let timing_only = address(exchange, "timing-only");
-    let receipt =
-        metrics.prepare_usage_completion(&timing_only, &completion(Some(19), Vec::new())?)?;
-    assert!(metrics.project_usage_completion(&receipt).is_some());
+    let update =
+        metrics.prepare_turn_usage(&timing_only, &turn_result(Some(19), Vec::new())?)?;
+    assert!(metrics.apply_turn_usage(&update).is_some());
     for slot in 0_u32..31 {
         let number = (slot * 13) % 31;
         let turn = address(exchange, &format!("turn-{number}"));
@@ -264,7 +264,7 @@ fn cumulative_report(id: &str, time: i64, count: u64) -> Result<TurnUsageReport>
     )?)
 }
 
-fn completion(duration: Option<u64>, reports: Vec<TurnUsageReport>) -> Result<TurnResult> {
+fn turn_result(duration: Option<u64>, reports: Vec<TurnUsageReport>) -> Result<TurnResult> {
     Ok(TurnResult::new(
         forge_provider_api::turn::TurnOutcome::Interrupted,
         100,

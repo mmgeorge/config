@@ -1,5 +1,5 @@
 //! Supply live ownership when reading discussions from saved thread rows.
-use super::SqliteStore;
+use super::HistoryStore;
 use crate::error::Result;
 use forge_exchange::ExchangeState;
 use forge_history::thread;
@@ -8,8 +8,8 @@ pub(crate) use forge_history::thread::{
     save_header_range,
 };
 
-impl SqliteStore {
-    fn live_view_inputs(&self) -> Vec<(String, super::pending_messages::PendingPayload)> {
+impl HistoryStore {
+    fn live_view_inputs(&self) -> Vec<(String, super::pending_messages::PendingView)> {
         super::writer::HistoryWriter::started(&self.data_root)
             .map(|writer| writer.pending_view_inputs())
             .unwrap_or_default()
@@ -95,7 +95,7 @@ impl SqliteStore {
         } else {
             thread::ExchangeSelection::Discussion
         };
-        let detached = active.is_none() && !self.session_owner_live(session_id)?;
+        let detached = active.is_none() && !self.session_locked(session_id)?;
         thread::thread_exchange_select(
             &self.connection,
             session_id,

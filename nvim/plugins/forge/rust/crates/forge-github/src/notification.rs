@@ -3,7 +3,7 @@
 use crate::error::{Context, GithubError, Result, ensure};
 use crate::model::GithubRepositoryId;
 use crate::recovery::{RecoveryPhase, RecoveryResource, RecoveryResourceKind};
-use crate::remote::RemoteFailure;
+use crate::remote::RemoteError;
 use crate::review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest};
 use crate::service::GithubService;
 use serde::{Deserialize, Serialize};
@@ -44,13 +44,13 @@ pub trait GithubNotificationRemote: GithubReviewWriteRemote {
         &self,
         repository: GithubRepositoryId,
         number: NonZeroU64,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>>;
 
     /// Read one participating page from GitHub.
     fn notification_page(
         &self,
         request: NotificationReadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>>;
 }
 
 /// A notification thread ID is distinct from the issue or pull request number.

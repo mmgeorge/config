@@ -124,7 +124,7 @@ end
 T["inline edit warns for a missing file and opens a changed deletion at the recorded position"] = function()
   local replica = require("forge.buffer")
   local actions = require("forge.shared.diff_jump")
-  local owner = replica.open("inline-edit", { source_projected = true })
+  local owner = replica.open("inline-edit", { source_layout = true })
   local directory = vim.fn.tempname()
   vim.fn.mkdir(directory)
   local path = vim.fs.joinpath(directory, "old.txt")
@@ -182,7 +182,7 @@ T["saved diff opens a captured gap through the revisioned source document"] = fu
   request:reply({ more = false, patch = vim.NIL })
 end
 
-T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
+T["saved_diff_updates_preserve_each_split_cursor"] = function()
   vim.o.columns = 160
   local rpc = require("forge.rpc")
   local source = require("forge.source_document")
@@ -226,12 +226,12 @@ T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
       keymap.invoke("<leader>v")
       vim.api.nvim_win_set_cursor(second, { 5, 0 })
     end
-    local delivery = transition.delivery
-    if delivery.patch ~= vim.NIL then delivery.patch.document = input.document end
-    control:reply(delivery)
+    local host_reply = transition.reply
+    if host_reply.patch ~= vim.NIL then host_reply.patch.document = input.document end
+    control:reply(host_reply)
     wait_until(function() return not state.pending end, "saved diff control did not settle")
     revision = transition.expected.revision
-    eq(state.diff_view, delivery.diff_view)
+    eq(state.diff_view, host_reply.diff_view)
     eq(vim.api.nvim_get_current_win(), second)
     eq(vim.api.nvim_get_current_line(), "+after();")
     eq(buffer.line(bufnr, vim.api.nvim_win_get_cursor(first)[1]), "@@ -20 +20 @@")
@@ -1046,7 +1046,7 @@ T["patch_hot_path_skips_diff_and_metadata_clone_while_preserving_recovery"] = fu
   local replica = require("forge.buffer")
   local recovered = 0
   local owner = replica.open("hot-path", {
-    source_projected = true,
+    source_layout = true,
     recover = function() recovered = recovered + 1 end,
   })
   MiniTest.finally(function() pcall(replica.close, owner) end)
@@ -1091,7 +1091,7 @@ T["live_clocks_tick_locally_on_visible_rows_without_mutating_text"] = function()
     return function() tick = nil end
   end)
   vim.o.lines = 6
-  local owner = replica.open("live-clocks", { source_projected = true })
+  local owner = replica.open("live-clocks", { source_layout = true })
   MiniTest.finally(function() pcall(replica.close, owner) end)
   vim.api.nvim_set_current_buf(owner.buffer)
   local padding = {}
@@ -1157,7 +1157,7 @@ end
 
 T["folded source entries prepare only on reveal"] = function()
   local forge_buffer = require("forge.buffer")
-  local projection = require("forge.node_projection")
+  local block_view = require("forge.block_view")
   local session = forge_buffer.open("catalog-fold")
   MiniTest.finally(function() pcall(forge_buffer.close, session) end)
   local source = forge_buffer.fragment({ document = session.document, revision = 1, block = {
@@ -1168,9 +1168,9 @@ T["folded source entries prepare only on reveal"] = function()
     { id = "catalog:code", text = { "  price" }, metadata = {} },
   } }, true)
   session.block, session.sequence = source.block, source.sequence
-  session.projection = projection.new(source)
-  session.project_source = function() forge_buffer.prepare_source_view(session) return true end
-  session.project_source()
+  session.block_view = block_view.new(source)
+  session.refresh_source_view = function() forge_buffer.prepare_source_view(session) return true end
+  session.refresh_source_view()
   local heading = assert(session.block.catalog.row_layout)
   eq(session.block["catalog:code"].row_layout, nil)
   assert(forge_buffer.set_expansion(session, "catalog", true))

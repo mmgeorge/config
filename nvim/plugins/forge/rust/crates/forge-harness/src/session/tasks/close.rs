@@ -1,21 +1,19 @@
 use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::history::TaskEffects;
-use crate::session::goals::{
-    ContinuationDecision, GoalControl, GoalState, GoalTermination, TurnEvidence,
-};
+use crate::history::TaskRecords;
+use crate::session::goals::{ContinuationDecision, GoalControl, GoalState, GoalTermination};
 use crate::session::planning::state_machine::{PlanEvent, PlanStateMachine};
 use crate::session::planning::{
     ExchangeAnchor, PlanExecutionPromptKind, PlanExecutionRecord, PlanExecutionState,
     PlanLifecycleKind, PlanLifecycleRecord, PlanPrompt, PlanState,
 };
-use crate::session::updates::{SessionEventKind, SessionEventRecord, TimelineOwner};
+use crate::session::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
 use crate::session::{Exchange, ExchangeState};
 
 use super::{
-    Task, TaskContinuation, TaskInputDelivery, TaskInputId, TaskKind, TaskNextAction, TaskRevision,
-    TaskSnapshot, TaskStatus, TaskTurn, TaskTurnId, TaskWork, WorkflowSnapshot,
+    Task, TaskContinuation, TaskKind, TaskRevision, TaskSnapshot, TaskStatus, TaskTurn,
+    TaskTurnId, WorkflowSnapshot,
 };
 
 /// Carry the prepared implementation task and accepted revision into exchange close.
@@ -25,7 +23,7 @@ pub(crate) struct ApprovedPlanClose {
     /// Implementation task prepared from the approved submission.
     pub(crate) next: Task,
     /// Plan records, notices, and receipts to commit with the new task.
-    pub(crate) effects: TaskEffects<'static>,
+    pub(crate) records: TaskRecords<'static>,
 }
 
 /// Hold the checked implementation result until the owning exchange closes.
@@ -41,26 +39,22 @@ pub(crate) struct PreparedPhaseClose {
     /// Label for the implementation completion notice.
     pub(crate) title: String,
     /// Implementation report to publish with the close.
-    pub(crate) report: Option<crate::session::ExchangeNode>,
+    pub(crate) report: crate::session::ExchangeNode,
 }
 
 impl PreparedPhaseClose {
     /// Construct the completion row for the persisted and live views of this close.
-    pub(crate) fn completion_row(
+    pub(crate) fn report_row(
         &self,
         exchange: &Exchange,
         now_ms: i64,
-    ) -> crate::session::planning::execution::PlanExecutionLifecycleRecord {
+    ) -> forge_plan::PlanExecutionLifecycleRecord {
         let mut anchor = ExchangeAnchor::capture(exchange);
         // The report is written by the close transaction and appended to the live exchange after it commits.
-        if self
-            .report
-            .as_ref()
-            .is_some_and(|report| !exchange.has_content_node(report.id()))
-        {
+        if !exchange.has_content_node(self.report.id()) {
             anchor.node_count += 1;
         }
-        crate::session::planning::execution::PlanExecutionLifecycleRecord {
+        forge_plan::PlanExecutionLifecycleRecord {
             anchor: Some(anchor),
             sequence: self
                 .execution
@@ -80,7 +74,8 @@ impl PreparedPhaseClose {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct TaskExchangeProgress {
     exchange_id: String,
-    observation_revision: TaskRevision,
+    #[serde(rename = "observation_revision")]
+    turn_revision: TaskRevision,
     task_kind: TaskKind,
     progressed: bool,
     refusal: Option<String>,
@@ -98,7 +93,7 @@ impl TaskExchangeProgress {
 
     pub(super) fn belongs_to(&self, task: &TaskSnapshot, exchange_id: &str) -> bool {
         self.exchange_id == exchange_id
-            && self.observation_revision == task.observation_revision
+            && self.turn_revision == task.turn_revision
             && self.task_kind == task.kind()
     }
 }
@@ -117,7 +112,7 @@ pub(super) fn exchange_progress_record(
     {
         task.exchange_progress = Some(TaskExchangeProgress {
             exchange_id: exchange_id.to_owned(),
-            observation_revision: task.observation_revision.clone(),
+            turn_revision: task.turn_revision.clone(),
             task_kind: task.kind(),
             progressed: false,
             refusal: None,
@@ -159,15 +154,14 @@ pub(crate) fn task_outcome_apply<'exchange>(
     active: &mut Option<Task>,
     exchange: &'exchange Exchange,
     workspace_changed: Option<bool>,
-    indexed: bool,
     approval: Option<ApprovedPlanClose>,
     phase: Option<&'exchange PreparedPhaseClose>,
-) -> Result<(Option<TaskKind>, TaskEffects<'exchange>)> {
+) -> Result<(Option<TaskKind>, TaskRecords<'exchange>)> {
     if exchange.state() == ExchangeState::Complete
         && let Some(phase) = phase
         && phase.permit.validate(active.as_ref()).is_ok()
     {
-        return phase_completion_apply(active, exchange, phase);
+        return save_implementation_result(active, exchange, phase);
     }
     if exchange.state() == ExchangeState::Complete
         && let Some(approval) = approval
@@ -175,15 +169,15 @@ pub(crate) fn task_outcome_apply<'exchange>(
     {
         let kind = approval.next.kind();
         *active = Some(approval.next);
-        return Ok((Some(kind), approval.effects));
+        return Ok((Some(kind), approval.records));
     }
 
     /// Apply a verified implementation result and record its report with exchange close.
-    fn phase_completion_apply<'exchange>(
+    fn save_implementation_result<'exchange>(
         active: &mut Option<Task>,
         exchange: &'exchange Exchange,
         phase: &'exchange PreparedPhaseClose,
-    ) -> Result<(Option<TaskKind>, TaskEffects<'exchange>)> {
+    ) -> Result<(Option<TaskKind>, TaskRecords<'exchange>)> {
         let current = active
             .as_ref()
             .context("implementation completion has no task")?;
@@ -191,7 +185,7 @@ pub(crate) fn task_outcome_apply<'exchange>(
         let WorkflowSnapshot::Implement { execution } = &mut draft.workflow else {
             crate::error::bail!("implementation completion requires an Implement task");
         };
-        super::controller::validate_execution_update(&execution.record, &phase.execution)?;
+        super::task::validate_execution_update(&execution.record, &phase.execution)?;
         let now_ms = exchange
             .completed_at_ms()
             .context("exchange did not close")?;
@@ -200,14 +194,13 @@ pub(crate) fn task_outcome_apply<'exchange>(
         record.completed_at_ms = Some(now_ms);
         record
             .lifecycle
-            .push(phase.completion_row(exchange, now_ms));
-        if let WorkflowSnapshot::Implement { execution } = &mut draft.workflow {
-            execution.record = record.clone();
-        }
-        draft.record_observation(current, now_ms);
-        let owner = TimelineOwner::exchange(exchange);
-        let mut effects = super::controller::outcome_effect(
-            owner,
+            .push(phase.report_row(exchange, now_ms));
+        let response = record.status_response();
+        execution.record = record;
+        draft.record_update(current, now_ms);
+        let placement = TimelinePlacement::exchange(exchange);
+        let mut records = super::session_tasks::task_outcome_records(
+            placement,
             &draft,
             super::TaskOutcome {
                 id: draft.id.clone(),
@@ -218,33 +211,29 @@ pub(crate) fn task_outcome_apply<'exchange>(
             },
             now_ms,
         );
-        effects.terminal_commit = Some(crate::history::TerminalCommit {
+        records.terminal_commit = Some(crate::history::TerminalCommit {
             id: phase.request_id.clone(),
-            result: crate::history::TerminalResult::Execution(record.status_response()),
+            result: crate::history::TerminalResult::Execution(response),
         });
-        effects.implementation_report =
-            phase
-                .report
-                .as_ref()
-                .map(|node| crate::history::ImplementationReportHistory {
-                    exchange,
-                    turn_id: phase.scope.turn_id.as_str(),
-                    node,
-                });
+        records.implementation_report = Some(crate::history::ImplementationReportHistory {
+            exchange,
+            turn_id: phase.scope.turn_id.as_str(),
+            node: &phase.report,
+        });
         *active = None;
-        Ok((Some(TaskKind::Implement), effects))
+        Ok((Some(TaskKind::Implement), records))
     }
     let Some(task) = active.as_mut() else {
-        return Ok((None, TaskEffects::default()));
+        return Ok((None, TaskRecords::default()));
     };
-    let previous = task.draft();
-    if previous
+    let previous = task.clone();
+    let Some(progress) = previous
         .exchange_progress
         .as_ref()
-        .is_none_or(|progress| !progress.belongs_to(&previous, &exchange.id))
-    {
-        return Ok((None, TaskEffects::default()));
-    }
+        .filter(|progress| progress.belongs_to(task, &exchange.id))
+    else {
+        return Ok((None, TaskRecords::default()));
+    };
     let now_ms = exchange
         .completed_at_ms()
         .context("task exchange has no close time")?;
@@ -252,33 +241,32 @@ pub(crate) fn task_outcome_apply<'exchange>(
         exchange_ordinal: exchange.ordinal,
         turn_ordinal: exchange.turn.len(),
     };
-    let goal_request = previous
-        .exchange_progress
+    let goal_request = progress
+        .goal_request
         .as_ref()
-        .and_then(|progress| progress.goal_request.as_ref())
         .filter(|(turn, request)| {
-            request.permit.validate_observation(Some(task)).is_ok()
+            request.permit.validate_turn(Some(task)).is_ok()
                 && turn.exchange_ordinal == exchange.ordinal
                 && turn
                     .turn_ordinal
                     .checked_sub(1)
                     .and_then(|index| exchange.turn.get(index))
-                    .is_some_and(super::controller::turn_completed_normally)
+                    .is_some_and(super::session_tasks::turn_completed_normally)
         })
         .map(|(_, request)| request);
+    let status = task.status();
     if exchange.state() == ExchangeState::Complete
         && super::latest_turn_completed_normally(exchange)
-        && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
+        && matches!(status, TaskStatus::Running | TaskStatus::Waiting)
         && task.entry_accepted()
-        && previous
-            .exchange_progress
-            .as_ref()
-            .is_some_and(|progress| progress.refusal.is_none())
+        && progress.refusal.is_none()
         && let Some(request) = goal_request
     {
-        return goal_request_apply(active, exchange, request, now_ms);
+        let kind = task.kind();
+        let (next, records) = resolve_goal_request(task, exchange, request, now_ms)?;
+        *active = next;
+        return Ok((Some(kind), records));
     }
-    let model_next = task.next_action() == TaskNextAction::Model;
     task.edit(|task| {
         let progress = task
             .exchange_progress
@@ -286,14 +274,14 @@ pub(crate) fn task_outcome_apply<'exchange>(
             .expect("exchange close owns progress");
         if exchange.state() != ExchangeState::Complete
             || !super::latest_turn_completed_normally(exchange)
-            || !matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
+            || !matches!(status, TaskStatus::Running | TaskStatus::Waiting)
             || !task.entry_accepted()
         {
-            return Ok((None, TaskEffects::default()));
+            return Ok((None, TaskRecords::default()));
         }
         if progress.required_answer {
             let kind = task.kind();
-            if model_next
+            if status == TaskStatus::Running
                 && task.turn.as_ref().is_none_or(|turn| {
                     turn.id < completed && turn.id.exchange_ordinal != completed.exchange_ordinal
                         || turn.id <= completed && turn.continuation.is_none()
@@ -301,45 +289,39 @@ pub(crate) fn task_outcome_apply<'exchange>(
             {
                 task.turn = Some(TaskTurn {
                     id: completed,
-                    continuation: Some(TaskContinuation {
-                        id: TaskInputId::fresh(),
-                        reason: "Continue after required questions are resolved".into(),
-                        display: None,
-                        delivery: TaskInputDelivery::Pending,
-                        work: TaskWork::Provider {
-                            instruction: if kind == TaskKind::Implement {
-                                PlanPrompt::execution(PlanExecutionPromptKind::Continue)
-                            } else {
-                                crate::session::planning::task_step(
-                                    forge_provider_api::forge::TaskStep::AnswersResolved,
-                                )
-                            },
+                    continuation: Some(TaskContinuation::pending(
+                        "Continue after required questions are resolved".into(),
+                        if kind == TaskKind::Implement {
+                            PlanPrompt::execution(PlanExecutionPromptKind::Continue)
+                        } else {
+                            crate::session::planning::task_step(
+                                forge_provider_api::forge::TaskStep::AnswersResolved,
+                            )
                         },
-                    }),
+                    )),
                 });
             }
-            return Ok((Some(kind), TaskEffects::default()));
+            return Ok((Some(kind), TaskRecords::default()));
         }
         if task.kind() == TaskKind::Plan {
             return plan_continuation_decide(task, exchange, progress.progressed);
         }
-        let evidence = TurnEvidence {
-            workspace_changed: workspace_changed.unwrap_or(progress.progressed),
-            ..Default::default()
-        };
+        let workspace_changed = workspace_changed.unwrap_or(progress.progressed);
         let decision = match &mut task.workflow {
-            WorkflowSnapshot::Goal { goal } => {
-                crate::session::goals::observe(&mut goal.state, &mut goal.continuation, evidence)
-            }
+            WorkflowSnapshot::Goal { goal } => crate::session::goals::observe(
+                &mut goal.state,
+                &mut goal.continuation,
+                workspace_changed,
+            ),
             WorkflowSnapshot::Implement { execution } => {
                 if execution.record.state != PlanExecutionState::Active {
-                    return Ok((None, TaskEffects::default()));
+                    return Ok((None, TaskRecords::default()));
                 }
                 let mut state = GoalState::Active;
                 let decision = crate::session::goals::observe(
                     &mut state,
                     &mut execution.continuation,
-                    evidence,
+                    workspace_changed,
                 );
                 if state == GoalState::Stalled {
                     execution.record.state = PlanExecutionState::Stalled;
@@ -348,20 +330,18 @@ pub(crate) fn task_outcome_apply<'exchange>(
             }
             WorkflowSnapshot::Plan { .. } => unreachable!("plan observations settle separately"),
         };
-        task.record_observation(&previous, now_ms);
+        task.record_update(&previous, now_ms);
         let kind = task.kind();
         let refused = progress.refusal.is_some();
         let continuation = if matches!(
             decision,
             ContinuationDecision::Continue | ContinuationDecision::RetryNoProgress
-        ) && model_next
+        ) && status == TaskStatus::Running
         {
             let existing = task
                 .turn
                 .as_mut()
-                .filter(|turn| turn.id.exchange_ordinal == exchange.ordinal)
-                .and_then(|turn| turn.continuation.take())
-                .filter(|continuation| continuation.delivery == TaskInputDelivery::Pending);
+                .and_then(|turn| turn.take_pending(exchange.ordinal));
             Some(match existing {
                 Some(mut next) => {
                     continuation_refusal_record(&mut next, kind, progress.refusal);
@@ -376,41 +356,36 @@ pub(crate) fn task_outcome_apply<'exchange>(
             id: completed,
             continuation,
         });
-        let mut effects = TaskEffects::default();
+        let mut records = TaskRecords::default();
         if refused
             && super::latest_turn_completed_normally(exchange)
             && let Some(request) = goal_request
         {
-            effects.terminal_commit = Some(goal_request_receipt(
+            records.terminal_commit = Some(goal_request_receipt(
                 task, exchange, request, decision, now_ms,
             )?);
         }
-        if let Some(message) = super::controller::blocked_notice(task, decision, None) {
-            let owner = if indexed {
-                TimelineOwner::exchange(exchange)
-            } else {
-                TimelineOwner::session(&exchange.session_id)
-            };
-            effects.event.push(SessionEventRecord {
+        if let Some(message) = super::session_tasks::blocked_notice(task, decision, None) {
+            let placement = TimelinePlacement::exchange(exchange);
+            records.event.push(SessionEventRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 session_id: exchange.session_id.clone(),
-                owner,
+                placement,
                 created_at_ms: now_ms,
                 detail: SessionEventKind::TaskAdvancement { message },
             });
         }
-        Ok((Some(kind), effects))
+        Ok((Some(kind), records))
     })
 }
 
-/// Commit a Goal or Implement terminal request without creating a successor.
-fn goal_request_apply(
-    active: &mut Option<Task>,
+/// Prepare the result of a Goal or Implement terminal request.
+fn resolve_goal_request(
+    current: &Task,
     exchange: &Exchange,
     request: &GoalControl,
     now_ms: i64,
-) -> Result<(Option<TaskKind>, TaskEffects<'static>)> {
-    let current = active.as_ref().context("goal request has no task")?;
+) -> Result<(Option<Task>, TaskRecords<'static>)> {
     let kind = current.kind();
     let mut task = current.draft();
     task.exchange_progress = None;
@@ -439,12 +414,12 @@ fn goal_request_apply(
             crate::error::bail!("terminal request does not match the task workflow");
         }
     };
-    task.record_observation(current, now_ms);
+    task.record_update(current, now_ms);
     task.turn = None;
-    let owner = TimelineOwner::exchange(exchange);
-    let mut effects = if decision == ContinuationDecision::Complete {
-        super::controller::outcome_effect(
-            owner,
+    let placement = TimelinePlacement::exchange(exchange);
+    let mut records = if decision == ContinuationDecision::Complete {
+        super::session_tasks::task_outcome_records(
+            placement,
             &task,
             super::TaskOutcome {
                 id: task.id.clone(),
@@ -456,30 +431,30 @@ fn goal_request_apply(
             now_ms,
         )
     } else {
-        let mut effects = TaskEffects::default();
-        if let Some(message) = super::controller::blocked_notice(&task, decision, Some(request)) {
-            effects.event.push(SessionEventRecord {
+        let mut records = TaskRecords::default();
+        if let Some(message) = super::session_tasks::blocked_notice(&task, decision, Some(request)) {
+            records.event.push(SessionEventRecord {
                 id: format!(
                     "{}:task-blocked:{}",
                     exchange.session_id, request.request_id
                 ),
                 session_id: exchange.session_id.clone(),
-                owner,
+                placement,
                 created_at_ms: now_ms,
                 detail: SessionEventKind::TaskAdvancement { message },
             });
         }
-        effects
+        records
     };
-    effects.terminal_commit = Some(goal_request_receipt(
+    records.terminal_commit = Some(goal_request_receipt(
         &task, exchange, request, decision, now_ms,
     )?);
-    *active = if decision == ContinuationDecision::Complete {
+    let next = if decision == ContinuationDecision::Complete {
         None
     } else {
         Some(Task::try_from(task)?)
     };
-    Ok((Some(kind), effects))
+    Ok((next, records))
 }
 
 /// Store the result that exact retries of the terminal request observe.
@@ -490,22 +465,19 @@ fn goal_request_receipt(
     decision: ContinuationDecision,
     now_ms: i64,
 ) -> Result<crate::history::TerminalCommit> {
-    let summary = super::controller::goal_view(task)?;
+    let summary = super::session_tasks::goal_view(task)?;
+    let record = crate::session::goals::GoalRecord {
+        id: task.id.as_str().into(),
+        session_id: exchange.session_id.clone(),
+        objective: summary.objective.clone(),
+        state: summary.state,
+        continuation: summary.continuation.clone(),
+        created_at_ms: task.created_at_ms,
+        updated_at_ms: now_ms,
+    };
     Ok(crate::history::TerminalCommit {
         id: request.request_id.clone(),
-        result: crate::history::TerminalResult::Goal(Box::new((
-            summary.clone(),
-            decision,
-            crate::session::goals::GoalRecord {
-                id: task.id.as_str().into(),
-                session_id: exchange.session_id.clone(),
-                objective: summary.objective.clone(),
-                state: summary.state,
-                continuation: summary.continuation.clone(),
-                created_at_ms: task.created_at_ms,
-                updated_at_ms: now_ms,
-            },
-        ))),
+        result: crate::history::TerminalResult::Goal(Box::new((summary, decision, record))),
     })
 }
 
@@ -521,13 +493,7 @@ fn continuation(kind: TaskKind, refusal: Option<String>) -> TaskContinuation {
         ),
         TaskKind::Plan => unreachable!("plan observations settle separately"),
     };
-    let mut next = TaskContinuation {
-        id: TaskInputId::fresh(),
-        reason: reason.into(),
-        display: None,
-        delivery: TaskInputDelivery::Pending,
-        work: TaskWork::Provider { instruction },
-    };
+    let mut next = TaskContinuation::pending(reason.into(), instruction);
     continuation_refusal_record(&mut next, kind, refusal);
     next
 }
@@ -541,13 +507,13 @@ fn continuation_refusal_record(
     let Some(reason) = refusal else {
         return;
     };
-    let TaskWork::Provider { instruction } = &mut next.work;
+    let instruction = next.instruction_mut();
     match kind {
         TaskKind::Goal => {
             instruction
-                .push_notice(forge_provider_api::forge::Notice::GoalCompletionRefused { reason });
+                .push_notice(forge_provider_api::forge::Notice::GoalFinishRefused { reason });
         }
-        TaskKind::Implement => instruction.plan_completion_refusal_record(reason),
+        TaskKind::Implement => instruction.record_plan_rejection(reason),
         TaskKind::Plan => unreachable!("plan observations settle separately"),
     }
 }
@@ -557,7 +523,7 @@ fn plan_continuation_decide(
     task: &mut TaskSnapshot,
     exchange: &Exchange,
     progressed: bool,
-) -> Result<(Option<TaskKind>, TaskEffects<'static>)> {
+) -> Result<(Option<TaskKind>, TaskRecords<'static>)> {
     let now_ms = exchange
         .completed_at_ms()
         .context("task exchange has no close time")?;
@@ -569,7 +535,7 @@ fn plan_continuation_decide(
         crate::error::bail!("planning progress requires a Plan task");
     };
     crate::error::ensure!(!plan.paused, "planning task is paused");
-    let mut effects = TaskEffects::default();
+    let mut records = TaskRecords::default();
     let artifact = &mut plan.artifact;
 
     // Charge the exchange once and resolve an exhausted drafting allowance.
@@ -590,7 +556,7 @@ fn plan_continuation_decide(
             {
                 PlanStateMachine::apply(artifact, PlanEvent::RevisionAbandoned, now_ms)?;
                 artifact.generation.reset_no_progress();
-                effects.lifecycle.push(PlanLifecycleRecord {
+                records.lifecycle.push(PlanLifecycleRecord {
                     title: artifact.title.clone(),
                     anchor: Some(ExchangeAnchor::capture(exchange)),
                     id: uuid::Uuid::new_v4().to_string(),
@@ -625,27 +591,23 @@ fn plan_continuation_decide(
     let continuation = (generating && budget_allows).then(|| {
         task.turn
             .as_mut()
-            .filter(|turn| turn.id.exchange_ordinal == completed.exchange_ordinal)
-            .and_then(|turn| turn.continuation.take())
-            .filter(|input| input.delivery == TaskInputDelivery::Pending)
-            .unwrap_or_else(|| TaskContinuation {
-                display: None,
-                id: TaskInputId::fresh(),
-                work: TaskWork::Provider {
-                    instruction: if artifact.state == PlanState::ConfiguringChecks {
-                        PlanPrompt::checks_setup(&artifact.request)
-                    } else {
-                        PlanPrompt::continuation(
-                            artifact.generation.budget.turn_count + 1,
-                            artifact.generation.budget.max_turn_count,
-                        )
-                    },
-                },
-                reason: "The planning exchange ended without submitting a plan".into(),
-                delivery: TaskInputDelivery::Pending,
+            .and_then(|turn| turn.take_pending(completed.exchange_ordinal))
+            .unwrap_or_else(|| {
+                let instruction = if artifact.state == PlanState::ConfiguringChecks {
+                    PlanPrompt::checks_setup(&artifact.request)
+                } else {
+                    PlanPrompt::continuation(
+                        artifact.generation.budget.turn_count + 1,
+                        artifact.generation.budget.max_turn_count,
+                    )
+                };
+                TaskContinuation::pending(
+                    "The planning exchange ended without submitting a plan".into(),
+                    instruction,
+                )
             })
     });
-    task.observed_turn = Some(completed.clone());
+    task.last_recorded_turn = Some(completed.clone());
     task.turn = Some(TaskTurn {
         id: completed,
         continuation,
@@ -655,5 +617,5 @@ fn plan_continuation_decide(
     } else {
         task.updated_at_ms = now_ms;
     }
-    Ok((Some(TaskKind::Plan), effects))
+    Ok((Some(TaskKind::Plan), records))
 }

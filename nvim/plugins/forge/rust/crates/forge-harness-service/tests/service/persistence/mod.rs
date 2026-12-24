@@ -1,10 +1,7 @@
 //! Exercise persisted settings and saved history through the service router.
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
-use forge_harness::{
-    history::SavedTranscriptDetail,
-    protocol::history::{DetailRequest, TokenUsage, TranscriptRequest},
-};
+use forge_harness::protocol::history::{DetailRequest, TokenUsage, TranscriptRequest};
 use forge_harness::{protocol::settings::ListMcp, session::provider::McpDefinition};
 use forge_harness::{
     protocol::settings::{
@@ -13,6 +10,7 @@ use forge_harness::{
     },
     settings::{PortableSettings, SettingScope},
 };
+use forge_transcript::history::SavedTranscriptDetail;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -20,34 +18,34 @@ use std::time::Duration;
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
-    let edge = forge_harness::session::presentation::sections::PAGE_BYTES - 1;
+    let edge = forge_transcript::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
     test.seed_paged_notice(&source)?;
     let owner = Some(test.session.as_str());
     let transcript = test.client.rpc(owner, TranscriptRequest::default()).await?;
-    let target = transcript
+    let first = transcript
         .target
         .into_iter()
         .find(|target| target.block_id.0 == "notice:1")
         .context("missing paged notice target")?;
-    let detail = |target| DetailRequest {
-        target,
+    let detail = |expansion| DetailRequest {
+        target: expansion,
         width: Default::default(),
     };
-    let SavedTranscriptDetail::Ok { mut target, .. } =
-        test.client.rpc(owner, detail(target)).await?
+    let SavedTranscriptDetail::Ok { mut expansions, .. } =
+        test.client.rpc(owner, detail(first)).await?
     else {
         forge_harness::bail!("could not read first page");
     };
-    let next = target.pop().context("missing continuation")?;
+    let next = expansions.pop().context("missing continuation")?;
     assert_eq!(next.continuation(), Some((edge, prefix.as_str())));
-    let SavedTranscriptDetail::Ok { target, block, .. } =
+    let SavedTranscriptDetail::Ok { expansions, block, .. } =
         test.client.rpc(owner, detail(next)).await?
     else {
         forge_harness::bail!("could not read last page");
     };
-    assert!(target.is_empty());
+    assert!(expansions.is_empty());
     let rows = block
         .iter()
         .flat_map(|block| block.text.rows())
@@ -405,10 +403,10 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
             .collect::<Vec<_>>(),
         ["inherited", "newer", "older"]
     );
-    assert!(rows[0].has_conversation);
-    assert!(!rows[1].has_conversation);
+    assert!(rows[0].has_content);
+    assert!(!rows[1].has_content);
     assert_eq!(rows[1].last_activity_at_ms, 20);
-    assert!(rows[2].has_conversation);
+    assert!(rows[2].has_content);
     assert_eq!(rows[2].last_activity_at_ms, 50);
     assert_eq!(rows[2].artifact_count, 3);
     test.shutdown().await
@@ -428,7 +426,7 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
         clippy::disallowed_methods,
         reason = "verify saved ordering through a fresh reader after closing the session"
     )]
-    let saved = forge_harness::history::SqliteStore::read_only(&state.path().join("data"))?
+    let saved = forge_harness::history::HistoryStore::read_only(&state.path().join("data"))?
         .load_exchange(&exchange.id)?
         .context("saved exchange missing")?;
     let [turn] = saved.turn.as_slice() else {
@@ -484,7 +482,7 @@ fn streamed_history() -> Result<[forge_provider_api::testing::TestPromptStep; 6]
             item: "intro".into(),
             text: "the source.".into(),
         },
-        TestPromptStep::MessageCompletion {
+        TestPromptStep::MessageSnapshot {
             item: "intro".into(),
             content: TestMessageContent::Commentary,
         },
@@ -514,6 +512,82 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
     let result = client.rpc(Some(&session), TokenUsage {}).await?;
     forge_test_support::protocol::assert_matches_recording("session-token-spend.json", &result);
     reader.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+/// Charge a cumulative token report to the exchange that first received it, across restarts.
+///
+/// Codex opens a turn on a resumed thread by repeating the thread's last usage notification:
+/// the previous call's breakdown under an unchanged cumulative total. A host that restarted
+/// between the two exchanges holds no memory of that total, so the later exchange, cancelled
+/// before any model call, showed the earlier exchange's tokens in its heading. The baseline
+/// must also pass through an exchange that reported nothing to the one after it.
+#[tokio::test]
+async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<()> {
+    use forge_provider_api::{
+        TurnUsageReport, UsageReportId, testing::TestPromptStep, usage::TokenUsage,
+    };
+    use forge_test::{SessionFixture, TestState};
+    let state = TestState::new()?;
+    let first_call = TokenUsage {
+        input: Some(1_200),
+        cached_input: Some(200),
+        reasoning: Some(40),
+        output: Some(90),
+    };
+    let second_call = TokenUsage {
+        input: Some(300),
+        cached_input: Some(100),
+        reasoning: Some(10),
+        output: Some(25),
+    };
+    let mut thread_total = first_call.clone();
+    thread_total.accumulate(&second_call);
+    let report = |reported_at_ms: i64, call: &TokenUsage, cumulative: &TokenUsage, total: u64| {
+        TurnUsageReport::tokens(
+            UsageReportId::new(format!("total-{total}"))?,
+            None,
+            reported_at_ms,
+            Some(call.clone()),
+            Some(cumulative.clone()),
+            Some(total),
+        )
+        .map_err(forge_harness::HarnessError::from)
+    };
+
+    let mut session = None;
+    for (reports, expected) in [
+        (
+            vec![report(100, &first_call, &first_call, 1_290)?],
+            first_call.clone(),
+        ),
+        (
+            vec![report(200, &first_call, &first_call, 1_290)?],
+            TokenUsage::default(),
+        ),
+        (
+            vec![
+                report(300, &first_call, &first_call, 1_290)?,
+                report(301, &second_call, &thread_total, 1_615)?,
+            ],
+            second_call,
+        ),
+    ] {
+        let mut test = SessionFixture::builder()
+            .state(state.clone())
+            .open()
+            .await?;
+        assert_eq!(
+            &test.session,
+            session.get_or_insert_with(|| test.session.clone())
+        );
+        let steps = reports
+            .into_iter()
+            .map(|report| TestPromptStep::Usage { report });
+        test.provider().turn(steps).await?;
+        assert_eq!(test.chat("Report usage").await?.usage(), expected);
+        test.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

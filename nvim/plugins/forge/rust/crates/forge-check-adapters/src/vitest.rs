@@ -313,10 +313,10 @@ mod tests {
             progress
                 .wait_for(|progress| !progress.running.is_empty())
                 .await?;
-            let observed = progress.borrow_and_update();
-            assert_eq!(observed.running[0].as_str(), id);
-            assert_eq!(observed.total, None);
-            drop(observed);
+            let snapshot = progress.borrow_and_update();
+            assert_eq!(snapshot.running[0].as_str(), id);
+            assert_eq!(snapshot.total, None);
+            drop(snapshot);
 
             let final_records = format!(
                 "{{\"event\":\"finished\",\"id\":\"{id}\",\"status\":\"passed\",\"duration_ms\":42}}\n\

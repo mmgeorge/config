@@ -32,7 +32,7 @@ local function fail(state, message)
 end
 
 function M.new(options)
-  assert(type(options.dispatch) == "function" and type(options.decode) == "function", "receive handlers are required")
+  assert(type(options.handle_message) == "function" and type(options.decode) == "function", "receive handlers are required")
   return {
     options = options, queue = {}, parts = {}, head = 1, tail = 0,
     bytes = 0, partial_bytes = 0, scheduled = false, closed = false,
@@ -41,7 +41,7 @@ end
 
 function M.push(state, chunk)
   if state.closed or state.failure then return false end
-  if state.ending then fail(state, "stdout arrived after process completion") return false end
+  if state.ending then fail(state, "stdout arrived after the process exited") return false end
   if type(chunk) ~= "string" then return true end
   local offset = 1
   while offset <= #chunk do
@@ -91,7 +91,7 @@ function M.close(state)
   state.ending = nil
 end
 
-local function dispatch_batch(state)
+local function handle_batch(state)
   local frames, bytes = 0, 0
   local batch_started, over_budget = vim.uv.hrtime(), false
   while state.head <= state.tail and frames < MAX_BATCH_FRAMES do
@@ -111,8 +111,8 @@ local function dispatch_batch(state)
       fail(state, tostring(decode_error or message or "Invalid Forge frame"))
       return
     end
-    local dispatched, failure = pcall(state.options.dispatch, message, timing)
-    if not dispatched then fail(state, tostring(failure)) return end
+    local handled, failure = pcall(state.options.handle_message, message, timing)
+    if not handled then fail(state, tostring(failure)) return end
     if state.closed then return end
     if state.failure then return end
     state.queue[state.head] = nil
@@ -132,9 +132,9 @@ drain = function(state)
   if state.closed then return end
   if state.options.active and not state.options.active() then M.close(state) return end
   -- A notification can enter a nested editor loop. Keep ownership of the
-  -- current prefix until dispatch and its credit acknowledgement both return.
+  -- current prefix until the handler and credit acknowledgement both return.
   state.draining = true
-  local over_budget = not state.failure and dispatch_batch(state)
+  local over_budget = not state.failure and handle_batch(state)
   state.draining = false
   if state.closed then return end
   if state.failure then

@@ -1,4 +1,4 @@
-//! Project the comparison's immutable decisions into bounded pages.
+//! Render the comparison's immutable decisions into bounded pages.
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::Arc};
 use forge_diff::{
     cache::AnalysisHandle, group_hunks, visible_groups, IntralineResult,
@@ -72,7 +72,7 @@ impl DisplayGap {
 
 }
 
-/// Owns one immutable analysis and fixed context setting for the entire delivery lifecycle.
+/// Owns one immutable analysis and fixed context setting for the entire comparison.
 #[derive(Clone)]
 pub struct DisplayCursor {
     diff: AnalysisHandle,
@@ -698,7 +698,7 @@ impl DisplayCursor {
     pub fn new(diff: AnalysisHandle, context: usize) -> Self {
         let mut group = group_hunks(&diff, context);
         // A display-only payload is reviewed as one file. Keep the raw edit identities
-        // and bounded row delivery without advertising separately selectable hunks.
+        // and bounded row pages without advertising separately selectable hunks.
         if diff.source().display_only() && group.len() > 1 {
             let last = group.last().expect("multiple groups");
             let (old_end, new_end, raw_end) =
@@ -806,7 +806,7 @@ impl DisplayCursor {
     }
 
     /// Selects the nearest changed group without projecting preceding groups.
-    /// Row delivery remains bounded by `ChunkLimits`, including large added files.
+    /// Each page remains bounded by `ChunkLimits`, including large added files.
     pub fn at_source_line(
         diff: AnalysisHandle,
         context: usize,
@@ -880,12 +880,12 @@ impl DisplayCursor {
         } else {
             "view.first_page"
         });
-        let chunk = self.project_rows(limits);
+        let chunk = self.collect_rows(limits);
         phase.finish(forge_syntax::profile::Outcome::Completed, chunk.rows.len(), chunk.text_bytes);
         chunk
     }
 
-    fn project_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {
+    fn collect_rows(&mut self, limits: ChunkLimits) -> DisplayChunk {
         let decoration_limit = limits.decorations.min(ChunkLimits::MAX.decorations);
         let row_limit = limits.rows.min(ChunkLimits::MAX.rows).min(decoration_limit);
         let byte_limit = limits.text_bytes.min(ChunkLimits::MAX.text_bytes);
@@ -1104,7 +1104,7 @@ impl DisplayCursor {
         ))
     }
 
-    // Inspect each blank run once, even when it spans delivery pages. Both
+    // Inspect each blank run once, even when it spans pages. Both
     // neighbours must be whole changes on the same side of the same edit.
     fn enclosed_blank(&mut self, candidate: &Candidate) -> bool {
         let kind = candidate.coordinates.kind();

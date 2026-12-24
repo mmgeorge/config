@@ -1,9 +1,9 @@
 //! Collect private native history after its session releases the SDK router.
 
-use crate::handle::CopilotClient;
+use crate::client::CopilotClient;
 use crate::runtime::CopilotRuntime;
 use copilot_sdk::SessionId;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
 use std::sync::Arc;
 
@@ -62,7 +62,7 @@ impl HistoryCleanup {
             let factory = factory.ok_or_else(|| {
                 failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                 )
             })?;
             state = Stage::Deleting(Arc::new(factory.cleanup_runtime()));
@@ -114,7 +114,7 @@ async fn delete_native_history(
         }
         Err(error) => Err(crate::error::sdk_failure(
             ProviderOperation::ThreadClose,
-            ProviderFailureKind::Transport,
+            ProviderErrorKind::Transport,
             error,
         )),
     }

@@ -35,7 +35,7 @@ pub struct BaseFile {
 
 /// Supplies changed paths from Git status and baseline metadata without scanning clean files.
 #[derive(Debug, Eq, PartialEq)]
-pub struct CheckpointInventory {
+pub struct CheckpointSources {
     /// Existing commit, or no commit in an unborn repository.
     pub head: Option<String>,
     /// Existing tree, or no tree in an unborn repository.
@@ -43,31 +43,31 @@ pub struct CheckpointInventory {
     /// Existing committed files. Trees are read, file blobs are not.
     pub base: BTreeMap<String, BaseFile>,
     /// Changed paths and non-LFS conversions requiring raw capture.
-    pub candidate: BTreeSet<String>,
+    pub capture_paths: BTreeSet<String>,
     /// Stage-zero blobs for staged-only regular files without non-EOL checkout conversions.
     pub staged: BTreeMap<String, StagedSource>,
-    /// Paths outside checkpoint ownership because their filter is Git LFS.
+    /// Paths excluded because Git LFS supplies their content.
     pub excluded: BTreeSet<String>,
     /// Baseline spellings replaced by case-only renames on Windows.
     pub missing: BTreeSet<String>,
 }
 
-/// Associates a stage-zero blob with the working-file metadata observed after status.
+/// A stage-zero blob paired with the working-file metadata captured after reading Git status.
 #[derive(Debug, Eq, PartialEq)]
 pub struct StagedSource {
     object: gix::ObjectId,
-    observed: crate::snapshot::MetadataStamp,
+    stamp: crate::snapshot::MetadataStamp,
 }
 
 impl StagedSource {
-    /// Use the canonical index bytes if the observed regular file has not changed.
+    /// Use the canonical index bytes if the regular file still matches its metadata stamp.
     pub fn unchanged_blob(
         &self,
         metadata: &std::fs::Metadata,
         mode: u32,
     ) -> Result<Option<BaseFile>> {
         Ok(
-            (metadata.is_file() && crate::snapshot::metadata_stamp(metadata)? == self.observed)
+            (metadata.is_file() && crate::snapshot::metadata_stamp(metadata)? == self.stamp)
                 .then(|| BaseFile {
                     object_id: self.object.to_string(),
                     checkout: CheckoutRule::default(),
@@ -221,17 +221,17 @@ pub fn signature(
 }
 
 /// Reads existing trees and eligible paths without writing any Git object, ref, or index.
-pub fn inventory(
+pub fn sources(
     root: &Path,
     signature: &CheckpointSignature,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<CheckpointInventory> {
+) -> Result<CheckpointSources> {
     let repository = gix::open(root)?;
     let head = repository.head()?.id().map(|id| id.to_string());
     let tree = repository.head_tree_id_or_empty()?;
     let tree_id = head.as_ref().map(|_| tree.to_string());
     let mut base = tree_files(root, tree_id.as_deref())?;
-    let mut candidate = signature
+    let mut capture_paths = signature
         .paths
         .iter()
         .map(|entry| path_key(entry.path.raw()))
@@ -242,7 +242,7 @@ pub fn inventory(
         .zip(&signature.observation)
         .filter_map(|(entry, observation)| {
             use crate::snapshot::{ChangeKind, PathState, WorktreeStamp};
-            let (PathState::Tracked { index, .. }, WorktreeStamp::File(observed)) =
+            let (PathState::Tracked { index, .. }, WorktreeStamp::File(stamp)) =
                 (&entry.state, observation)
             else {
                 return None;
@@ -255,7 +255,7 @@ pub fn inventory(
                     path_key(entry.path.raw()),
                     StagedSource {
                         object: index.object,
-                        observed: observed.clone(),
+                        stamp: stamp.clone(),
                     },
                 )
             })
@@ -263,7 +263,7 @@ pub fn inventory(
         .collect::<BTreeMap<_, _>>();
     let paths = base
         .keys()
-        .chain(candidate.iter())
+        .chain(capture_paths.iter())
         .cloned()
         .chain(signature.listed.iter().map(|path| path_key(path.raw())))
         .collect::<BTreeSet<_>>();
@@ -284,7 +284,7 @@ pub fn inventory(
     for (entry, stamp) in signature.paths.iter().zip(&signature.observation) {
         if matches!(stamp, crate::snapshot::WorktreeStamp::Missing) {
             let key = path_key(entry.path.raw());
-            candidate.remove(&key);
+            capture_paths.remove(&key);
             if base.contains_key(&key) {
                 missing.insert(key);
             }
@@ -306,7 +306,7 @@ pub fn inventory(
         let Some(mut rule) = checkout_rule(&repository, state) else {
             missing.remove(path);
             excluded.insert(path.clone());
-            candidate.remove(path);
+            capture_paths.remove(path);
             base.remove(path);
             staged.remove(path);
             continue;
@@ -316,8 +316,8 @@ pub fn inventory(
         }
         if let Some(file) = base.get_mut(path) {
             if rule.unsupported.is_some() || (cfg!(windows) && file.mode == 0o120000) {
-                candidate.insert(path.clone());
-            } else if !candidate.contains(path)
+                capture_paths.insert(path.clone());
+            } else if !capture_paths.contains(path)
                 && file.mode != 0o120000
                 && file.mode != 0o160000
                 && (auto_crlf
@@ -337,7 +337,7 @@ pub fn inventory(
                     rule.crlf = physical_size > blob_size;
                     rule.automatic = false;
                 } else {
-                    candidate.insert(path.clone());
+                    capture_paths.insert(path.clone());
                 }
             }
             file.checkout = rule;
@@ -349,7 +349,7 @@ pub fn inventory(
             .keys()
             .map(|path| (path.to_lowercase(), path))
             .collect::<BTreeMap<_, _>>();
-        for path in &candidate {
+        for path in &capture_paths {
             if let Some(original) = spelling.get(&path.to_lowercase())
                 && *original != path
             {
@@ -358,14 +358,14 @@ pub fn inventory(
         }
     }
     for path in &missing {
-        candidate.remove(path);
+        capture_paths.remove(path);
     }
-    Ok(CheckpointInventory {
+    Ok(CheckpointSources {
         staged,
         head,
         tree: tree_id,
         base,
-        candidate,
+        capture_paths,
         excluded,
         missing,
     })

@@ -168,7 +168,7 @@ end
 --- the headless server to signal.
 ---@param target string COMMIT_EDITMSG path
 ---@param client_addr string headless client's server address
----@param merging boolean Whether the Git editor client observed MERGE_HEAD.
+---@param merging boolean Whether MERGE_HEAD existed when the Git editor client opened.
 function M.editor(target, client_addr, merging)
   local st = M._active
   local editor_started = perf.now()
@@ -270,9 +270,9 @@ local function restore_preview(st)
   record(st.trace, "preview.restored", { ms = perf.elapsed_ms(started) })
   if st.on_done then
     local refresh_started = perf.now()
-    record(st.trace, "refresh.dispatch")
+    record(st.trace, "refresh.callback")
     local ok = pcall(st.on_done)
-    record(st.trace, "refresh.dispatched", { ms = perf.elapsed_ms(refresh_started), status = ok and "ok" or "failed" })
+    record(st.trace, "refresh.callback_returned", { ms = perf.elapsed_ms(refresh_started), status = ok and "ok" or "failed" })
   end
 end
 
@@ -406,7 +406,7 @@ function M.commit(opts)
         if server == nil or server == "" then server = vim.fn.serverstart() end
 
         local editor = remote_editor_cmd(server)
-        record(trace, "write.dispatch")
+        record(trace, "write.request")
         local commit_ok, commit_process_or_error = pcall(git_write.execute, root, {
           kind = "commit_editor", command = editor, amend = opts.amend == true,
         }, function(commit_result)

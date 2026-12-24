@@ -32,7 +32,7 @@ local function open_transcript(document_request)
     vim.schedule(function() request:reply(result) end)
   end)
   local transcript, window, composer, composer_window = require("forge.views.harness.layout").open("mapped-table")
-  local owner = require("forge.views.harness.presentation").open({
+  local owner = require("forge.views.harness.transcript_view").open({
     session_id = "mapped-table", transcript_buffer = transcript, transcript_window = window,
     composer_buffer = composer, composer_window = composer_window, read_only = true,
     is_alive = function() return true end,

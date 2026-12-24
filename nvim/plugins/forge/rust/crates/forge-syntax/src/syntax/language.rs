@@ -202,7 +202,7 @@ impl LanguageQueries {
         &registry[language as usize]
     }
 
-    /// Distinguish a resident query from a first compilation.
+    /// Distinguish a cached query from a first compilation.
     pub(super) fn measured(
         &self,
         capability: LanguageCapability,

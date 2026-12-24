@@ -6,7 +6,9 @@
 //! requests carry adapter-chosen ids and resolve when the matching `control_response` arrives or
 //! the transport closes.
 
-pub(crate) mod conversation;
+mod context;
+pub(crate) mod thread;
+pub(crate) mod usage;
 pub(crate) mod wire;
 
 use self::wire::control::ControlReply;
@@ -48,12 +50,12 @@ pub(crate) trait FrameHandler: Send + Sync {
         cancelled: CancellationToken,
     ) -> Result<ControlReply, String>;
     /// Observe the end of stdout, with the decode failure that ended it, if any.
-    async fn closed(&self, failure: Option<TransportFailure>);
+    async fn closed(&self, failure: Option<TransportError>);
 }
 
 /// Classify why the transport could not complete an exchange.
 #[derive(Clone)]
-pub(crate) enum TransportFailure {
+pub(crate) enum TransportError {
     Closed,
     Write(Arc<std::io::Error>),
     Encode(Arc<serde_json::Error>),
@@ -67,7 +69,7 @@ pub(crate) enum TransportFailure {
     },
 }
 
-impl std::error::Error for TransportFailure {
+impl std::error::Error for TransportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Closed | Self::Rejected { .. } => None,
@@ -79,7 +81,7 @@ impl std::error::Error for TransportFailure {
     }
 }
 
-impl std::fmt::Display for TransportFailure {
+impl std::fmt::Display for TransportError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => formatter.write_str("Claude Code closed its output"),
@@ -99,7 +101,7 @@ impl std::fmt::Display for TransportFailure {
     }
 }
 
-impl std::fmt::Debug for TransportFailure {
+impl std::fmt::Debug for TransportError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Closed => "Closed",
@@ -113,7 +115,7 @@ impl std::fmt::Debug for TransportFailure {
     }
 }
 
-impl From<FrameDecodeError> for TransportFailure {
+impl From<FrameDecodeError> for TransportError {
     fn from(error: FrameDecodeError) -> Self {
         Self::Decode(Arc::new(error))
     }
@@ -148,21 +150,21 @@ impl TransportShared {
         ret,
         err(level = "trace")
     )]
-    async fn write(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
+    async fn write(&self, frame: &impl Serialize) -> Result<(), TransportError> {
         let mut line =
-            serde_json::to_vec(frame).map_err(|error| TransportFailure::Encode(Arc::new(error)))?;
+            serde_json::to_vec(frame).map_err(|error| TransportError::Encode(Arc::new(error)))?;
         line.push(b'\n');
         tracing::Span::current().record("bytes", line.len());
         let mut writer = self.writer.lock().await;
-        let writer = writer.as_mut().ok_or(TransportFailure::Closed)?;
+        let writer = writer.as_mut().ok_or(TransportError::Closed)?;
         writer
             .write_all(&line)
             .await
-            .map_err(|error| TransportFailure::Write(Arc::new(error)))?;
+            .map_err(|error| TransportError::Write(Arc::new(error)))?;
         writer
             .flush()
             .await
-            .map_err(|error| TransportFailure::Write(Arc::new(error)))
+            .map_err(|error| TransportError::Write(Arc::new(error)))
     }
 }
 
@@ -202,7 +204,7 @@ impl ClaudeTransport {
     }
 
     /// Write one user or control frame.
-    pub(crate) async fn send(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
+    pub(crate) async fn send(&self, frame: &impl Serialize) -> Result<(), TransportError> {
         self.shared.write(frame).await
     }
 
@@ -210,7 +212,7 @@ impl ClaudeTransport {
     pub(crate) async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: OutboundControl,
-    ) -> Result<serde_json::Result<T>, TransportFailure> {
+    ) -> Result<serde_json::Result<T>, TransportError> {
         self.control_request(request).await
     }
 
@@ -218,7 +220,7 @@ impl ClaudeTransport {
     async fn control_request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: OutboundControl,
-    ) -> Result<serde_json::Result<T>, TransportFailure> {
+    ) -> Result<serde_json::Result<T>, TransportError> {
         let subtype = request.subtype();
         let request_id = format!(
             "forge-{}",
@@ -241,10 +243,10 @@ impl ClaudeTransport {
             return Err(error);
         }
         let response = tokio::select! {
-            response = receiver => response.map_err(|error| TransportFailure::Waiter(Arc::new(error)))?,
-            _ = self.shared.closed.cancelled() => return Err(TransportFailure::Closed),
+            response = receiver => response.map_err(|error| TransportError::Waiter(Arc::new(error)))?,
+            _ = self.shared.closed.cancelled() => return Err(TransportError::Closed),
         };
-        response.map_err(|error| TransportFailure::Rejected {
+        response.map_err(|error| TransportError::Rejected {
             subtype,
             message: error.message,
             code: error.code,
@@ -283,7 +285,7 @@ async fn read_frames(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break None,
-            Err(error) => break Some(TransportFailure::Read(Arc::new(error))),
+            Err(error) => break Some(TransportError::Read(Arc::new(error))),
         };
         if line.trim().is_empty() {
             continue;
@@ -388,9 +390,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
         {
             failures.push(
                 ProviderError::from(
-                    forge_provider_api::ProviderFailure::new(
+                    forge_provider_api::ProviderOperationError::new(
                         forge_provider_api::ProviderOperation::Shutdown,
-                        forge_provider_api::ProviderFailureKind::Runtime,
+                        forge_provider_api::ProviderErrorKind::Runtime,
                     )
                     .at_phase(
                         forge_provider_api::ProviderPhase::Collection,
@@ -408,14 +410,14 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                     Ok(Err(error)) => failures.push(
                         forge_provider_runtime::error::failure(
                             forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderFailureKind::Runtime,
+                            forge_provider_api::ProviderErrorKind::Runtime,
                         )
                         .with_source(error),
                     ),
                     Err(error) => failures.push(
                         forge_provider_runtime::error::failure(
                             forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderFailureKind::Timeout,
+                            forge_provider_api::ProviderErrorKind::Timeout,
                         )
                         .with_source(error),
                     ),
@@ -435,9 +437,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failures.push(
                     ProviderError::from(
-                        forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperationError::new(
                             forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderFailureKind::Runtime,
+                            forge_provider_api::ProviderErrorKind::Runtime,
                         )
                         .at_phase(
                             forge_provider_api::ProviderPhase::Collection,
@@ -453,9 +455,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                     {
                         failures.push(
                             ProviderError::from(
-                                forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperationError::new(
                                     forge_provider_api::ProviderOperation::Shutdown,
-                                    forge_provider_api::ProviderFailureKind::Runtime,
+                                    forge_provider_api::ProviderErrorKind::Runtime,
                                 )
                                 .at_phase(
                                     forge_provider_api::ProviderPhase::Collection,
@@ -493,9 +495,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                     Ok(()) => state.process_collected = true,
                     Err(error) => failures.push(
                         ProviderError::from(
-                            forge_provider_api::ProviderFailure::new(
+                            forge_provider_api::ProviderOperationError::new(
                                 forge_provider_api::ProviderOperation::Shutdown,
-                                forge_provider_api::ProviderFailureKind::Runtime,
+                                forge_provider_api::ProviderErrorKind::Runtime,
                             )
                             .at_phase(
                                 forge_provider_api::ProviderPhase::Collection,
@@ -517,9 +519,9 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             {
                 failures.push(
                     ProviderError::from(
-                        forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperationError::new(
                             forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderFailureKind::Runtime,
+                            forge_provider_api::ProviderErrorKind::Runtime,
                         )
                         .at_phase(
                             forge_provider_api::ProviderPhase::Collection,

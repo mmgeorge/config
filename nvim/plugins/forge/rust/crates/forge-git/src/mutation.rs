@@ -26,7 +26,7 @@ pub enum MutationScope {
 
 /// Records operation termination. Per-target write facts belong to the writer's outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OperationCompletion {
+pub enum MutationOutcome {
     Completed,
     Failed,
     CancelledBeforeStart,

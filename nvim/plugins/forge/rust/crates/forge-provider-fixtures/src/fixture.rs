@@ -1,11 +1,11 @@
 //! Reusable normalized provider fixture with retained invocation collection.
-use forge_thread_identity::{ScopeOwner, ThreadOwner};
+use forge_thread_identity::{ThreadScope, ThreadIdentity};
 
 use forge_provider_api::retained_operation::{
     IdentityRegistry, Interruption, Store, without_cleanup,
 };
 use forge_provider_api::{
-    capability::{CapabilityManifest, ProviderFeature, UnsupportedCapability},
+    capability::{CapabilityManifest, ProviderFeature, UnsupportedCapabilityError},
     catalog::{McpDefinition, McpQuery, QueryContext},
     events::{self, ProviderEventSink},
     provider::Provider,
@@ -151,7 +151,7 @@ impl FixtureOperations {
 
 struct FixtureSession {
     binding: SessionBinding,
-    owner: ThreadOwner,
+    owner: ThreadIdentity,
     sink: ProviderEventSink,
     admission: Mutex<()>,
     configuration: Mutex<SessionConfiguration>,
@@ -168,7 +168,7 @@ struct SessionState {
     history_boundary: Option<(
         InvocationScope,
         SubmissionId,
-        DeliveryAttemptId,
+        SendAttemptId,
         CheckpointId,
     )>,
 }
@@ -176,7 +176,7 @@ struct SessionState {
 struct FixtureInvocation {
     scope: InvocationScope,
     submission_id: SubmissionId,
-    attempt_id: DeliveryAttemptId,
+    attempt_id: SendAttemptId,
     cancelled: watch::Sender<bool>,
     settlement: watch::Sender<Option<Result<CompletedTurn, ProviderError>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -187,10 +187,10 @@ struct FixtureInvocation {
 struct FixtureStartObserver(Arc<AtomicBool>);
 impl forge_provider_api::events::EventObserver for FixtureStartObserver {
     /// Retain positive native start so pre-start cancellation never invalidates a reusable fixture.
-    fn before_delivery(
+    fn before_send(
         &self,
         event: &forge_provider_api::ProviderEvent,
-    ) -> Result<(), forge_provider_api::events::EventDeliveryError> {
+    ) -> Result<(), forge_provider_api::events::EventSendError> {
         if matches!(
             event,
             forge_provider_api::ProviderEvent::Turn {
@@ -252,7 +252,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
                 request.receipt.clone().record_failure(ProviderError::MutationUnconfirmed).await?;
                 return Err(ProviderError::MutationUnconfirmed);
             }
-            request.dispatch.confirm();
+            request.send.confirm();
             request.receipt.clone().record_accepted(None).await?;
             if let Some(accepted) = self.accepted.lock().expect("fixture acceptance lock is not poisoned").take() { let _ = accepted.send(Ok(InputAcceptance { submission_id: request.submission_id.clone() })); }
             let writer = self.session.sink.activity_writer().invocation_writer(&request.scope)?;
@@ -265,7 +265,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
             .take()
         {
             let _ = accepted.send(Err(result.clone().err().unwrap_or_else(|| {
-                fixture_error(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                fixture_error(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
             })));
         }
         result
@@ -311,7 +311,7 @@ pub struct EventFixtureProvider {
     mcp: std::sync::RwLock<Option<Arc<McpHandler>>>,
     skills: std::sync::RwLock<Option<Vec<catalog::SkillDefinition>>>,
     sessions: Mutex<HashMap<BindingId, Arc<FixtureSession>>>,
-    owners: Mutex<HashMap<ThreadOwner, BindingId>>,
+    owners: Mutex<HashMap<ThreadIdentity, BindingId>>,
     closed_bindings: Mutex<HashSet<BindingId>>,
     closed: AtomicBool,
 }
@@ -573,7 +573,7 @@ impl EventFixtureProvider {
     /// Clone a binding-scoped sink for capability, identity, and background observations.
     pub async fn event_sink(
         &self,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
     ) -> Result<AdapterActivityWriter, ProviderError> {
         Ok(self.owner_session(owner).await?.sink.activity_writer())
     }
@@ -581,7 +581,7 @@ impl EventFixtureProvider {
     /// Get the native history identity issued when this live owner opened its binding.
     pub async fn opening_binding(
         &self,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
     ) -> Result<SessionBinding, ProviderError> {
         Ok(self.owner_session(owner).await?.binding.clone())
     }
@@ -589,7 +589,7 @@ impl EventFixtureProvider {
     /// Resolve an owner's current binding before inspecting its live fixture session.
     async fn owner_session(
         &self,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
     ) -> Result<Arc<FixtureSession>, ProviderError> {
         let binding = self
             .owners
@@ -600,7 +600,7 @@ impl EventFixtureProvider {
             .ok_or_else(|| {
                 fixture_error(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::SessionMissing,
+                    ProviderErrorKind::SessionMissing,
                 )
             })?;
         self.session(&binding, ProviderOperation::TurnStart).await
@@ -611,10 +611,23 @@ impl EventFixtureProvider {
         &self,
         scope: &InvocationScope,
     ) -> Result<AdapterActivityWriter, ProviderError> {
-        self.event_sink(&scope.owner())
+        self.event_sink(&scope.thread())
             .await?
             .invocation_writer(scope)
             .map_err(Into::into)
+    }
+
+    /// Claim a native child turn on its parent's binding for scripted lifecycle and item delivery.
+    pub async fn child_turn(
+        &self,
+        parent: &InvocationScope,
+        child: &TurnAddress,
+    ) -> Result<(TurnPublisher, AdapterActivityWriter), ProviderError> {
+        let session = self.owner_session(&parent.thread()).await?;
+        let sink = session.sink.invocation_sink(parent)?;
+        let turn = sink.child_turn_publisher(child.clone())?;
+        let items = sink.activity_writer().register_child_turn(child.clone())?;
+        Ok((turn, items))
     }
 
     /// Resolve the exact live generation without an owner-key fallback.
@@ -628,7 +641,7 @@ impl EventFixtureProvider {
             .await
             .get(binding)
             .cloned()
-            .ok_or_else(|| fixture_error(operation, ProviderFailureKind::SessionMissing))
+            .ok_or_else(|| fixture_error(operation, ProviderErrorKind::SessionMissing))
     }
 }
 
@@ -643,7 +656,7 @@ impl FixtureInvocation {
             if receiver.changed().await.is_err() {
                 return Err(fixture_error(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 ));
             }
         }
@@ -660,7 +673,7 @@ impl EventFixtureProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         let hook = self
@@ -682,7 +695,7 @@ impl EventFixtureProvider {
         {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         let mut owners = self.owners.lock().await;
@@ -690,14 +703,14 @@ impl EventFixtureProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
-        let request_owner = request.owner();
+        let request_owner = request.thread();
         if owners.contains_key(&request_owner) {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let id = BindingId::new(uuid::Uuid::new_v4().to_string())
@@ -716,12 +729,12 @@ impl EventFixtureProvider {
         let (sink, events) = events::channel(
             id.clone(),
             EventScope::Binding {
-                thread_id: forge_provider_api::ThreadId::from(request.owner().clone()),
+                thread_id: forge_provider_api::ThreadId::from(request.thread()),
             },
         );
         let session = Arc::new(FixtureSession {
             binding: binding.clone(),
-            owner: request.owner().clone(),
+            owner: request.thread(),
             sink,
             admission: Mutex::new(()),
             configuration: Mutex::new(request.configuration),
@@ -736,7 +749,7 @@ impl EventFixtureProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         opened.insert(context.id().clone(), id.clone());
@@ -763,19 +776,19 @@ impl EventFixtureProvider {
         if session.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if session.invalidated.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         if session.state.lock().await.active.is_some() {
             return Err(fixture_error(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         context.check_admission(ProviderOperation::ThreadConfigure)?;
@@ -841,7 +854,7 @@ impl EventFixtureProvider {
                 && task.await.is_err()
             {
                 failure.get_or_insert_with(|| {
-                    fixture_error(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+                    fixture_error(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
                 });
             }
             if !invocation.collected.load(Ordering::Acquire) {
@@ -904,7 +917,7 @@ impl EventFixtureProvider {
             .ok_or_else(|| {
                 fixture_error(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })?;
         if invocation.settlement.borrow().is_none() {
@@ -929,13 +942,8 @@ impl EventFixtureProvider {
         Ok(TurnInterruptResult {
             withdrawn: None,
             operation_id: context.id().clone(),
-            thread_id: request.scope.owner().thread_id(),
-            turn_id: request.scope.turn_id().map_err(|_| {
-                fixture_error(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?,
+            thread_id: request.scope.thread_id,
+            turn_id: request.scope.turn_id,
             watermark: session.sink.watermark(),
         })
     }
@@ -954,19 +962,19 @@ impl EventFixtureProvider {
         if self.closed.load(Ordering::Acquire) || session.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if session.invalidated.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
-        if request.scope.owner() != session.owner
+        if request.scope.thread() != session.owner
             || request.receipt.id() != &request.submission_id
             || request.receipt.attempt_id()? != request.attempt_id
-            || !request.dispatch.matches(
+            || !request.send.matches(
                 binding,
                 &request.scope,
                 &request.submission_id,
@@ -975,13 +983,13 @@ impl EventFixtureProvider {
         {
             return Err(fixture_error(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if session.state.lock().await.active.is_some() {
             return Err(fixture_error(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let (cancelled, _cancel_receiver) = watch::channel(false);
@@ -1000,7 +1008,7 @@ impl EventFixtureProvider {
             if state.invocations.contains_key(&request.scope.turn_id) {
                 return Err(fixture_error(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             }
             context.check_admission(ProviderOperation::TurnStart)?;
@@ -1074,7 +1082,7 @@ impl EventFixtureProvider {
                         ProviderError::RuntimeVersion(_)
                         | ProviderError::RuntimeLaunch { .. }
                         | ProviderError::Unsupported(_)
-                        | ProviderError::Delivery(_)
+                        | ProviderError::EventSend(_)
                         | ProviderError::Contract(_)
                         | ProviderError::Execution(_)
                         | ProviderError::Cleanup(_)
@@ -1113,7 +1121,7 @@ impl EventFixtureProvider {
             biased;
             accepted = acceptance_receiver => accepted.unwrap_or_else(|_| Err(fixture_error(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             ))),
             completed = runner.join() => completed.map(|_| acceptance.clone()),
         }?;
@@ -1129,25 +1137,25 @@ impl EventFixtureProvider {
     ) -> Result<SteeringAcceptance, ProviderError> {
         context.check_admission(ProviderOperation::TurnSteer)?;
         if !self.descriptor.capability.native_steer {
-            return Err(UnsupportedCapability(ProviderFeature::NativeSteer).into());
+            return Err(UnsupportedCapabilityError(ProviderFeature::NativeSteer).into());
         }
         let session = self.session(binding, ProviderOperation::TurnSteer).await?;
         let _admission = session.admission.lock().await;
         if session.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if session.invalidated.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         let state = session.state.lock().await;
         if state.active.as_ref() != Some(&request.scope.turn_id)
-            || request.scope.owner() != session.owner
+            || request.scope.thread() != session.owner
         {
             return Err(ProviderError::InputNotConsumed(None));
         }
@@ -1159,14 +1167,14 @@ impl EventFixtureProvider {
             .ok_or_else(|| {
                 fixture_error(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })?;
         if invocation.settlement.borrow().is_some() {
             return Err(ProviderError::InputNotConsumed(None));
         }
         drop(state);
-        let receipt = request.delivery.receipt().cloned();
+        let receipt = request.source.receipt().cloned();
         if let Some(receipt) = &receipt {
             let token = RecoveryToken::new(
                 format!(
@@ -1245,20 +1253,20 @@ impl EventFixtureProvider {
         if session.closed.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if session.invalidated.load(Ordering::Acquire) {
             return Err(fixture_error(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         let mut state = session.state.lock().await;
         if state.active.is_some() {
             return Err(fixture_error(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let invocation = state.invocations.get(&request.scope.turn_id).cloned();
@@ -1363,7 +1371,7 @@ impl EventFixtureProvider {
             .read()
             .expect("fixture model lock is not poisoned")
             .clone()
-            .ok_or_else(|| UnsupportedCapability(ProviderFeature::ModelSelection).into())
+            .ok_or_else(|| UnsupportedCapabilityError(ProviderFeature::ModelSelection).into())
     }
 
     async fn mcp_inner(
@@ -1380,7 +1388,7 @@ impl EventFixtureProvider {
             .read()
             .expect("fixture MCP lock is not poisoned")
             .clone()
-            .ok_or(UnsupportedCapability(ProviderFeature::McpCatalog))?;
+            .ok_or(UnsupportedCapabilityError(ProviderFeature::McpCatalog))?;
         hook(query).await
     }
 }
@@ -1497,7 +1505,7 @@ impl Provider for EventFixtureProvider {
                                 ForkSource::BindingCheckpoint { .. }
                                 | ForkSource::Checkpoint { .. } => ProviderFeature::NativeFork,
                             };
-                            Err(UnsupportedCapability(feature).into())
+                            Err(UnsupportedCapabilityError(feature).into())
                         }
                     }
                 },
@@ -1523,7 +1531,7 @@ impl Provider for EventFixtureProvider {
                 context,
                 ProviderOperation::ThreadCompact,
                 (binding.clone(), request),
-                async { Err(UnsupportedCapability(ProviderFeature::NativeCompact).into()) },
+                async { Err(UnsupportedCapabilityError(ProviderFeature::NativeCompact).into()) },
                 without_cleanup(
                     ProviderOperation::ThreadCompact,
                     ProviderPhase::Admission,
@@ -1568,7 +1576,7 @@ impl Provider for EventFixtureProvider {
         let sessions = std::mem::take(&mut *self.sessions.lock().await);
         for (binding, session) in sessions {
             session.closed.store(true, Ordering::Release);
-            session.sink.fail(events::EventDeliveryError::Closed);
+            session.sink.fail(events::EventSendError::Closed);
             let invocations = {
                 let mut state = session.state.lock().await;
                 state.active = None;
@@ -1809,7 +1817,7 @@ impl Provider for EventFixtureProvider {
                 query,
                 async move {
                     skills
-                        .ok_or_else(|| UnsupportedCapability(ProviderFeature::SkillCatalog).into())
+                        .ok_or_else(|| UnsupportedCapabilityError(ProviderFeature::SkillCatalog).into())
                 },
                 without_cleanup(
                     ProviderOperation::SkillList,
@@ -1858,7 +1866,7 @@ impl Provider for EventFixtureProvider {
                 context,
                 ProviderOperation::TerminalList,
                 binding.clone(),
-                async { Err(UnsupportedCapability(ProviderFeature::BackgroundTerminals).into()) },
+                async { Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTerminals).into()) },
                 without_cleanup(
                     ProviderOperation::TerminalList,
                     ProviderPhase::Admission,
@@ -1880,7 +1888,7 @@ impl Provider for EventFixtureProvider {
                 context,
                 ProviderOperation::TerminalTerminate,
                 (binding.clone(), terminal.clone()),
-                async { Err(UnsupportedCapability(ProviderFeature::BackgroundTermination).into()) },
+                async { Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTermination).into()) },
                 without_cleanup(
                     ProviderOperation::TerminalTerminate,
                     ProviderPhase::Admission,
@@ -1892,7 +1900,7 @@ impl Provider for EventFixtureProvider {
 }
 
 /// Construct a normalized failure at the operation which actually rejected fixture work.
-fn fixture_error(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
+fn fixture_error(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     ProviderError::failure(operation, kind)
 }
 
@@ -1905,7 +1913,7 @@ pub async fn call_tool(
     if !request.tools.iter().any(|tool| tool.name == name) {
         return Err(fixture_error(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Authorization,
+            ProviderErrorKind::Authorization,
         ));
     }
     request

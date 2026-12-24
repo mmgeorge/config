@@ -1,8 +1,8 @@
-use super::{CheckCategory, CheckConfig, CheckScope, CheckSelection};
-use crate::error::Result;
+use super::{CheckCategory, CheckConfig, CheckDefinition, CheckScope, CheckSelection};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 /// Describes a proposed command without recording it as an executed check.
@@ -60,156 +60,122 @@ pub fn explicit(
         .collect()
 }
 
-/// Include test definitions for requested suites or remaining planned cases.
+/// Preview the checks and prerequisites selected by an older saved plan.
 pub fn planned(
-    workspace: &Path,
     config: &CheckConfig,
     files: &[String],
     mut included: Vec<String>,
-    planned: &PlannedTests<'_>,
+    plan: &PlannedTests<'_>,
 ) -> Result<Vec<CheckPreview>> {
-    for check in &config.definitions {
-        if check.enabled
-            && check.category == CheckCategory::Test
-            && (planned.whole_suites.contains(check.id.as_str()) || planned.present)
-            && !included.contains(&check.id)
-        {
-            included.push(check.id.clone());
-        }
-    }
-    resolve(workspace, config, files, &included, Some(planned))
-}
-
-/// Builds a read-only preview from task inputs without creating run history or output files.
-fn resolve(
-    workspace: &Path,
-    config: &CheckConfig,
-    files: &[String],
-    included: &[String],
-    plan: Option<&PlannedTests<'_>>,
-) -> Result<Vec<CheckPreview>> {
-    let request = crate::RunRequest::Selected(crate::SelectedChecks {
-        include: included.to_vec(),
-        ..Default::default()
-    });
-    let inventory = super::ChangeInventory::Known(files.to_vec());
-    let applicability =
-        super::applicability::resolve_selection(&request, config, &inventory, plan.is_none())?;
-    let request = crate::RunRequest::Selected(crate::SelectedChecks {
-        ids: applicability
-            .iter()
-            .filter(|item| item.selected)
-            .map(|item| item.id.clone())
-            .collect(),
-        ..Default::default()
-    });
-    let selection = if request.ids.is_empty() {
-        BTreeMap::new()
-    } else {
-        request.selections(config, &inventory)?
-    };
-    let mut result = Vec::new();
-    let preparing = config
-        .definitions
-        .iter()
-        .filter(|definition| {
-            request.ids.contains(&definition.id)
-                && definition
-                    .runner
-                    .command()
-                    .is_some_and(|operation| operation.prepare)
+    included.extend(config.definitions.iter().filter(|check| {
+        check.enabled && check.category == CheckCategory::Test
+            && (planned_suite(check, plan) || plan.present)
+    }).map(|check| check.id.clone()));
+    let mut previews = previews(config, &included)?;
+    let selection = selections(config, files, &previews)?;
+    let edits = config.definitions.iter().zip(&previews)
+        .filter(|(definition, preview)| {
+            preview.selected && definition.runner.command().is_some_and(|command| command.edits_sources)
         })
-        .map(|definition| definition.id.clone())
+        .map(|(definition, _)| definition.id.as_str())
         .collect();
-    for index in config.order_preparing(&preparing)? {
-        let definition = &config.definitions[index];
-        let applicable = &applicability[index];
-        let scope = selection
-            .get(&definition.id)
-            .cloned()
-            .unwrap_or(CheckSelection::All);
-        let operation = definition.runner.command();
-        let mut preview = CheckPreview {
-            id: definition.id.clone(),
-            category: definition.category,
-            command: definition.runner.display(),
-            scope: definition.scope,
-            reason: applicable.reason.clone(),
-            pending: false,
-            selected: applicable.selected,
-        };
-        if let Some(plan) = plan
-            && definition.category == CheckCategory::Test
-        {
-            let whole = plan.whole_suites.contains(definition.id.as_str());
-            let present = plan.present;
-            preview.selected = applicable.selected;
-            preview.pending = preview.selected && present && !whole;
-            preview.reason = if !definition.enabled {
-                "Disabled for this plan"
-            } else if whole {
-                "Reviewer requested the whole test suite"
-            } else if !present && applicable.selected {
-                &applicable.reason
-            } else if !plan.has_files {
-                "No test execution requested by this plan"
-            } else if !present {
-                "No test execution requested; removed tests will be verified absent during Check"
-            } else {
-                "Planned test ownership will be resolved during Check"
-            }
-            .into();
-            result.push(preview);
-            continue;
-        }
-        if applicable.selected && scope.default_empty() {
-            preview.selected = false;
-            preview.reason = "No matching changes".into();
-        } else if plan.is_some() {
-            if applicable.selected && operation.is_some_and(|command| command.inputs.is_some()) {
+    let order = config.order_edits_first(edits)?;
+    for (definition, preview) in config.definitions.iter().zip(&mut previews) {
+        if definition.category == CheckCategory::Test {
+            describe_test_preview(preview, definition, plan);
+        } else if preview.selected {
+            if selection.get(&definition.id).is_some_and(CheckSelection::no_changed_paths) {
+                preview.selected = false;
+                preview.reason = "No matching changes".into();
+            } else if definition.runner.command().is_some_and(|command| command.inputs.is_some()) {
                 preview.pending = true;
                 preview.reason = "Command inputs will be resolved during Check".into();
             }
-        } else if applicable.selected
-            && let Some(operation) = operation
-        {
-            match super::invocation::resolve(
-                workspace,
-                &definition.directory,
-                operation,
-                &scope,
-                &applicable.matched_files,
-            ) {
-                Ok(invocations) => {
-                    for invocation in invocations {
-                        let mut item = preview.clone();
-                        if operation.args.is_some() {
-                            item.command = invocation.display();
-                        }
-                        if !invocation.files.is_empty() {
-                            item.reason = if included.contains(&definition.id)
-                                || applicable.reason.starts_with("Required by")
-                            {
-                                format!(
-                                    "{}. Inputs: {}",
-                                    applicable.reason,
-                                    invocation.files.join(", ")
-                                )
-                            } else {
-                                format!("Changed: {}", invocation.files.join(", "))
-                            };
-                        }
-                        result.push(item);
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    preview.pending = true;
-                    preview.reason = format!("Pending validation: {error:#}");
+        }
+    }
+    let mut rows = previews.into_iter().map(Some).collect::<Vec<_>>();
+    Ok(order.into_iter().map(|index| rows[index].take().expect("check appears once")).collect())
+}
+
+fn previews(config: &CheckConfig, included: &[String]) -> Result<Vec<CheckPreview>> {
+    let indices: BTreeMap<_, _> = config.definitions.iter().enumerate()
+        .map(|(index, check)| (check.id.as_str(), index)).collect();
+    for id in included {
+        let index = indices.get(id.as_str()).ok_or_else(|| crate::error::rejected!("unknown check id"))?;
+        ensure!(
+            config.definitions[*index].enabled,
+            "selected check is disabled; re-enable it in /checks"
+        );
+    }
+    let mut rows: Vec<_> = config.definitions.iter().map(|check| CheckPreview {
+        id: check.id.clone(),
+        category: check.category,
+        command: check.runner.display(),
+        scope: check.scope,
+        reason: if !check.enabled {
+            "Disabled for this task"
+        } else if included.contains(&check.id) {
+            "Explicitly requested"
+        } else {
+            "Not requested"
+        }.into(),
+        pending: false,
+        selected: included.contains(&check.id),
+    }).collect();
+    loop {
+        let mut added = false;
+        for (index, check) in config.definitions.iter().enumerate() {
+            if !rows[index].selected {
+                continue;
+            }
+            for dependency in &check.depends_on {
+                let index = indices.get(dependency.as_str())
+                    .ok_or_else(|| crate::error::rejected!("missing prerequisite {dependency}"))?;
+                let row = &mut rows[*index];
+                if !row.selected {
+                    row.selected = true;
+                    row.reason = format!("Required by {}", check.name);
+                    added = true;
                 }
             }
         }
-        result.push(preview);
+        if !added {
+            return Ok(rows);
+        }
     }
-    Ok(result)
+}
+
+fn selections(
+    config: &CheckConfig,
+    files: &[String],
+    previews: &[CheckPreview],
+) -> Result<BTreeMap<String, CheckSelection>> {
+    let ids: Vec<_> = previews.iter().filter(|row| row.selected).map(|row| row.id.clone()).collect();
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let request = crate::RunRequest::Selected(crate::SelectedChecks { ids, ..Default::default() });
+    request.selections(config, Some(files))
+}
+
+fn describe_test_preview(preview: &mut CheckPreview, check: &CheckDefinition, plan: &PlannedTests<'_>) {
+    let whole = planned_suite(check, plan);
+    preview.pending = preview.selected && plan.present && !whole;
+    preview.reason = if !check.enabled {
+        "Disabled for this plan"
+    } else if whole {
+        "Reviewer requested the whole test suite"
+    } else if !plan.present && preview.selected {
+        return;
+    } else if !plan.has_files {
+        "No test execution requested by this plan"
+    } else if !plan.present {
+        "No test execution requested; removed tests will be verified absent during Check"
+    } else {
+        "Planned test locations will be resolved during Check"
+    }.into();
+}
+
+fn planned_suite(check: &CheckDefinition, plan: &PlannedTests<'_>) -> bool {
+    plan.whole_suites.contains(check.id.as_str())
 }

@@ -17,11 +17,11 @@ pub(crate) enum PermissionError {
     #[error(transparent)]
     CommandArguments(#[from] super::CommandArgumentsError),
     #[error("ACP tool metadata must be an object: {0}")]
-    ToolMetadata(#[source] crate::events::MalformedEvidence),
+    ToolMetadata(#[source] crate::events::InvalidEvidenceError),
     #[error("ACP tool locations must be an array: {0}")]
-    ToolLocations(#[source] crate::events::MalformedEvidence),
+    ToolLocations(#[source] crate::events::InvalidEvidenceError),
     #[error("ACP tool content must be an array: {0}")]
-    ToolContent(#[source] crate::events::MalformedEvidence),
+    ToolContent(#[source] crate::events::InvalidEvidenceError),
 }
 
 /// Name of the MCP server through which Harness exposes its own control tools.

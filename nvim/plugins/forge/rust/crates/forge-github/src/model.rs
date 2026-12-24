@@ -108,7 +108,7 @@ pub enum SyncScope {
     All,
 }
 
-/// Issue states included in a completion snapshot.
+/// Issue states included in a issue snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SnapshotState {
@@ -197,10 +197,10 @@ pub struct IssueRecord {
     /// Optional remote creation timestamp.
     pub created_at: Option<String>,
     #[serde(default)]
-    /// Optional remote last-update timestamp used for completion ordering.
+    /// Optional remote last-update timestamp used to order issue records.
     pub updated_at: Option<String>,
     #[serde(default)]
-    /// Optional remote issue body, excluded from completion snapshots.
+    /// Optional remote issue body, excluded from issue snapshots.
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<IssueMetadata>,
@@ -209,7 +209,7 @@ pub struct IssueRecord {
     pub labels: Vec<LabelRecord>,
 }
 
-/// Completion metadata that excludes issue bodies.
+/// Issue fields published without descriptions.
 #[derive(Clone, Debug, Serialize)]
 pub struct SnapshotIssueRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,7 +228,7 @@ pub struct SnapshotIssueRecord {
     /// Optional remote creation timestamp.
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// Optional remote last-update timestamp used for completion ordering.
+    /// Optional remote last-update timestamp used to order issue records.
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Remote labels attached to the cached issue.
@@ -280,7 +280,7 @@ pub struct PageInput {
     /// Whether this page completes the selected history.
     pub completed: bool,
     #[serde(default)]
-    /// Optional newest remote update timestamp observed in this page.
+    /// Optional newest remote update timestamp in this page.
     pub high_water: Option<String>,
     #[serde(default)]
     /// Optional timestamp of the completed remote check.
@@ -314,10 +314,10 @@ pub struct RepoSyncState {
     /// Whether initial all-issue history completed.
     pub all_historical_complete: bool,
     #[serde(default)]
-    /// Newest remote update timestamp observed in open-issue sync.
+    /// Newest remote update timestamp from open-issue sync.
     pub open_high_water: Option<String>,
     #[serde(default)]
-    /// Newest remote update timestamp observed in all-issue sync.
+    /// Newest remote update timestamp from all-issue sync.
     pub all_high_water: Option<String>,
     #[serde(default)]
     /// Last remote open-issue count.
@@ -347,12 +347,12 @@ pub struct UpsertOutput {
     pub state: RepoSyncState,
 }
 
-/// Ordered completion records for one repository and state filter.
+/// Issue records ordered for one repository and state filter.
 #[derive(Debug, Serialize)]
 pub struct SnapshotOutput {
     /// Repository owner/name stored in lowercase by IssueStore.
     pub repo: String,
-    /// Issue-state revision read from the same transaction as the completion records.
+    /// Issue-state revision read from the same transaction as the issue records.
     pub revision: u64,
     /// Remote issue state or snapshot state filter.
     pub state: String,
@@ -362,7 +362,7 @@ pub struct SnapshotOutput {
     pub issues: Vec<SnapshotIssueRecord>,
 }
 
-/// State and publication outcome observed while one database handle excludes competing writers.
+/// State and publication outcome read while one database handle excludes competing writers.
 #[derive(Debug, Serialize)]
 pub struct SnapshotRecovery {
     pub state: RepoSyncState,
@@ -419,7 +419,7 @@ pub struct DetailRecord {
     pub number: u64,
     /// Timestamp of the remote detail fetch.
     pub fetched_at: i64,
-    /// Remote detail payload retained without completion truncation.
+    /// Remote detail payload retained with the full description.
     pub item: IssueDetail,
 }
 
@@ -436,7 +436,7 @@ pub struct DetailOutput {
     /// Timestamp of the remote detail fetch.
     pub fetched_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// Remote detail payload retained without completion truncation.
+    /// Remote detail payload retained with the full description.
     pub item: Option<IssueDetail>,
 }
 

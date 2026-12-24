@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Instant};
 
 use forge_buffer::{ContractError, block::BlockMetadata};
 
-use crate::projection::append_syntax_row;
+use crate::blocks::append_syntax_row;
 use forge_diff::RowCoordinates;
 use forge_diff::patch::PatchHunk;
 use forge_syntax::source::{Representation, SourceError, SourceSide, SourceVersion};

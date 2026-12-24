@@ -23,18 +23,18 @@ function M.attach()
     input_requests = {},
     snapshot = snapshot,
   }
-  stub(package.loaded, "blink.cmp", { hide = function() fixture.completion_visible = false end })
+  stub(package.loaded, "blink.cmp", { hide = function() fixture.suggestions_visible = false end })
   local host_status, status_revision = { "Idle" }, 0
   function fixture.publish_status(lines)
     host_status, status_revision = lines, status_revision + 1
-    state.presentation.sync()
+    state.transcript_view.sync()
   end
   function fixture.status_has(text)
-    return buffer.text(state.presentation.status_view.buffer):find(text, 1, true) ~= nil
+    return buffer.text(state.transcript_view.status_view.buffer):find(text, 1, true) ~= nil
   end
   local function handle(operation, handler)
     host:handle(operation, function(request)
-      assert(request.spec.session_id == "native-controller")
+      assert(request.spec.session_id == "editor-session")
       handler(request, request.spec.params or {})
     end)
   end
@@ -94,8 +94,8 @@ function M.attach()
   end)
 
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
-    require("forge.views.harness.layout").open("native-controller")
-  state.session = { id = "native-controller", provider = "mock", provider_label = "Mock CLI", model = "mock",
+    require("forge.views.harness.layout").open("editor-session")
+  state.session = { id = "editor-session", provider = "mock", provider_label = "Mock CLI", model = "mock",
     resolved_model = "mock", approval_mode = "ask" }
   buffer.set(state.composer_buf, { "native draft" })
   state.initial_snapshot_pending = true
@@ -107,7 +107,7 @@ end
 ---Apply the first retained snapshot and wait for the transcript and status views.
 function M.activate(state)
   require("forge.views.harness.session_sync").activate_snapshot({ session = state.session, access_abbreviation = "rxwx" })
-  wait_until(function() return state.presentation and state.presentation.ready end, "Harness presentation did not become ready")
+  wait_until(function() return state.transcript_view and state.transcript_view.ready end, "Harness presentation did not become ready")
 end
 
 ---Open a synchronized Harness view with its scripted client and fixtures.

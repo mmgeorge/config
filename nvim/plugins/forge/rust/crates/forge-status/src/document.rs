@@ -25,7 +25,7 @@ pub(crate) struct StatusDocument {
     pub revision: DocumentRevision,
     pub diff_view: forge_diff_view::view::DiffViewState,
     pub repository: Arc<RepositoryState>,
-    pub observed_head: HeadState,
+    pub displayed_head: HeadState,
     pub file: HashMap<TargetId, FileTarget>,
     pub order: Vec<TargetId>,
     pub hunk: HashMap<TargetId, HunkTarget>,
@@ -42,7 +42,7 @@ pub(crate) struct StatusDocument {
     pub local_path: Option<forge_git::RepositoryPath>,
     pub _admission: DocumentAdmission,
     pub watch: Option<crate::watcher::Subscription>,
-    pub history: std::collections::VecDeque<crate::mutation::SelectionVersion>,
+    pub history: std::collections::VecDeque<crate::selection::SelectionVersion>,
     pub pending: Vec<u64>,
 }
 
@@ -69,7 +69,7 @@ pub(crate) struct FileTarget {
     pub generation: u64,
     pub body: Option<BufferDocument>,
     pub prepared: Option<forge_git::snapshot::PreparedAnalysis>,
-    pub notice_delivered: bool,
+    pub diagnostic_rendered: bool,
     pub record: PathRecord,
     pub stamp: WorktreeStamp,
     pub origin_stamp: Option<WorktreeStamp>,
@@ -89,16 +89,16 @@ pub(crate) struct FileTarget {
     pub row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.
     pub changed_row: Arc<HashMap<BlockId, forge_diff_view::layout::EditTarget>>,
-    pub projection: SourceProjection,
-    pub source_view: Option<forge_diff_view::source_projection::SourceDiffProjection>,
+    pub source_state: SourceLoadState,
+    pub source_view: Option<forge_diff_view::source_diff::SourceDiffView>,
     pub old_syntax: Option<HighlightedSource>,
     pub new_syntax: Option<HighlightedSource>,
-    pub projected: Option<Arc<crate::mutation::ProjectedIndex>>,
+    pub index_preview: Option<Arc<crate::mutation::IndexPreview>>,
     pub review: Option<Arc<crate::review::ReviewFile>>,
     pub context_requested: bool,
 }
 
-pub(crate) enum SourceProjection {
+pub(crate) enum SourceLoadState {
     Deferred,
     Loading(Arc<AtomicBool>),
     Loaded {
@@ -110,7 +110,7 @@ pub(crate) enum SourceProjection {
     Failed(String),
 }
 
-impl SourceProjection {
+impl SourceLoadState {
     pub fn state(&self) -> BodyState {
         match self {
             Self::Deferred => BodyState::Deferred,
@@ -150,7 +150,7 @@ impl FileTarget {
     /// Select the captured Git endpoints independently of the displayed review section.
     pub(crate) fn comparison_source(&self) -> (&PathRecord, StatusSection) {
         if let Some(review) = &self.review
-            && self.projected.is_none()
+            && self.index_preview.is_none()
         {
             return (review.worktree_source(), StatusSection::Unstaged);
         }
@@ -392,17 +392,17 @@ impl StatusDocument {
         admission: DocumentAdmission,
         ignored: crate::ignored::IgnoredPathSet,
     ) -> Result<Self> {
-        let observed: Vec<_> = observation
+        let scoped_paths: Vec<_> = observation
             .path
             .iter()
-            .filter(|observed| observed.change.affects(&path))
+            .filter(|snapshot| snapshot.change.affects(&path))
             .cloned()
             .collect();
         Self::create(
             id,
             repository,
             observation.head.clone(),
-            &observed,
+            &scoped_paths,
             admission,
             None,
             ignored,
@@ -416,8 +416,8 @@ impl StatusDocument {
     fn create(
         id: DocumentId,
         repository: Arc<RepositoryState>,
-        observed_head: HeadState,
-        observed: &[forge_git::snapshot::ObservedPath],
+        displayed_head: HeadState,
+        path_snapshots: &[forge_git::snapshot::PathSnapshot],
         admission: DocumentAdmission,
         context: Option<crate::context::StatusContext>,
         ignored: crate::ignored::IgnoredPathSet,
@@ -427,7 +427,7 @@ impl StatusDocument {
     ) -> Result<Self> {
         let mut sequence = 0;
         let (order, file, retained_bytes) =
-            inventory(observed, &ignored, &HashMap::new(), &mut sequence)?;
+            inventory(path_snapshots, &ignored, &HashMap::new(), &mut sequence)?;
         let retained_bytes = retained_bytes
             + context_cost(context.as_ref())
             + local_path.as_ref().map_or(0, |path| path.retained_bytes());
@@ -439,7 +439,7 @@ impl StatusDocument {
                 forge_diff::DiffVisibility::All,
             ),
             repository,
-            observed_head,
+            displayed_head,
             file,
             order,
             hunk: HashMap::new(),
@@ -548,7 +548,7 @@ impl StatusDocument {
     }
 
     pub(crate) fn status_head(&self) -> StatusHead {
-        match &self.observed_head {
+        match &self.displayed_head {
             HeadState::Unborn { reference } => StatusHead {
                 checkout: None,
                 state: "unborn",
@@ -619,13 +619,13 @@ pub(crate) fn context_cost(context: Option<&crate::context::StatusContext>) -> u
 }
 
 pub(crate) fn inventory(
-    observed_path: &[forge_git::snapshot::ObservedPath],
+    path_snapshots: &[forge_git::snapshot::PathSnapshot],
     ignored: &crate::ignored::IgnoredPathSet,
     previous: &HashMap<TargetId, FileTarget>,
     sequence: &mut u64,
 ) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>, usize)> {
     let (order, file, file_bytes) =
-        inventory_for(observed_path, ignored, previous.values(), sequence)?;
+        inventory_for(path_snapshots, ignored, previous.values(), sequence)?;
     let inventory_bytes = 1024
         + ignored
             .iter()
@@ -644,7 +644,7 @@ pub(crate) fn section_rank(section: StatusSection) -> u8 {
 }
 
 pub(crate) fn inventory_for<'a>(
-    observed_path: &[forge_git::snapshot::ObservedPath],
+    path_snapshots: &[forge_git::snapshot::PathSnapshot],
     ignored: &crate::ignored::IgnoredPathSet,
     previous: impl Iterator<Item = &'a FileTarget>,
     sequence: &mut u64,
@@ -666,7 +666,7 @@ pub(crate) fn inventory_for<'a>(
         StatusSection::Conflicted,
         StatusSection::Ignored,
     ] {
-        let mut selected: Vec<_> = observed_path
+        let mut selected: Vec<_> = path_snapshots
             .iter()
             .filter(|path| {
                 let hidden = ignored.contains(&path.change.path);
@@ -687,8 +687,8 @@ pub(crate) fn inventory_for<'a>(
             .collect();
         selected
             .sort_unstable_by(|left, right| left.change.path.raw().cmp(right.change.path.raw()));
-        for observed in selected {
-            let record = &observed.change;
+        for path_snapshot in selected {
+            let record = &path_snapshot.change;
             let section = if section == StatusSection::Unstaged
                 && matches!(record.state, PathState::Untracked)
             {
@@ -704,7 +704,7 @@ pub(crate) fn inventory_for<'a>(
                 }
             };
             retained_bytes += record.path.retained_bytes().saturating_mul(4) + 1024;
-            retained_bytes += observed.analysis[usize::from(section == StatusSection::Staged)]
+            retained_bytes += path_snapshot.analysis[usize::from(section == StatusSection::Staged)]
                 .as_ref()
                 .map_or(0, forge_git::snapshot::PreparedAnalysis::retained_bytes);
             let target = file_target(id);
@@ -715,28 +715,28 @@ pub(crate) fn inventory_for<'a>(
                     id,
                     generation,
                     body: None,
-                    prepared: observed.analysis[usize::from(section == StatusSection::Staged)]
+                    prepared: path_snapshot.analysis[usize::from(section == StatusSection::Staged)]
                         .clone(),
                     record: record.clone(),
-                    stamp: observed.worktree.clone(),
-                    origin_stamp: observed.origin.clone(),
+                    stamp: path_snapshot.worktree.clone(),
+                    origin_stamp: path_snapshot.origin.clone(),
                     retained_bytes: 0,
                     source_statistics: None,
                     filter_counts: None,
-                    worktree_count: observed.worktree_count,
+                    worktree_count: path_snapshot.worktree_count,
                     published_targets: Vec::new(),
-                    notice_delivered: false,
+                    diagnostic_rendered: false,
                     source_row: HashMap::new(),
                     changed_row: Arc::default(),
                     row_group: Arc::default(),
-                    projection: SourceProjection::Deferred,
+                    source_state: SourceLoadState::Deferred,
                     source_view: None,
                     hunk: Arc::default(),
                     group: HashMap::new(),
                     section,
                     old_syntax: None,
                     new_syntax: None,
-                    projected: None,
+                    index_preview: None,
                     review: None,
                     context_requested: false,
                 },

@@ -183,7 +183,7 @@ return {
         ghost_text = {
           -- Hide ghost text for items whose inserted text does not begin with the typed text,
           -- which blink.cmp would render with the typed prefix duplicated.
-          enabled = function() return require("forge.views.harness.completion.ghost_text").enabled() end,
+          enabled = function() return require("forge.views.harness.suggestions.ghost_text").enabled() end,
           show_with_menu = true
         },
         menu = {
@@ -191,8 +191,8 @@ return {
           draw = {
             components = {
               label = {
-                text = require("forge.views.harness.completion.file_label").text,
-                highlight = require("forge.views.harness.completion.file_label").highlight,
+                text = require("forge.views.harness.suggestions.file_label").text,
+                highlight = require("forge.views.harness.suggestions.file_label").highlight,
               },
             },
             columns = {
@@ -253,13 +253,13 @@ return {
           harness_commands = {
             name = "Harness commands",
             min_keyword_length = 0,
-            module = "forge.views.harness.completion.command_source",
+            module = "forge.views.harness.suggestions.prompt_commands",
           },
           harness_files = {
             name = "Workspace files",
             async = true,
             min_keyword_length = 0,
-            module = "forge.views.harness.completion.file_source",
+            module = "forge.views.harness.suggestions.file_paths",
             opts = { walker_skip = { "target", "dist" } },
           },
           github_issues = {

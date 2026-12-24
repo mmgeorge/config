@@ -10,17 +10,7 @@ pub use forge_plan::implementation_report::*;
 #[cfg(test)]
 use std::collections::BTreeMap;
 
-pub(crate) use forge_plan_review::implementation_report::{REVIEW_PREFIX, report_exchange};
-
-/// Open the same PlanReview action from live and saved timeline rows.
-pub(crate) fn review_action(
-    exchange_id: &str,
-) -> crate::session::presentation::projection::TranscriptAction {
-    crate::session::presentation::projection::TranscriptAction::Plan {
-        plan_id: format!("{REVIEW_PREFIX}{exchange_id}"),
-        revision: None,
-    }
-}
+pub(crate) use forge_plan_review::implementation_report::report_exchange;
 
 /// Bind frozen report data to the active execution and its object store.
 pub(crate) trait ReportStore: Sized {

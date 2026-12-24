@@ -2,9 +2,9 @@
 
 pub mod binding;
 pub mod cleanup;
-pub mod delivery;
-pub mod inbox;
+pub mod event_status;
+pub mod input;
+pub mod invocations;
 pub mod observation;
 pub mod operation;
 pub mod ownership;
-pub mod session_execution;

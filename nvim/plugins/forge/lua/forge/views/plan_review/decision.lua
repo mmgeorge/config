@@ -7,7 +7,7 @@ local settle_namespace = vim.api.nvim_create_namespace("ForgePlanDecisionSettle"
 ---@class ForgePlanDecisionOptions
 ---@field title string
 ---@field parent_win integer
----@field harness ForgeHarnessPresentationState
+---@field harness ForgeHarnessViewState
 ---@field draft? ForgePromptDraft
 
 ---Collect an optional review comment and complete once, restoring focus on submit or cancellation.
@@ -66,7 +66,7 @@ function M.open(options, callback)
   end
   local function submit()
     if finished then return end
-    if prompt.dispatch_command(editor) then return end
+    if prompt.run_command(editor) then return end
     prompt.submit(editor, function(draft)
       if vim.api.nvim_get_current_win() == window then complete(draft) end
     end)

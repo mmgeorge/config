@@ -1,7 +1,7 @@
 //! GitHub records and issue storage shared by Forge consumers.
 
 pub mod comment;
-mod completion;
+mod issue_snapshot;
 pub mod draft;
 pub mod error;
 pub mod header;

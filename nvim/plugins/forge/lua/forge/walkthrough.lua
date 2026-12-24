@@ -183,14 +183,14 @@ function M.open_change(state)
     owner.flush_review()
   end
   local function send_review(captured_review, done)
-    request(state, { operation = "review_input", document = state.document, input = captured_review }, function(delivery, failure)
+    request(state, { operation = "review_input", document = state.document, input = captured_review }, function(review_reply, failure)
       local accepted = false
       if failure then state.notice(failure)
-      elseif owner.active and delivery then
-        local applied = delivery.patch == vim.NIL or not delivery.patch or buffer.apply_patch(owner.annotation, delivery.patch)
+      elseif owner.active and review_reply then
+        local applied = review_reply.patch == vim.NIL or not review_reply.patch or buffer.apply_patch(owner.annotation, review_reply.patch)
         if applied == true or type(applied) == "table" and applied.kind == "Applied" then
-          accepted = type(delivery.patch) == "table"
-          owner.diff_view = delivery.diff_view
+          accepted = type(review_reply.patch) == "table"
+          owner.diff_view = review_reply.diff_view
           if owner.annotation_commands then owner.annotation_commands.refresh() end
         end
       end
@@ -210,7 +210,7 @@ function M.open_change(state)
     if not action then
       for identity, expanded in pairs(owner.review_section or {}) do
         owner.review_section[identity] = nil
-        local native = owner.annotation.projection and owner.annotation.projection.source or owner.annotation
+        local native = owner.annotation.block_view and owner.annotation.block_view.source or owner.annotation
         local node = native.sequence.node[identity]
         if node then
           action = expanded and "source_expand" or "source_collapse"
@@ -231,7 +231,7 @@ function M.open_change(state)
     if not captured_review then state.notice(failure) return end
     if location then
       captured_review.block = location.block
-      captured_review.position = require("forge.node_projection").source_position(owner.annotation, location.block, location.position)
+      captured_review.position = require("forge.block_view").source_position(owner.annotation, location.block, location.position)
       captured_review.target = location.target
     end
     send_review(captured_review)
@@ -259,7 +259,7 @@ function M.open_change(state)
     end,
     on_annotation = function(snapshot, _, review, diff_view)
       if not owner.active or not current(state, view, captured) then return end
-      if review ~= true then owner.close() state.notice("Missing Walkthrough review projection") return end
+      if review ~= true then owner.close() state.notice("Walkthrough review is missing") return end
       owner.diff_view = diff_view and diff_view ~= vim.NIL and diff_view or { presentation = "full", visibility = "all" }
       owner.annotation = buffer.open(annotation_id, { preserve_screen_row = true, notice = state.notice, recover = function()
         request(state, { operation = "annotation_snapshot", document = state.document, annotation = annotation_id }, function(snapshot, failure)

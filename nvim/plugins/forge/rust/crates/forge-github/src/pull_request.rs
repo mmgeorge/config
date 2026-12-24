@@ -6,8 +6,8 @@ use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;
-use crate::queue::{RemoteCompletion, RemoteOperation};
-use crate::remote::{GithubRemote, RemoteFailure};
+use crate::queue::{RemoteOperation};
+use crate::remote::{GithubRemote, RemoteError};
 
 /// Expected PR identity, validated again against remote truth before a transition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -143,14 +143,14 @@ impl PullRequestEdit {
         Ok(())
     }
 
-    fn matches(&self, observed: &PullRequestState) -> bool {
+    fn matches(&self, current: &PullRequestState) -> bool {
         self.title
             .as_ref()
-            .is_none_or(|title| observed.title.as_ref() == Some(title))
+            .is_none_or(|title| current.title.as_ref() == Some(title))
             && self
                 .body
                 .as_ref()
-                .is_none_or(|body| observed.body.as_ref() == Some(body))
+                .is_none_or(|body| current.body.as_ref() == Some(body))
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -178,12 +178,12 @@ pub enum PullRequestMutation {
     Edit(Box<PullRequestEdit>),
 }
 
-/// A write failure is rejected only when the implementation proves it did not take effect.
+/// Reject a write only when the implementation can prove the request made no change.
 #[derive(Debug)]
 pub enum PullRequestMutationOutcome {
     Confirmed(PullRequestState),
-    Rejected(RemoteFailure),
-    Uncertain(RemoteFailure),
+    Rejected(RemoteError),
+    Uncertain(RemoteError),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -222,7 +222,7 @@ pub struct PullRequestResult {
     pub is_draft: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Equality of every submitted field with observed values, absent for lifecycle requests.
+    /// Equality of every submitted field with remote values, absent for lifecycle requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matches_submission: Option<bool>,
     /// Exact remote fields returned by reconciliation for feature-owned saved baselines.
@@ -231,7 +231,7 @@ pub struct PullRequestResult {
 }
 
 impl PullRequestResult {
-    /// Project an edit or reviewer receipt into the save outcome observed by the review document.
+    /// Get the review document’s save outcome from an edit or reviewer receipt.
     pub fn from_field_receipt(phase: &crate::recovery::RecoveryPhase) -> Self {
         use crate::recovery::RecoveryPhase;
         let (outcome, message, result) = match phase {
@@ -285,13 +285,13 @@ pub(crate) async fn run_pull_request(
         _ => None,
     };
     let include_text = edit.is_some() || matches!(request.request, PullRequestOperation::Reconcile);
-    let mut observed = remote
+    let mut current = remote
         .read_pull_request(request.target.clone(), include_text)
         .await?;
-    observed.validate(&request.target)?;
+    current.validate(&request.target)?;
     if include_text {
         ensure!(
-            observed.title.is_some() && observed.body.is_some(),
+            current.title.is_some() && current.body.is_some(),
             "GitHub PR read omitted editable text"
         );
     }
@@ -299,26 +299,26 @@ pub(crate) async fn run_pull_request(
         request.request,
         PullRequestOperation::Reconcile | PullRequestOperation::ReconcileEdit { .. }
     ) {
-        operation.complete(RemoteCompletion::Reconciled)?;
-        return Ok(observation(observed, PullRequestOutcome::Reconciled, edit));
+        operation.reconcile()?;
+        return Ok(observation(current, PullRequestOutcome::Reconciled, edit));
     }
-    if observed.state == PullRequestLifecycle::Merged && edit.is_none() {
-        operation.complete(RemoteCompletion::Unchanged)?;
-        let mut result = observation(observed, PullRequestOutcome::Rejected, edit);
+    if current.state == PullRequestLifecycle::Merged && edit.is_none() {
+        operation.finish_known();
+        let mut result = observation(current, PullRequestOutcome::Rejected, edit);
         result.message = Some("A merged pull request cannot change lifecycle state".into());
         return Ok(result);
     }
     for _ in 0..2 {
         let next = match &request.request {
-            PullRequestOperation::Transition { desired } => next_transition(&observed, *desired),
-            PullRequestOperation::Edit { edit } if !edit.matches(&observed) => {
+            PullRequestOperation::Transition { desired } => next_transition(&current, *desired),
+            PullRequestOperation::Edit { edit } if !edit.matches(&current) => {
                 Some(PullRequestMutation::Edit(Box::new(edit.clone())))
             }
             _ => None,
         };
         let Some(mutation) = next else {
-            operation.complete(RemoteCompletion::Confirmed)?;
-            return Ok(observation(observed, PullRequestOutcome::Confirmed, edit));
+            operation.finish_known();
+            return Ok(observation(current, PullRequestOutcome::Confirmed, edit));
         };
         operation.begin_mutation()?;
         match remote
@@ -329,80 +329,80 @@ pub(crate) async fn run_pull_request(
                 if updated.validate(&request.target).is_err()
                     || !confirms_transition(&updated, &mutation)
                 {
-                    operation.complete(RemoteCompletion::Uncertain)?;
+                    operation.finish_uncertain()?;
                     return Ok(uncertain(
                         "GitHub mutation returned an inconsistent pull request state".into(),
                     ));
                 }
-                observed = updated;
+                current = updated;
             }
             PullRequestMutationOutcome::Rejected(failure) => {
-                operation.complete(RemoteCompletion::Confirmed)?;
-                let mut result = observation(observed, PullRequestOutcome::Rejected, edit);
+                operation.finish_known();
+                let mut result = observation(current, PullRequestOutcome::Rejected, edit);
                 result.message = Some(failure.to_string());
                 return Ok(result);
             }
             PullRequestMutationOutcome::Uncertain(failure) => {
-                operation.complete(RemoteCompletion::Uncertain)?;
+                operation.finish_uncertain()?;
                 return Ok(uncertain(failure.to_string()));
             }
         }
     }
     if let PullRequestOperation::Transition { desired } = request.request {
         ensure!(
-            next_transition(&observed, desired).is_none(),
+            next_transition(&current, desired).is_none(),
             "GitHub state transition did not converge"
         );
     }
-    operation.complete(RemoteCompletion::Confirmed)?;
-    Ok(observation(observed, PullRequestOutcome::Confirmed, edit))
+    operation.finish_known();
+    Ok(observation(current, PullRequestOutcome::Confirmed, edit))
 }
 
 fn next_transition(
-    observed: &PullRequestState,
+    current: &PullRequestState,
     desired: DesiredPullRequestState,
 ) -> Option<PullRequestMutation> {
     match desired {
-        DesiredPullRequestState::Closed if observed.state != PullRequestLifecycle::Closed => {
+        DesiredPullRequestState::Closed if current.state != PullRequestLifecycle::Closed => {
             Some(PullRequestMutation::Close)
         }
         DesiredPullRequestState::Closed => None,
-        _ if observed.state == PullRequestLifecycle::Closed => Some(PullRequestMutation::Reopen),
-        DesiredPullRequestState::Draft if !observed.is_draft => Some(PullRequestMutation::Draft),
-        DesiredPullRequestState::Open if observed.is_draft => Some(PullRequestMutation::Ready),
+        _ if current.state == PullRequestLifecycle::Closed => Some(PullRequestMutation::Reopen),
+        DesiredPullRequestState::Draft if !current.is_draft => Some(PullRequestMutation::Draft),
+        DesiredPullRequestState::Open if current.is_draft => Some(PullRequestMutation::Ready),
         _ => None,
     }
 }
 
-fn confirms_transition(observed: &PullRequestState, mutation: &PullRequestMutation) -> bool {
+fn confirms_transition(current: &PullRequestState, mutation: &PullRequestMutation) -> bool {
     match mutation {
-        PullRequestMutation::Close => observed.state == PullRequestLifecycle::Closed,
-        PullRequestMutation::Reopen => observed.state == PullRequestLifecycle::Open,
+        PullRequestMutation::Close => current.state == PullRequestLifecycle::Closed,
+        PullRequestMutation::Reopen => current.state == PullRequestLifecycle::Open,
         PullRequestMutation::Draft => {
-            observed.state == PullRequestLifecycle::Open && observed.is_draft
+            current.state == PullRequestLifecycle::Open && current.is_draft
         }
         PullRequestMutation::Ready => {
-            observed.state == PullRequestLifecycle::Open && !observed.is_draft
+            current.state == PullRequestLifecycle::Open && !current.is_draft
         }
-        PullRequestMutation::Edit(edit) => edit.matches(observed),
+        PullRequestMutation::Edit(edit) => edit.matches(current),
     }
 }
 
 fn observation(
-    observed: PullRequestState,
+    current: PullRequestState,
     outcome: PullRequestOutcome,
     edit: Option<&PullRequestEdit>,
 ) -> PullRequestResult {
     PullRequestResult {
         ok: outcome != PullRequestOutcome::Rejected,
         outcome,
-        state: Some(observed.state),
-        is_draft: Some(observed.is_draft),
+        state: Some(current.state),
+        is_draft: Some(current.is_draft),
         message: None,
-        matches_submission: edit.map(|edit| edit.matches(&observed)),
+        matches_submission: edit.map(|edit| edit.matches(&current)),
         text: (outcome == PullRequestOutcome::Reconciled).then_some(PullRequestEdit {
-            title: observed.title,
-            body: observed.body,
+            title: current.title,
+            body: current.body,
         }),
     }
 }
@@ -427,7 +427,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn draft_preparation_reads_first_commit_line_and_optional_template() -> Result<()> {
+    async fn pull_request_draft_uses_first_commit_line_and_optional_template() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         init_repository(root);
@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn draft_preparation_rejects_unchanged_and_conflicting_comparisons() -> Result<()> {
+    async fn pull_request_draft_rejects_unchanged_and_conflicting_comparisons() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         init_repository(root);

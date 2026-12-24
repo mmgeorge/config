@@ -36,8 +36,8 @@ pub struct ApprovalContext {
     proposal: Arc<Mutex<HashMap<OperationKey, FileProposal>>>,
 }
 
-/// Binds one permission evaluation to the proposal observed before request dispatch.
-pub struct PreparedApproval {
+/// Hold a permission request and the exact file proposal it can authorize.
+pub struct ApprovalRequest {
     pub request: PermissionRequest,
     observation: Option<(ApprovalContext, OperationKey, String)>,
 }
@@ -137,11 +137,11 @@ impl ApprovalContext {
     ///
     /// `subject` names the host tool item the native request gates, which only the caller can
     /// resolve through the normalizer's item table.
-    pub fn prepare(
+    pub fn resolve_request(
         &self,
         message: &NativeMessage,
         subject: PermissionSubject,
-    ) -> Result<PreparedApproval> {
+    ) -> Result<ApprovalRequest> {
         let method = message.method.as_str();
         let params = Proposal::deserialize(&message.params).map_err(CodexError::ApprovalRequest)?;
         let mut request = permission_from_provider(method, message, "", subject)?;
@@ -167,14 +167,14 @@ impl ApprovalContext {
                 request.target_list = changes.targets.map_err(CodexError::ProposalTargets)?;
             }
         }
-        Ok(PreparedApproval {
+        Ok(ApprovalRequest {
             request,
             observation,
         })
     }
 }
 
-impl PreparedApproval {
+impl ApprovalRequest {
     /// Reject an acceptance if its proposal changed or retired after evaluation.
     pub fn validate(&self) -> Result<()> {
         if let Some((context, key, revision)) = &self.observation {
@@ -500,10 +500,10 @@ mod tests {
             item,
         }));
         let edit = PermissionSubject::Tool(forge_provider_api::ItemId::new("host-edit")?);
-        let prepared = context.prepare(&approval("thread", "turn"), edit.clone())?;
-        assert_eq!(prepared.request.subject, edit);
+        let resolved_request = context.resolve_request(&approval("thread", "turn"), edit.clone())?;
+        assert_eq!(resolved_request.request.subject, edit);
         assert_eq!(
-            prepared.request.target_list,
+            resolved_request.request.target_list,
             vec![
                 PermissionTarget::Write {
                     path: "source.rs".into()
@@ -519,7 +519,7 @@ mod tests {
         for other in [approval("other", "turn"), approval("thread", "other")] {
             assert!(matches!(
                 context
-                    .prepare(&other, PermissionSubject::Unattached)?
+                    .resolve_request(&other, PermissionSubject::Unattached)?
                     .request
                     .target_list[0],
                 PermissionTarget::UnknownFile { .. }
@@ -527,7 +527,7 @@ mod tests {
         }
         assert!(
             ApprovalContext::default()
-                .prepare(&approval("thread", "turn"), PermissionSubject::Unattached)?
+                .resolve_request(&approval("thread", "turn"), PermissionSubject::Unattached)?
                 .observation
                 .is_none()
         );

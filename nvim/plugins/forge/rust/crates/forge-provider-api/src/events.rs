@@ -11,72 +11,55 @@ use super::{
     TextUpdate,
 };
 
-/// Own connection delivery for one provider binding.
+/// Send and order events for one provider binding.
 ///
-/// Terminal turn publication goes through a [`TurnPublisher`] claimed from this sink. The sink
-/// grants at most one publisher per turn, so the retained runner in `forge-providers` that claims
-/// it becomes the turn's only lifecycle authority and a second claim fails at runtime.
+/// Each turn can claim one [`TurnPublisher`] to report its start and final result.
 #[derive(Clone)]
 pub struct ProviderEventSink {
     binding_id: BindingId,
     scope: EventScope,
     sender: MessageSender,
-    failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
-    delivery: std::sync::Arc<tokio::sync::Mutex<()>>,
+    failure: std::sync::Arc<std::sync::Mutex<Option<EventSendError>>>,
+    send_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     published: std::sync::Arc<std::sync::atomic::AtomicU64>,
     observer: Vec<std::sync::Arc<dyn EventObserver>>,
-    ownership: std::sync::Arc<std::sync::Mutex<ActivityOwnership>>,
+    turns: std::sync::Arc<std::sync::Mutex<TurnRegistry>>,
 }
 
 #[derive(Default)]
-struct ActivityOwnership {
+struct TurnRegistry {
     // The queue encodes events as bytes. Keep process-local errors keyed by the
-    // ordered envelope until the receiving owner consumes that exact notice.
+    // ordered envelope until the receiver consumes that exact notice.
     unavailable_causes: std::collections::HashMap<u64, Box<ProviderError>>,
-    claimed_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
-    registered_turns: std::collections::HashMap<crate::TurnId, crate::TurnAddress>,
-    started_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
-    completed_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
-    ended_turns: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
+    claimed: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
+    registered: std::collections::HashMap<crate::TurnId, crate::TurnAddress>,
+    started: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
+    /// Either a native end or a published result closes a turn to foreground item updates.
+    closed: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
     not_started: std::collections::HashMap<crate::TurnId, ProviderError>,
     resolution_changed: std::sync::Arc<tokio::sync::Notify>,
     pending_models:
         std::collections::HashMap<(crate::ThreadId, crate::TurnId), Vec<crate::ResolvedModel>>,
-    items: std::collections::HashMap<(crate::ThreadId, crate::TurnId, crate::ItemId), ItemOwner>,
+    items: std::collections::HashMap<(crate::ThreadId, crate::TurnId, crate::ItemId), ItemState>,
     identical_replays: u64,
 }
 
-/// Choose whether a non-waiting delivery that loses the delivery lock fences the stream.
+/// Choose whether a busy send lock fences the stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DeliveryContention {
+enum SendContention {
     /// The lost event is required observation, so contention records stream loss.
     Fence,
     /// The caller fences with its own known cause immediately afterward.
     Report,
 }
 
-/// Give publication a checked admission result rather than silently repeating replayed effects.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ObservationAdmission {
-    /// Apply a newly validated observation to its original owner.
-    Apply,
-    /// Acknowledge an exactly matching replay without publishing its effects again.
-    IdenticalReplay,
-    /// Ignore a delta whose original item or turn already ended.
-    RetiredDelta,
-}
-
-/// Retain one item's ownership for the binding's life so late replays are still validated.
-///
-/// The record outlives its turn, because a provider may replay an item's start or completion
-/// after the turn completed, and an identical replay must be acknowledged while a changed one is
-/// rejected. Only fixed-size fingerprints of the start and completion are kept, not their
-/// serialized bodies, so tool output and message text are not held for the binding's life.
+/// Keep the item's kind and fingerprints until the binding closes. A provider can replay
+/// the first or last event after a turn ends. Check that it matches without retaining its text.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ItemOwner {
+struct ItemState {
     kind: ItemKind,
     initial: ContentFingerprint,
-    completion: Option<ContentFingerprint>,
+    terminal_digest: Option<ContentFingerprint>,
     background: bool,
     executing: bool,
     classification: Option<crate::MessageClassification>,
@@ -134,14 +117,14 @@ pub struct ProviderEventStream {
     deadline: tokio::time::Instant,
     /// When the last output delta left the stream; the next one waits out the rest of the window.
     last_output_emission: Option<tokio::time::Instant>,
-    deferred_error: Option<EventDeliveryError>,
-    ownership: std::sync::Arc<std::sync::Mutex<ActivityOwnership>>,
+    deferred_error: Option<EventSendError>,
+    turns: std::sync::Arc<std::sync::Mutex<TurnRegistry>>,
     published: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct EventReceiver {
     receiver: MessageReceiver,
-    failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
+    failure: std::sync::Arc<std::sync::Mutex<Option<EventSendError>>>,
     transfer: Option<(usize, usize, usize, String)>,
     binding_id: BindingId,
     received: crate::EventSequence,
@@ -247,13 +230,13 @@ pub fn event_kind(event: &ProviderEvent) -> &'static str {
                 crate::ItemStart::FileChange(..) => "item.started.file_change",
                 crate::ItemStart::ToolCall(..) => "item.started.tool_call",
             },
-            crate::ItemEvent::Completed(completion) => match completion {
-                crate::ItemCompletion::UserMessage(..) => "item.completed.user_message",
-                crate::ItemCompletion::AgentMessage(..) => "item.completed.agent_message",
-                crate::ItemCompletion::Reasoning(..) => "item.completed.reasoning",
-                crate::ItemCompletion::CommandExecution(..) => "item.completed.command_execution",
-                crate::ItemCompletion::FileChange(..) => "item.completed.file_change",
-                crate::ItemCompletion::ToolCall(..) => "item.completed.tool_call",
+            crate::ItemEvent::Completed(finished_item) => match finished_item {
+                crate::FinishedItem::UserMessage(..) => "item.completed.user_message",
+                crate::FinishedItem::AgentMessage(..) => "item.completed.agent_message",
+                crate::FinishedItem::Reasoning(..) => "item.completed.reasoning",
+                crate::FinishedItem::CommandExecution(..) => "item.completed.command_execution",
+                crate::FinishedItem::FileChange(..) => "item.completed.file_change",
+                crate::FinishedItem::ToolCall(..) => "item.completed.tool_call",
             },
             crate::ItemEvent::Message { event } => match event {
                 crate::MessageItemEvent::Classified(..) => "item.message.classified",
@@ -272,7 +255,7 @@ pub fn event_kind(event: &ProviderEvent) -> &'static str {
         },
         ProviderEvent::Agent { event, .. } => match event {
             crate::AgentEvent::Interaction(_) => "agent.interaction",
-            crate::AgentEvent::ConversationResolved { .. } => "agent.conversation_resolved",
+            crate::AgentEvent::ThreadResolved { .. } => "agent.conversation_resolved",
             crate::AgentEvent::Lifecycle { event } => match event {
                 crate::AgentLifecycleEvent::Started { .. } => "agent.lifecycle.started",
                 crate::AgentLifecycleEvent::Updated { .. } => "agent.lifecycle.updated",
@@ -318,7 +301,7 @@ fn native_wait_offsets(event: &ProviderEvent) -> Option<Vec<(i64, i64)>> {
 }
 
 /// Restore the live failure and timing evidence carried outside durable event fields.
-fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventDeliveryError> {
+fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventSendError> {
     let ReceivedEnvelope {
         observation: mut envelope,
         failure_message,
@@ -347,7 +330,7 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
             | ProviderEvent::Turn { .. }
             | ProviderEvent::Item { .. }
             | ProviderEvent::Agent { .. } => {
-                return Err(EventDeliveryError::invalid_transport_data());
+                return Err(EventSendError::invalid_transport_data());
             }
         }
     }
@@ -357,7 +340,7 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
             ..
         } = envelope.event
         else {
-            return Err(EventDeliveryError::invalid_transport_data());
+            return Err(EventSendError::invalid_transport_data());
         };
         let waits = offsets
             .into_iter()
@@ -365,16 +348,16 @@ fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventD
                 Some((native_wait_instant(start)?, native_wait_instant(finish)?))
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(EventDeliveryError::invalid_transport_data)?;
+            .ok_or_else(EventSendError::invalid_transport_data)?;
         completed.set_native_tool_waits(waits);
     }
     Ok(envelope)
 }
 
 #[derive(Clone)]
-pub enum EventDeliveryError {
-    /// Preserve a native observation failure across bounded host delivery.
-    Execution(crate::lifecycle::ExecutionFault),
+pub enum EventSendError {
+    /// Preserve a native event failure across the bounded host queue.
+    Execution(crate::lifecycle::ExecutionError),
     Closed,
     OwnershipMismatch {
         expected: Box<EventScope>,
@@ -392,7 +375,7 @@ pub enum EventDeliveryError {
     Empty,
 }
 
-impl fmt::Debug for EventDeliveryError {
+impl fmt::Debug for EventSendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Execution(failure) => {
@@ -423,7 +406,7 @@ impl fmt::Debug for EventDeliveryError {
     }
 }
 
-impl EventDeliveryError {
+impl EventSendError {
     /// Preserve a typed transport failure behind the safe generic display.
     pub fn transport(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Transport(std::sync::Arc::new(error))
@@ -443,7 +426,7 @@ impl EventDeliveryError {
     }
 }
 
-impl fmt::Display for EventDeliveryError {
+impl fmt::Display for EventSendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Execution(failure) => {
@@ -472,7 +455,7 @@ impl fmt::Display for EventDeliveryError {
     }
 }
 
-impl std::error::Error for EventDeliveryError {
+impl std::error::Error for EventSendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Execution(failure) => Some(failure),
@@ -492,7 +475,7 @@ pub fn channel(
 ) -> (ProviderEventSink, ProviderEventStream) {
     let (sender, receiver) = outbound::channel();
     let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let ownership = Default::default();
+    let turns = Default::default();
     let published = Default::default();
     (
         ProviderEventSink {
@@ -500,10 +483,10 @@ pub fn channel(
             scope: scope.into(),
             sender,
             failure: failure.clone(),
-            delivery: Default::default(),
+            send_lock: Default::default(),
             published: std::sync::Arc::clone(&published),
             observer: Vec::new(),
-            ownership: std::sync::Arc::clone(&ownership),
+            turns: std::sync::Arc::clone(&turns),
         },
         ProviderEventStream {
             binding_id: binding_id.clone(),
@@ -519,7 +502,7 @@ pub fn channel(
             deadline: tokio::time::Instant::now(),
             last_output_emission: None,
             deferred_error: None,
-            ownership,
+            turns,
             published,
         },
     )
@@ -531,8 +514,8 @@ impl ProviderEventSink {
         &self.binding_id
     }
 
-    /// Reject native admission once this exact binding has failed or lost its sole receiver.
-    pub fn check(&self) -> Result<(), EventDeliveryError> {
+    /// Reject sends once this binding has failed or lost its sole receiver.
+    pub fn check(&self) -> Result<(), EventSendError> {
         if let Some(error) = self
             .failure
             .lock()
@@ -542,23 +525,23 @@ impl ProviderEventSink {
             return Err(error);
         }
         if self.sender.is_closed() {
-            return Err(EventDeliveryError::Closed);
+            return Err(EventSendError::Closed);
         }
         Ok(())
     }
 
-    /// Get the final successfully published sequence, independently of owner consumption.
+    /// Get the last published event sequence, even if the receiver has not read it yet.
     pub fn watermark(&self) -> crate::EventSequence {
         crate::EventSequence::new(self.published.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// Create the next envelope while the shared delivery lock serializes publishers.
-    fn envelope(&self, event: ProviderEvent) -> Result<BoundProviderEvent, EventDeliveryError> {
+    /// Create the next envelope while holding the send lock.
+    fn envelope(&self, event: ProviderEvent) -> Result<BoundProviderEvent, EventSendError> {
         let sequence = self
             .watermark()
             .successor()
-            .ok_or(EventDeliveryError::Execution(
-                crate::ExecutionFault::InvalidRequiredEvent,
+            .ok_or(EventSendError::Execution(
+                crate::ExecutionError::InvalidRequiredEvent,
             ))?;
         Ok(BoundProviderEvent {
             binding_id: self.binding_id.clone(),
@@ -567,7 +550,7 @@ impl ProviderEventSink {
         })
     }
 
-    /// Attach a host observer while retaining the same ordered delivery channel.
+    /// Attach a host observer to the same ordered event stream.
     pub fn with_observer(mut self, observer: std::sync::Arc<dyn EventObserver>) -> Self {
         self.observer.push(observer);
         self
@@ -581,30 +564,29 @@ impl ProviderEventSink {
         self.scope.invocation().ok_or_else(|| {
             ProviderError::failure(
                 crate::error::ProviderOperation::TurnStart,
-                crate::error::ProviderFailureKind::Rejected,
+                crate::error::ProviderErrorKind::Rejected,
             )
         })
     }
 
-    /// Bind a session observer to one original invocation without widening prompt delivery.
+    /// Restrict a session event sink to a single invocation.
     pub fn invocation_sink(
         &self,
         invocation: &InvocationScope,
-    ) -> Result<Self, EventDeliveryError> {
+    ) -> Result<Self, EventSendError> {
         self.bind_scope(EventScope::from(invocation.clone()))
     }
 
-    /// Route host output for a successor invocation within the same owner and exchange.
-    /// This creates no dispatch or callback authority. Native invocation sinks remain exact;
-    /// the host uses this only after it owns admission of a fresh ordinary retry input.
+    /// Route host output for a retry within the same session and exchange.
+    /// Native callbacks keep their original invocation scope.
     pub fn successor_invocation_sink(
         &self,
         invocation: &InvocationScope,
-    ) -> Result<Self, EventDeliveryError> {
+    ) -> Result<Self, EventSendError> {
         let original =
             self.scope
                 .invocation()
-                .ok_or_else(|| EventDeliveryError::OwnershipMismatch {
+                .ok_or_else(|| EventSendError::OwnershipMismatch {
                     expected: Box::new(self.scope.clone()),
                     received: Box::new(invocation.clone().into()),
                 })?;
@@ -612,7 +594,7 @@ impl ProviderEventSink {
             || original.exchange_id != invocation.exchange_id
             || original.turn_id == invocation.turn_id
         {
-            return Err(EventDeliveryError::OwnershipMismatch {
+            return Err(EventSendError::OwnershipMismatch {
                 expected: Box::new(self.scope.clone()),
                 received: Box::new(invocation.clone().into()),
             });
@@ -623,12 +605,12 @@ impl ProviderEventSink {
         })
     }
 
-    /// Bind an owner-wide session publisher to an original event scope.
-    pub fn bind_scope(&self, received: EventScope) -> Result<Self, EventDeliveryError> {
+    /// Restrict a session event sink to the supplied scope.
+    pub fn bind_scope(&self, received: EventScope) -> Result<Self, EventSendError> {
         if !matches!(self.scope, EventScope::Binding { .. })
             || self.scope.thread_id() != received.thread_id()
         {
-            return Err(EventDeliveryError::OwnershipMismatch {
+            return Err(EventSendError::OwnershipMismatch {
                 expected: Box::new(self.scope.clone()),
                 received: Box::new(received),
             });
@@ -640,10 +622,10 @@ impl ProviderEventSink {
     }
 
     /// Fence connection-owned observation loss independently of any active turn or diagnostic capacity.
-    pub async fn unavailable(&self, failure: crate::ProviderFailure, message: Option<&str>) {
+    pub async fn unavailable(&self, failure: crate::ProviderOperationError, message: Option<&str>) {
         self.fence_unavailable(
             failure,
-            crate::ExecutionFault::CompletionUnconfirmed,
+            crate::ExecutionError::ResultUnconfirmed,
             message,
             None,
         );
@@ -653,16 +635,16 @@ impl ProviderEventSink {
     /// recorded failure reports what actually happened rather than a generic loss.
     pub async fn unavailable_because(
         &self,
-        failure: crate::ProviderFailure,
-        observation: crate::ExecutionFault,
+        failure: crate::ProviderOperationError,
+        observation: crate::ExecutionError,
     ) {
         self.fence_unavailable(failure, observation, None, None);
     }
 
     /// Fence idle native observation loss while preserving its exact first stream cause.
-    pub async fn observation_unavailable(&self, observation: crate::ExecutionFault) {
+    pub async fn observation_unavailable(&self, observation: crate::ExecutionError) {
         let kind = observation.provider_kind();
-        let failure = crate::ProviderFailure::new(crate::ProviderOperation::TurnStart, kind)
+        let failure = crate::ProviderOperationError::new(crate::ProviderOperation::TurnStart, kind)
             .at_phase(
                 crate::ProviderPhase::Observation,
                 crate::FailureDisposition::Invalidated,
@@ -673,8 +655,8 @@ impl ProviderEventSink {
     /// Attempt the availability notification without depending on transport capacity for fencing.
     fn fence_unavailable(
         &self,
-        failure: crate::ProviderFailure,
-        observation: crate::ExecutionFault,
+        failure: crate::ProviderOperationError,
+        observation: crate::ExecutionError,
         detail: Option<&str>,
         cause: Option<Box<ProviderError>>,
     ) {
@@ -692,41 +674,38 @@ impl ProviderEventSink {
                     cause,
                 }),
             },
-            DeliveryContention::Report,
+            SendContention::Report,
         );
-        self.fail(EventDeliveryError::Execution(observation));
+        self.fail(EventSendError::Execution(observation));
     }
 
-    /// Publish effective capabilities through the owning connection runtime.
+    /// Publish changes to the connection's capabilities.
     pub async fn capabilities_changed(
         &self,
         capabilities: crate::CapabilityManifest,
-    ) -> Result<(), EventDeliveryError> {
+    ) -> Result<(), EventSendError> {
         self.send_wait(ProviderEvent::Provider {
             event: crate::ProviderConnectionEvent::CapabilitiesChanged(capabilities),
         })
         .await
     }
 
-    /// Create a restricted writer sharing this connection's exact ownership and ordering.
+    /// Create an activity writer that shares this connection's event order.
     pub fn activity_writer(&self) -> AdapterActivityWriter {
         AdapterActivityWriter { sink: self.clone() }
     }
 
-    /// Claim the sole lifecycle publication authority for an admitted host turn.
-    ///
-    /// Each turn can be claimed once, so the runtime's retained runner is its only publisher.
+    /// Claim the only publisher allowed to start and finish this turn.
     pub fn turn_publisher(
         &self,
         address: crate::TurnAddress,
     ) -> Result<TurnPublisher, ProviderError> {
-        if address.thread_id != address.scope.thread_id
-            || address.scope.turn_id().as_ref() != Ok(&address.turn_id)
+        if !address.scope.matches_turn(&address.thread_id, &address.turn_id)
             || self.scope.thread_id() != &address.scope.thread_id
         {
-            return Err(crate::ProviderFailure::new(
+            return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
-                crate::ProviderFailureKind::WrongInvocation,
+                crate::ProviderErrorKind::WrongInvocation,
             )
             .into());
         }
@@ -736,57 +715,57 @@ impl ProviderEventSink {
             self.invocation_sink(&address.scope)?
         };
         {
-            let mut ownership = self
-                .ownership
+            let mut turns = self
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (address.thread_id.clone(), address.turn_id.clone());
-            if ownership.claimed_turns.contains(&key)
-                || ownership
-                    .registered_turns
+            if turns.claimed.contains(&key)
+                || turns
+                    .registered
                     .get(&address.turn_id)
                     .is_some_and(|registered| registered != &address)
             {
-                return Err(crate::ProviderFailure::new(
+                return Err(crate::ProviderOperationError::new(
                     crate::ProviderOperation::TurnStart,
-                    crate::ProviderFailureKind::WrongInvocation,
+                    crate::ProviderErrorKind::WrongInvocation,
                 )
                 .into());
             }
-            ownership
-                .registered_turns
+            turns
+                .registered
                 .insert(address.turn_id.clone(), address.clone());
-            ownership.claimed_turns.insert(key);
+            turns.claimed.insert(key);
         }
         Ok(TurnPublisher {
             sink,
             address,
             started: Default::default(),
             started_changed: Default::default(),
-            observed: Default::default(),
+            start_published: Default::default(),
         })
     }
 
-    /// Create lifecycle authority for a positively correlated native child with independent collection ownership.
-    pub fn observed_turn_publisher(
+    /// Register a native child turn and claim its publisher.
+    pub fn child_turn_publisher(
         &self,
         address: crate::TurnAddress,
     ) -> Result<TurnPublisher, ProviderError> {
         let writer = self
             .activity_writer()
-            .register_observed_turn(address.clone())?;
+            .register_child_turn(address.clone())?;
         writer.sink.turn_publisher(address)
     }
 
-    /// Retain an immutable typed ownership record before any native turn publication.
-    fn register_turn(&self, address: &crate::TurnAddress) -> Result<(), EventDeliveryError> {
-        let mut ownership = self
-            .ownership
+    /// Register the turn before publishing its first event. Reject a conflicting address.
+    fn register_turn(&self, address: &crate::TurnAddress) -> Result<(), EventSendError> {
+        let mut turns = self
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match ownership.registered_turns.entry(address.turn_id.clone()) {
+        match turns.registered.entry(address.turn_id.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) if entry.get() != address => Err(
-                EventDeliveryError::Execution(crate::ExecutionFault::ownership_conflict()),
+                EventSendError::Execution(crate::ExecutionError::ownership_conflict()),
             ),
             std::collections::hash_map::Entry::Occupied(_) => Ok(()),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -796,7 +775,7 @@ impl ProviderEventSink {
         }
     }
 
-    fn validate_scope(&self, event: &ProviderEvent) -> Result<(), EventDeliveryError> {
+    fn validate_scope(&self, event: &ProviderEvent) -> Result<(), EventSendError> {
         if let Some(error) = self
             .failure
             .lock()
@@ -811,8 +790,8 @@ impl ProviderEventSink {
         } = event
             && compaction.thread_id != thread_id.as_str()
         {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::ownership_conflict(),
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::ownership_conflict(),
             ));
         }
         let (thread, turn) = match event {
@@ -830,44 +809,41 @@ impl ProviderEventSink {
             ProviderEvent::Provider { .. } | ProviderEvent::Agent { .. } => (None, None),
         };
         if turn.is_some_and(|turn| {
-            self.ownership
+            self.turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .not_started
                 .contains_key(turn)
         }) {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::UnexpectedExecution,
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::UnexpectedExecution,
             ));
         }
         if thread.is_some_and(|thread| thread != self.scope.thread_id())
             || turn.is_some_and(|turn| {
                 self.scope
                     .invocation()
-                    .is_none_or(|scope| scope.turn_id().as_ref() != Ok(turn))
+                    .is_none_or(|scope| &scope.turn_id != turn)
             })
         {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::ownership_conflict(),
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::ownership_conflict(),
             ));
         }
         Ok(())
     }
 
-    /// Count identical item replays acknowledged without publishing their effects again.
+    /// Count repeated item events acknowledged without sending them again.
     pub fn identical_replay_count(&self) -> u64 {
-        self.ownership
+        self.turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .identical_replays
     }
 
-    /// Validate and admit item state only while the shared delivery lock owns its publication order.
-    ///
-    /// An item start or completion whose identity, owner, type, and encoded contents exactly match
-    /// the retained record is an identical replay. Any other repeated observation still fails.
-    fn validate(&self, event: &ProviderEvent) -> Result<ObservationAdmission, EventDeliveryError> {
-        let mut admission = ObservationAdmission::Apply;
+    /// Validate the event under the send lock and record the item state.
+    /// Skip identical replays and late text deltas. A conflicting replay fails the stream.
+    fn record_event(&self, event: &ProviderEvent) -> Result<bool, EventSendError> {
         self.validate_scope(event)?;
         if let ProviderEvent::Turn {
             thread_id,
@@ -875,14 +851,14 @@ impl ProviderEventSink {
             event: crate::TurnEvent::Started(_),
         } = event
             && self
-                .ownership
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ended_turns
+                .closed
                 .contains(&(thread_id.clone(), turn_id.clone()))
         {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::UnexpectedExecution,
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::UnexpectedExecution,
             ));
         }
         if let ProviderEvent::Item {
@@ -892,17 +868,16 @@ impl ProviderEventSink {
             event,
         } = event
         {
-            let mut ownership = self
-                .ownership
+            let mut turns = self
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let invalid =
-                || EventDeliveryError::Execution(crate::ExecutionFault::ownership_conflict());
+                || EventSendError::Execution(crate::ExecutionError::ownership_conflict());
             let retired =
-                || EventDeliveryError::Execution(crate::ExecutionFault::UnexpectedExecution);
+                || EventSendError::Execution(crate::ExecutionError::UnexpectedExecution);
             let key = (thread_id.clone(), turn_id.clone());
-            let turn_completed =
-                ownership.completed_turns.contains(&key) || ownership.ended_turns.contains(&key);
+            let turn_completed = turns.closed.contains(&key);
             // A provider may restart its item sequence for each native turn.
             let address = (key.0, key.1, item_id.clone());
             match event {
@@ -916,45 +891,43 @@ impl ProviderEventSink {
                         crate::ItemStart::ToolCall(_) => ItemKind::ToolCall,
                     };
                     let initial = ContentFingerprint::of(
-                        &serde_json::to_vec(start).map_err(EventDeliveryError::transport)?,
+                        &serde_json::to_vec(start).map_err(EventSendError::transport)?,
                     );
-                    if let Some(previous) = ownership.items.get(&address) {
-                        if previous.kind != kind
-                            || previous.initial != initial
-                        {
+                    if let Some(previous) = turns.items.get(&address) {
+                        if previous.kind != kind || previous.initial != initial {
                             return Err(invalid());
                         }
-                        admission = ObservationAdmission::IdenticalReplay;
-                    } else {
-                        if turn_completed {
-                            return Err(retired());
-                        }
-                        ownership.items.insert(
-                            address,
-                            ItemOwner {
-                                kind,
-                                initial,
-                                completion: None,
-                                background: false,
-                                executing: false,
-                                classification: match start {
-                                    crate::ItemStart::AgentMessage(start) => {
-                                        Some(start.classification)
-                                    }
-                                    crate::ItemStart::UserMessage(_)
-                                    | crate::ItemStart::Reasoning(_)
-                                    | crate::ItemStart::CommandExecution(_)
-                                    | crate::ItemStart::FileChange(_)
-                                    | crate::ItemStart::ToolCall(_) => None,
-                                },
-                            },
-                        );
+                        turns.identical_replays += 1;
+                        return Ok(false);
                     }
+                    if turn_completed {
+                        return Err(retired());
+                    }
+                    turns.items.insert(
+                        address,
+                        ItemState {
+                            kind,
+                            initial,
+                            terminal_digest: None,
+                            background: false,
+                            executing: false,
+                            classification: match start {
+                                crate::ItemStart::AgentMessage(start) => {
+                                    Some(start.classification)
+                                }
+                                crate::ItemStart::UserMessage(_)
+                                | crate::ItemStart::Reasoning(_)
+                                | crate::ItemStart::CommandExecution(_)
+                                | crate::ItemStart::FileChange(_)
+                                | crate::ItemStart::ToolCall(_) => None,
+                            },
+                        },
+                    );
                 }
                 crate::ItemEvent::Message { event } => {
-                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+                    let item = turns.items.get_mut(&address).ok_or_else(invalid)?;
                     if !matches!(
-                            owner.kind,
+                            item.kind,
                             ItemKind::UserMessage | ItemKind::AgentMessage | ItemKind::Reasoning
                         )
                     {
@@ -962,12 +935,12 @@ impl ProviderEventSink {
                     }
                     match event {
                         crate::MessageItemEvent::Delta(_) => {
-                            if turn_completed || owner.completion.is_some() {
-                                return Ok(ObservationAdmission::RetiredDelta);
+                            if turn_completed || item.terminal_digest.is_some() {
+                                return Ok(false);
                             }
                         }
                         crate::MessageItemEvent::Classified(incoming) => {
-                            let current = owner.classification.as_mut().ok_or_else(invalid)?;
+                            let current = item.classification.as_mut().ok_or_else(invalid)?;
                             if turn_completed && current != incoming {
                                 return Err(retired());
                             }
@@ -990,37 +963,37 @@ impl ProviderEventSink {
                     }
                 }
                 crate::ItemEvent::Tool { event } => {
-                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+                    let item = turns.items.get_mut(&address).ok_or_else(invalid)?;
                     if !matches!(
-                            owner.kind,
+                            item.kind,
                             ItemKind::CommandExecution | ItemKind::FileChange | ItemKind::ToolCall
                         )
                     {
                         return Err(invalid());
                     }
-                    if turn_completed && (!owner.background || owner.completion.is_some()) {
+                    if turn_completed && (!item.background || item.terminal_digest.is_some()) {
                         return Err(retired());
                     }
                     match event {
                         crate::ToolItemEvent::OutcomeUnconfirmed => {
-                            if owner.completion.is_none() {
+                            if item.terminal_digest.is_none() {
                                 return Err(invalid());
                             }
                         }
                         crate::ToolItemEvent::ExecutionStarted => {
-                            if owner.completion.is_some() {
+                            if item.terminal_digest.is_some() {
                                 return Err(retired());
                             }
-                            owner.executing = true;
+                            item.executing = true;
                         }
                         crate::ToolItemEvent::Backgrounded => {
-                            if owner.kind != ItemKind::CommandExecution
-                                || !owner.executing
-                                || owner.completion.is_some()
+                            if item.kind != ItemKind::CommandExecution
+                                || !item.executing
+                                || item.terminal_digest.is_some()
                             {
                                 return Err(invalid());
                             }
-                            owner.background = true;
+                            item.background = true;
                         }
                         crate::ToolItemEvent::DescriptorUpdated(_)
                         | crate::ToolItemEvent::TitleChanged(_)
@@ -1029,55 +1002,52 @@ impl ProviderEventSink {
                         | crate::ToolItemEvent::Changes(_) => {}
                     }
                 }
-                crate::ItemEvent::Completed(completion) => {
-                    let owner = ownership.items.get_mut(&address).ok_or_else(invalid)?;
+                crate::ItemEvent::Completed(finished_item) => {
+                    let item = turns.items.get_mut(&address).ok_or_else(invalid)?;
 
-                    let kind = match completion {
-                        crate::ItemCompletion::UserMessage(_) => ItemKind::UserMessage,
-                        crate::ItemCompletion::AgentMessage(_) => ItemKind::AgentMessage,
-                        crate::ItemCompletion::Reasoning(_) => ItemKind::Reasoning,
-                        crate::ItemCompletion::CommandExecution(_) => ItemKind::CommandExecution,
-                        crate::ItemCompletion::FileChange(_) => ItemKind::FileChange,
-                        crate::ItemCompletion::ToolCall(_) => ItemKind::ToolCall,
+                    let kind = match finished_item {
+                        crate::FinishedItem::UserMessage(_) => ItemKind::UserMessage,
+                        crate::FinishedItem::AgentMessage(_) => ItemKind::AgentMessage,
+                        crate::FinishedItem::Reasoning(_) => ItemKind::Reasoning,
+                        crate::FinishedItem::CommandExecution(_) => ItemKind::CommandExecution,
+                        crate::FinishedItem::FileChange(_) => ItemKind::FileChange,
+                        crate::FinishedItem::ToolCall(_) => ItemKind::ToolCall,
                     };
-                    if owner.kind != kind {
+                    if item.kind != kind {
                         return Err(invalid());
                     }
                     let encoded = ContentFingerprint::of(
-                        &serde_json::to_vec(completion).map_err(EventDeliveryError::transport)?,
+                        &serde_json::to_vec(finished_item).map_err(EventSendError::transport)?,
                     );
-                    match &owner.completion {
+                    match &item.terminal_digest {
                         Some(previous) if previous != &encoded => return Err(invalid()),
-                        Some(_) => admission = ObservationAdmission::IdenticalReplay,
+                        Some(_) => {
+                            turns.identical_replays += 1;
+                            return Ok(false);
+                        }
                         None => {
-                            if turn_completed && !owner.background {
+                            if turn_completed && !item.background {
                                 return Err(retired());
                             }
-                            owner.completion = Some(encoded);
+                            item.terminal_digest = Some(encoded);
                         }
                     }
                 }
             }
-            if admission == ObservationAdmission::IdenticalReplay {
-                ownership.identical_replays += 1;
-            }
         }
-        Ok(admission)
+        Ok(true)
     }
 
-    async fn send_wait(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
+    async fn send_wait(&self, event: ProviderEvent) -> Result<(), EventSendError> {
         self.validate_scope(&event)
             .inspect_err(|error| self.fail(error.clone()))?;
         for observer in &self.observer {
             observer
-                .before_delivery(&event)
+                .before_send(&event)
                 .inspect_err(|error| self.fail(error.clone()))?;
         }
-        let _delivery = self.delivery.lock().await;
-        let admission = self
-            .validate(&event)
-            .inspect_err(|error| self.fail(error.clone()))?;
-        if admission != ObservationAdmission::Apply {
+        let _send_guard = self.send_lock.lock().await;
+        if !self.record_event(&event).inspect_err(|error| self.fail(error.clone()))? {
             return Ok(());
         }
         self.send_encoded(event)
@@ -1086,8 +1056,8 @@ impl ProviderEventSink {
         Ok(())
     }
 
-    /// Encode and publish an event under the shared delivery lock before advancing its watermark.
-    async fn send_encoded(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
+    /// Send an event under the lock before advancing the published sequence.
+    async fn send_encoded(&self, event: ProviderEvent) -> Result<(), EventSendError> {
         let event = self.envelope(event)?;
         self.send_payload(&QueueEnvelope::new(&event)).await?;
         if let ProviderEvent::Turn {
@@ -1097,10 +1067,10 @@ impl ProviderEventSink {
             ..
         } = &event.event
         {
-            self.ownership
+            self.turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .completed_turns
+                .closed
                 .insert((thread_id.clone(), turn_id.clone()));
         }
         self.published
@@ -1111,14 +1081,14 @@ impl ProviderEventSink {
     async fn send_payload(
         &self,
         payload: &impl serde::Serialize,
-    ) -> Result<(), EventDeliveryError> {
+    ) -> Result<(), EventSendError> {
         let transfer = forge_protocol::transfer::JsonTransfer::new(payload)
-            .map_err(|error| EventDeliveryError::transport(self.sender.record_failure(error)))?;
+            .map_err(|error| EventSendError::transport(self.sender.record_failure(error)))?;
         if transfer.total_bytes() < forge_protocol::MAX_FRAME_BYTES / 2 {
             self.sender
                 .send_wait(payload)
                 .await
-                .map_err(EventDeliveryError::queue)?;
+                .map_err(EventSendError::queue)?;
         } else {
             for part in transfer {
                 self.sender
@@ -1126,21 +1096,21 @@ impl ProviderEventSink {
                         forge_event_part: part,
                     })
                     .await
-                    .map_err(EventDeliveryError::queue)?;
+                    .map_err(EventSendError::queue)?;
             }
         }
         Ok(())
     }
 
     /// Publish a bounded envelope synchronously while preserving the same sequence protocol.
-    fn send_immediate(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
+    fn send_immediate(&self, event: ProviderEvent) -> Result<(), EventSendError> {
         let mut event = self.envelope(event)?;
         if let ProviderEvent::Provider {
             event: crate::ProviderConnectionEvent::Unavailable(notice),
         } = &mut event.event
             && let Some(cause) = notice.cause.take()
         {
-            self.ownership
+            self.turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .unavailable_causes
@@ -1149,7 +1119,7 @@ impl ProviderEventSink {
         self.sender
             .send(QueueEnvelope::new(&event))
             .map_err(|error| {
-                self.ownership
+                self.turns
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .unavailable_causes
@@ -1158,9 +1128,9 @@ impl ProviderEventSink {
                 // receiver's `Empty`, which readers treat as an idle stream, so the
                 // producer classifies exhausted capacity as observation overflow.
                 if error.kind() == io::ErrorKind::WouldBlock {
-                    EventDeliveryError::Execution(crate::lifecycle::ExecutionFault::EventStreamOverflow)
+                    EventSendError::Execution(crate::lifecycle::ExecutionError::EventStreamOverflow)
                 } else {
-                    EventDeliveryError::queue(error)
+                    EventSendError::queue(error)
                 }
             })?;
         self.published
@@ -1168,48 +1138,38 @@ impl ProviderEventSink {
         Ok(())
     }
 
-    /// Deliver a native event and its host observations without waiting for channel capacity.
-    ///
-    /// Losing the delivery lock to a concurrent waiting send loses this event, so it fences the
-    /// stream.
-    fn send(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
-        self.send_immediately(event, DeliveryContention::Fence)
+    /// Send a native event immediately. A busy send lock means the stream lost an event.
+    fn send(&self, event: ProviderEvent) -> Result<(), EventSendError> {
+        self.send_immediately(event, SendContention::Fence)
     }
 
-    /// Deliver without waiting; `contention` decides whether losing the delivery lock to a
-    /// concurrent waiting send fences the stream.
-    ///
-    /// A fencing caller that already knows the real cause passes [`DeliveryContention::Report`],
-    /// because the first recorded failure wins and a contended best-effort notice would
-    /// otherwise record `Overflow` in place of that cause.
+    /// Try the send lock without waiting. Use [`SendContention::Report`] for best-effort
+    /// notices so lock contention cannot replace the original failure with an overflow.
     fn send_immediately(
         &self,
         event: ProviderEvent,
-        contention: DeliveryContention,
-    ) -> Result<(), EventDeliveryError> {
+        contention: SendContention,
+    ) -> Result<(), EventSendError> {
         self.validate_scope(&event)
             .inspect_err(|error| self.fail(error.clone()))?;
-        let _delivery = self.delivery.try_lock().map_err(|_| {
+        let _send_guard = self.send_lock.try_lock().map_err(|_| {
             let error =
-                EventDeliveryError::Execution(crate::lifecycle::ExecutionFault::EventStreamOverflow);
-            if contention == DeliveryContention::Fence {
+                EventSendError::Execution(crate::lifecycle::ExecutionError::EventStreamOverflow);
+            if contention == SendContention::Fence {
                 self.fail(error.clone());
             }
             error
         })?;
-        let admission = self
-            .validate(&event)
-            .inspect_err(|error| self.fail(error.clone()))?;
-        if admission != ObservationAdmission::Apply {
+        if !self.record_event(&event).inspect_err(|error| self.fail(error.clone()))? {
             return Ok(());
         }
         for observer in &self.observer {
             observer
-                .before_delivery(&event)
+                .before_send(&event)
                 .inspect_err(|error| self.fail(error.clone()))?;
         }
         self.send_immediate(event).inspect_err(|error| {
-            if contention == DeliveryContention::Fence {
+            if contention == SendContention::Fence {
                 self.fail(error.clone());
             }
         })?;
@@ -1217,14 +1177,14 @@ impl ProviderEventSink {
     }
 
     /// Record irreversible observation loss independently of ordinary queue capacity.
-    pub fn fail(&self, error: EventDeliveryError) {
+    pub fn fail(&self, error: EventSendError) {
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert(error.clone());
         self.sender.record_failure(io::Error::other(error));
         let changed = self
-            .ownership
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resolution_changed
@@ -1232,8 +1192,8 @@ impl ProviderEventSink {
         changed.notify_waiters();
     }
 
-    pub async fn failed(&self) -> EventDeliveryError {
-        let error = EventDeliveryError::queue(self.sender.failed().await);
+    pub async fn failed(&self) -> EventSendError {
+        let error = EventSendError::queue(self.sender.failed().await);
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1243,14 +1203,14 @@ impl ProviderEventSink {
 }
 
 impl EventReceiver {
-    fn accept(&mut self, bytes: &[u8]) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
+    fn accept(&mut self, bytes: &[u8]) -> Result<Option<BoundProviderEvent>, EventSendError> {
         let frame: QueueFrame =
-            serde_json::from_slice(bytes).map_err(EventDeliveryError::transport)?;
+            serde_json::from_slice(bytes).map_err(EventSendError::transport)?;
         let part = match frame {
             QueueFrame::Part(EventPart { forge_event_part }) => forge_event_part,
             QueueFrame::Event(value) => {
                 if let Some((sequence, count, bytes, payload)) = &self.transfer {
-                    return Err(EventDeliveryError::IncompleteTransfer {
+                    return Err(EventSendError::IncompleteTransfer {
                         received_parts: *sequence,
                         expected_parts: *count,
                         received_bytes: payload.len(),
@@ -1266,7 +1226,7 @@ impl EventReceiver {
             || part.payload.is_empty()
             || part.payload.len() > forge_protocol::MAX_SNAPSHOT_PART_BYTES
         {
-            return Err(EventDeliveryError::invalid_transport_data());
+            return Err(EventSendError::invalid_transport_data());
         }
         let transfer = self
             .transfer
@@ -1280,7 +1240,7 @@ impl EventReceiver {
                 .checked_add(part.payload.len())
                 .is_none_or(|length| length > transfer.2)
         {
-            return Err(EventDeliveryError::invalid_transport_data());
+            return Err(EventSendError::invalid_transport_data());
         }
         transfer.0 += 1;
         transfer.3.push_str(&part.payload);
@@ -1293,31 +1253,31 @@ impl EventReceiver {
         let payload = std::mem::take(&mut transfer.3);
         self.transfer = None;
         if payload.len() != length {
-            return Err(EventDeliveryError::IncompleteTransfer {
+            return Err(EventSendError::IncompleteTransfer {
                 received_parts,
                 expected_parts,
                 received_bytes: payload.len(),
                 expected_bytes: length,
             });
         }
-        let value = serde_json::from_str(&payload).map_err(EventDeliveryError::transport)?;
+        let value = serde_json::from_str(&payload).map_err(EventSendError::transport)?;
         let event = decode_envelope(value)?;
         self.accept_envelope(event).map(Some)
     }
 
-    /// Reject foreign bindings and gaps before exposing an event to the owner.
+    /// Reject foreign bindings and sequence gaps before exposing an event to the receiver.
     fn accept_envelope(
         &mut self,
         event: BoundProviderEvent,
-    ) -> Result<BoundProviderEvent, EventDeliveryError> {
+    ) -> Result<BoundProviderEvent, EventSendError> {
         if event.binding_id != self.binding_id {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::ownership_conflict(),
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::ownership_conflict(),
             ));
         }
         if self.received.successor() != Some(event.sequence) {
-            return Err(EventDeliveryError::Execution(crate::ExecutionFault::new(
-                crate::ExecutionFaultKind::EventSequenceGap {
+            return Err(EventSendError::Execution(crate::ExecutionError::new(
+                crate::ExecutionErrorKind::EventSequenceGap {
                     previous: self.received.get(),
                     received: event.sequence.get(),
                 },
@@ -1327,9 +1287,9 @@ impl EventReceiver {
         Ok(event)
     }
 
-    fn closed(&self) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
+    fn closed(&self) -> Result<Option<BoundProviderEvent>, EventSendError> {
         if let Some((sequence, count, bytes, payload)) = &self.transfer {
-            return Err(EventDeliveryError::IncompleteTransfer {
+            return Err(EventSendError::IncompleteTransfer {
                 received_parts: *sequence,
                 expected_parts: *count,
                 received_bytes: payload.len(),
@@ -1340,7 +1300,7 @@ impl EventReceiver {
     }
 
     /// Restore the typed producer cause after the byte transport reports failure.
-    fn failure(&self, error: EventDeliveryError) -> EventDeliveryError {
+    fn failure(&self, error: EventSendError) -> EventSendError {
         self.failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1348,7 +1308,7 @@ impl EventReceiver {
             .unwrap_or(error)
     }
 
-    async fn receive(&mut self) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
+    async fn receive(&mut self) -> Result<Option<BoundProviderEvent>, EventSendError> {
         loop {
             let frame = match self.receiver.try_drain() {
                 Ok(frame) => Some(frame),
@@ -1356,7 +1316,7 @@ impl EventReceiver {
                     Ok(frame) => frame,
                     Err(error) => match self.receiver.try_drain() {
                         Ok(frame) => Some(frame),
-                        Err(_) => return Err(self.failure(EventDeliveryError::queue(error))),
+                        Err(_) => return Err(self.failure(EventSendError::queue(error))),
                     },
                 },
             };
@@ -1371,18 +1331,18 @@ impl EventReceiver {
         }
     }
 
-    fn try_receive(&mut self) -> Result<BoundProviderEvent, EventDeliveryError> {
+    fn try_receive(&mut self) -> Result<BoundProviderEvent, EventSendError> {
         loop {
             let frame = match self.receiver.try_drain() {
                 Ok(frame) => frame,
                 Err(error) => {
                     if let Err(failure) = self.receiver.check() {
-                        return Err(self.failure(EventDeliveryError::queue(failure)));
+                        return Err(self.failure(EventSendError::queue(failure)));
                     }
                     if error.kind() == io::ErrorKind::UnexpectedEof {
                         self.closed()?;
                     }
-                    return Err(self.failure(EventDeliveryError::queue(error)));
+                    return Err(self.failure(EventSendError::queue(error)));
                 }
             };
             if let Some(event) = self.accept(frame.bytes())? {
@@ -1396,7 +1356,7 @@ impl ProviderEventStream {
     /// Create a read-only view of original turn registrations that outlives this receiver.
     pub fn registrations(&self) -> TurnRegistrationReader {
         TurnRegistrationReader {
-            ownership: self.ownership.clone(),
+            turns: self.turns.clone(),
             published: self.published.clone(),
             failure: self.input.failure.clone(),
         }
@@ -1406,22 +1366,22 @@ impl ProviderEventStream {
         &self.binding_id
     }
 
-    pub fn try_next(&mut self) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
+    pub fn try_next(&mut self) -> Result<Option<BoundProviderEvent>, EventSendError> {
         match self.try_recv() {
             Ok(event) => Ok(Some(event)),
-            Err(EventDeliveryError::Empty | EventDeliveryError::Closed) => Ok(None),
+            Err(EventSendError::Empty | EventSendError::Closed) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    pub fn check(&self) -> Result<(), EventDeliveryError> {
+    pub fn check(&self) -> Result<(), EventSendError> {
         self.input
             .receiver
             .check()
-            .map_err(|error| self.input.failure(EventDeliveryError::queue(error)))
+            .map_err(|error| self.input.failure(EventSendError::queue(error)))
     }
 
-    pub async fn recv(&mut self) -> Result<Option<BoundProviderEvent>, EventDeliveryError> {
+    pub async fn recv(&mut self) -> Result<Option<BoundProviderEvent>, EventSendError> {
         if self.pending.is_none()
             && self.queued.is_none()
             && let Some(error) = self.deferred_error.take()
@@ -1474,7 +1434,7 @@ impl ProviderEventStream {
         } = &mut event.event
         {
             notice.cause = self
-                .ownership
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .unavailable_causes
@@ -1483,7 +1443,7 @@ impl ProviderEventStream {
         event
     }
 
-    pub fn try_recv(&mut self) -> Result<BoundProviderEvent, EventDeliveryError> {
+    pub fn try_recv(&mut self) -> Result<BoundProviderEvent, EventSendError> {
         if self.pending.is_none()
             && self.queued.is_none()
             && let Some(error) = self.deferred_error.take()
@@ -1497,7 +1457,7 @@ impl ProviderEventStream {
         while batchable(&event.event) && output_bytes(&event.event) < 64 * 1024 {
             let next = match self.input.try_receive() {
                 Ok(event) => event,
-                Err(EventDeliveryError::Empty | EventDeliveryError::Closed) => break,
+                Err(EventSendError::Empty | EventSendError::Closed) => break,
                 Err(error) => {
                     self.deferred_error = Some(error);
                     break;
@@ -1622,17 +1582,17 @@ fn merge_output(pending: &mut ProviderEvent, event: &ProviderEvent) -> bool {
     }
 }
 
-pub async fn failed(sink: Option<&ProviderEventSink>) -> EventDeliveryError {
+pub async fn failed(sink: Option<&ProviderEventSink>) -> EventSendError {
     match sink {
         Some(sink) => sink.failed().await,
         None => std::future::pending().await,
     }
 }
 
-/// Observe host policy without coupling provider delivery to host state owners.
+/// Check host policy before a provider event enters the queue.
 pub trait EventObserver: Send + Sync {
-    /// Observe execution state before waiting for ordered delivery.
-    fn before_delivery(&self, _event: &ProviderEvent) -> Result<(), EventDeliveryError> {
+    /// Inspect the event before sending it.
+    fn before_send(&self, _event: &ProviderEvent) -> Result<(), EventSendError> {
         Ok(())
     }
 }
@@ -1640,30 +1600,30 @@ pub trait EventObserver: Send + Sync {
 /// Read immutable native turn registrations independently of the sole event receiver.
 #[derive(Clone)]
 pub struct TurnRegistrationReader {
-    ownership: std::sync::Arc<std::sync::Mutex<ActivityOwnership>>,
+    turns: std::sync::Arc<std::sync::Mutex<TurnRegistry>>,
     published: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    failure: std::sync::Arc<std::sync::Mutex<Option<EventDeliveryError>>>,
+    failure: std::sync::Arc<std::sync::Mutex<Option<EventSendError>>>,
 }
 
 impl TurnRegistrationReader {
-    /// Get the native publication boundary preceding an ownership callback's proof lookup.
+    /// Get the last published sequence before looking up a turn.
     pub fn watermark(&self) -> crate::EventSequence {
         crate::EventSequence::new(self.published.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Report whether a registered turn names this thread, without selecting any turn.
     pub fn thread_registered(&self, thread_id: &crate::ThreadId) -> bool {
-        self.ownership
+        self.turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .registered_turns
+            .registered
             .values()
             .any(|address| &address.thread_id == thread_id)
     }
 
     /// Get a definitive no-start operation error retained after successful native collection.
     pub fn not_started_error(&self, turn_id: &crate::TurnId) -> Option<ProviderError> {
-        self.ownership
+        self.turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .not_started
@@ -1674,34 +1634,34 @@ impl TurnRegistrationReader {
     /// Observe the original runner's start or collected no-start result after an operation waiter expires.
     pub async fn start_result(&self, turn_id: &crate::TurnId) -> Result<(), ProviderError> {
         let changed = {
-            let ownership = self
-                .ownership
+            let turns = self
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !ownership.registered_turns.contains_key(turn_id) {
-                return Err(crate::ProviderFailure::new(
+            if !turns.registered.contains_key(turn_id) {
+                return Err(crate::ProviderOperationError::new(
                     crate::ProviderOperation::TurnStart,
-                    crate::ProviderFailureKind::WrongInvocation,
+                    crate::ProviderErrorKind::WrongInvocation,
                 )
                 .into());
             }
-            ownership.resolution_changed.clone()
+            turns.resolution_changed.clone()
         };
         loop {
             let notified = changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let ownership = self
-                    .ownership
+                let turns = self
+                    .turns
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(error) = ownership.not_started.get(turn_id) {
+                if let Some(error) = turns.not_started.get(turn_id) {
                     return Err(error.clone());
                 }
-                if let Some(address) = ownership.registered_turns.get(turn_id)
-                    && ownership
-                        .started_turns
+                if let Some(address) = turns.registered.get(turn_id)
+                    && turns
+                        .started
                         .contains(&(address.thread_id.clone(), address.turn_id.clone()))
                 {
                     return Ok(());
@@ -1719,20 +1679,20 @@ impl TurnRegistrationReader {
         }
     }
 
-    /// Get the original registered owner without substituting a current or visible turn.
+    /// Get the original turn address even after the active turn changes.
     pub fn registered_turn(&self, turn_id: &crate::TurnId) -> Option<crate::TurnAddress> {
-        self.ownership
+        self.turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .registered_turns
+            .registered
             .get(turn_id)
             .cloned()
     }
 }
 
-/// Publish native activity without access to turn completion or host notifications.
+/// Publish native activity without ending a turn or sending host notifications.
 ///
-/// Completion cannot cross the activity writer's publication boundary:
+/// Only the turn publisher can report the final result.
 /// ```compile_fail
 /// use forge_provider_api::{AdapterActivityWriter, CompletedTurn, ProviderEvent, ThreadId, TurnId, TurnEvent};
 /// fn finish(writer: &AdapterActivityWriter, thread_id: ThreadId, turn_id: TurnId, completed: CompletedTurn) {
@@ -1741,8 +1701,8 @@ impl TurnRegistrationReader {
 /// ```
 /// Distinct ID categories cannot be exchanged:
 /// ```compile_fail
-/// use forge_provider_api::{AdapterActivity, ThreadId, TurnId, TurnMetadataEvent, ProviderFailure};
-/// fn swapped(thread_id: ThreadId, turn_id: TurnId, error: ProviderFailure) {
+/// use forge_provider_api::{AdapterActivity, ThreadId, TurnId, TurnMetadataEvent, ProviderOperationError};
+/// fn swapped(thread_id: ThreadId, turn_id: TurnId, error: ProviderOperationError) {
 ///     let _ = AdapterActivity::Turn { thread_id: turn_id, turn_id: thread_id, event: TurnMetadataEvent::Error { error, message: None } };
 /// }
 /// ```
@@ -1756,12 +1716,12 @@ impl AdapterActivityWriter {
     pub fn binding_id(&self) -> &BindingId {
         self.sink.binding_id()
     }
-    /// Get the retained host authority of this writer.
+    /// Get the event scope of this writer.
     pub fn scope(&self) -> &EventScope {
         self.sink.scope()
     }
     /// Reject callbacks after the original binding has failed or lost its event reader.
-    pub fn check(&self) -> Result<(), EventDeliveryError> {
+    pub fn check(&self) -> Result<(), EventSendError> {
         self.sink.check()
     }
 
@@ -1774,25 +1734,24 @@ impl AdapterActivityWriter {
         self.sink.watermark()
     }
     /// Bind connection observations to one original admitted turn.
-    pub fn invocation_writer(&self, scope: &InvocationScope) -> Result<Self, EventDeliveryError> {
+    pub fn invocation_writer(&self, scope: &InvocationScope) -> Result<Self, EventSendError> {
         Ok(Self {
             sink: self.sink.invocation_sink(scope)?,
         })
     }
-    /// Bind explicitly observed child activity to its immutable native ownership.
-    pub fn register_observed_turn(
+    /// Bind child activity to the registered native turn.
+    pub fn register_child_turn(
         &self,
         address: crate::TurnAddress,
-    ) -> Result<Self, EventDeliveryError> {
+    ) -> Result<Self, EventSendError> {
         if !address
             .scope
             .thread_id
             .shares_namespace(self.sink.scope.thread_id())
-            || address.thread_id != address.scope.thread_id
-            || address.scope.turn_id().as_ref() != Ok(&address.turn_id)
+            || !address.scope.matches_turn(&address.thread_id, &address.turn_id)
         {
-            return Err(EventDeliveryError::Execution(
-                crate::ExecutionFault::ownership_conflict(),
+            return Err(EventSendError::Execution(
+                crate::ExecutionError::ownership_conflict(),
             ));
         }
         self.sink.register_turn(&address)?;
@@ -1807,7 +1766,7 @@ impl AdapterActivityWriter {
     pub async fn send_wait(
         &self,
         activity: crate::AdapterActivity,
-    ) -> Result<(), EventDeliveryError> {
+    ) -> Result<(), EventSendError> {
         let event = activity.into();
         self.sink
             .validate_scope(&event)
@@ -1818,7 +1777,7 @@ impl AdapterActivityWriter {
         }
     }
     /// Publish permitted activity without waiting for bounded capacity.
-    pub fn send(&self, activity: crate::AdapterActivity) -> Result<(), EventDeliveryError> {
+    pub fn send(&self, activity: crate::AdapterActivity) -> Result<(), EventSendError> {
         let event = activity.into();
         self.sink
             .validate_scope(&event)
@@ -1836,14 +1795,14 @@ impl AdapterActivityWriter {
             event: crate::TurnEvent::ModelResolved(model),
         } = event
         {
-            let mut ownership = self
+            let mut turns = self
                 .sink
-                .ownership
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (thread_id.clone(), turn_id.clone());
-            if !ownership.started_turns.contains(&key) {
-                ownership.pending_models.entry(key).or_default().push(model);
+            if !turns.started.contains(&key) {
+                turns.pending_models.entry(key).or_default().push(model);
                 return None;
             }
             return Some(ProviderEvent::Turn {
@@ -1855,11 +1814,11 @@ impl AdapterActivityWriter {
         Some(event)
     }
     /// Record the first observation failure independently of transport capacity.
-    pub fn fail(&self, error: EventDeliveryError) {
+    pub fn fail(&self, error: EventSendError) {
         self.sink.fail(error);
     }
     /// Await the first retained observation failure.
-    pub async fn failed(&self) -> EventDeliveryError {
+    pub async fn failed(&self) -> EventSendError {
         self.sink.failed().await
     }
 }
@@ -1870,17 +1829,17 @@ pub struct TurnPublisher {
     address: crate::TurnAddress,
     started: std::sync::Arc<tokio::sync::Mutex<Option<i64>>>,
     started_changed: std::sync::Arc<tokio::sync::Notify>,
-    observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    start_published: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Announce positively attributed native start without granting completion authority.
+/// Report a native start without gaining permission to end the turn.
 #[derive(Clone)]
 pub struct NativeTurnStart {
     sink: ProviderEventSink,
     address: crate::TurnAddress,
     started: std::sync::Arc<tokio::sync::Mutex<Option<i64>>>,
     started_changed: std::sync::Arc<tokio::sync::Notify>,
-    observed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    start_published: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TurnPublisher {
@@ -1891,21 +1850,21 @@ impl TurnPublisher {
             address: self.address.clone(),
             started: self.started.clone(),
             started_changed: self.started_changed.clone(),
-            observed: self.observed.clone(),
+            start_published: self.start_published.clone(),
         }
     }
     /// Check whether positively attributed native work began.
     pub async fn has_started(&self) -> bool {
-        self.observed.load(std::sync::atomic::Ordering::Acquire)
+        self.start_published.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Seal foreground activity at the native boundary before resource collection can wait.
     pub async fn native_ended(&self) {
-        let _delivery = self.sink.delivery.lock().await;
+        let _send_guard = self.sink.send_lock.lock().await;
         self.sink
-            .ownership
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ended_turns
+            .closed
             .insert((self.address.thread_id.clone(), self.address.turn_id.clone()));
     }
 
@@ -1921,9 +1880,9 @@ impl TurnPublisher {
             .await
             .is_some_and(|started| result.completed_at_ms() >= started);
         if !self.has_started().await || !valid_timestamp {
-            let failure = crate::ProviderFailure::new(
+            let failure = crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
-                crate::ProviderFailureKind::Protocol,
+                crate::ProviderErrorKind::Protocol,
             )
             .at_phase(
                 crate::ProviderPhase::Observation,
@@ -1942,43 +1901,43 @@ impl TurnPublisher {
             .await?;
         Ok(completed)
     }
-    /// Retain a collected no-start operation error without constructing native turn completion.
+    /// Record that the native call never started, without sending a turn result.
     pub fn not_started(self, error: ProviderError) {
-        if self.observed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.start_published.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let changed = {
-            let mut ownership = self
+            let mut turns = self
                 .sink
-                .ownership
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ownership
+            turns
                 .pending_models
                 .remove(&(self.address.thread_id, self.address.turn_id.clone()));
-            ownership
+            turns
                 .not_started
                 .entry(self.address.turn_id)
                 .or_insert(error);
-            ownership.resolution_changed.clone()
+            turns.resolution_changed.clone()
         };
         changed.notify_waiters();
     }
 
     /// Fence the original connection while preserving the operation's first failure.
-    pub async fn unavailable(&self, failure: crate::ProviderFailure, message: Option<&str>) {
+    pub async fn unavailable(&self, failure: crate::ProviderOperationError, message: Option<&str>) {
         self.sink.unavailable(failure, message).await;
     }
 
     /// Retain the complete operation error across the live observation boundary.
     pub async fn unavailable_with_cause(
         &self,
-        failure: crate::ProviderFailure,
+        failure: crate::ProviderOperationError,
         cause: &ProviderError,
     ) {
         let observation = match cause.primary_cause().outcome() {
             ProviderError::Execution(observation) => observation.clone(),
-            _ => crate::ExecutionFault::CompletionUnconfirmed,
+            _ => crate::ExecutionError::ResultUnconfirmed,
         };
         let detail = cause
             .message()
@@ -1995,17 +1954,17 @@ impl TurnPublisher {
 
 impl NativeTurnStart {
     /// Get whether positive native start has crossed its ordered publication boundary.
-    pub fn is_observed(&self) -> bool {
-        self.observed.load(std::sync::atomic::Ordering::Acquire)
+    pub fn is_started(&self) -> bool {
+        self.start_published.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait for positive native start without changing input acceptance or owning cancellation.
-    pub async fn wait_observed(&self) {
+    pub async fn wait_started(&self) {
         loop {
             let changed = self.started_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.is_observed() {
+            if self.is_started() {
                 return;
             }
             changed.await;
@@ -2013,15 +1972,15 @@ impl NativeTurnStart {
     }
 
     /// Publish the first positive start once, preserving its original native timestamp.
-    pub async fn observed(&self, started_at_ms: i64) -> Result<(), ProviderError> {
+    pub async fn publish_started(&self, started_at_ms: i64) -> Result<(), ProviderError> {
         self.publish_start(crate::turn::TurnStarted::new(started_at_ms))
             .await
     }
 
     /// Publish a positive start with the provider's own turn ID.
     ///
-    /// The native ID is observation evidence. The normalized address still owns delivery.
-    pub async fn observed_with_native_id(
+    /// Keep the native ID for diagnostics. The normalized turn ID still routes events.
+    pub async fn publish_started_with_id(
         &self,
         started_at_ms: i64,
         native_turn_id: crate::TurnId,
@@ -2041,35 +2000,35 @@ impl NativeTurnStart {
         if started.is_some() {
             return Ok(());
         }
-        let _delivery = self.sink.delivery.lock().await;
+        let _send_guard = self.sink.send_lock.lock().await;
         let started_at_ms = observation.started_at_ms;
         let event = ProviderEvent::Turn {
             thread_id: self.address.thread_id.clone(),
             turn_id: self.address.turn_id.clone(),
             event: crate::TurnEvent::Started(observation),
         };
-        self.sink.validate(&event)?;
+        self.sink.record_event(&event)?;
         for observer in &self.sink.observer {
-            observer.before_delivery(&event)?;
+            observer.before_send(&event)?;
         }
         self.sink
             .send_encoded(event)
             .await
             .inspect_err(|error| self.sink.fail(error.clone()))?;
         *started = Some(started_at_ms);
-        self.observed
+        self.start_published
             .store(true, std::sync::atomic::Ordering::Release);
         self.started_changed.notify_waiters();
         let (pending_model, resolution_changed) = {
-            let mut ownership = self
+            let mut turns = self
                 .sink
-                .ownership
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (self.address.thread_id.clone(), self.address.turn_id.clone());
-            ownership.started_turns.insert(key.clone());
-            let pending = ownership.pending_models.remove(&key);
-            (pending, ownership.resolution_changed.clone())
+            turns.started.insert(key.clone());
+            let pending = turns.pending_models.remove(&key);
+            (pending, turns.resolution_changed.clone())
         };
         resolution_changed.notify_waiters();
         for model in pending_model.unwrap_or_default() {
@@ -2079,7 +2038,7 @@ impl NativeTurnStart {
                 event: crate::TurnEvent::ModelResolved(model),
             };
             for observer in &self.sink.observer {
-                observer.before_delivery(&event)?;
+                observer.before_send(&event)?;
             }
             self.sink
                 .send_encoded(event)
@@ -2130,7 +2089,7 @@ mod tests {
             stream
                 .input
                 .accept(&serde_json::to_vec(&observation(2)).unwrap()),
-            Err(EventDeliveryError::IncompleteTransfer {
+            Err(EventSendError::IncompleteTransfer {
                 received_parts: 1,
                 ..
             })

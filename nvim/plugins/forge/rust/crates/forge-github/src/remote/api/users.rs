@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use super::{ApiRequest, GithubClient, append_diagnostic, diagnostic, remote_result};
 use crate::metadata::{RepositoryUser, RepositoryUsers, validate_user};
 use crate::model::GithubRepositoryId;
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 
 impl GithubClient {
     pub(super) async fn read_users(
         &self,
         repository: GithubRepositoryId,
-    ) -> Result<RepositoryUsers, RemoteFailure> {
+    ) -> Result<RepositoryUsers, RemoteError> {
         let mut user_map: BTreeMap<String, RepositoryUser> = BTreeMap::new();
         let mut failure = Vec::new();
         let mut successful = 0;
@@ -55,7 +55,7 @@ impl GithubClient {
     }
 }
 
-fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>, RemoteFailure> {
+fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>, RemoteError> {
     let mut users = Vec::new();
     for page in pages {
         for user in page {
@@ -67,8 +67,8 @@ fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>
     Ok(users)
 }
 
-fn invalid(message: &str) -> RemoteFailure {
-    RemoteFailure {
+fn invalid(message: &str) -> RemoteError {
+    RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: diagnostic(message),

@@ -1,6 +1,7 @@
 //! Validate settings patches before they cross the durable command boundary.
 
 use super::SelectionChange;
+use forge_exchange::input::{InputChoice, InputConfig};
 use crate::protocol::configuration::SandboxOverride;
 use serde::{Deserialize, Serialize};
 
@@ -101,22 +102,22 @@ pub(crate) struct SessionConfigurationPatch(SettingsFields);
 impl SessionConfigurationPatch {
     /// Normalize the restricted queued model selection without caller application/restart authority.
     pub(crate) fn queued_model(
-        settings: super::QueuedModelSettings,
+        settings: InputConfig,
     ) -> Result<Self, SettingsPatchError> {
-        let super::QueuedModelSettings {
+        let InputConfig {
             model,
             effort,
             service_tier,
             context_window,
         } = settings;
         SettingsFields {
-            model: model.map(ModelSelection::try_from).transpose()?,
-            effort: effort.map(EffortSelection::try_from).transpose()?,
-            service_tier,
+            model: model.into_selection().map(ModelSelection::try_from).transpose()?,
+            effort: effort.into_selection().map(EffortSelection::try_from).transpose()?,
+            service_tier: service_tier.into_selection(),
             context_window: match context_window {
-                SelectionChange::Keep => SelectionChange::Keep,
-                SelectionChange::Clear => SelectionChange::Clear,
-                SelectionChange::Set(value) => {
+                InputChoice::Omitted => SelectionChange::Keep,
+                InputChoice::Clear => SelectionChange::Clear,
+                InputChoice::Set(value) => {
                     SelectionChange::Set(ContextWindowSelection::try_from(value)?)
                 }
             },
@@ -124,47 +125,22 @@ impl SessionConfigurationPatch {
         }
         .try_into()
     }
-    /// Require native authority only for invocation changes or provider-backed validation.
-    pub(crate) fn requires_native_authority(&self) -> bool {
-        let SettingsFields {
-            model,
-            effort,
-            context_window,
-            service_tier,
-            access,
-            approval_mode,
-            shell,
-            check_timing: _,
-            automatic_checks: _,
-            status_thoughts: _,
-            show_token_usage: _,
-            show_context_growth: _,
-            show_transcript_guides: _,
-            show_exchange_timestamps: _,
-            show_sticky_prompt: _,
-            auto_scroll_timeline: _,
-            plan_executor_enabled,
-            plan_executor_model,
-            plan_executor_effort,
-            settings_revision,
-            ask_model,
-            setting_fields: _,
-            sandbox_override,
-            session_policy: _,
-        } = &self.0;
-        sandbox_override.is_some()
-            || model.is_some()
-            || effort.is_some()
-            || !matches!(context_window, SelectionChange::Keep)
-            || service_tier.is_some()
-            || access.is_some()
-            || approval_mode.is_some()
-            || shell.is_some()
-            || *plan_executor_enabled == Some(true)
-            || plan_executor_model.is_some()
-            || plan_executor_effort.is_some()
-            || settings_revision.is_some()
-            || matches!(ask_model, SelectionChange::Set(selection) if selection.model.is_some())
+    /// Acquire provider control for patches that can change a running invocation or query its provider.
+    pub(crate) fn requires_provider_control(&self) -> bool {
+        let fields = &self.0;
+        fields.sandbox_override.is_some()
+            || fields.model.is_some()
+            || fields.effort.is_some()
+            || !matches!(fields.context_window, SelectionChange::Keep)
+            || fields.service_tier.is_some()
+            || fields.access.is_some()
+            || fields.approval_mode.is_some()
+            || fields.shell.is_some()
+            || fields.plan_executor_enabled == Some(true)
+            || fields.plan_executor_model.is_some()
+            || fields.plan_executor_effort.is_some()
+            || fields.settings_revision.is_some()
+            || matches!(&fields.ask_model, SelectionChange::Set(selection) if selection.has_model())
     }
 
     /// Create the owner's resolved session policy without persisting an admission-time toggle result.
@@ -289,6 +265,8 @@ pub(crate) enum SettingsPatchError {
     EmptySelection,
 }
 
+crate::error::external_sources!(SettingsPatchError);
+
 macro_rules! catalog_selection {
     ($name:ident, $description:literal) => {
         #[doc = $description]
@@ -343,6 +321,11 @@ pub(crate) struct QuestionModelSelection {
 }
 
 impl QuestionModelSelection {
+    /// Check whether the override selects a model from the provider catalog.
+    pub(crate) fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+
     /// Encode already-validated open catalog identities for the existing question-model store.
     pub(crate) fn to_legacy(&self) -> crate::settings::AskModel {
         crate::settings::AskModel {

@@ -22,7 +22,7 @@ fn result(lines: &[&str], code: i32) -> DiagnosticResult {
 
 /// Independent severity, process, and coverage failures all prevent a passing result.
 #[test]
-fn completion_and_failures_follow_the_diagnostic_contract() {
+fn success_and_failures_follow_the_diagnostic_contract() {
     let complete = r#"{"event":"complete"}"#;
     let warning = r#"{"event":"diagnostic","severity":"warning","message":"warning"}"#;
     let error = r#"{"event":"diagnostic","severity":"error","message":"type mismatch"}"#;

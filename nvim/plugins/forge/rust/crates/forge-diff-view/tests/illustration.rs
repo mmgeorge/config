@@ -18,7 +18,7 @@ fn render(text: &str) -> RenderedMarkdown {
         &WidthProfile::default(),
     )
     .unwrap();
-    illustration::project(&mut rendered).unwrap();
+    illustration::render_fences(&mut rendered).unwrap();
     rendered.block.validate().unwrap();
     rendered
 }

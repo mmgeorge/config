@@ -248,7 +248,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
     #[derive(serde::Serialize)]
     struct ControlChange {
         action: &'static str,
-        delivery: forge_source_view::source_document::SourceDelivery,
+        reply: forge_source_view::source_document::SourceDocumentUpdate,
         expected: BufferSnapshot,
     }
     let mut transition: Vec<ControlChange> = Vec::new();
@@ -263,7 +263,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
     .into_iter()
     .enumerate()
     {
-        let delivery = service
+        let update = service
             .demand(control(
                 transition
                     .last()
@@ -272,7 +272,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
                 action,
             ))
             .await?;
-        if let Some(patch) = &delivery.patch {
+        if let Some(patch) = &update.patch {
             patch.validate()?;
         }
         let frame = service.snapshot(&id).await?;
@@ -294,14 +294,14 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
         );
         let recovered = service.snapshot_state(&id).await?;
         assert_eq!(recovered.snapshot, frame);
-        assert_eq!(recovered.diff_view, delivery.diff_view);
-        assert_eq!(recovered.more, delivery.more);
-        let options = delivery.diff_view.unwrap();
+        assert_eq!(recovered.diff_view, update.diff_view);
+        assert_eq!(recovered.more, update.more);
+        let options = update.diff_view.unwrap();
         assert_eq!(options.presentation, presentation);
         assert_eq!(options.visibility, visibility);
         transition.push(ControlChange {
             action,
-            delivery,
+            reply: update,
             expected: frame,
         });
     }

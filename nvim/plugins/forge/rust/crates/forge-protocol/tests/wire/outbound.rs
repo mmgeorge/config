@@ -1,6 +1,6 @@
 use forge_protocol::MAX_FRAME_BYTES;
 use forge_protocol::message::{Message, Response, SessionEvent};
-use forge_protocol::outbound::{FrameTrace, InlineDelivery, RequestTrace, SendTiming, channel, encode};
+use forge_protocol::outbound::{FrameTrace, InlineSend, RequestTrace, SendTiming, channel, encode};
 use serde::{Deserialize, Serialize};
 use std::{io, num::NonZeroU64, sync::Arc, time::Instant};
 
@@ -49,7 +49,7 @@ async fn responses_keep_request_trace_across_reordered_output() {
     }
 }
 
-/// Verify that publishing a stamped event leaves a later plain delivery unchanged.
+/// Verify that publishing a stamped event leaves a later plain event unchanged.
 #[test]
 fn borrowed_publication_replaces_the_stamp_without_mutating_the_event() {
     let (sender, mut receiver) = channel();
@@ -88,7 +88,7 @@ fn borrowed_publication_replaces_the_stamp_without_mutating_the_event() {
     }
 }
 
-/// Include the newline in the size limit and leave the lane usable for multipart delivery.
+/// Include the newline in the size limit and leave the lane usable for multipart output.
 #[tokio::test]
 async fn inline_overflow_publishes_no_partial_frame() {
     let (sender, mut receiver) = channel();
@@ -96,7 +96,7 @@ async fn inline_overflow_publishes_no_partial_frame() {
     let mut text = "a".repeat(MAX_FRAME_BYTES - 3);
     assert!(matches!(
         sender.send_inline(&text, None).await.unwrap(),
-        InlineDelivery::Sent {
+        InlineSend::Sent {
             bytes: MAX_FRAME_BYTES
         }
     ));
@@ -105,7 +105,7 @@ async fn inline_overflow_publishes_no_partial_frame() {
         text.push('a');
         assert!(matches!(
             sender.send_inline(&text, Some(&mut timing)).await.unwrap(),
-            InlineDelivery::NeedsTransfer { .. }
+            InlineSend::NeedsTransfer { .. }
         ));
         assert!(
             matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)

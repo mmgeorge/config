@@ -31,7 +31,7 @@ end
 ---@param submitted_text? string
 ---@param completed? fun(success: boolean, failure?: string)
 ---@param method? function
----@param target_state? ForgeHarnessPresentationState
+---@param target_state? ForgeHarnessViewState
 function M.apply(action, submitted_text, completed, method, target_state)
   local state = target_state or session.harness
   local host_error = state.host_error
@@ -48,7 +48,7 @@ function M.apply(action, submitted_text, completed, method, target_state)
       action.attachments = selected
     end
     if composer_draft.trimmed_text(buffer) == vim.trim(submitted_text) then
-      composer_draft.dismiss_completion(buffer)
+      composer_draft.dismiss_suggestions(buffer)
       restore_draft = composer_draft.take(buffer,
         vim.api.nvim_buf_get_lines(buffer, 0, -1, false), selected,
         function() return session.harness == state and state.composer_buf == buffer end)
@@ -78,7 +78,7 @@ function M.apply(action, submitted_text, completed, method, target_state)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation
       or pending and (state.pending_permission ~= pending or pending.runtime_epoch ~= state.runtime_epoch) then
       if restore_draft then restore_draft() end
-      if completed then completed(false, failure or "The session changed before command completion") end
+      if completed then completed(false, failure or "The session changed before the command result arrived") end
       return
     end
     if pending then
@@ -89,7 +89,7 @@ function M.apply(action, submitted_text, completed, method, target_state)
     if code == "task_handoff_stopped" then
       failure = nil
     elseif code == "task_preparation_stopped" then
-      failure = failure or "Task preparation stopped"
+      failure = failure or "Task setup stopped"
     else
       if not failure and not result then failure = "Task command returned no result" end
       if code == "task_awaiting_answer" then
@@ -100,7 +100,7 @@ function M.apply(action, submitted_text, completed, method, target_state)
         notifications.error(failure, "Harness task")
       end
     end
-    -- A task change that committed before its dispatch failed consumed the submission; the host
+    -- A task that was saved before its send failed consumed the submission. The host
     -- reports the failure, and offering the text again would invite a second, duplicate change.
     if failure and restore_draft and code ~= "task_change_committed_dispatch_failed" then restore_draft() end
     -- A resume that finds the plan waiting on its acceptance questions opens them.

@@ -15,12 +15,12 @@ use crate::issue_store::IssueStore;
 use crate::lease::RepositoryLease;
 use crate::metadata::{MetadataRequest, MetadataStore, RepositoryMetadata};
 use crate::model::{
-    DetailOutput, DetailRecord, DetailsOutput, GithubRepositoryId, IssueDetail, PageInput,
+    DetailOutput, DetailRecord, DetailsOutput, GithubRepositoryId, PageInput,
     RepoSyncState, SnapshotState, SyncScope, UpsertOutput,
 };
 use crate::pull_request::{PullRequestOperation, PullRequestRequest, PullRequestResult};
 use crate::queue::{
-    MAX_REMOTE_OPERATIONS, RemoteCompletion, RemoteIntent, RemoteOperation, RemoteQueue,
+    MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue,
     RemoteResource, RemoteScope,
 };
 pub use crate::remote::ProjectEditOutcome;
@@ -80,12 +80,12 @@ pub enum IssueOperation {
         number: u64,
         detail: Box<DetailRecord>,
     },
-    /// Atomically publishes completion metadata to a local file.
+    /// Atomically publishes issue records to a local file.
     PublishSnapshot {
         state: SnapshotState,
         output: PathBuf,
     },
-    /// Reconciles the completion file against the committed issue-state revision.
+    /// Reconciles the issue snapshot against the committed issue-state revision.
     ReconcileSnapshot {
         state: SnapshotState,
         output: PathBuf,
@@ -97,7 +97,7 @@ pub enum IssueOperation {
 #[serde(untagged)]
 pub enum IssueResult {
     Search(crate::issue_store::SearchOutput),
-    /// Issue state and whether its completion file was repaired before returning.
+    /// Issue state and whether its published snapshot was repaired.
     Reconciled(Box<crate::model::SnapshotRecovery>),
     /// Committed page count and synchronization state.
     UpsertPage(Box<UpsertOutput>),
@@ -109,7 +109,7 @@ pub enum IssueResult {
     Details(DetailsOutput),
     /// Normalized committed detail.
     UpsertDetail(DetailRecord),
-    /// Number of completion records published to disk.
+    /// Number of issue records published to disk.
     Published {
         issue_count: usize,
     },
@@ -179,9 +179,9 @@ impl Drop for RepositoryAdmission {
 /// Native storage ownership remaining after a shutdown attempt.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StorageShutdown {
-    /// Admitted jobs whose completion has not been collected.
+    /// Admitted jobs whose results have yet to be collected.
     pub unfinished_jobs: usize,
-    /// Task join failures observed since service construction.
+    /// Task join failures since service construction.
     pub failed_jobs: usize,
 }
 
@@ -231,12 +231,13 @@ impl GithubService {
     ) -> Result<()> {
         let store = self.recovery_store()?;
         self.submit(move || {
-            let journal = store.resume(&resource, &operation_id)?;
-            ensure!(
-                journal.record().capture.edit_sequence.is_none(),
-                "editable mutations require durable draft settlement before acknowledgement"
-            );
-            journal.acknowledge(&operation_id)
+            store.acknowledge(&resource, &operation_id, |record| {
+                ensure!(
+                    record.capture.edit_sequence.is_none(),
+                    "editable mutations require durable draft settlement before acknowledgement"
+                );
+                Ok(())
+            })
         })?
         .await
         .context("GitHub recovery acknowledgement ended without collection")?
@@ -257,9 +258,8 @@ impl GithubService {
         .await
     }
 
-    /// Writes one owner's fields of a terminal journaled operation's draft, then acknowledges the
-    /// journal. The draft write commits first, so a failed acknowledgement is retried later by
-    /// `recovery_acknowledge_settled` without repeating the owner's change.
+    /// Write the settled fields before retiring the recovery record. Use
+    /// `recovery_acknowledge_settled` to retry retirement after the draft was saved.
     pub async fn recovery_settle_draft_update<Review: crate::draft::ReviewPartition>(
         &self,
         resource: crate::recovery::RecoveryResource,
@@ -272,25 +272,21 @@ impl GithubService {
         + 'static,
     ) -> Result<()> {
         let store = self.recovery_store()?;
-        resource.validate()?;
-        let publication = crate::draft::DraftStore::new(&store, &resource)?;
+        let draft = crate::draft::DraftStore::new(&store, &resource)?;
         self.submit(move || {
-            let journal = store.resume(&resource, &operation_id)?;
-            let record = journal.record();
-            ensure!(
-                record.state.is_terminal(),
-                "uncertain operation cannot settle a draft"
-            );
-            publication.settle(record, apply)?;
-            journal.acknowledge(&operation_id)
+            store.acknowledge(&resource, &operation_id, |record| {
+                ensure!(
+                    record.state.is_terminal(),
+                    "uncertain operation cannot settle a draft"
+                );
+                draft.settle(record, apply)
+            })
         })?
         .await
         .context("durable draft settlement ended without collection")?
     }
 
-    /// Retries the acknowledgement of a journal whose draft settlement already committed. It
-    /// acknowledges only while the stored draft no longer names the operation as its batched
-    /// submission, so a newer draft is never cleared.
+    /// Retire the recovery record after verifying the draft no longer names the submission.
     pub async fn recovery_acknowledge_settled<Review: crate::draft::ReviewPartition>(
         &self,
         resource: crate::recovery::RecoveryResource,
@@ -298,35 +294,23 @@ impl GithubService {
         settled: impl FnOnce(&crate::draft::DraftFields<Review>) -> Result<bool> + Send + 'static,
     ) -> Result<()> {
         let store = self.recovery_store()?;
-        resource.validate()?;
-        let publication = crate::draft::DraftStore::new(&store, &resource)?;
+        let draft = crate::draft::DraftStore::new(&store, &resource)?;
         self.submit(move || {
-            let journal = store.resume(&resource, &operation_id)?;
-            publication.update(|fields| {
-                ensure!(
-                    settled(fields)?,
-                    "stored draft still references the operation"
-                );
-                Ok(())
-            })?;
-            journal.acknowledge(&operation_id)
+            store.acknowledge(&resource, &operation_id, |_| {
+                draft.update(|fields| {
+                    ensure!(
+                        settled(fields)?,
+                        "stored draft still references the operation"
+                    );
+                    Ok(())
+                })
+            })
         })?
         .await
         .context("settled recovery acknowledgement ended without collection")?
     }
 
-    pub(crate) async fn recovery_prepare(
-        &self,
-        resource: crate::recovery::RecoveryResource,
-        capture: crate::recovery::RecoveryCapture,
-    ) -> Result<crate::recovery::RecoveryLease> {
-        let store = self.recovery_store()?;
-        self.submit(move || store.prepare(resource, capture))?
-            .await
-            .context("GitHub recovery preparation ended without collection")?
-    }
-
-    /// Retains one queued PR operation through remote completion, independently of its caller.
+    /// Retains one queued PR operation until the remote operation settles, independently of its caller.
     ///
     /// At most 64 mutation jobs are admitted. Same-resource jobs execute in FIFO order, including
     /// reopen-then-draft or ready steps. Closing rejects queued work and drains running requests
@@ -504,12 +488,12 @@ impl GithubService {
     ) -> Result<RepositoryMetadata> {
         let store = MetadataStore::new(directory, request.repository.clone())?;
         self.run_remote(store.directory().to_owned(), "metadata", move |service| async move {
-            let preparation = store.clone();
-            let prepared = service.submit(move || {
-                let lease = RepositoryLease::metadata(preparation.directory())?;
-                Ok((lease, preparation.read()?))
+            let cache = store.clone();
+            let read = service.submit(move || {
+                let lease = RepositoryLease::metadata(cache.directory())?;
+                Ok((lease, cache.read()?))
             })?;
-            let (lease, cached) = prepared.await.context("GitHub metadata preparation ended without a result")??;
+            let (lease, cached) = read.await.context("GitHub metadata cache read ended without a result")??;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             if let Some(cached) = cached.filter(|cached| cached.fetched_at <= now && now - cached.fetched_at < request.ttl_seconds) {
                 return Ok(cached);
@@ -536,7 +520,7 @@ impl GithubService {
     ///
     /// Remote waits retain the repository operation and sync leases but no database handle.
     /// Dropping the caller does not abort publication. Closing the service stops remote reads and
-    /// retry timers, while admitted blocking storage retains its own ownership until completion.
+    /// retry timers, while admitted blocking storage retains its own ownership until the operation ends.
     pub async fn sync(
         &self,
         remote: Arc<dyn GithubRemote>,
@@ -547,16 +531,16 @@ impl GithubService {
         store.validate_repository(&request.repository)?;
         let directory = store.repository_directory()?;
         self.run_remote(directory.clone(), "sync", move |service| async move {
-            let prepared_store = store.clone();
+            let snapshot_store = store.clone();
             let snapshot = request.snapshot.clone();
-            let prepared = service.submit(move || {
+            let reconcile = service.submit(move || {
                 let lease = RepositoryLease::sync(&directory)?;
-                let recovery = prepared_store.reconcile_snapshot(SnapshotState::Open, &snapshot)?;
+                let recovery = snapshot_store.reconcile_snapshot(SnapshotState::Open, &snapshot)?;
                 Ok((lease, recovery.state, recovery.ready))
             })?;
-            let (_lease, state, exists) = prepared
+            let (_lease, state, exists) = reconcile
                 .await
-                .context("GitHub sync preparation ended without a result")??;
+                .context("GitHub issue snapshot reconciliation ended without a result")??;
             crate::sync::run(service, remote, store, request, state, exists, progress).await
         })
         .await
@@ -572,30 +556,6 @@ impl GithubService {
         store: IssueStore,
         request: IssueDetailRequest,
     ) -> Result<DetailRecord> {
-        self.fetch_detail_capture(remote, store, request)
-            .await
-            .map(|(_, record)| record)
-    }
-
-    /// Returns the typed remote capture only after its identical detail record commits to the cache.
-    /// Shares admission, deletion exclusion, and cancellation ownership with `fetch_detail`.
-    pub async fn fetch_issue_document(
-        &self,
-        remote: Arc<dyn GithubRemote>,
-        store: IssueStore,
-        request: IssueDetailRequest,
-    ) -> Result<IssueDetail> {
-        self.fetch_detail_capture(remote, store, request)
-            .await
-            .map(|(detail, _)| detail)
-    }
-
-    async fn fetch_detail_capture(
-        &self,
-        remote: Arc<dyn GithubRemote>,
-        store: IssueStore,
-        request: IssueDetailRequest,
-    ) -> Result<(IssueDetail, DetailRecord)> {
         store.validate_repository(&request.repository)?;
         ensure!(
             request.number > 0 && request.number <= i32::MAX as u64,
@@ -604,7 +564,7 @@ impl GithubService {
         let directory = store.repository_directory()?;
         self.run_remote(directory.clone(), "detail", move |service| async move {
             let lease = service.submit(move || RepositoryLease::operation(&directory))?;
-            let _lease = lease.await.context("GitHub detail preparation ended without a result")??;
+            let _lease = lease.await.context("GitHub issue detail lease ended without a result")??;
             let detail = tokio::select! {
                 biased;
                 _ = service.closed() => bail!("GitHub detail admission is closed"),
@@ -615,10 +575,10 @@ impl GithubService {
             let record = DetailRecord {
                 repo: detail.repo.clone(), number: detail.number,
                 fetched_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().try_into()?,
-                item: detail.clone(),
+                item: detail,
             };
             match service.execute(store, IssueOperation::UpsertDetail { number: request.number, detail: Box::new(record) }).await? {
-                IssueResult::UpsertDetail(record) => Ok((detail, record)),
+                IssueResult::UpsertDetail(record) => Ok(record),
                 _ => bail!("GitHub detail persistence returned an invalid result"),
             }
         }).await
@@ -670,7 +630,7 @@ impl GithubService {
     ///
     /// Requires a Tokio executor. Closed or saturated admission fails before spawning work. Store
     /// errors and panic payloads reach the caller. Cancellation of this future leaves admitted work
-    /// owned until it completes, so callers must reload after an unobserved write result.
+    /// owned until it completes, so callers must reload when the write result is unknown.
     pub async fn execute(
         &self,
         store: IssueStore,
@@ -774,7 +734,7 @@ impl GithubService {
         notification.await;
     }
 
-    /// Closes admission and collects job completion through the supplied deadline.
+    /// Closes admission and collects job results through the supplied deadline.
     ///
     /// A timeout retains queued and running jobs for a later attempt. Concurrent shutdown calls
     /// serialize collection within their own deadlines. Native calls are not forcibly interrupted.
@@ -886,13 +846,13 @@ async fn reconcile_or_apply_project_edit(
     } = request;
     if guard_baseline || matches!(mode, ProjectEditMode::Reconcile) {
         let projects = remote.projects_for_write(&repository, number).await?;
-        let observed = change.observe(&projects, baseline.as_ref())?;
+        let outcome = change.observe(&projects, baseline.as_ref())?;
         if matches!(mode, ProjectEditMode::Reconcile) {
-            operation.complete(RemoteCompletion::Reconciled)?;
-            return Ok(observed);
+            operation.reconcile()?;
+            return Ok(outcome);
         }
-        if observed != ProjectEditOutcome::Unchanged {
-            return Ok(observed);
+        if outcome != ProjectEditOutcome::Unchanged {
+            return Ok(outcome);
         }
     }
     let result = remote
@@ -916,6 +876,6 @@ async fn refresh_project_scope(
     if let (Some((project, _)), Some(field)) = (projects.membership(&project), field) {
         project.field(&field)?;
     }
-    operation.complete(RemoteCompletion::Reconciled)?;
+    operation.reconcile()?;
     Ok(projects)
 }

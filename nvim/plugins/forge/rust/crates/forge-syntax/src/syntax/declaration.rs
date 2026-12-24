@@ -166,12 +166,12 @@ impl DeclarationOverview {
             .filter(|language| language.supports(LanguageCapability::Plan))
     }
 
-    /// Project source declarations while excluding executable bodies and initializers.
+    /// Extract source declarations while excluding executable bodies and initializers.
     pub fn extract(path: &str, source: &str) -> Result<String, SyntaxError> {
-        Self::project(path, source, false, source_declaration_tree)
+        Self::extract_overview(path, source, false, source_declaration_tree)
     }
 
-    fn project(
+    fn extract_overview(
         path: &str,
         source: &str,
         formatted: bool,
@@ -209,10 +209,10 @@ impl DeclarationOverview {
                 position.column + 1,
             )));
         }
-        Self::project_tree(source, formatted, language, &tree)
+        Self::write_overview(source, formatted, language, &tree)
     }
 
-    fn project_tree(
+    fn write_overview(
         source: &str,
         formatted: bool,
         language: SyntaxLanguage,
@@ -225,7 +225,7 @@ impl DeclarationOverview {
         let budget = super::tree::budget();
         let root = tree.root_node();
         let mut design = HashMap::new();
-        for matched in tree.projection.matches(tree, compiled, &budget)? {
+        for matched in tree.overview_facts.matches(tree, compiled, &budget)? {
             budget.check().map_err(super::service::stop_error)?;
             let capture = |name| {
                 matched
@@ -246,7 +246,7 @@ impl DeclarationOverview {
             }
         }
         let imports = ImportSet::extract(tree, source, language, &super::tree::budget())?;
-        let projection = Projection {
+        let writer = OverviewWriter {
             source,
             facts: DeclarationFacts::read(tree, source, language, &super::tree::budget())?,
             design,
@@ -262,18 +262,18 @@ impl DeclarationOverview {
         let nodes =
             root.named_children(&mut root.walk())
                 .filter(|node| {
-                    projection.facts.node.get(&node.id()).is_some_and(|record| {
-                        record.flag("trivia") || record.flag("projection.root")
-                    }) || projection
+                    writer.facts.node.get(&node.id()).is_some_and(|record| {
+                        record.flag("trivia") || record.flag("overview.root")
+                    }) || writer
                         .imports
                         .get(&node.id())
-                        .is_some_and(|entry| entry.projection_group)
+                        .is_some_and(|entry| entry.group_in_overview)
                 })
                 .collect::<Vec<_>>();
         let output = if formatted {
-            projection.group(&nodes, None)
+            writer.group(&nodes, None)
         } else {
-            projection.unformatted(&nodes)
+            writer.unformatted(&nodes)
         };
         Ok(normalize(&output))
     }
@@ -294,8 +294,8 @@ impl DeclarationOverview {
         })?;
         let canonical = normalize(overview);
         let surrogate = declaration_surrogate(language, &canonical)?;
-        let projected = Self::project(path, &surrogate, false, declaration_tree)?;
-        if projected
+        let declarations = Self::extract_overview(path, &surrogate, false, declaration_tree)?;
+        if declarations
             .chars()
             .filter(|character| !character.is_whitespace())
             .collect::<String>()
@@ -305,7 +305,7 @@ impl DeclarationOverview {
                 .collect::<String>()
         {
             return Err(SyntaxError::Query(format!(
-                "{path}: only declarations, documentation, and signature-only functions are allowed. Remove function bodies, initializers, and executable statements. Expected:\n{projected}"
+                "{path}: only declarations, documentation, and signature-only functions are allowed. Remove function bodies, initializers, and executable statements. Expected:\n{declarations}"
             )));
         }
         Ok(overview.to_owned())
@@ -385,7 +385,7 @@ impl DeclarationOverview {
 
     fn format(path: &str, overview: &str) -> Result<String, SyntaxError> {
         let language = Self::language(path).unwrap();
-        let text = Self::project(
+        let text = Self::extract_overview(
             path,
             &declaration_surrogate(language, overview)?,
             true,
@@ -790,7 +790,7 @@ fn collect_layout(
     }
 }
 
-struct Projection<'source> {
+struct OverviewWriter<'source> {
     source: &'source str,
     facts: DeclarationFacts<'static, 'source>,
     design: HashMap<usize, DesignCapture<'source>>,
@@ -806,7 +806,7 @@ struct DesignCapture<'source> {
     value: Option<Node<'source>>,
 }
 
-impl Projection<'_> {
+impl OverviewWriter<'_> {
     fn unformatted(&self, nodes: &[Node<'_>]) -> String {
         let mut output = String::new();
         let mut trivia_row = None;
@@ -845,7 +845,7 @@ impl Projection<'_> {
             if facts.is_some_and(|record| record.flag("trivia")) {
                 attachment.push((
                     node.start_position().row,
-                    facts.is_some_and(|record| record.flag("projection.attribute")),
+                    facts.is_some_and(|record| record.flag("overview.attribute")),
                     self.source[node.byte_range()].trim().to_owned(),
                 ));
                 continue;
@@ -861,10 +861,10 @@ impl Projection<'_> {
             let group = if self
                 .imports
                 .get(&node.id())
-                .is_some_and(|entry| entry.projection_group)
+                .is_some_and(|entry| entry.group_in_overview)
             {
                 "import"
-            } else if facts.is_some_and(|record| record.flag("projection.field"))
+            } else if facts.is_some_and(|record| record.flag("overview.field"))
                 || separator == Some(',')
             {
                 "field"
@@ -922,7 +922,7 @@ impl Projection<'_> {
         {
             return value;
         }
-        if flag("projection.drop") {
+        if flag("overview.drop") {
             return String::new();
         }
         let terminal = if text.trim_end().ends_with(';') {
@@ -930,13 +930,13 @@ impl Projection<'_> {
         } else {
             ""
         };
-        if let Some(body) = capture("projection.body") {
+        if let Some(body) = capture("overview.body") {
             return format!(
                 "{}{terminal}",
                 source[node.start_byte()..body.start_byte()].trim()
             );
         }
-        if flag("projection.default_value") && !flag("projection.literal_export") {
+        if flag("overview.default_value") && !flag("overview.literal_export") {
             return String::new();
         }
         if let Some(design) = self.design.get(&node.id()) {
@@ -959,7 +959,7 @@ impl Projection<'_> {
                 }
             }
         }
-        if formatted && flag("projection.tuple") {
+        if formatted && flag("overview.tuple") {
             let mut cursor = node.walk();
             let mut position = node.start_byte() + 1;
             let mut fields = Vec::new();
@@ -975,8 +975,8 @@ impl Projection<'_> {
             }
             return format!("(\n{}\n)", fields.join("\n"));
         }
-        if formatted && flag("projection.group") {
-            let separator = property("projection.group").and_then(|token| token.chars().next());
+        if formatted && flag("overview.group") {
+            let separator = property("overview.group").and_then(|token| token.chars().next());
             let contents = self.group(
                 &node.named_children(&mut node.walk()).collect::<Vec<_>>(),
                 separator,

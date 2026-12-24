@@ -1,12 +1,13 @@
+mod send;
+pub(super) use send::ActiveTurn;
+use send::PendingSend;
+
 use crate::failure::Result;
 use copilot_sdk::SessionEvent;
-use forge_provider_api::{ExecutionFault, ProviderError, ProviderEventSink};
+use forge_provider_api::{InvocationScope, ProviderError};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 use tokio::sync::Notify;
 
 /// Describe the terminal state established by a native idle observation.
@@ -23,7 +24,7 @@ impl IdleOutcome {
     }
 }
 
-/// Retain the positively matched input and pre-dispatch history cursor for one rollback.
+/// Retain the matched input and the history cursor from before its send.
 pub struct CopilotRetraction {
     pub cursor: String,
     pub event_id: String,
@@ -70,50 +71,39 @@ struct IdleEvidence {
     discarded_inputs: HashSet<String>,
 }
 
-/// Coordinates prompt admission, interruption, and rewind identity for one Copilot runtime.
+/// Coordinates prompt admission, interruption, and rewind identity for one thread's current invocation.
 #[derive(Default)]
-pub struct CopilotTurnEvent {
+pub struct TurnLedger {
     state: Mutex<CopilotTurnState>,
     sends_changed: Notify,
 }
 
-impl CopilotTurnEvent {
+impl TurnLedger {
+    /// Clear retained native history before configuring a binding.
     pub fn reset(&self) -> Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        crate::failure::ensure!(
-            !matches!(state.delivery, TurnDelivery::Active(_)) && state.pending_sends == 0,
-            "Copilot turn or send is already active"
-        );
-        *state = CopilotTurnState::default();
-        Ok(())
+        self.reset_to(TurnSlot::Idle)
     }
 
-    /// Attach the active consumer before any provider startup or prompt submission.
-    pub fn activate(
-        &self,
-        event_sink: Option<ProviderEventSink>,
-        submission_cancelled: Option<Arc<AtomicBool>>,
-    ) -> Result<CopilotTurnEventGuard<'_>> {
+    /// Attach the native invocation before submitting its prompt.
+    pub fn activate(&self, scope: InvocationScope) -> Result<ActiveTurn<'_>> {
+        self.reset_to(TurnSlot::Active(scope))?;
+        Ok(ActiveTurn { turn: self })
+    }
+
+    fn reset_to(&self, slot: TurnSlot) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         crate::failure::ensure!(
-            !matches!(state.delivery, TurnDelivery::Active(_)) && state.pending_sends == 0,
+            !matches!(state.slot, TurnSlot::Active(_)) && state.pending_sends == 0,
             "Copilot turn or send is already active"
         );
         *state = CopilotTurnState {
-            delivery: TurnDelivery::Active(Box::new(ActiveDelivery {
-                event_sink,
-                submission_cancelled,
-                admission: SendAdmission::Open,
-            })),
+            slot,
             ..Default::default()
         };
-        Ok(CopilotTurnEventGuard { owner: self })
+        Ok(())
     }
 
     pub fn is_active(&self) -> bool {
@@ -121,8 +111,8 @@ impl CopilotTurnEvent {
             self.state
                 .lock()
                 .expect("Copilot turn lock poisoned")
-                .delivery,
-            TurnDelivery::Active(_)
+                .slot,
+            TurnSlot::Active(_)
         )
     }
 
@@ -139,56 +129,44 @@ impl CopilotTurnEvent {
         }
     }
 
-    /// Exercise send accounting without a transport in deterministic native lifecycle fixtures.
-    #[cfg(test)]
-    pub async fn steer(
+    /// Track a steering send on the selected invocation through native acknowledgement.
+    pub async fn send_steer(
         &self,
+        scope: &InvocationScope,
         submission: Option<forge_provider_api::SubmissionId>,
-        send: impl std::future::Future<Output = Result<String>>,
+        send: impl Future<Output = Result<(String, String)>>,
     ) -> Result<()> {
-        self.steer_native(None, submission, |_| async {
-            Ok((send.await?, String::new()))
-        })
-        .await
+        let pending = PendingSend::admit(self, submission, Some(scope), None)?;
+        let reply = send.await;
+        pending.finish(reply.map(|(message_id, prompt)| (message_id, Some(prompt))))
     }
 
-    /// Retain steering and its exact synchronous transport-handoff authority through acknowledgement.
-    pub async fn steer_native<'a, F, Fut>(
-        &'a self,
-        expected_scope: Option<&forge_provider_api::InvocationScope>,
-        submission: Option<forge_provider_api::SubmissionId>,
-        send: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(NativeSendAuthority<'a>) -> Fut,
-        Fut: std::future::Future<Output = Result<(String, String)>>,
-    {
-        let pending = self.admit_send(submission, expected_scope)?;
-        match send(NativeSendAuthority(self)).await {
-            Ok((message_id, prompt)) => pending.complete(message_id, Some(prompt)),
-            Err(error) => {
-                if matches!(
-                    error.provider(),
-                    Some(forge_provider_api::ProviderError::InputNotConsumed(None))
-                ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
-                {
-                    pending.reject();
-                } else {
-                    pending.failed(&error);
-                }
-                Err(error)
-            }
+    /// Poll the SDK writer once while holding the same lock as Stop.
+    pub(super) fn send_to_writer<T>(
+        &self,
+        write: impl FnOnce() -> T,
+    ) -> std::result::Result<T, ProviderError> {
+        let state = self.state.lock().map_err(|_| {
+            ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderErrorKind::Runtime,
+            )
+        })?;
+        if state.cancelled || state.terminal_event.is_some() || state.slot.scope().is_none() {
+            return Err(ProviderError::InputNotConsumed(None));
         }
+        crate::operation::start_mutation()?;
+        Ok(write())
     }
 
     /// Snapshot a fixture's native idle at its immediate observation boundary.
     #[cfg(test)]
     pub(crate) fn observe_idle_at(&self, event: &SessionEvent, outcome: IdleOutcome) -> Result<()> {
-        self.observe_idle_timestamp(event, outcome, forge_provider_runtime::error::now_ms())
+        self.record_idle(event, outcome, forge_provider_runtime::error::now_ms())
     }
 
     /// Freeze terminal idle and its first SDK receipt time before any acknowledgement wait.
-    pub(crate) fn observe_idle_timestamp(
+    pub(crate) fn record_idle(
         &self,
         event: &SessionEvent,
         outcome: IdleOutcome,
@@ -202,16 +180,16 @@ impl CopilotTurnEvent {
             event.agent_id.is_none()
                 && matches!(event.event_type.as_str(), "assistant.idle" | "session.idle")
                 && state.live_events.contains(&event.id),
-            "Copilot terminal idle was not observed on the live root stream"
+            "Copilot terminal idle is missing from the live root stream"
         );
-        if let Some(previous) = state.observed_idles.get(&event.id) {
+        if let Some(previous) = state.idle_outcomes.get(&event.id) {
             crate::failure::ensure!(
                 *previous == outcome,
                 "Copilot idle replay conflicts with its native outcome"
             );
             return Ok(());
         }
-        state.observed_idles.insert(event.id.clone(), outcome);
+        state.idle_outcomes.insert(event.id.clone(), outcome);
         record_terminal(&mut state, &event.id, completed_at_ms, outcome);
         drop(state);
         self.sends_changed.notify_waiters();
@@ -226,7 +204,7 @@ impl CopilotTurnEvent {
     /// native contract. Once every send has settled and no root turn is still running after the
     /// abort, the abort is terminal evidence: each accepted input that never reached a turn ends
     /// interrupted. Returns whether this event established that terminal state.
-    pub(crate) fn observe_abort_terminal(
+    pub(crate) fn settle_on_abort(
         &self,
         event: &SessionEvent,
         completed_at_ms: i64,
@@ -248,11 +226,11 @@ impl CopilotTurnEvent {
             && state
                 .accepted_inputs
                 .iter()
-                .any(|message| !state.observed_inputs.contains(message))
+                .any(|message| !state.consumed_inputs.contains(message))
             && state
                 .accepted_inputs
                 .iter()
-                .filter(|message| state.observed_inputs.contains(*message))
+                .filter(|message| state.consumed_inputs.contains(*message))
                 .all(|message| {
                     state
                         .input_turns
@@ -279,15 +257,11 @@ impl CopilotTurnEvent {
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let TurnDelivery::Active(active) = &state.delivery else {
+        let TurnSlot::Active(active_scope) = &state.slot else {
             crate::failure::bail!("Copilot input has no active turn");
         };
         crate::failure::ensure!(
-            active.admission == SendAdmission::Open
-                && active
-                    .event_sink
-                    .as_ref()
-                    .is_some_and(|sink| sink.scope().invocation() == Some(scope)),
+            state.terminal_event.is_none() && active_scope == scope,
             "Copilot input has a different or closed invocation"
         );
         if let Some(attempt) = state.input_attempts.get(input.submission_id()) {
@@ -375,7 +349,7 @@ impl CopilotTurnEvent {
             let terminal = match (&root.phase, idle.outcome) {
                 (RootTurnPhase::Finished { .. }, IdleOutcome::Completed) => {
                     forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                        stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                     }
                 }
                 (RootTurnPhase::Running | RootTurnPhase::Finished { .. }, IdleOutcome::Aborted) => {
@@ -437,7 +411,7 @@ impl CopilotTurnEvent {
                                 state
                                     .input_turns
                                     .get(message)
-                                    .and_then(|input| consumed_root(&idle.root_turns, input))
+                                    .and_then(|input| input_root(&idle.root_turns, input))
                                     .is_some_and(|root| {
                                         idle.outcome.interrupted()
                                             || matches!(root.phase, RootTurnPhase::Finished { .. })
@@ -494,71 +468,13 @@ impl CopilotTurnEvent {
             })
     }
 
-    /// Register dispatch under a short state lock; native responses never hold admission serialization.
-    fn admit_send(
-        &self,
-        submission: Option<forge_provider_api::lifecycle::SubmissionId>,
-        expected_scope: Option<&forge_provider_api::InvocationScope>,
-    ) -> Result<PendingSend<'_>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let delivery = match &state.delivery {
-            TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => delivery,
-            TurnDelivery::Idle => {
-                return Err(forge_provider_api::ProviderError::InputNotConsumed(None).into());
-            }
-        };
-        if expected_scope.is_some_and(|expected| {
-            delivery
-                .event_sink
-                .as_ref()
-                .and_then(|sink| sink.invocation_scope().ok())
-                != Some(expected)
-        }) {
-            return Err(forge_provider_api::ProviderError::from(
-                forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnSteer,
-                    forge_provider_api::ProviderFailureKind::WrongInvocation,
-                ),
-            )
-            .into());
-        }
-        if state.cancelled
-            || delivery
-                .submission_cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            return Err(ProviderError::Cancelled.into());
-        }
-        if delivery.admission == SendAdmission::Closed {
-            return Err(forge_provider_api::ProviderError::InputNotConsumed(None).into());
-        }
-        state.pending_sends += 1;
-        Ok(PendingSend {
-            owner: self,
-            submission,
-            completed: false,
-        })
-    }
-
     /// Revoke handoff only if this operation still owns the exact retained native invocation.
     pub fn request_stop_for(&self, scope: &forge_provider_api::InvocationScope) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let matches = match &state.delivery {
-            TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => delivery
-                .event_sink
-                .as_ref()
-                .and_then(|sink| sink.invocation_scope().ok())
-                .is_some_and(|active| active == scope),
-            TurnDelivery::Idle => false,
-        };
-        if matches {
+        if state.slot.scope() == Some(scope) {
             state.cancelled = true;
         }
         Ok(())
@@ -585,9 +501,9 @@ impl CopilotTurnEvent {
             {
                 let state = self.state.lock().map_err(|_| {
                     forge_provider_api::ProviderError::from(
-                        forge_provider_api::ProviderFailure::new(
+                        forge_provider_api::ProviderOperationError::new(
                             forge_provider_api::ProviderOperation::TurnInterrupt,
-                            forge_provider_api::ProviderFailureKind::Runtime,
+                            forge_provider_api::ProviderErrorKind::Runtime,
                         ),
                     )
                 })?;
@@ -618,7 +534,7 @@ impl CopilotTurnEvent {
                 let Ok(state) = self.state.lock() else {
                     return;
                 };
-                let awaiting_start = matches!(state.delivery, TurnDelivery::Active(_))
+                let awaiting_start = matches!(state.slot, TurnSlot::Active(_))
                     && state.terminal_event.is_none()
                     && state.send_failure.is_none()
                     && state.root_turns.is_empty()
@@ -637,7 +553,7 @@ impl CopilotTurnEvent {
         std::mem::take(&mut state.steer_prompts)
             .into_iter()
             .map(|(id, prompt)| {
-                let queued = !state.observed_inputs.contains(&id);
+                let queued = !state.consumed_inputs.contains(&id);
                 (id, queued.then_some(prompt))
             })
             .collect()
@@ -651,7 +567,7 @@ impl CopilotTurnEvent {
             changed.as_mut().enable();
             {
                 let state = self.state.lock_unpoisoned();
-                if !matches!(state.delivery, TurnDelivery::Active(_))
+                if !matches!(state.slot, TurnSlot::Active(_))
                     || state
                         .input_turns
                         .get(message)
@@ -786,7 +702,7 @@ impl CopilotTurnEvent {
         // Root inputs may carry parentAgentTaskId; only envelope/causal child ownership excludes them.
         if root && event.event_type == "user.message" {
             if let Some(message_id) = identity.message_id {
-                state.observed_inputs.insert(message_id.to_owned());
+                state.consumed_inputs.insert(message_id.to_owned());
                 state
                     .input_events
                     .insert(message_id.to_owned(), event.id.clone());
@@ -948,7 +864,7 @@ impl CopilotTurnEvent {
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if matches!(state.delivery, TurnDelivery::Active(_))
+        if matches!(state.slot, TurnSlot::Active(_))
             || state.pending_sends != 0
             || state.send_failure.is_some()
             || !state.cancelled
@@ -988,10 +904,10 @@ impl CopilotTurnEvent {
     }
 }
 
-/// Retains send ownership and the exact native history boundary across prompt completion.
+/// Retain native send and history facts for one invocation.
 #[derive(Default)]
 struct CopilotTurnState {
-    delivery: TurnDelivery,
+    slot: TurnSlot,
     submission: NativeSubmission,
     withdrawal: Option<forge_provider_api::CoveredInput>,
     produced_output: bool,
@@ -1001,16 +917,16 @@ struct CopilotTurnState {
     steer_prompts: HashMap<String, String>,
     accepted_submissions: HashMap<String, forge_provider_api::lifecycle::SubmissionId>,
     input_attempts:
-        HashMap<forge_provider_api::SubmissionId, forge_provider_api::DeliveryAttemptId>,
+        HashMap<forge_provider_api::SubmissionId, forge_provider_api::SendAttemptId>,
     input_turns: HashMap<String, ConsumedInput>,
     input_events: HashMap<String, String>,
     root_turns: Vec<RootTurnEvidence>,
     terminal_event: Option<IdleEvidence>,
-    observed_idles: HashMap<String, IdleOutcome>,
+    idle_outcomes: HashMap<String, IdleOutcome>,
     live_events: HashSet<String>,
     child_events: HashSet<String>,
     event_parents: HashMap<String, Option<String>>,
-    observed_inputs: HashSet<String>,
+    consumed_inputs: HashSet<String>,
     terminal_inputs: Option<HashSet<String>>,
     /// The live root `abort`, after which Copilot never delivers still-queued input.
     abort_event: Option<String>,
@@ -1027,22 +943,16 @@ fn record_terminal(
     completed_at_ms: i64,
     outcome: IdleOutcome,
 ) {
-    match &mut state.delivery {
-        TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => {
-            delivery.admission = SendAdmission::Closed
-        }
-        TurnDelivery::Idle => {}
-    }
     let discarded_inputs = if outcome == IdleOutcome::Aborted && state.abort_event.is_some() {
         state
             .accepted_inputs
-            .difference(&state.observed_inputs)
+            .difference(&state.consumed_inputs)
             .cloned()
             .collect()
     } else {
         HashSet::new()
     };
-    let mut covered = state.observed_inputs.clone();
+    let mut covered = state.consumed_inputs.clone();
     covered.extend(discarded_inputs.iter().cloned());
     state.terminal_inputs = Some(covered);
     state.terminal_event = Some(IdleEvidence {
@@ -1055,23 +965,20 @@ fn record_terminal(
 }
 
 #[derive(Default)]
-enum TurnDelivery {
+enum TurnSlot {
     #[default]
     Idle,
-    Active(Box<ActiveDelivery>),
-    Retained(Box<ActiveDelivery>),
+    Active(InvocationScope),
+    Retained(InvocationScope),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum SendAdmission {
-    Open,
-    Closed,
-}
-
-struct ActiveDelivery {
-    admission: SendAdmission,
-    submission_cancelled: Option<Arc<AtomicBool>>,
-    event_sink: Option<ProviderEventSink>,
+impl TurnSlot {
+    fn scope(&self) -> Option<&InvocationScope> {
+        match self {
+            Self::Idle => None,
+            Self::Active(scope) | Self::Retained(scope) => Some(scope),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1086,210 +993,8 @@ enum NativeSubmission {
     },
 }
 
-/// Retain idle delivery and rewind identity after the foreground observer leaves.
-pub struct CopilotTurnEventGuard<'a> {
-    owner: &'a CopilotTurnEvent,
-}
-
-impl CopilotTurnEventGuard<'_> {
-    /// Get the original event ledger whose active ownership this guard retains.
-    pub(super) fn events(&self) -> &CopilotTurnEvent {
-        self.owner
-    }
-
-    /// Exercise initial send accounting with a deterministic transport fixture.
-    #[cfg(test)]
-    pub async fn send(
-        &self,
-        cursor: String,
-        submission: Option<forge_provider_api::SubmissionId>,
-        send: impl std::future::Future<Output = Result<String>>,
-    ) -> Result<()> {
-        self.send_native(cursor, String::new(), submission, |_| send)
-            .await
-    }
-
-    /// Preserve initial send ownership until native acceptance or failure settles.
-    pub async fn send_native<'a, F, Fut>(
-        &'a self,
-        cursor: String,
-        prompt: String,
-        submission: Option<forge_provider_api::lifecycle::SubmissionId>,
-        send: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(NativeSendAuthority<'a>) -> Fut,
-        Fut: std::future::Future<Output = Result<String>>,
-    {
-        let pending = self.owner.admit_send(submission, None)?;
-        {
-            let mut state =
-                self.owner.state.lock().map_err(|_| {
-                    crate::CopilotError::Rejected("Copilot turn lock poisoned".into())
-                })?;
-            state.submission = NativeSubmission::Sent {
-                cursor,
-                prompt,
-                user_event_id: None,
-                message_id: None,
-            };
-        }
-        match send(NativeSendAuthority(self.owner)).await {
-            Ok(message_id) => {
-                let mut state = self.owner.state.lock().map_err(|_| {
-                    crate::CopilotError::Rejected("Copilot turn lock poisoned".into())
-                })?;
-                if let NativeSubmission::Sent {
-                    message_id: stored, ..
-                } = &mut state.submission
-                {
-                    *stored = Some(message_id.clone());
-                }
-                drop(state);
-                pending.complete(message_id, None)
-            }
-            Err(error) => {
-                if matches!(
-                    error.provider(),
-                    Some(forge_provider_api::ProviderError::InputNotConsumed(None))
-                ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
-                {
-                    pending.reject();
-                } else {
-                    pending.failed(&error);
-                }
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Serialize the writer handoff against exact invocation interruption.
-pub struct NativeSendAuthority<'a>(&'a CopilotTurnEvent);
-
-impl NativeSendAuthority<'_> {
-    /// Poll native writer admission while stop holds the same state boundary.
-    pub fn commit<T>(
-        &self,
-        handoff: impl FnOnce() -> T,
-    ) -> std::result::Result<T, forge_provider_api::ProviderError> {
-        let state = self.0.state.lock().map_err(|_| {
-            forge_provider_api::ProviderError::from(forge_provider_api::ProviderFailure::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Runtime,
-            ))
-        })?;
-        let open = match &state.delivery {
-            TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => {
-                delivery.admission == SendAdmission::Open
-            }
-            TurnDelivery::Idle => false,
-        };
-        if state.cancelled || !open {
-            return Err(forge_provider_api::ProviderError::InputNotConsumed(None));
-        }
-        Ok(handoff())
-    }
-}
-
-/// Release in-flight admission even when the response future is cancelled or panics.
-struct PendingSend<'a> {
-    owner: &'a CopilotTurnEvent,
-    submission: Option<forge_provider_api::lifecycle::SubmissionId>,
-    completed: bool,
-}
-
-impl PendingSend<'_> {
-    fn complete(mut self, message_id: String, steer_prompt: Option<String>) -> Result<()> {
-        if message_id.is_empty() {
-            let failure = ProviderError::Execution(ExecutionFault::InvalidRequiredEvent);
-            self.release(failure.clone());
-            return Err(failure.into());
-        }
-        let mut state = self
-            .owner
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if let Some(prompt) = steer_prompt
-            && state
-                .input_turns
-                .get(&message_id)
-                .and_then(|input| input_root(&state.root_turns, input))
-                .is_none()
-        {
-            state.steer_prompts.insert(message_id.clone(), prompt);
-        }
-        if let Some(submission) = self.submission.take() {
-            state
-                .accepted_submissions
-                .insert(message_id.clone(), submission);
-        }
-        state.accepted_inputs.insert(message_id);
-        state.pending_sends -= 1;
-        self.completed = true;
-        drop(state);
-        self.owner.sends_changed.notify_waiters();
-        Ok(())
-    }
-
-    /// Release positively rejected dispatch without manufacturing uncertain native delivery.
-    fn reject(mut self) {
-        let mut state = self
-            .owner
-            .state
-            .lock()
-            .expect("Copilot send accounting lock is not poisoned");
-        state.pending_sends -= 1;
-        self.completed = true;
-        drop(state);
-        self.owner.sends_changed.notify_waiters();
-    }
-
-    fn failed(mut self, error: &crate::CopilotError) {
-        let failure = error
-            .provider()
-            .cloned()
-            .unwrap_or(ProviderError::Execution(
-                ExecutionFault::InvalidRequiredEvent,
-            ));
-        self.release(failure);
-    }
-
-    fn release(&mut self, failure: ProviderError) {
-        if self.completed {
-            return;
-        }
-        let mut state = self.owner.state.lock_unpoisoned();
-        state.pending_sends -= 1;
-        state.send_failure.get_or_insert(failure);
-        self.completed = true;
-        drop(state);
-        self.owner.sends_changed.notify_waiters();
-    }
-}
-
-impl Drop for PendingSend<'_> {
-    fn drop(&mut self) {
-        self.release(ProviderError::Execution(ExecutionFault::EventStreamClosed));
-    }
-}
-
-/// Resolve one concrete root execution from native turn identity and event ordering.
-fn input_root<'a>(
-    turns: &'a [RootTurnEvidence],
-    input: &ConsumedInput,
-) -> Option<&'a RootTurnEvidence> {
-    let root = consumed_root(turns, input)?;
-    match &input.placement {
-        InputPlacement::RunningTurn { .. } => Some(root),
-        InputPlacement::FollowingStart { .. } => Some(root),
-        InputPlacement::AwaitingStart => None,
-    }
-}
-
 /// Get the exact consumed instance without treating missing ancestry as unfinished native work.
-fn consumed_root<'a>(
+fn input_root<'a>(
     turns: &'a [RootTurnEvidence],
     input: &ConsumedInput,
 ) -> Option<&'a RootTurnEvidence> {
@@ -1331,18 +1036,6 @@ fn cancelled_before_start(state: &CopilotTurnState, idle: &IdleEvidence, message
     false
 }
 
-/// Preserve invocation accounting after its foreground reader has been collected.
-impl Drop for CopilotTurnEventGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.owner.state.lock()
-            && let TurnDelivery::Active(active) = std::mem::take(&mut state.delivery)
-        {
-            state.delivery = TurnDelivery::Retained(active);
-        }
-        self.owner.sends_changed.notify_waiters();
-    }
-}
-
 /// Validate native terminal coverage while the caller holds the original turn state.
 fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api::SubmissionId>> {
     let idle = state.terminal_event.as_ref().ok_or_else(|| {
@@ -1356,7 +1049,7 @@ fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api:
         state.pending_sends == 0
             && state.send_failure.is_none()
             && state.accepted_inputs.is_subset(covered),
-        "Copilot terminal boundary has unresolved delivery"
+        "Copilot terminal boundary has unresolved inputs"
     );
     crate::failure::ensure!(
         idle.outcome.interrupted()
@@ -1392,6 +1085,10 @@ fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api:
 mod tests {
     use super::*;
 
+    fn scope() -> InvocationScope {
+        InvocationScope::new(forge_provider_api::testing::root_thread("garden"), "seedbed")
+    }
+
     /// Create metadata-only native evidence without copying session prompts or tool payloads.
     fn live_event(
         id: &str,
@@ -1412,17 +1109,19 @@ mod tests {
     /// Preserve host-to-native identity and require each completed turn in the idle chain.
     #[tokio::test]
     async fn terminal_outcome_covers_only_inputs_with_completed_turns() -> Result<()> {
-        let turn = CopilotTurnEvent::default();
-        let guard = turn.activate(None, None)?;
+        let turn = TurnLedger::default();
+        let scope = scope();
+        let guard = turn.activate(scope.clone())?;
         let first = forge_provider_api::lifecycle::SubmissionId::try_from("first".to_owned())?;
         let second = forge_provider_api::lifecycle::SubmissionId::try_from("second".to_owned())?;
         guard
-            .send("cursor".into(), Some(first.clone()), async {
+            .send_prompt("cursor".into(), String::new(), Some(first.clone()), async {
                 Ok("native-first".into())
             })
             .await?;
-        turn.steer(Some(second.clone()), async { Ok("native-second".into()) })
-            .await?;
+        turn.send_steer(&scope, Some(second.clone()), async {
+            Ok(("native-second".into(), String::new()))
+        }).await?;
         let events = [
             live_event(
                 "user-a",
@@ -1492,18 +1191,20 @@ mod tests {
         use forge_provider_api::SubmissionId;
 
         for (queued, idle) in [(true, false), (true, true), (false, true)] {
-            let turn = CopilotTurnEvent::default();
-            let guard = turn.activate(None, None)?;
+            let turn = TurnLedger::default();
+            let scope = scope();
+            let guard = turn.activate(scope.clone())?;
             let prompt = SubmissionId::try_from("prompt")?;
             let steer = SubmissionId::try_from("steer")?;
             guard
-                .send("cursor".into(), Some(prompt.clone()), async {
+                .send_prompt("cursor".into(), String::new(), Some(prompt.clone()), async {
                     Ok("native-prompt".into())
                 })
                 .await?;
             if queued {
-                turn.steer(Some(steer.clone()), async { Ok("native-steer".into()) })
-                    .await?;
+                turn.send_steer(&scope, Some(steer.clone()), async {
+                    Ok(("native-steer".into(), String::new()))
+                }).await?;
             }
             turn.observe(&live_event(
                 "user",
@@ -1519,7 +1220,7 @@ mod tests {
             )?)?;
             let abort = live_event("abort", Some("start"), "abort", crate::fixture::abort())?;
             turn.observe(&abort)?;
-            assert!(!turn.observe_abort_terminal(&abort, 1)?);
+            assert!(!turn.settle_on_abort(&abort, 1)?);
             let end = live_event(
                 "end",
                 Some("abort"),
@@ -1529,7 +1230,7 @@ mod tests {
             turn.observe(&end)?;
             if idle {
                 if !queued {
-                    assert!(!turn.observe_abort_terminal(&end, 2)?);
+                    assert!(!turn.settle_on_abort(&end, 2)?);
                 }
                 let event = live_event(
                     "idle",
@@ -1540,7 +1241,7 @@ mod tests {
                 turn.observe(&event)?;
                 turn.observe_idle_at(&event, IdleOutcome::Aborted)?;
             } else {
-                assert!(turn.observe_abort_terminal(&end, 2)?);
+                assert!(turn.settle_on_abort(&end, 2)?);
                 assert_eq!(turn.completed_at_ms()?, 2);
             }
             turn.idle_settled().await?;
@@ -1563,11 +1264,11 @@ mod tests {
     /// Exact checked retraction cannot substitute a different input or stale terminal boundary.
     #[tokio::test]
     async fn retraction_requires_sole_cancelled_submission_and_current_boundary() -> Result<()> {
-        let turn = CopilotTurnEvent::default();
-        let guard = turn.activate(None, None)?;
+        let turn = TurnLedger::default();
+        let guard = turn.activate(scope())?;
         let submission = forge_provider_api::SubmissionId::try_from("cancelled")?;
         guard
-            .send("cursor".into(), Some(submission.clone()), async {
+            .send_prompt("cursor".into(), String::new(), Some(submission.clone()), async {
                 Ok("message".into())
             })
             .await?;
@@ -1602,10 +1303,11 @@ mod tests {
             )?
             .is_none()
         );
-        let successor = turn.activate(None, None)?;
+        let successor = turn.activate(scope())?;
         successor
-            .send(
+            .send_prompt(
                 "later-cursor".into(),
+                String::new(),
                 Some(forge_provider_api::SubmissionId::try_from("later")?),
                 async { Ok("later-message".into()) },
             )

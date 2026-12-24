@@ -8,7 +8,7 @@ pub enum PlanError {
     Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Captured paths need fresh baselines before submission.
     #[error("{0}")]
-    CapturedSourceChanged(#[from] crate::CapturedSourceChanged),
+    SourceChangedError(#[from] crate::SourceChangedError),
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -28,7 +28,7 @@ pub enum PlanError {
     #[error("{0}")]
     Structure(#[from] crate::calls::DeclarationStructureError),
     #[error("{0}")]
-    Timeout(#[from] crate::resolution_deadline::ResolutionTimeout),
+    Timeout(#[from] crate::resolution_deadline::ResolutionTimeoutError),
     #[error("{0}")]
     Receive(#[from] tokio::sync::oneshot::error::RecvError),
     #[error("{0}")]

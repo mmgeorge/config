@@ -6,7 +6,7 @@ use forge_provider_api::catalog::{
     AgentDefinition, InstructionSource, McpDefinition, McpQuery, McpStatus, McpTransportKind,
     QueryContext,
 };
-use forge_provider_api::{OperationContext, ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
 use std::path::PathBuf;
 
 impl CopilotProvider {
@@ -26,7 +26,7 @@ impl CopilotProvider {
             }
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::ModelList).await?;
-                let client = state.session.read().await.client();
+                let client = state.thread.read().await.client();
                 client.ensure_healthy()?;
                 self.model_catalog.get_or_load(client.models()).await
             }
@@ -43,8 +43,8 @@ impl CopilotProvider {
         context.check_admission(operation)?;
         let state = self.binding(binding, operation).await?;
         let workspace = PathBuf::from(&state.request.lock().await.workspace);
-        let session = state.session.read().await.clone();
-        let rpc = session.inner.rpc();
+        let session = state.thread.read().await.clone();
+        let rpc = session.sdk_session.rpc();
         let instructions = rpc.instructions();
         let sources = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -55,10 +55,10 @@ impl CopilotProvider {
         )
         .await
         .map_err(|error| {
-            native_failure(operation, ProviderFailureKind::Timeout).with_source(error)
+            native_failure(operation, ProviderErrorKind::Timeout).with_source(error)
         })?
         .map_err(|error| {
-            crate::error::sdk_failure(operation, ProviderFailureKind::Transport, error)
+            crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error)
         })?
         .sources;
         Ok(crate::workspace_config::catalog(&workspace, sources))
@@ -76,7 +76,7 @@ impl CopilotProvider {
         let result = match context {
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::Inspect).await?;
-                let session = state.session.read().await.clone();
+                let session = state.thread.read().await.clone();
                 session.generation.ensure_healthy()?;
                 let result = session.agent_list().await;
                 bound = Some(session);
@@ -101,7 +101,7 @@ impl CopilotProvider {
             Err(error) => {
                 return Err(crate::error::sdk_failure(
                     ProviderOperation::Inspect,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                     error,
                 ));
             }
@@ -121,7 +121,7 @@ impl CopilotProvider {
         match context {
             QueryContext::Binding(binding) => {
                 let state = self.binding(&binding, ProviderOperation::SkillList).await?;
-                let session = state.session.read().await.clone();
+                let session = state.thread.read().await.clone();
                 session.skills().await
             }
             QueryContext::Workspace(workspace) => {
@@ -156,17 +156,17 @@ impl CopilotProvider {
                 .discover_mcp(&workspace)
                 .await;
         };
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         session.generation.ensure_healthy()?;
         let configured = crate::transport::request::typed(
             "session.mcp.listConfigured",
-            session.inner.rpc().mcp().list_configured(),
+            session.sdk_session.rpc().mcp().list_configured(),
         )
         .await
         .map_err(|error| {
             crate::error::sdk_failure(
                 ProviderOperation::McpList,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
                 error,
             )
         })?;
@@ -182,7 +182,7 @@ impl CopilotProvider {
                 } else if matches!(query, McpQuery::Configured(_)) {
                     (McpStatus::Unavailable, None)
                 } else {
-                    statuses.observed(
+                    statuses.from_provider_status(
                         &server.name,
                         &server.live.status,
                         server.live.error.as_deref(),

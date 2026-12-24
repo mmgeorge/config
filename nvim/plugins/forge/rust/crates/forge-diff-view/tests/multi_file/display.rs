@@ -2,7 +2,7 @@ use crate::Project;
 use forge_buffer::{block::BufferBlock, document::BufferDocument, identity::DocumentId};
 use forge_diff::{ChunkLimits, comparison::Diff};
 use forge_diff_view::{
-    source_projection::SourceDiffProjection,
+    source_diff::SourceDiffView,
     view::{DiffPresentation, DiffViewOptions},
 };
 use forge_syntax::{
@@ -23,7 +23,7 @@ async fn highlight(
     }).await.unwrap())
 }
 
-fn render(view: &SourceDiffProjection, mode: DiffPresentation, path: &str, limits: ChunkLimits) -> Vec<BufferBlock> {
+fn render(view: &SourceDiffView, mode: DiffPresentation, path: &str, limits: ChunkLimits) -> Vec<BufferBlock> {
     let mut view = view.reconfigure(DiffViewOptions {
         presentation: mode, tree_sitter_diff: true, compact_context: true, ..Default::default()
     }).unwrap();
@@ -32,7 +32,7 @@ fn render(view: &SourceDiffProjection, mode: DiffPresentation, path: &str, limit
     // have a separate continuation and must be drained before comparison.
     let mut pending = Vec::new();
     let mut blocks = view.render(path, |element, block| {
-        if let forge_diff_view::source_projection::SourceDiffElement::Declaration(signature) = element
+        if let forge_diff_view::source_diff::SourceDiffElement::Declaration(signature) = element
             && block.metadata.section.iter().any(|section| section.open && section.more)
         {
             pending.push(signature.identity.clone());
@@ -56,7 +56,7 @@ pub(super) async fn check(project: &Project, local: &Diff, syntax: &Arc<SourceAn
         use forge_syntax::source::SourceSide::{Old, New};
         let before = highlight(syntax, source.side(Old), language).await;
         let after = highlight(syntax, source.side(New), language).await;
-        let view = |diff: &Diff| SourceDiffProjection::new(
+        let view = |diff: &Diff| SourceDiffView::new(
             diff.handle(id).unwrap(), before.clone(), after.clone(), Default::default(),
         ).with_inline_replacements();
         let single = view(local);

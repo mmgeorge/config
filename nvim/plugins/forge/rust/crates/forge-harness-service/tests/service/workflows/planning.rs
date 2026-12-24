@@ -7,7 +7,7 @@ use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
 use forge_harness::session::planning::{PlanFileStore, PlanRecord, PlanState};
 use forge_harness::session::tasks::TaskStatus;
 use forge_protocol::message::Response;
-use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
+use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
 use serde::Deserialize;
 
@@ -23,7 +23,7 @@ fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::Pa
 
 #[tokio::test]
 async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Result<()> {
-    use super::super::projection::{Transcript, text};
+    use super::super::transcript::{Transcript, text};
 
     let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
@@ -52,10 +52,26 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
         )
         .await?;
     test.client.wait(&session, "draft-written").await?;
-    while text(&live.snapshot().await?).matches(heading).count() <= previous_fold_count {
+    let frame = loop {
+        let frame = live.snapshot().await?;
+        if text(&frame).matches(heading).count() > previous_fold_count {
+            break frame;
+        }
         tokio::task::yield_now().await;
-    }
+    };
+    let plan_fold = frame
+        .block
+        .iter()
+        .rev()
+        .filter_map(|block| block.metadata.node.as_ref())
+        .find(|node| node.id.0.ends_with(":results:plan-edits"))
+        .context("missing live plan edits")?;
+    let opened = live.expand(&frame, 1, |node| node.id == plan_fold.id).await;
+    let expanded = live.snapshot().await;
     test.client.release(&session, "draft-written").await?;
+    opened?;
+    let expanded = text(&expanded?);
+    assert!(expanded.contains("<session>/docs/overview.md"), "{expanded}");
     let revision = &settled(&test.store, &session, 2).await?[1].id;
     let fold = format!("{revision}:results:plan-edits");
     test.shutdown().await?;
@@ -97,10 +113,10 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
         .review_questions()
         .context("missing acceptance questions")?;
     use forge_harness::protocol::question::{
-        AnswerPlanQuestion, ContinueQuestion, PlanQuestionOwner, PlanQuestionTarget,
+        AnswerPlanQuestion, ContinueQuestion, PlanQuestionSource, PlanQuestionTarget,
     };
     let target = PlanQuestionTarget {
-        owner: PlanQuestionOwner::PlanReview,
+        source: PlanQuestionSource::PlanReview,
         id: plan.id.clone(),
         set_id: questions.question_set.id.clone(),
         revision: questions.revision,
@@ -200,21 +216,21 @@ async fn check_paused_acceptance(before: bool) -> Result<()> {
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let owner = Some(session.as_str());
+    let session_id = Some(session.as_str());
     let pause = SessionCommand::pause("pause");
     let resume = SessionCommand::resume("resume");
     if before {
-        client.rpc(owner, pause.clone()).await?;
+        client.rpc(session_id, pause.clone()).await?;
     }
-    client.rpc(owner, ExecuteSelection::for_plan(&plan)).await?;
+    client.rpc(session_id, ExecuteSelection::for_plan(&plan)).await?;
     if before {
         assert_eq!(
             active_status(&client.state(session).await?)?,
             TaskStatus::Paused
         );
-        client.rpc(owner, resume.clone()).await?;
+        client.rpc(session_id, resume.clone()).await?;
     } else {
-        client.rpc(owner, pause).await?;
+        client.rpc(session_id, pause).await?;
     }
     let pending = store.load_plan(&plan.id)?.context("missing plan")?;
     assert!(store.list_plan_execution(session)?.is_empty());
@@ -225,7 +241,7 @@ async fn check_paused_acceptance(before: bool) -> Result<()> {
             active_status(&client.state(session).await?)?,
             TaskStatus::Paused
         );
-        client.rpc(owner, resume).await?;
+        client.rpc(session_id, resume).await?;
     }
     while store.list_plan_execution(session)?.is_empty() {
         tokio::task::yield_now().await;
@@ -244,7 +260,7 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
         .provider(&session)
         .outcome(
             [],
-            TestPromptTerminal::Failed(ProviderFailureKind::Protocol),
+            TestPromptTerminal::Failed(ProviderErrorKind::Protocol),
         )
         .await?;
     client
@@ -331,7 +347,7 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
 }
 
 #[tokio::test]
-async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
+async fn revision_supplies_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
     use forge_harness::protocol::settings::{
         ApplyImport, PreviewImport, ResourceSelection, SetSkillEnabled,
     };
@@ -490,10 +506,10 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let owner = Some(session.as_str());
+    let session_id = Some(session.as_str());
     if automatic {
         client
-            .rpc(owner, SessionCommand::automatic_acceptance("auto", true))
+            .rpc(session_id, SessionCommand::automatic_acceptance("auto", true))
             .await?;
     }
     assert_eq!(
@@ -509,7 +525,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     ]).await?;
     client
         .rpc(
-            owner,
+            session_id,
             SessionCommand::request_changes(
                 "resubmit",
                 PlanReviewRequest::comment(&plan, "Rename the callable"),
@@ -529,7 +545,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     if !automatic {
         client
             .rpc(
-                owner,
+                session_id,
                 SessionCommand::execute(
                     "approve",
                     ExecuteSelection {
@@ -542,7 +558,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     }
     client
         .rpc(
-            owner,
+            session_id,
             PermissionCommand::identified("approval", PermissionChange::SetApproval { mode }),
         )
         .await?;
@@ -601,11 +617,11 @@ async fn amendment(decision: Decision) -> Result<()> {
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let owner = Some(session.as_str());
+    let session_id = Some(session.as_str());
     let failed = matches!(decision, Decision::Failed);
     let automatic = matches!(decision, Decision::Automatic | Decision::Failed);
     let terminal = if failed {
-        TestPromptTerminal::Failed(ProviderFailureKind::Protocol)
+        TestPromptTerminal::Failed(ProviderErrorKind::Protocol)
     } else {
         TestPromptTerminal::Completed
     };
@@ -624,7 +640,7 @@ async fn amendment(decision: Decision) -> Result<()> {
     client.wait(session, "before").await?;
     if automatic {
         client
-            .rpc(owner, SessionCommand::automatic_acceptance("auto", true))
+            .rpc(session_id, SessionCommand::automatic_acceptance("auto", true))
             .await?;
     }
     let path = forge_history::state::directory(&test.state.path().join("data"))
@@ -664,7 +680,7 @@ async fn amendment(decision: Decision) -> Result<()> {
             Some(1)
         );
         client
-            .rpc(owner, SessionCommand::clear("clear-failed-amendment"))
+            .rpc(session_id, SessionCommand::clear("clear-failed-amendment"))
             .await?;
         return test.shutdown().await;
     }
@@ -679,12 +695,12 @@ async fn amendment(decision: Decision) -> Result<()> {
         let review = history.pop().unwrap();
         assert_eq!(review.state(), ExchangeState::Complete);
         if matches!(decision, Decision::Paused) {
-            client.rpc(owner, SessionCommand::pause("pause")).await?;
+            client.rpc(session_id, SessionCommand::pause("pause")).await?;
         }
         if matches!(decision, Decision::Rejected) {
             client
                 .rpc(
-                    owner,
+                    session_id,
                     forge_harness::protocol::plan::CancelPlan {
                         plan_id: plan.id.clone(),
                         digest: pending.review_digest.clone(),
@@ -694,7 +710,7 @@ async fn amendment(decision: Decision) -> Result<()> {
         } else {
             client
                 .rpc(
-                    owner,
+                    session_id,
                     SessionCommand::execute(
                         "accept-amendment",
                         ExecuteSelection::for_plan(&pending),
@@ -772,7 +788,7 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     std::fs::remove_file(proposals.join("obsolete.rs"))?;
     std::fs::remove_file(obsolete)?;
     // The capture barrier keeps the revision turn active while we discard the first
-    // turn's idle notice. Wait for the owner to settle the revision without polling history.
+    // turn's idle notice. Wait for the session to settle the revision without polling history.
     client.discard_buffered_notifications();
     client.release(session, "captured").await?;
     client.wait_for_idle_event().await?;
@@ -888,13 +904,15 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let before = client.hold(session).await?;
-    let owner = Some(session.as_str());
+    let before = "indexing";
+    let after = "rechecking";
+    client.provider(session).turn(held_plan_turn(before)).await?;
+    let session_id = Some(session.as_str());
     let feedback = "Name the leftover rule in the summary.";
     if revision {
         client
             .rpc(
-                owner,
+                session_id,
                 SessionCommand::request_changes(
                     "revise",
                     PlanReviewRequest::comment(&plan, feedback),
@@ -904,13 +922,13 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
     } else {
         accept(client, session, &plan).await?;
     }
-    client.wait(session, &before).await?;
+    wait_for_plan_turn(client, session, before).await?;
     let original = store.list_exchange(session)?.pop().unwrap();
-    let after = client.hold(session).await?;
+    client.provider(session).turn(held_plan_turn(after)).await?;
     if revision {
         client
             .rpc(
-                owner,
+                session_id,
                 forge_harness::protocol::input::ContextCommand::Compact {
                     operation_id: "compact".into(),
                 },
@@ -918,10 +936,10 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
             .await?;
     } else {
         client
-            .rpc(owner, ConfigureSession::default().effort("high")?)
+            .rpc(session_id, ConfigureSession::default().effort("high")?)
             .await?;
     }
-    let resumed = client.wait(session, &after).await?;
+    let resumed = wait_for_plan_turn(client, session, after).await?;
     client.cancel_turn(session).await?;
     let current = store.list_exchange(session)?.pop().unwrap();
     assert_eq!(current.id, original.id);
@@ -932,6 +950,32 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
         assert_eq!(client.state(session).await?.session.effort, "high");
     }
     test.shutdown().await
+}
+
+fn held_plan_turn(progress: &str) -> [forge_provider_api::testing::TestPromptStep; 2] {
+    use forge_provider_api::testing::{TestMessageContent, TestPromptStep};
+    [
+        TestPromptStep::Message {
+            content: TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary),
+            text: progress.to_owned(),
+        },
+        step::barrier(progress),
+    ]
+}
+
+/// Wait for the session to apply the turn start before Stop can interrupt it.
+async fn wait_for_plan_turn(client: &mut Client, session: &str, progress: &str) -> Result<String> {
+    use forge_harness::protocol::input::SessionStatus;
+    let prompt = client.wait(session, progress).await?;
+    loop {
+        if let SessionStatus::Working { reasoning_summary: Some(summary), .. } =
+            client.state(session).await?.status
+            && summary == progress
+        {
+            return Ok(prompt);
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 #[tokio::test]

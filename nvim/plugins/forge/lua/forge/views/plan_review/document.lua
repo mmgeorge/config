@@ -5,7 +5,8 @@ local buffer = require("forge.buffer")
 local input = require("forge.input")
 local comments = require("forge.views.review.draft_comments")
 local perf = require("forge.infra.perf")
-local node_projection = require("forge.node_projection")
+local block_view = require("forge.block_view")
+local source_rows = require("forge.views.plan_review.source_rows")
 local diff_selection = require("forge.shared.diff_selection")
 local discussions = require("forge.shared.inline_thread")
 local discussion_cards = require("forge.shared.discussion_cards")
@@ -48,7 +49,7 @@ function M.attach(options, callback)
   local owner = { document = "plan:review:" .. vim.uv.hrtime(), generation = client.host_get_generation(), views = {}, pending_operation = {},
     public_only = false, show_tests = false, show_imports = false }
   local diff_view = require("forge.shared.diff_view")
-  local controller = diff_view.attach()
+  local diff_requests = diff_view.attach()
   local cards = discussion_cards.attach(options.notice or function() end)
   local diagrams
   local function update_view_state(result)
@@ -59,7 +60,7 @@ function M.attach(options, callback)
   end
   local folded_thread
   local symbol_namespace = vim.api.nvim_create_namespace("forge.plan_review.symbols")
-  local delivery = {}
+  local retained_source = {}
   local function alive()
     return not owner.closed and owner.generation == client.host_get_generation() and client.host_is_accepting()
       and vim.api.nvim_buf_is_valid(options.buffer)
@@ -72,8 +73,8 @@ function M.attach(options, callback)
     return pending.exclusive or params.operation == "plan_body"
       or (params.input and walkthrough_action[params.input.action])
   end
-  local dispatch_next
-  local function dispatch(pending)
+  local send_waiting_requests
+  local function send_request(pending)
     local params, receive = pending.params, pending.receive
     local captured = params.input
     if captured and (captured.action == "viewed" or captured.action == "unviewed" or visibility_action[captured.action]
@@ -90,20 +91,20 @@ function M.attach(options, callback)
       else receive(result, failure) end
       active = active - 1
       if exclusive then loading_body = false end
-      dispatch_next()
+      send_waiting_requests()
     end
     if not alive() then complete(nil) return end
     rpc.active.document(options.session_id, params, complete)
   end
-  dispatch_next = function()
+  send_waiting_requests = function()
     while queued[1] and not loading_body and not owner.closed do
       if active > 0 and serialized(queued[1]) then return end
-      dispatch(table.remove(queued, 1))
+      send_request(table.remove(queued, 1))
     end
   end
   local function request(params, receive, exclusive)
     queued[#queued + 1] = { params = params, receive = receive, digest = owner.saved_source_digest, exclusive = exclusive }
-    dispatch_next()
+    send_waiting_requests()
   end
   function owner.attached() return alive() and owner.ready == true end
 
@@ -151,7 +152,7 @@ function M.attach(options, callback)
     if not view then return end
     -- Keep the requested destination but take the departure point from the live view.
     view.cursor = vim.api.nvim_win_get_cursor(view.window)
-    return require("forge.effects").apply(owner.replica, view, vim.tbl_extend("force", {
+    return require("forge.editor_actions").apply(owner.replica, view, vim.tbl_extend("force", {
       id = "plan:" .. captured.sequence, document = owner.document, revision = owner.replica.revision,
       view = view.id, sequence = view.sequence,
     }, fields))
@@ -224,17 +225,17 @@ function M.attach(options, callback)
   function owner.close(drafts_recovered)
     if owner.closed then return true end
     if owner.saving or owner.submission_pending then return false end
-    local projection = owner.replica.projection
-    if projection then
+    local view = owner.replica.block_view
+    if view then
       local choices = file_fold_choices[plan_key] or {}
-      for id, closed in pairs(projection.choice) do
+      for id, closed in pairs(view.choice) do
         if id:match("^plan:design:file:[^:]+$") or id:match("^plan:tests:file:[^:]+$")
           or vim.startswith(id, "plan:file-tree:") then
           choices[id] = closed
         end
       end
-      for id, record in pairs(projection.source.fold.record) do
-        if not record.fold.closed and projection.choice[id] == nil and id:match("^plan:design:file:[^:]+$") then
+      for id, record in pairs(view.source.fold.record) do
+        if not record.fold.closed and view.choice[id] == nil and id:match("^plan:design:file:[^:]+$") then
           choices[id] = false
         end
       end
@@ -242,7 +243,7 @@ function M.attach(options, callback)
     end
     if not drafts_recovered and vim.api.nvim_buf_is_valid(options.buffer) and vim.bo[options.buffer].modified then return true end
     owner.closed = true
-    controller:close()
+    diff_requests:close()
     cards.close()
     if diagrams then diagrams.close() end
     comments.detach(options.buffer, false)
@@ -255,7 +256,7 @@ function M.attach(options, callback)
     end)
     return true
   end
-  local dispatch_operation
+  local send_edit
   local function wrapping()
     return { indent = true, options = "shift:0" }
   end
@@ -274,10 +275,10 @@ function M.attach(options, callback)
     if owner.saving or owner.submission_pending or owner.completing then
       table.insert(owner.pending_operation, operation)
       trace_operation(operation, "queued", { queue_count = #owner.pending_operation })
-    else dispatch_operation(operation) end
+    else send_edit(operation) end
   end
-  dispatch_operation = function(operation)
-    trace_operation(operation, "dispatch")
+  send_edit = function(operation)
+    trace_operation(operation, "request")
     local request_started = perf.now()
     local function complete(result, failure, detail)
       trace_operation(operation, "response", { duration_ms = perf.elapsed_ms(request_started),
@@ -312,7 +313,7 @@ function M.attach(options, callback)
       local pending = owner.pending_operation[1]
       if pending and alive() then
         table.remove(owner.pending_operation, 1)
-        dispatch_operation(pending)
+        send_edit(pending)
       end
       if not received then error(callback_failure, 0) end
     end
@@ -381,7 +382,7 @@ function M.attach(options, callback)
     enqueue_operation({ capture = comments.capture(options.buffer) })
   end
   local publish_body
-  local function attach_projection(opened, source_document, focused_id, mark_phase)
+  local function attach_comment_editor(opened, source_document, focused_id, mark_phase)
     owner.optimistic_source = nil
     if options.rebase and options.recovery then
       local dropped
@@ -413,18 +414,18 @@ function M.attach(options, callback)
     local source = assert(opened.source_row, "Plan review source rows are missing")
     owner.source = source
     source_document = source_document or buffer.fragment(opened.snapshot, true)
-    local node_owner = owner.replica.projection
+    local node_owner = owner.replica.block_view
     if not node_owner then
-      node_owner = node_projection.new(source_document)
+      node_owner = block_view.new(source_document)
       node_owner.choice = vim.tbl_extend("force", {}, file_fold_choices[plan_key] or {})
     end
     node_owner.source = source_document
-    owner.replica.projection = node_owner
-    local function project_source(skip_render)
+    owner.replica.block_view = node_owner
+    local function refresh_source_view(skip_render)
       buffer.prepare_source_view(owner.replica)
       local layout = require("forge.content_layout")
       for _, row in ipairs(source) do
-        row.hidden = not node_projection.contains(node_owner, row.block, row.position.row)
+        row.hidden = not block_view.contains(node_owner, row.block, row.position.row)
         if not row.hidden then
           row.display_indent = layout.leading_width(owner.replica.block[row.block], row.position.row)
         end
@@ -432,9 +433,9 @@ function M.attach(options, callback)
       if not skip_render and owner.comment_state then comments.update(options.buffer, {}) end
       return true
     end
-    owner.replica.project_source = function() return project_source(false) end
-    project_source()
-    if mark_phase then mark_phase("fold_projection_ms") end
+    owner.replica.refresh_source_view = function() return refresh_source_view(false) end
+    refresh_source_view()
+    if mark_phase then mark_phase("fold_layout_ms") end
     local source_lines = {}
     local source_message = {}
     local function layout_row(row)
@@ -460,9 +461,9 @@ function M.attach(options, callback)
       source_lines[#source_lines + 1] = row.text
     end
     local namespace = vim.api.nvim_create_namespace("ForgePlanDraftSource" .. options.buffer)
-    local function paint(_, _, projection)
+    local function paint(_, _, layout)
       owner.source_generation = (owner.source_generation or 0) + 1
-      owner.projection = projection
+      owner.comment_layout = layout
       local count = 0
       for _, item in ipairs(annotation) do
         if not item.transient and not item.readonly then count = count + 1 end
@@ -471,15 +472,15 @@ function M.attach(options, callback)
         owner.change_request_count = count
         if options.on_change_request_count then options.on_change_request_count() end
       end
-      require("forge.shared.comment_highlights").source(options.buffer, namespace, owner.optimistic_source or source, projection)
+      require("forge.shared.comment_highlights").source(options.buffer, namespace, owner.optimistic_source or source, layout)
       if owner.comment_state and options.configure_view then options.configure_view(owner.view, owner) end
-      local projected_source = owner.optimistic_source or source
-      for _, record in ipairs(projection.source_record_list) do
-        local row = projected_source[record.source_index]
+      local display_source = owner.optimistic_source or source
+      for _, record in ipairs(layout.source_record_list) do
+        local row = display_source[record.source_index]
         if row.block:match("^plan:metadata:flows:%d+$") then
           for _, fold in ipairs(row.metadata and row.metadata.fold or {}) do
             if fold.id == row.block then
-              local closed = owner.replica.projection.choice[fold.id]
+              local closed = owner.replica.block_view.choice[fold.id]
               if closed == nil then closed = fold.closed end
               vim.api.nvim_buf_set_extmark(options.buffer, namespace, record.row, 0, {
                 virt_text = { { closed and "▸  " or "▾  ", "@markup.heading" } },
@@ -491,14 +492,14 @@ function M.attach(options, callback)
         end
       end
       if not diagrams then
-        for _, row in ipairs(projected_source) do
+        for _, row in ipairs(display_source) do
           if vim.startswith(row.block, "plan:metadata:flows:") then
             diagrams = require("forge.views.plan_review.diagrams").attach(options.buffer, options.notice)
             break
           end
         end
       end
-      if diagrams then diagrams.update(projected_source, projection) end
+      if diagrams then diagrams.update(display_source, layout) end
     end
     owner.comment_state = nil
     owner.replica.materialized_prefix = true
@@ -525,7 +526,7 @@ function M.attach(options, callback)
     for _, row in ipairs(source) do
       if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
     end
-    cards.project(scope, owner.comment_state, function(anchor)
+    cards.attach(scope, owner.comment_state, function(anchor)
       local _, row = placements.resolve(anchor.source_line)
       if not row then return end
       if type(anchor.walkthrough) == "table" then
@@ -540,7 +541,7 @@ function M.attach(options, callback)
     publish_body = function(result)
       local view = require("forge.buffer_view")
       local retained
-      local _, rows, fragment, prepared = require("forge.views.plan_review.delivery").apply(delivery, result,
+      local _, rows, fragment, prepared = source_rows.apply(retained_source, result,
         function(candidate)
           retained = view.capture(owner.replica, function(id) return not candidate.retired[id] end)
         end)
@@ -554,10 +555,10 @@ function M.attach(options, callback)
         if row.annotation_anchor == nil then layout_row(row) end
         if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
       end
-      project_source(true)
+      refresh_source_view(true)
       cards.reposition()
       comments.update(options.buffer, {})
-      buffer.commit_source_patch(replica, fragment, prepared)
+      buffer.apply_validated_source_patch(replica, fragment, prepared)
       view.restore(replica, retained)
       return { kind = "Applied", revision = replica.revision }
     end
@@ -569,7 +570,7 @@ function M.attach(options, callback)
   function owner.preview_tests(selected, operation_id)
     local started = perf.now()
     local original = owner.source
-    local preview = require("forge.views.plan_review.test_preview").project(original, selected)
+    local preview = require("forge.views.plan_review.test_preview").render(original, selected)
     owner.optimistic_source = preview
     local settled = false
     local function settle(rollback)
@@ -594,15 +595,15 @@ function M.attach(options, callback)
     return settle
   end
   local changed_file_section = require("forge.change_selection").crossed("plan:section:changes:viewed")
-  local function apply_projection(opened, source, mark_phase)
+  local function apply_document(opened, source, mark_phase)
     vim.api.nvim_buf_clear_namespace(options.buffer, symbol_namespace, 0, -1)
     if not source then
-      local snapshot, rows, fragment = require("forge.views.plan_review.delivery").apply(delivery, opened)
+      local snapshot, rows, fragment = source_rows.apply(retained_source, opened)
       opened = vim.tbl_extend("force", opened, { snapshot = snapshot, source_row = rows })
       source = fragment
     end
-    if mark_phase then mark_phase("delivery_ms") end
-    local applied = buffer.apply_projected_snapshot(owner.replica, opened.snapshot, function()
+    if mark_phase then mark_phase("snapshot_layout_ms") end
+    local applied = buffer.apply_buffer_snapshot(owner.replica, opened.snapshot, function()
       local focused_id
       for _, annotation in ipairs(owner.comment_state and owner.comment_state.annotation_list or {}) do
         if annotation.focused then focused_id = annotation.id break end
@@ -612,7 +613,7 @@ function M.attach(options, callback)
       owner.replica.source_layout_row = nil
       owner.replica.prepare_source, owner.replica.decoration_location, owner.replica.fold_location = nil, nil, nil
       if mark_phase then mark_phase("source_reset_ms") end
-      attach_projection(opened, source, focused_id, mark_phase)
+      attach_comment_editor(opened, source, focused_id, mark_phase)
     end, mark_phase, changed_file_section)
     if applied.kind == "Applied" then
       local options = wrapping()
@@ -631,7 +632,7 @@ function M.attach(options, callback)
     if type(opened) ~= "table" or type(opened.source_edit) ~= "table" then
       return nil, "Updated plan review is missing"
     end
-    local valid, snapshot, rows, source = pcall(require("forge.views.plan_review.delivery").apply, delivery, opened)
+    local valid, snapshot, rows, source = pcall(source_rows.apply, retained_source, opened)
     if not valid then return nil, tostring(snapshot) end
     opened = vim.tbl_extend("force", opened, { snapshot = snapshot, source_row = rows })
     local source_by_position, source_by_target, annotation_by_id, previous_by_line = {}, {}, {}, {}
@@ -662,9 +663,9 @@ function M.attach(options, callback)
     if vim.bo[options.buffer].modified then
       options.recovery = { annotation = reanchor(comments.capture(options.buffer)) }
     end
-    local applied = perf.trace("harness", "ui.plan.edit.apply_projection", {
+    local applied = perf.trace("harness", "ui.plan.edit.apply_document", {
       operation_id = operation_id, document = owner.document, count = #source,
-    }, function() return apply_projection(opened, source) end)
+    }, function() return apply_document(opened, source) end)
     if applied.kind ~= "Applied" then options.recovery = nil return nil, applied.reason or applied.kind end
     options.plan = plan
     update_view_state(opened)
@@ -694,22 +695,22 @@ function M.attach(options, callback)
       phase = "end", elapsed_ms = perf.elapsed_ms(update_started), revision = owner.version })
     return true
   end
-  owner.replica = buffer.open(owner.document, { buffer = options.buffer, filetype = "ForgePlan", generated = true, preserve_screen_row = true, source_projected = true,
+  owner.replica = buffer.open(owner.document, { buffer = options.buffer, filetype = "ForgePlan", generated = true, preserve_screen_row = true, source_layout = true,
     expected_changedtick = vim.api.nvim_buf_get_changedtick(options.buffer), notice = options.notice })
-  owner.replica.projection_owns_row_marks = true
+  owner.replica.layout_owns_row_marks = true
   local function demand_file(id, command)
     local digest = owner.saved_source_digest
-    local pending = controller:request(id, digest, command or "load")
+    local pending = diff_requests:request(id, digest, command or "load")
     if not pending then return end
     request({ operation = "plan_body", document = owner.document, saved_source_digest = digest, file = id }, function(result, failure)
-      if not controller:finish(pending) or not alive() or owner.saved_source_digest ~= digest then return end
+      if not diff_requests:finish(pending) or not alive() or owner.saved_source_digest ~= digest then return end
       if not failure and result and result.patch and result.patch ~= vim.NIL then
         local function publish()
           local ok, applied = pcall(publish_body, result)
           if not ok then return buffer.fail_apply(owner.replica, applied) end
           return applied
         end
-        local applied = pending.explicit and diff_view.publish(pending, owner.replica.projection, publish) or publish()
+        local applied = pending.explicit and diff_view.publish(pending, owner.replica.block_view, publish) or publish()
         if applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
         owner.sync_editability()
       end
@@ -807,7 +808,7 @@ function M.attach(options, callback)
       phases[field] = perf.elapsed_ms(previous, now)
       previous = now
     end
-    local adopted = apply_projection(opened, nil, mark_phase)
+    local adopted = apply_document(opened, nil, mark_phase)
     mark_phase("view_restore_ms")
     local render_ms = perf.elapsed_ms(render_started)
     if adopted.kind ~= "Applied" then callback(nil, adopted.kind) return end
@@ -860,28 +861,28 @@ function M.attach(options, callback)
   ---@param captured ForgeDocumentInput
   ---@param view table?
   ---@return ForgeDocumentInput?, string?
-  local function apply_action_projection(result, captured, view)
+  local function apply_action_update(result, captured, view)
     if result.patch and result.patch ~= vim.NIL then
       -- The same canonical lines own the drafts after a presentation-only patch, including
       -- comments typed while a file move was in flight.
       if vim.bo[options.buffer].modified then
         options.recovery = { annotation = comments.capture(options.buffer) }
       end
-      local applied = apply_projection(result)
+      local applied = apply_document(result)
       if applied.kind ~= "Applied" then options.recovery = nil return nil, applied.kind end
       captured = vim.tbl_extend("force", captured, { revision = owner.replica.revision })
     end
     if view and view.id == captured.view then
-      local projection = owner.replica.projection
+      local blocks = owner.replica.block_view
       local function reveal(target)
         if type(target) ~= "table" then return false end
-        local node = projection.source.sequence.node[target.block]
+        local node = blocks.source.sequence.node[target.block]
         return node and target.position.row < node.entry.row_count
-          and node_projection.reveal(projection, target.block, target.position.row)
+          and block_view.reveal(blocks, target.block, target.position.row)
       end
       local jumped = reveal(result.jump)
       if reveal(result.reveal) or jumped then
-        owner.replica.project_source()
+        owner.replica.refresh_source_view()
       end
       view.cursor = vim.api.nvim_win_get_cursor(view.window)
       view.changedtick = vim.api.nvim_buf_get_changedtick(options.buffer)
@@ -904,8 +905,8 @@ function M.attach(options, callback)
       local view = input_view(captured)
       if not view then return end
       if not failure then
-        local applied, projection_failure = apply_action_projection(result, captured, view)
-        if not applied then receive(nil, projection_failure, captured) return end
+        local applied, apply_error = apply_action_update(result, captured, view)
+        if not applied then receive(nil, apply_error, captured) return end
         captured = applied
       end
       receive(result, failure, captured)
@@ -920,7 +921,7 @@ function M.attach(options, callback)
         if node then return { id = id, metadata = node.entry.metadata }, 0 end
         return
       end
-      local row = owner.projection.line_meta_list[vim.api.nvim_win_get_cursor(0)[1]]
+      local row = owner.comment_layout.line_meta_list[vim.api.nvim_win_get_cursor(0)[1]]
       if row and row.block and row.position and row.metadata then
         return { id = row.block, metadata = row.metadata }, row.position.row
       end
@@ -964,7 +965,7 @@ function M.attach(options, callback)
       elseif first and last then
         local _
         captured, _, diff_anchor, diff_range = diff_selection.capture(first, last, fragments, function(index)
-          local row = owner.projection.line_meta_list[index + 1]
+          local row = owner.comment_layout.line_meta_list[index + 1]
           if not row or not row.metadata or type(row.metadata.source_anchor) ~= "table" then return end
           local before, after = diff_selection.coordinates(row.metadata, row.position.row)
           local path = row.metadata.source_anchor.owner
@@ -1096,7 +1097,7 @@ function M.attach(options, callback)
       return false
     end
     if (location or visibility_action[action] or action == "toggle_declaration" or action == "jump_entity" or action == "open" or action:find("jump_symbol:", 1, true) == 1 or action:find("reveal_reference:", 1, true) == 1) and vim.bo[options.buffer].modified then
-      if options.notice then options.notice("Save plan annotations before changing the source projection") end
+      if options.notice then options.notice("Save plan annotations before changing the source view") end
       return false
     end
     local view = owner.current_view(window)
@@ -1138,9 +1139,9 @@ function M.attach(options, callback)
               view.window, collapse.opening)
           end
         end
-        local applied, projection_failure = apply_action_projection(result, captured, current and view or nil)
+        local applied, apply_error = apply_action_update(result, captured, current and view or nil)
         if not applied then
-          if settled then settled(nil, projection_failure) elseif current then receive(nil, projection_failure, captured) end
+          if settled then settled(nil, apply_error) elseif current then receive(nil, apply_error, captured) end
           return
         end
         captured = applied
@@ -1161,7 +1162,7 @@ function M.attach(options, callback)
     local first, last = require("forge.document_selection").visual_row_range(view.window)
     local selected, seen, checks = {}, {}, {}
     for row = first, last do
-      local metadata = owner.projection.line_meta_list[row + 1]
+      local metadata = owner.comment_layout.line_meta_list[row + 1]
       local test = metadata and metadata.test
       local check = metadata and metadata.check
       if type(check) == "string" then checks[check] = false end

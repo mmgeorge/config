@@ -1,6 +1,6 @@
 local M = {}
 local status_render = require("forge.views.status.render")
-local projection = require("forge.node_projection")
+local block_view = require("forge.block_view")
 local comments = require("forge.views.review.draft_comments")
 local highlight = require("forge.shared.comment_highlights")
 local buffer_view = require("forge.buffer_view")
@@ -116,10 +116,10 @@ local function capture(replica, row)
       or (before == nil) ~= (after == nil) and ("line:" .. (after and "new:" or "old:") .. (after or before)) or nil }
 end
 
-local function projected_row(replica, block, row)
+local function buffer_row(replica, block, row)
   if not replica.sequence.node[block] then return end
-  local mapping = replica.next_projection_mapping or replica.projection and replica.projection.mapping
-  if mapping then row = projection.exact_position(mapping, block, row) end
+  local mapping = replica.pending_row_mapping or replica.block_view and replica.block_view.mapping
+  if mapping then row = block_view.exact_position(mapping, block, row) end
   local _, start = replica.sequence:position(block)
   if row then return start + row end
 end
@@ -167,16 +167,16 @@ local function relocate(replica, anchor)
   if not file then return end
   if selected then
     anchor.file, anchor.section = selected, replica.file[selected].record.section
-    return projected_row(replica, selected_block, selected_row), best_distance == 0
+    return buffer_row(replica, selected_block, selected_row), best_distance == 0
   elseif file == anchor.file then
     local entry = replica.source_entry[anchor.block]
     if entry and entry.text[anchor.row + 1] == anchor.text then
-      return projected_row(replica, anchor.block, anchor.row)
+      return buffer_row(replica, anchor.block, anchor.row)
     end
   end
   if not anchor.block:match("^file:") then return end
   local file_block = "file:" .. (type(file) == "number" and string.format("%.0f", file) or file)
-  return projected_row(replica, file_block, 0), best_distance == 0
+  return buffer_row(replica, file_block, 0), best_distance == 0
 end
 
 ---Collect the selection's new-side rows as one contiguous source range, or nil
@@ -363,7 +363,7 @@ function M.attach(replica)
     if not best.block then return nil, false end
     -- Resolve the chosen source against this paint, even for a fold-only change.
     -- A hidden source stays attached and cannot borrow another file's screen row.
-    return projected_row(replica, best.block, best.offset), best.exact or best.at_target and best.range ~= nil
+    return buffer_row(replica, best.block, best.offset), best.exact or best.at_target and best.range ~= nil
   end
 
   local function watch_discussion(card, collapsed)
@@ -386,10 +386,10 @@ function M.attach(replica)
 
   local function mount(window)
     if state then return end
-    local outer_commit, retained
+    local already_applying, retained
     local function before_render()
-      outer_commit = replica.applying
-      retained = not outer_commit and state and buffer_view.capture(replica, function() return true end,
+      already_applying = replica.applying
+      retained = not already_applying and state and buffer_view.capture(replica, function() return true end,
         { cards_only = true, removed = {}, command = {} })
       replica.applying = true
       for _, card in ipairs(ordered) do
@@ -400,11 +400,11 @@ function M.attach(replica)
       end
       return true
     end
-    local function paint(_, _, projected)
-      require("forge.views.status.position").cards(replica, projected)
-      highlight.source(buf, namespace, source, projected)
+    local function paint(_, _, layout)
+      require("forge.views.status.position").cards(replica, layout)
+      highlight.source(buf, namespace, source, layout)
       replica.changedtick = vim.api.nvim_buf_get_changedtick(buf)
-      replica.applying = outer_commit
+      replica.applying = already_applying
       if retained then buffer_view.restore(replica, retained) end
     end
     local function render_folded(snapshot)
@@ -441,9 +441,9 @@ function M.attach(replica)
         end })
       require("forge.draft_source").attach(replica, state, function() return source end)
     end
-    replica.render_folded, replica.source_projected, replica.projection_owns_row_marks = render_folded, true, true
-    local snapshot = { document = replica.document, revision = replica.revision, block = require("forge.node_projection").committed_blocks(replica) }
-    local result = require("forge.buffer").apply_projected_snapshot(replica, snapshot, function() render_folded(snapshot) end)
+    replica.render_folded, replica.source_layout, replica.layout_owns_row_marks = render_folded, true, true
+    local snapshot = { document = replica.document, revision = replica.revision, block = require("forge.block_view").rendered_blocks(replica) }
+    local result = require("forge.buffer").apply_buffer_snapshot(replica, snapshot, function() render_folded(snapshot) end)
     return result.kind == "Applied"
   end
 

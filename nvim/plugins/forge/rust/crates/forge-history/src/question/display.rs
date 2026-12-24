@@ -13,7 +13,7 @@ pub use forge_protocol::ResolutionSource;
 
 use super::super::{
     content,
-    state_code::{StateCode, StoredState, UnknownStateCode},
+    state_code::{StateCode, StoredState, UnknownStateCodeError},
 };
 
 /// Reference the exact UTF-8 prefix retained for wording or discussion.
@@ -104,6 +104,26 @@ pub struct SavedQuestionDetails {
     pub messages: Vec<SavedQuestionMessage>,
 }
 
+/// Readable saved question content scoped to one fold.
+pub struct SavedQuestionBranch<'a> {
+    /// Original question wording.
+    pub wording: String,
+    /// Saved answer options.
+    pub options: &'a [QuestionOption],
+    /// Selected discussion messages with their loaded text.
+    pub messages: Vec<SavedDiscussion<'a>>,
+}
+
+/// Readable message inside a saved discussion branch.
+pub struct SavedDiscussion<'a> {
+    /// Stable discussion row identity.
+    pub id: &'a str,
+    /// Role and outcome shown in the transcript.
+    pub label: &'a str,
+    /// Original saved message body.
+    pub body: String,
+}
+
 /// Read-only question and saved discussion for the historical decision picker.
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoricalQuestion {
@@ -113,7 +133,32 @@ pub struct HistoricalQuestion {
 }
 
 impl SavedQuestion {
-    /// Get the label for the observed resolution of this question.
+    /// Load wording and messages visible in this branch under the caller's snapshot.
+    pub fn branch<'a>(
+        &'a self,
+        connection: &Connection,
+        details: &'a SavedQuestionDetails,
+    ) -> Result<SavedQuestionBranch<'a>> {
+        let wording = self.wording.read(connection)?;
+        let mut messages = Vec::new();
+        for message in &details.messages {
+            if message.kind == QuestionMessageKind::Answer
+                && matches!(&self.resolution,
+                    Resolution::Answered { opening_exchange_id: Some(_), answer_message_id, .. }
+                    if answer_message_id == &message.id)
+            {
+                continue;
+            }
+            messages.push(SavedDiscussion {
+                id: &message.id,
+                label: self.discussion_label(message),
+                body: message.text.read(connection)?,
+            });
+        }
+        Ok(SavedQuestionBranch { wording, options: &details.options, messages })
+    }
+
+    /// Get the display label for the question's saved resolution.
     pub fn status(&self) -> &str {
         match &self.resolution {
             Resolution::Pending => "Awaiting answer",
@@ -415,7 +460,7 @@ pub(super) fn resolve(
         Resolution::Retired(reason) => (QuestionState::Retired, None, None, None, Some(reason)),
         Resolution::Skipped(source) => (QuestionState::Skipped, Some(*source), None, None, None),
     };
-    let owner = transaction
+    let exchange_id = transaction
         .query_row(
             "UPDATE question SET state = ?3, resolution_source = ?4,
                 selected_option_id = ?5, answer_message_id = ?6, resolution_reason = ?7
@@ -434,7 +479,7 @@ pub(super) fn resolve(
         )
         .optional()?
         .context("question settlement has no pending revision")?;
-    refresh_counts(transaction, owner)
+    refresh_counts(transaction, exchange_id)
 }
 
 /// Settle pending questions under one interrupted exchange without touching finished answers.
@@ -473,7 +518,7 @@ pub(super) fn retire_pending_for_task(
          WHERE task_id = ?2 AND state = ?5 AND substr(id, 1, length(?1)) = ?1
          RETURNING exchange_id",
     )?;
-    let owners = update
+    let exchange_ids = update
         .query_map(
             params![
                 prefix,
@@ -485,10 +530,10 @@ pub(super) fn retire_pending_for_task(
             |row| row.get::<_, i64>(0),
         )?
         .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-    for owner in &owners {
-        refresh_counts(transaction, *owner)?;
+    for exchange_id in &exchange_ids {
+        refresh_counts(transaction, *exchange_id)?;
     }
-    Ok(owners.into_iter().map(|owner| owner.to_string()).collect())
+    Ok(exchange_ids.into_iter().map(|exchange_id| exchange_id.to_string()).collect())
 }
 
 /// Retire the pending presentation rows of the addressed interaction gate.
@@ -747,7 +792,7 @@ pub(super) fn record(
     let task_id = row.get("task_id")?;
     let phase = row.get::<_, Option<String>>("task_phase")?;
     let phase = phase.as_deref().map(serde_json::from_str).transpose()?;
-    let StateCode(delivery) = row.get("delivery")?;
+    let StateCode(answer_route) = row.get("delivery")?;
     let previous = serde_json::from_str(&row.get::<_, String>("previous_content_json")?)?;
     let feedback = row.get("answer_feedback")?;
     let SavedQuestionDetails { options, messages } = details(connection, &question)?;
@@ -799,7 +844,7 @@ pub(super) fn record(
         task_id,
         phase,
         requirement: question.requirement,
-        delivery,
+        answer_route,
         content: QuestionContent {
             revision: question.revision,
             header: question.header,
@@ -936,10 +981,10 @@ macro_rules! question_codes {
                 match self { $(Self::$variant => $code,)+ }
             }
 
-            fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+            fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
                 match code {
                     $($code => Ok(Self::$variant),)+
-                    _ => Err(UnknownStateCode::new(stringify!($domain), code)),
+                    _ => Err(UnknownStateCodeError::new(stringify!($domain), code)),
                 }
             }
         }

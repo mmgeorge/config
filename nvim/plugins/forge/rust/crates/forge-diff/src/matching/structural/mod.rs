@@ -182,7 +182,7 @@ pub(crate) fn compare(
         let old_rows = removed
             .get_mut(a.lines.start - hunk.old_lines.start..a.lines.end - hunk.old_lines.start)?;
         let mut available = remaining;
-        if project(before, after, a, b, old_rows, output, &mut available) != Some(true) {
+        if compare_rows(before, after, a, b, old_rows, output, &mut available) != Some(true) {
             old_rows.fill_with(LineComparison::default);
             output.fill_with(LineComparison::default);
             continue;
@@ -347,7 +347,7 @@ fn reflowed_signatures(
             let consumed = (end_old + a.lines.len(), end_new + b.lines.len());
             let left = &mut removed[end_old..consumed.0];
             let right = &mut added[end_new..consumed.1];
-            project(before, after, a, b, left, right, &mut remaining)?;
+            compare_rows(before, after, a, b, left, right, &mut remaining)?;
             for row in left.iter_mut().filter(|row| row.structural.is_none()) {
                 row.inline = Some(Vec::new());
             }
@@ -627,7 +627,7 @@ fn field_owners<'a>(tokens: &[DiffToken<'a>]) -> Vec<Option<&'a str>> {
     owners
 }
 
-fn project<'source>(
+fn compare_rows<'source>(
     before: &ParsedSource,
     after: &ParsedSource,
     a: &DiffUnit<'source>,

@@ -1,7 +1,8 @@
 //! Retain the exact checkpoint pair attached to a single exchange.
 use crate::ensure;
+use crate::exchange_summary::record::EditsUnavailableReason;
 use crate::{Context, Result};
-use crate::{artifact, exchange::ExchangeOwner};
+use crate::{artifact, exchange::ExchangeKey};
 use forge_checkpoint::{CheckpointRecord, ObjectStore};
 use forge_exchange::{Exchange, ExchangeState};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,6 +15,22 @@ use std::path::Path;
 pub enum Role {
     Initial,
     Closing,
+}
+
+/// Describe the display result of comparing the retained workspace boundaries.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum EditsSummary {
+    /// Counts from a parsed workspace patch.
+    Compared {
+        files: usize,
+        additions: usize,
+        deletions: usize,
+    },
+    /// The patch cannot supply reliable display counts.
+    Unavailable {
+        kind: EditsUnavailableReason,
+        reason: String,
+    },
 }
 
 /// Pin the checkpoint pair in the original exchange that the document can see.
@@ -86,20 +103,20 @@ pub fn capture_initial(
     objects: &ObjectStore,
     exchange: &Exchange,
     checkpoint: &CheckpointRecord,
-    check_owner: &str,
+    check_scope_id: &str,
 ) -> Result<String> {
-    let owner = validate_owner(connection, exchange, checkpoint)?;
+    let exchange_key = validate_exchange(connection, exchange, checkpoint)?;
     ensure!(
         !exchange.is_finished()
             && exchange.checkpoint_after.is_none()
             && exchange
-                .check_owner
+                .check_scope_id
                 .as_deref()
-                .is_none_or(|expected| expected == check_owner),
+                .is_none_or(|expected| expected == check_scope_id),
         "initial checkpoint lost its exchange predecessor"
     );
     ensure!(
-        !check_owner.trim().is_empty(),
+        !check_scope_id.trim().is_empty(),
         "initial checkpoint has no check scope"
     );
     let id = artifact::checkpoint_put(connection, objects, checkpoint)?;
@@ -116,10 +133,10 @@ pub fn capture_initial(
            AND retracted_at_ms IS NULL AND close_intent_json IS NULL AND closing_checkpoint_id IS NULL
            AND (baseline_checkpoint_id IS NULL OR (baseline_checkpoint_id = ?3 AND check_owner = ?4))",
         params![
-            owner.session_id,
-            super::identity::row_id(owner.exchange_id)?,
+            exchange_key.session_id,
+            super::identity::row_id(exchange_key.exchange_id)?,
             id,
-            check_owner,
+            check_scope_id,
             super::state_code::StateCode(ExchangeState::Queued),
             super::state_code::StateCode(ExchangeState::Running),
         ],
@@ -139,7 +156,7 @@ pub enum ClosingCapture {
 /// A closing checkpoint manifest could not be saved before writing the exchange close.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct ClosingManifestWrite(#[source] crate::StorageError);
+pub struct ClosingManifestError(#[source] crate::StorageError);
 
 /// Publish the final capture in the transaction about to close the exchange.
 ///
@@ -153,13 +170,13 @@ pub fn capture_final(
     previous_before: Option<&str>,
     previous_after: Option<&str>,
 ) -> Result<ClosingCapture> {
-    let owner = validate_owner(connection, exchange, checkpoint)?;
+    let exchange_key = validate_exchange(connection, exchange, checkpoint)?;
     ensure!(
         exchange.is_finished() && previous_after.is_none(),
         "closing checkpoint requires an unsettled exchange and terminal evidence"
     );
     let id = artifact::checkpoint_put(connection, objects, checkpoint)
-        .map_err(|error| crate::StorageError::Owner(Box::new(ClosingManifestWrite(error))))?;
+        .map_err(|error| crate::StorageError::Backend(Box::new(ClosingManifestError(error))))?;
     let expected_baseline = previous_before.unwrap_or(&id);
     ensure!(
         exchange.checkpoint_after.as_deref() == Some(id.as_str())
@@ -174,11 +191,11 @@ pub fn capture_final(
          WHERE session_id = ?1 AND id = ?2 AND baseline_checkpoint_id IS ?4
            AND check_owner IS ?5 AND closing_checkpoint_id IS NULL",
         params![
-            owner.session_id,
-            super::identity::row_id(owner.exchange_id)?,
+            exchange_key.session_id,
+            super::identity::row_id(exchange_key.exchange_id)?,
             expected_baseline,
             previous_before,
-            exchange.check_owner,
+            exchange.check_scope_id,
         ],
     )?;
     if updated == 1 {
@@ -194,11 +211,11 @@ pub fn capture_final(
            AND closing_checkpoint_id = ?4 AND check_owner IS ?5
            AND state = ?6 AND closed_at_ms = ?7 AND close_intent_json IS NULL",
             params![
-                owner.session_id,
-                super::identity::row_id(owner.exchange_id)?,
+                exchange_key.session_id,
+                super::identity::row_id(exchange_key.exchange_id)?,
                 expected_baseline,
                 id,
-                exchange.check_owner,
+                exchange.check_scope_id,
                 super::state_code::StateCode(exchange.state()),
                 completed_at_ms,
             ],
@@ -220,7 +237,7 @@ pub fn load_for_exchange(
     role: Role,
     expected_id: &str,
 ) -> Result<Option<CheckpointRecord>> {
-    let owner = ExchangeOwner {
+    let exchange_key = ExchangeKey {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     };
@@ -234,8 +251,8 @@ pub fn load_for_exchange(
                 "SELECT {column}, workspace_path FROM exchange WHERE session_id = ?1 AND id = ?2"
             ),
             params![
-                owner.session_id,
-                super::identity::row_id(owner.exchange_id)?
+                exchange_key.session_id,
+                super::identity::row_id(exchange_key.exchange_id)?
             ],
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
         )
@@ -250,7 +267,7 @@ pub fn load_for_exchange(
     load_manifest(
         connection,
         objects,
-        owner.session_id,
+        exchange_key.session_id,
         &checkpoint_id,
         &workspace,
     )
@@ -295,11 +312,11 @@ pub fn restore_repository<'a>(
     Ok(repository)
 }
 
-fn validate_owner<'exchange>(
+fn validate_exchange<'exchange>(
     connection: &Connection,
     exchange: &'exchange Exchange,
     checkpoint: &CheckpointRecord,
-) -> Result<ExchangeOwner<'exchange>> {
+) -> Result<ExchangeKey<'exchange>> {
     ensure!(
         !connection.is_autocommit(),
         "checkpoint capture requires a transaction"
@@ -309,7 +326,7 @@ fn validate_owner<'exchange>(
             && exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
         "checkpoint crosses exchange ownership"
     );
-    Ok(ExchangeOwner {
+    Ok(ExchangeKey {
         session_id: &exchange.session_id,
         exchange_id: &exchange.id,
     })

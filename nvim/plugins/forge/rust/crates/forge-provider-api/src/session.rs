@@ -1,4 +1,4 @@
-//! Provider-neutral requests and identities for retained conversations.
+//! Provider-neutral requests and identities for retained threads.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -127,7 +127,7 @@ pub struct SessionForkRequest {
 pub struct ForkOpenRequest {
     /// Choose the latest native history or an exact checkpoint.
     pub source: ForkSource,
-    /// Define the new durable conversation and retain its callback authority.
+    /// Define the new durable thread and retain its callback authority.
     pub target: SessionRequest,
 }
 
@@ -137,7 +137,7 @@ impl ForkOpenRequest {
         if self.target.thread_id.host_parts().is_err() {
             return Err(crate::ProviderError::failure(
                 crate::ProviderOperation::ThreadFork,
-                crate::ProviderFailureKind::WrongInvocation,
+                crate::ProviderErrorKind::WrongInvocation,
             ));
         }
         if !matches!(
@@ -146,7 +146,7 @@ impl ForkOpenRequest {
         ) {
             return Err(crate::ProviderError::failure(
                 crate::ProviderOperation::ThreadFork,
-                crate::ProviderFailureKind::Rejected,
+                crate::ProviderErrorKind::Rejected,
             ));
         }
         Ok(SessionForkRequest {
@@ -187,7 +187,7 @@ pub enum ForkSource {
 /// Prepare durable target history without creating a live host callback binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkTarget {
-    /// Independent host conversation reserved for the staged target history.
+    /// Independent host thread reserved for the staged target history.
     pub thread_id: crate::ThreadId,
     /// Workspace resolving the target's admitted resources.
     pub workspace: String,
@@ -203,13 +203,13 @@ pub struct ForkTarget {
 /// Temporary history excludes resume by construction and keeps generated work separate.
 #[derive(Clone)]
 pub struct SessionRequest {
-    /// Identify the host conversation before any native history is opened.
+    /// Identify the host thread before any native history is opened.
     pub thread_id: crate::ThreadId,
-    /// Distinguish persistent interactive, Background, and delegated conversations.
+    /// Distinguish persistent interactive, Background, and delegated threads.
     pub mode: SessionMode,
     /// Select the workspace used to resolve admitted resources.
     pub workspace: String,
-    /// Choose durable history or a fresh temporary conversation.
+    /// Choose durable history or a fresh temporary thread.
     pub history: SessionHistory,
     /// Apply one complete initial configuration.
     pub configuration: SessionConfiguration,
@@ -227,9 +227,9 @@ impl SessionRequest {
     /// Reject a thread identity the host could not have issued.
     pub fn validate_thread_owner(&self) -> Result<(), crate::ProviderError> {
         if self.thread_id.host_parts().is_err() {
-            return Err(crate::ProviderFailure::new(
+            return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::ThreadOpen,
-                crate::ProviderFailureKind::WrongInvocation,
+                crate::ProviderErrorKind::WrongInvocation,
             )
             .into());
         }
@@ -277,14 +277,14 @@ impl std::fmt::Debug for HostToolEndpoint {
     }
 }
 
-/// Identify the persistent conversation role independently of provider naming.
+/// Identify the persistent thread role independently of provider naming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionMode {
-    /// The user's retained foreground conversation.
+    /// The user's retained foreground thread.
     Interactive,
-    /// A retained background conversation with its own host owner; not temporary text work.
+    /// A retained background thread with its own host owner; not temporary text work.
     Background,
-    /// A delegated conversation with independent host ownership and callback authority.
+    /// A delegated thread with independent host ownership and callback authority.
     Child,
 }
 
@@ -294,7 +294,7 @@ pub struct ModelSelection {
     /// None explicitly selects the provider's default model.
     pub model: Option<String>,
     /// Explicit provider-default or selected normalized reasoning policy.
-    pub reasoning: crate::generation::ReasoningSelection,
+    pub reasoning: crate::ReasoningSelection,
     /// None explicitly selects the model's default context-window tier.
     pub context_window: Option<String>,
     /// Explicit normalized service policy, including standard service.
@@ -354,7 +354,7 @@ pub enum SessionHistory {
         /// Durable provider-issued history to resume, or None for new retained history.
         resume: Option<ProviderSessionId>,
     },
-    /// Create a fresh conversation separate from durable history.
+    /// Create a fresh thread separate from durable history.
     /// Adapters use native ephemeral history when supported. Native instructions and
     /// tools may remain available; access and approval policies still apply.
     Temporary,
@@ -570,16 +570,16 @@ pub struct PromptRequest {
     /// Identify the logical input for native correlation.
     pub submission_id: SubmissionId,
     /// Identify this immutable delivery attempt independently of logical input.
-    pub attempt_id: crate::DeliveryAttemptId,
+    pub attempt_id: crate::SendAttemptId,
     /// Carry this input's typed Harness content and the user's own words.
     pub input: crate::forge::TurnInput,
     /// Confirm tracked transport handoff independently of eventual native acceptance.
     /// Validate binding, scope, submission, and attempt before admission; confirm only after
     /// immutable configuration and cancellation/collection ownership are installed.
-    pub dispatch: crate::submission::DispatchReporter,
+    pub send: crate::submission::SendReporter,
     /// Carry previously saved input proven not to have reached the provider.
     pub recovered_inputs: Vec<RecoveredInput>,
-    /// Carry the standing sections that changed since this conversation last received them.
+    /// Carry the standing sections that changed since this thread last received them.
     /// [`Self::blocks`] renders them with the input's elements for the provider's channel.
     pub context: crate::forge::TurnContext,
     /// Carry files admitted and resolved by the host input owner.
@@ -605,12 +605,10 @@ impl PromptRequest {
 
     /// Reject normalized turn identities that do not belong to the admitted host scope.
     pub fn validate_turn_identity(&self) -> Result<(), crate::ProviderError> {
-        if self.thread_id != self.scope.thread_id
-            || self.scope.turn_id().as_ref() != Ok(&self.turn_id)
-        {
-            return Err(crate::ProviderFailure::new(
+        if !self.scope.matches_turn(&self.thread_id, &self.turn_id) {
+            return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
-                crate::ProviderFailureKind::WrongInvocation,
+                crate::ProviderErrorKind::WrongInvocation,
             )
             .into());
         }
@@ -647,7 +645,7 @@ impl PartialEq for PromptRequest {
             && self.submission_id == other.submission_id
             && self.attempt_id == other.attempt_id
             && self.input == other.input
-            && self.dispatch == other.dispatch
+            && self.send == other.send
             && self.recovered_inputs == other.recovered_inputs
             && self.context == other.context
             && self.attachments == other.attachments
@@ -664,25 +662,25 @@ impl Eq for PromptRequest {}
 /// binding-scoped SessionIdentity observation before host persistence relies on that identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionBinding {
-    /// Retain the host conversation identity independently of native history resolution.
+    /// Retain the host thread identity independently of native history resolution.
     pub thread_id: crate::ThreadId,
     /// Identify this exact live reader and callback generation.
     pub id: BindingId,
-    /// Identify persisted conversation history, when available.
+    /// Identify persisted thread history, when available.
     pub provider_session_id: Option<ProviderSessionId>,
 }
 
 /// Own steering input targeted at one exact active host invocation.
-/// Tracked delivery binds one attempt to the target invocation. Contextual notifications carry
+/// Tracked input binds one send attempt to the target invocation. Contextual notifications carry
 /// the invocation alone. The host decides whether to admit a new prompt after a rejected steer.
 #[derive(Clone)]
 pub struct SteeringRequest {
     /// Identify the original execution owner and invocation.
     pub scope: InvocationScope,
     /// Identify tracked input or a host-generated contextual notification.
-    pub delivery: SteeringDelivery,
+    pub source: SteeringSource,
     /// Report local transport handoff for a tracked steer.
-    pub dispatch: Option<crate::submission::DispatchReporter>,
+    pub send: Option<crate::submission::SendReporter>,
     /// Carry the steered input: the user's words, or a typed Harness input such as a question
     /// response, rendered with [`crate::forge::input_block`] and no standing context.
     pub input: crate::forge::TurnInput,
@@ -701,8 +699,8 @@ impl PartialEq for SteeringRequest {
     /// Compare the exact invocation, attempt authority, and independently delivered input.
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
-            && self.delivery == other.delivery
-            && self.dispatch == other.dispatch
+            && self.source == other.source
+            && self.send == other.send
             && self.input == other.input
             && self.attachments == other.attachments
     }
@@ -711,17 +709,17 @@ impl Eq for SteeringRequest {}
 
 /// Preserve the attempt identity for independently tracked steering.
 #[derive(Clone)]
-pub enum SteeringDelivery {
+pub enum SteeringSource {
     /// Deliver independently tracked user input under its immutable attempt receipt.
     Tracked {
-        /// Host callback bound to one immutable submission and delivery attempt.
+        /// Host callback bound to one immutable submission and send attempt.
         receipt: std::sync::Arc<dyn crate::submission::InputReceipt>,
     },
     /// Deliver a host contextual notification without fabricating a submission identity.
     Context,
 }
 
-impl PartialEq for SteeringDelivery {
+impl PartialEq for SteeringSource {
     /// Compare the live callback identity for tracked steering.
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -733,7 +731,7 @@ impl PartialEq for SteeringDelivery {
         }
     }
 }
-impl Eq for SteeringDelivery {}
+impl Eq for SteeringSource {}
 
 /// Confirm the exact class of input incorporated by a steering operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -743,11 +741,11 @@ pub enum SteeringAcceptance {
         /// Host-issued logical input accepted by the targeted invocation.
         submission_id: SubmissionId,
     },
-    /// Positive native delivery of an explicitly untracked contextual notification.
+    /// Positive native acceptance of an explicitly untracked contextual notification.
     Context,
 }
 
-impl SteeringDelivery {
+impl SteeringSource {
     /// Get the live attempt callback for independently tracked input.
     pub fn receipt(&self) -> Option<&std::sync::Arc<dyn crate::submission::InputReceipt>> {
         match self {
@@ -774,7 +772,7 @@ pub struct InputAcceptance {
 /// Describe a failure while publishing required host effects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HostEffectFailure {
+pub enum CallbackError {
     /// The host rejected an effect before applying it.
     Rejected,
     /// The host could not establish whether the effect was applied.
@@ -783,7 +781,7 @@ pub enum HostEffectFailure {
     Retired,
 }
 
-impl std::fmt::Display for HostEffectFailure {
+impl std::fmt::Display for CallbackError {
     /// Describe the host publication failure without exposing host internals.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -794,7 +792,7 @@ impl std::fmt::Display for HostEffectFailure {
     }
 }
 
-impl std::error::Error for HostEffectFailure {}
+impl std::error::Error for CallbackError {}
 
 /// Own opaque adapter-issued evidence scoped to its history, logical input, and delivery attempt.
 /// Persist required evidence for post-binding recovery and return it only to its issuing adapter.

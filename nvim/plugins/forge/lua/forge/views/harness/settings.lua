@@ -27,10 +27,10 @@ local configuration_field_description = {
   ["ask-model"] = "Model used for Ask requests when Override is enabled.",
   ["ask-thinking"] = "How much reasoning the Ask model uses.",
   ["ask-speed"] = "Service tier for Ask requests.",
-  ["commit-provider"] = "Provider for one-shot tasks, independent of this chat.",
-  ["commit-model"] = "Used for one-shot tasks such as generating commit messages, PR descriptions, and session names.",
-  ["commit-thinking"] = "Reasoning effort for one-shot generation.",
-  ["commit-speed"] = "Service tier for one-shot generation.",
+  ["utility-provider"] = "Provider for one-shot tasks, independent of this chat.",
+  ["utility-model"] = "Used for one-shot tasks such as generating commit messages, PR descriptions, and session names.",
+  ["utility-thinking"] = "Reasoning effort for one-shot generation.",
+  ["utility-speed"] = "Service tier for one-shot generation.",
   ["background-provider"] = "Provider reserved for persistent background requests, independent of this chat.",
   ["background-model"] = "Used for background requests.",
   ["background-thinking"] = "How much reasoning the background model uses.",
@@ -59,7 +59,7 @@ local configuration_field_description = {
 
 --- Partition settings into category pages, keeping only compound values in one row.
 ---@param row_list table[]
----@param provider_features ForgeProviderFeatureController
+---@param provider_features ForgeProviderFeatures
 ---@return ForgePickerPage[]
 local function configuration_pages(row_list, provider_features)
   local page_list, page_by_category = {}, {}
@@ -445,12 +445,12 @@ function M.open_scoped(state, host, resume_state, defaults)
     local active = vim.deepcopy(assert(state.session))
     local category_index = resume_state and resume_state.category_index or 1
     local build_spec
-    local commit_config
+    local utility_config
     local background_config
     local current
     local load_scope
     --- Main and Ask model choices come from the configured session's provider catalog, never from
-    --- the Background controller, whose failures concern only the Background rows.
+    --- the Background settings, whose failures concern only those rows.
     ---@type {model_list?: ForgeHarnessModel[], failure?: string}
     local main_catalog = {}
     local return_state = resume_state
@@ -524,8 +524,8 @@ function M.open_scoped(state, host, resume_state, defaults)
         configure_ask(selection)
         return
       end
-      if id:match("^commit%-") and commit_config and commit_config:change(id, direction or 1) then return end
-      if id:match("^background%-") and background_config and background_config:change(id, direction or 1) then return end
+      if utility_config and utility_config:change(id, direction or 1) then return end
+      if background_config and background_config:change(id, direction or 1) then return end
       if id == "approval_timeout" or id == "tool_timeout" then
         configure({ [id] = duration.change(active[id], direction or 1) })
         return
@@ -593,8 +593,8 @@ function M.open_scoped(state, host, resume_state, defaults)
       function() if not loading then picker.update(build_spec()) end end)
     local function activate(id)
       return_state = capture()
-      if commit_config and id:match("^commit%-") and commit_config:open(id) then return end
-      if background_config and id:match("^background%-") and background_config:open(id) then return end
+      if utility_config and utility_config:open(id) then return end
+      if background_config and background_config:open(id) then return end
       if id == "ask-model" then
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = main_catalog.model_list or {},
@@ -613,10 +613,10 @@ function M.open_scoped(state, host, resume_state, defaults)
     build_spec = function()
       local policy = access.policy(active)
       local supported = access.supports_sandbox(active, state.capability)
-      local commit = commit_config and commit_config:fields() or {}
+      local utility = utility_config and utility_config:fields() or {}
       local background = background_config and background_config:fields() or {}
-      local commit_fields = { commit.provider, commit.model, commit.thinking }
-      if commit.speed then commit_fields[#commit_fields + 1] = commit.speed end
+      local utility_fields = { utility.provider, utility.model, utility.thinking }
+      if utility.speed then utility_fields[#utility_fields + 1] = utility.speed end
       local background_fields = { background.provider, background.model, background.thinking }
       if background.speed then background_fields[#background_fields + 1] = background.speed end
       local capability = state.capability or {}
@@ -682,7 +682,7 @@ function M.open_scoped(state, host, resume_state, defaults)
                 not ask.model and (not capability.model_selection and "Model selection is unavailable for this provider" or catalog_disabled) or nil),
             }),
             row("models", "ask-model", "Ask model", "Model", ask_fields),
-            row("models", "commit-model", "Utility model", "Model", commit_fields),
+            row("models", "utility-model", "Utility model", "Model", utility_fields),
             row("models", "background-model", "Background model", "Model", background_fields),
             row("workflow", "check-execution", "Checks", "Execution", {
               field("shell", "choice", active.shell == "nushell" and "Nushell" or "System", "Shell"),
@@ -758,7 +758,7 @@ function M.open_scoped(state, host, resume_state, defaults)
         picker.update(build_spec())
       end
       local function model_provider(id)
-        if vim.startswith(id, "commit-") then return commit_config and commit_config:provider() end
+        if vim.startswith(id, "utility-") then return utility_config and utility_config:provider() end
         if vim.startswith(id, "background-") then return background_config and background_config:provider() end
       end
       local category = category_pages[category_index]
@@ -883,9 +883,9 @@ function M.open_scoped(state, host, resume_state, defaults)
           if not loading and picker.is_open("harness-config") then picker.update(build_spec()) end
         end,
       }
-      local generation = require("forge.views.harness.background_configuration")
-      local background = generation.new(options)
-      local utility = generation.new(vim.tbl_extend("force", options, { purpose = "commit" }))
+      local background_models = require("forge.views.harness.background_configuration")
+      local background = background_models.new(options)
+      local utility = background_models.new(vim.tbl_extend("force", options, { purpose = "utility" }))
       local main_models, main_failure, capability
       local remaining = 3
       local function complete()
@@ -896,7 +896,7 @@ function M.open_scoped(state, host, resume_state, defaults)
         active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
         main_catalog.model_list, main_catalog.failure = main_models, main_failure
         if capability then state.capability = capability end
-        background_config, commit_config = background, utility
+        background_config, utility_config = background, utility
         if initial then
           picker.open(build_spec())
           provider_features.load()

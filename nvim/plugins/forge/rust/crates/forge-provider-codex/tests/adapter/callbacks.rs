@@ -1,9 +1,9 @@
 //! Drive native callbacks on the same connection as ordinary turn observations.
 use super::*;
-use forge_provider_api::{ItemCompletion, ItemEvent, agent::AgentProfile, tool::ToolOutcome};
+use forge_provider_api::{FinishedItem, ItemEvent, agent::AgentProfile, tool::ToolOutcome};
 
 #[tokio::test]
-async fn unsupported_user_input_returns_an_error_and_allows_turn_completion() {
+async fn unsupported_user_input_returns_an_error_and_allows_turn_result() {
     let (provider, session, mut events, mut socket) = open_durable().await;
     start(&provider, &session, &mut socket, request(&session), "atlas").await;
     send(&mut socket, peer::request_user_input(71, "atlas")).await;
@@ -11,7 +11,7 @@ async fn unsupported_user_input_returns_an_error_and_allows_turn_completion() {
     assert_eq!(reply.id, Some(71));
     assert!(reply.error.is_some());
     send(&mut socket, completed("atlas", "completed")).await;
-    let (warnings, result) = turns::warnings_and_completion(&mut events).await;
+    let (warnings, result) = turns::warnings_and_result(&mut events).await;
     assert!(matches!(warnings.as_slice(), [warning]
         if warning.severity == forge_provider_api::ProviderNoticeSeverity::Error));
     assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
@@ -41,7 +41,7 @@ async fn mcp_elicitation_rejects_interactive_forms_and_keeps_approval_only_reque
     let reply: ApprovalReply = serde_json::from_str(reply.to_text().unwrap()).unwrap();
     assert_eq!(reply.result.action, "decline");
     send(&mut socket, completed("atlas", "completed")).await;
-    let (warnings, result) = turns::warnings_and_completion(&mut events).await;
+    let (warnings, result) = turns::warnings_and_result(&mut events).await;
     assert_eq!(warnings.len(), 2);
     assert!(warnings.iter().all(|warning| warning.severity == forge_provider_api::ProviderNoticeSeverity::Error));
     assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
@@ -63,9 +63,9 @@ async fn guardian_review_clears_status_and_explains_the_declined_tool() {
         match events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Status(status), .. } => pauses.push(status),
             ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+                event: ItemEvent::Completed(FinishedItem::CommandExecution(snapshot)),
                 ..
-            } => denial = Some(completion.outcome),
+            } => denial = Some(snapshot.outcome),
             ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(_), .. } => break,
             _ => {}
         }
@@ -114,7 +114,7 @@ impl ProviderTools for UnreachableChildCallbacks {
         panic!("native child must never reach the root callback");
     }
 
-    async fn call_observed_child(
+    async fn call_child_tool(
         &self,
         parent: &forge_provider_api::InvocationScope,
         child: &forge_provider_api::TurnAddress,
@@ -200,7 +200,7 @@ async fn v2_ignores_profile_metadata_for_another_parent() {
 }
 
 #[tokio::test]
-async fn v2_child_completion_does_not_wait_for_profile_metadata() {
+async fn v2_child_result_does_not_wait_for_profile_metadata() {
     observe_role_settings(RoleEvidence::Withheld).await;
 }
 
@@ -369,7 +369,7 @@ async fn shared_server_routes_child_callbacks_once() {
     };
     let (stopped, ()) = tokio::join!(stopping, peer);
     stopped.unwrap();
-    assert!(matches!(completion(&mut sibling_events).await.outcome(), TurnOutcome::Interrupted));
+    assert!(matches!(turn_result(&mut sibling_events).await.outcome(), TurnOutcome::Interrupted));
     provider.thread_close(context(), &sibling.binding.id).await.unwrap();
 
     send(&mut socket, tool_call(107, "sounder", "soundings", "fourth", "survey")).await;
@@ -684,7 +684,7 @@ async fn v2_recovers_only_the_linked_persistent_child_answer() {
 }
 
 #[tokio::test]
-async fn v2_parent_completion_does_not_wait_for_child_history() {
+async fn v2_parent_result_does_not_wait_for_child_history() {
     assert!(survey_replies(None).await.is_empty());
 }
 
@@ -762,7 +762,7 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
             }
             ProviderEvent::Item {
                 thread_id,
-                event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)), ..
+                event: ItemEvent::Completed(FinishedItem::AgentMessage(message)), ..
             } => {
                 assert_ne!(thread_id, session.binding.thread_id);
                 answers.push(message.text.as_ref().clone());
@@ -779,7 +779,7 @@ async fn survey_replies(parent_thread_id: Option<&'static str>) -> Vec<String> {
     if parent_thread_id.is_some() {
         send(&mut socket, completed("bay", "completed")).await;
     }
-    assert!(matches!(completion(&mut events).await.outcome(), TurnOutcome::Completed { .. }));
+    assert!(matches!(turn_result(&mut events).await.outcome(), TurnOutcome::Completed { .. }));
     assert_eq!(missing_reply, parent_thread_id == Some("another-parent"));
     provider.shutdown(context()).await.unwrap();
     answers
@@ -882,9 +882,9 @@ async fn command_results(
     loop {
         match events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+                event: ItemEvent::Completed(FinishedItem::CommandExecution(snapshot)),
                 ..
-            } => results.push(completion.outcome),
+            } => results.push(snapshot.outcome),
             ProviderEvent::Turn {
                 event: forge_provider_api::TurnEvent::Completed(_),
                 ..
@@ -982,11 +982,11 @@ async fn file_changes(
     loop {
         match events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Item {
-                event: ItemEvent::Completed(ItemCompletion::FileChange(completion)),
+                event: ItemEvent::Completed(FinishedItem::FileChange(snapshot)),
                 ..
             } => {
-                super::completion(events).await;
-                return completion.changes;
+                super::turn_result(events).await;
+                return snapshot.changes;
             }
             ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(_), .. } => {
                 panic!("missing file change")

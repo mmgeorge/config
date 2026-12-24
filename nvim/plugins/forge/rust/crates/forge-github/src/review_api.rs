@@ -9,7 +9,7 @@ mod record;
 pub use record::*;
 
 use crate::model::GithubRepositoryId;
-use crate::remote::{GithubRemote, RemoteFailure};
+use crate::remote::{GithubRemote, RemoteError};
 use crate::service::GithubService;
 
 pub const REVIEW_PAGE_SIZE: usize = 100;
@@ -71,7 +71,7 @@ pub trait GithubReviewRemote: GithubRemote {
     fn read_review(
         &self,
         request: ReviewReadRequest,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewPage, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewPage, RemoteError>> + Send + '_>>;
 }
 
 impl ReviewReadRequest {

@@ -1,7 +1,7 @@
 use crate::error::{Context, Result};
 use crate::{
-    session::HarnessSession,
-    session::{ConversationSection, Exchange},
+    session::SessionInfo,
+    session::Exchange,
 };
 use std::path::{Path, PathBuf};
 
@@ -27,33 +27,30 @@ impl SessionReader {
 
     pub(crate) fn sessions(
         &self,
-        mut visit: impl FnMut(HarnessSession) -> Result<()>,
+        mut visit: impl FnMut(SessionInfo) -> Result<()>,
     ) -> Result<()> {
-        for session in super::event_store::session::list_unowned(&self.connection)? {
+        for session in super::session::list_saved_sessions(&self.connection)? {
             visit(session)?;
         }
         Ok(())
     }
 
-    pub(crate) fn session(&self, id: &str) -> Result<HarnessSession> {
-        super::event_store::session::load_projection(&self.connection, id, None)?
+    pub(crate) fn session(&self, id: &str) -> Result<SessionInfo> {
+        super::session::load(&self.connection, id, None)?
             .context("session does not exist")
     }
 
     /// Visit each exchange under its durable identity.
     pub(crate) fn exchanges(
         &self,
-        session: &HarnessSession,
-        mut visit: impl FnMut(ConversationSection<'_>) -> Result<()>,
+        session: &SessionInfo,
+        mut visit: impl FnMut(&Exchange) -> Result<()>,
     ) -> Result<()> {
         forge_history::inspection::exchanges(
             &self.connection,
             &self.root,
             &session.id,
-            |exchange| {
-                visit(ConversationSection::whole(exchange))
-                    .map_err(forge_history::StorageError::from)
-            },
+            |exchange| visit(exchange).map_err(forge_history::StorageError::from),
         )
         .map_err(crate::HarnessError::from)
     }

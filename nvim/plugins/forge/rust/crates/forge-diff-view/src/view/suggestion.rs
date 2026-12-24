@@ -10,7 +10,7 @@ use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_markdown::markdown::RenderedMarkdown;
 use forge_markdown::suggestion::{SuggestionEdit, SuggestionTarget};
 
-use super::paging::ComparisonProjection;
+use super::paging::ComparisonPager;
 use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
@@ -120,9 +120,9 @@ impl Preview {
             .analyze_one(priority)
             .await
             .map_err(|_| ContractError("suggestion comparison failed"))?;
-        let projection =
-            ComparisonProjection::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
-        let stream = SuggestionPages::from_projection(edit, id, projection)?;
+        let pager =
+            ComparisonPager::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
+        let stream = SuggestionPages::from_pager(edit, id, pager)?;
         Ok(Self::Ready(Box::new(stream)))
     }
 
@@ -134,7 +134,7 @@ impl Preview {
         pages: usize,
     ) -> Result<Option<SuggestionPages>, ContractError> {
         let status = match self {
-            Self::Ready(stream) => return project(rendered, target, Some(stream), pages),
+            Self::Ready(stream) => return embed_preview(rendered, target, Some(stream), pages),
             Self::Applied => "Diff applied",
             Self::Outdated => "Suggestion outdated",
         };
@@ -170,7 +170,7 @@ fn locate(lines: &[&str], selection: &[String], expected: usize) -> Option<usize
 }
 
 /// Embed a completed reply's validated replacement at its Markdown fence.
-pub fn project(
+pub fn embed_preview(
     rendered: &mut RenderedMarkdown,
     target: &SuggestionTarget,
     retained: Option<&SuggestionPages>,
@@ -178,7 +178,7 @@ pub fn project(
 ) -> Result<Option<SuggestionPages>, ContractError> {
     let mut prepared = None;
     let mut headings = Vec::new();
-    forge_markdown::suggestion::project(rendered, target, |edit, id| {
+    forge_markdown::suggestion::embed_preview(rendered, target, |edit, id| {
         let mut stream = match retained {
             Some(stream) if stream.id == *id && *stream.edit == *edit => stream.clone(),
             Some(_) => return Err(ContractError("suggestion evidence changed")),
@@ -202,7 +202,7 @@ pub fn project(
     })?;
     if let Some(preview) = &rendered.suggestion {
         if let Some(stream) = &prepared
-            && stream.projection.more()
+            && stream.pager.more()
         {
             rendered
                 .block
@@ -249,12 +249,12 @@ pub fn project(
     Ok(prepared)
 }
 
-/// A reply owns its immutable edit and the cursor following the last delivered page.
+/// A reply owns its immutable edit and the cursor following the last page.
 #[derive(Clone)]
 pub struct SuggestionPages {
     id: TargetId,
     edit: Arc<SuggestionEdit>,
-    projection: ComparisonProjection,
+    pager: ComparisonPager,
     blocks: Vec<Arc<[BufferBlock]>>,
 }
 
@@ -276,20 +276,20 @@ impl SuggestionPages {
                     .chain(&original[end + 1..]),
             )?,
         );
-        let projection = ComparisonProjection::new(BlockId(id.0.clone()), source, line_offset)?;
-        Self::from_projection(edit, id, projection)
+        let pager = ComparisonPager::new(BlockId(id.0.clone()), source, line_offset)?;
+        Self::from_pager(edit, id, pager)
     }
 
-    fn from_projection(
+    fn from_pager(
         edit: &SuggestionEdit,
         id: &TargetId,
-        projection: ComparisonProjection,
+        pager: ComparisonPager,
     ) -> Result<Self, ContractError> {
         Ok(Self {
             id: id.clone(),
             edit: Arc::new(edit.clone()),
-            blocks: vec![Arc::from([projection.heading(&edit.path)?])],
-            projection,
+            blocks: vec![Arc::from([pager.heading(&edit.path)?])],
+            pager,
         })
     }
 
@@ -300,8 +300,8 @@ impl SuggestionPages {
 
     /// Advance only the private successor, preserving the last published extent on failure.
     pub fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
-        while self.pages() < pages && self.projection.more() {
-            if let Some(blocks) = self.projection.prepare(super::page_limits())? {
+        while self.pages() < pages && self.pager.more() {
+            if let Some(blocks) = self.pager.prepare(super::page_limits())? {
                 self.blocks.push(blocks.into());
             }
         }

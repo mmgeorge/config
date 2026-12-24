@@ -39,7 +39,7 @@ async fn async_worker_reports_paired_command_launch_failure() {
     );
 }
 
-/// Reject a single-thread runtime before replacing or dispatching the caller's command.
+/// Reject a single-thread runtime before replacing or starting the caller's command.
 #[tokio::test]
 async fn single_thread_runtime_rejects_native_command_without_panicking() {
     let directory = tempfile::tempdir().unwrap();

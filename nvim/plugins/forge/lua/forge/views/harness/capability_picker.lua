@@ -136,7 +136,7 @@ local function report(manifest)
 end
 
 ---Fetch only when entering the page. Picking another row reuses the same snapshot.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param current fun(): boolean
 ---@param changed fun()
 function M.new(state, current, changed)
@@ -147,12 +147,12 @@ function M.new(state, current, changed)
   local page = {
     id = "capabilities", title = "Capabilities", inspect_only = true, option_list = {}, empty_text = "",
   }
-  local controller = {}
+  local capabilities = {}
 
-  function controller.page() return page end
+  function capabilities.page() return page end
 
   ---@param context ForgePickerSelectionContext
-  function controller.on_change(context)
+  function capabilities.on_change(context)
     local selected = context.page.id == page.id
     if selected == visible then return end
     visible = selected
@@ -188,21 +188,21 @@ function M.new(state, current, changed)
     end))
   end
 
-  return controller
+  return capabilities
 end
 
 ---@param host table
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.open(host, state)
   local disposed = false
-  local controller
+  local capabilities
   local function spec()
     return {
-      owner = "harness-capabilities", host = host, page_list = { controller.page() },
-      on_change = controller.on_change, on_dispose = function() disposed = true end,
+      owner = "harness-capabilities", host = host, page_list = { capabilities.page() },
+      on_change = capabilities.on_change, on_dispose = function() disposed = true end,
     }
   end
-  controller = M.new(state, function() return not disposed end, function() picker.update(spec()) end)
+  capabilities = M.new(state, function() return not disposed end, function() picker.update(spec()) end)
   picker.open(spec())
 end
 

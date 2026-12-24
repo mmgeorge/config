@@ -25,7 +25,7 @@ pub(crate) fn resolve(context: &ComparisonContext<'_>, state: &mut ComparisonSta
     let exact = moves(context, state)?;
     extractions(context, state)?;
     blocks::resolve(context, state)?;
-    exact::project(context, state, exact)?;
+    exact::apply_transfers(context, state, exact)?;
     displaced::resolve(context, state)?;
     renames(context, state)
 }
@@ -94,7 +94,7 @@ fn renames(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Resu
         context.check()?;
         if !references.intersects(hunk.old_lines.clone(), hunk.new_lines.clone()) { continue; }
         if !hunk.old_lines.is_empty() && !hunk.new_lines.is_empty() {
-            crate::rename::project(&state.raw, index, &references, &mut state.decisions.hunks[index]);
+            crate::rename::refine_references(&state.raw, index, &references, &mut state.decisions.hunks[index]);
         }
         for (i, side, lines, bytes, text) in [(0, Old, &hunk.old_lines, &hunk.old_bytes, old),
             (1, New, &hunk.new_lines, &hunk.new_bytes, new)] {

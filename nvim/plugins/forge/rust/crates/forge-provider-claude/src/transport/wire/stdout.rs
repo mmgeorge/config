@@ -324,7 +324,7 @@ pub(crate) enum ToolUseResult {
 /// The end of one CLI turn, which begins when a queued user input starts.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ResultFrame {
-    /// Cumulative estimated conversation cost, when the CLI reports a number.
+    /// Cumulative estimated thread cost, when the CLI reports a number.
     #[serde(default, deserialize_with = "super::optional_field")]
     pub total_cost_usd: Option<f64>,
     pub subtype: String,
@@ -577,7 +577,7 @@ pub(crate) struct CommandLifecycleFrame {
 pub(crate) enum CommandState {
     /// The CLI received the command and queued it.
     Queued,
-    /// The command entered the conversation, either starting a turn or joining the running one.
+    /// The command entered the thread, either starting a turn or joining the running one.
     Started,
     /// The turn that consumed the command finished.
     Completed,
@@ -798,7 +798,7 @@ pub(crate) struct ApiRetryFrame {
     pub max_retries: Option<u64>,
 }
 
-/// An informational notice attached to the conversation.
+/// An informational notice attached to the thread.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct InformationalFrame {
     #[serde(default)]

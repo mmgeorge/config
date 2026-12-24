@@ -10,14 +10,14 @@ use tools::{
 };
 
 /// Track dispatch separately from acceptance, including terminal-only acknowledgments.
-enum PromptDelivery {
+enum PromptState {
     Preparing,
     Dispatched,
     Accepted,
 }
 
 struct PromptProgress {
-    delivery: PromptDelivery,
+    prompt_state: PromptState,
     start: NativeTurnStart,
     covered: Vec<CoveredInput>,
 }
@@ -32,7 +32,7 @@ pub(super) async fn run_prompt(
     start: NativeTurnStart,
 ) -> Result<(), ProviderError> {
     let mut progress = PromptProgress {
-        delivery: PromptDelivery::Preparing,
+        prompt_state: PromptState::Preparing,
         start,
         covered: request.input_coverage(),
     };
@@ -64,14 +64,14 @@ async fn run_prompt_inner(
 ) -> Result<(), ProviderError> {
     let _operation = session.operation.lock().await;
     if *cancelled.borrow() {
-        return Err(reject_before_dispatch(&request.receipt, ProviderError::Cancelled).await);
+        return Err(reject_before_send(&request.receipt, ProviderError::Cancelled).await);
     }
 
     control
         .submitted_inputs
         .lock()
         .unwrap()
-        .entry(session.owner.clone())
+        .entry(session.thread_id.clone())
         .or_default()
         .push(testing::TestSubmittedInput {
             turn_id: request.turn_id.clone(),
@@ -83,7 +83,7 @@ async fn run_prompt_inner(
                 .map(|attachment| attachment.path.clone())
                 .collect(),
         });
-    let owner = session.owner.clone();
+    let thread_id = session.thread_id.clone();
     let scope = request.scope.clone();
     let sink = session.sink.invocation_sink(&scope)?.activity_writer();
     let token = RecoveryToken::new(
@@ -100,7 +100,7 @@ async fn run_prompt_inner(
         )
         .into_bytes(),
     )
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
+    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown))?;
     request
         .receipt
         .clone()
@@ -108,8 +108,8 @@ async fn run_prompt_inner(
         .await
         .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
     ensure_open(&session, ProviderOperation::TurnStart)?;
-    request.dispatch.confirm();
-    progress.delivery = PromptDelivery::Dispatched;
+    request.send.confirm();
+    progress.prompt_state = PromptState::Dispatched;
     let timing = script
         .as_ref()
         .map(|script| script.acceptance)
@@ -125,16 +125,16 @@ async fn run_prompt_inner(
         thread_id: request.thread_id.clone(),
         turn_id: request.turn_id.clone(),
     };
-    progress.start.observed(now_ms()).await?;
+    progress.start.publish_started(now_ms()).await?;
     if let Some(model_id) = session.invocation_model.lock().await.clone() {
         sink.send_wait(AdapterActivity::Turn {
             thread_id: turn.thread_id.clone(),
             turn_id: turn.turn_id.clone(),
             event: TurnMetadataEvent::ModelResolved(ResolvedModel {
                 model_id: ModelId::new(model_id).map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                 })?,
-                observed_at_ms: now_ms(),
+                confirmed_at_ms: now_ms(),
             }),
         })
         .await?;
@@ -173,7 +173,7 @@ async fn run_prompt_inner(
         *session.collection_barrier.lock().await = Some(id.clone());
     }
     let hold = tokio::select! {
-        result = control.arrive(&owner, request.execution, prompt.clone()) => result,
+        result = control.arrive(&thread_id, request.execution, prompt.clone()) => result,
         _ = cancelled.wait_for(|value| *value) => Err(ProviderError::Cancelled),
     };
     let steering = {
@@ -183,9 +183,9 @@ async fn run_prompt_inner(
             .filter(|active| active.scope == scope)
             .ok_or_else(|| {
                 ProviderError::from(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     )
                     .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
                 )
@@ -340,7 +340,7 @@ async fn run_prompt_inner(
                 })
                 .await?;
             }
-            TestPromptStep::MessageCompletion { item, content } => {
+            TestPromptStep::MessageSnapshot { item, content } => {
                 let (item_id, text) = streamed
                     .remove(&item)
                     .ok_or_else(scripted_message_failure)?;
@@ -353,7 +353,7 @@ async fn run_prompt_inner(
                     ItemEvent::Message {
                         event: MessageItemEvent::Classified(MessageClassification::Known(role)),
                     },
-                    ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
+                    ItemEvent::Completed(FinishedItem::AgentMessage(MessageSnapshot {
                         text: text.into(),
                         outcome: MessageOutcome::Completed,
                     })),
@@ -368,9 +368,9 @@ async fn run_prompt_inner(
                 }
             }
             TestPromptStep::Barrier { id } => {
-                let hold = control.find(&owner, &id)?;
+                let hold = control.find(&thread_id, &id)?;
                 let result = tokio::select! {
-                    result = control.arrive_hold(hold, &owner, request.execution, prompt.clone()) => result,
+                    result = control.arrive_hold(hold, &thread_id, request.execution, prompt.clone()) => result,
                     _ = cancelled.wait_for(|value| *value) => Err(ProviderError::Cancelled),
                 };
                 if let Err(error) = result {
@@ -418,17 +418,17 @@ async fn run_prompt_inner(
                         classification: MessageClassification::Known(AgentMessageRole::Response),
                     }),
                 };
-                let completion = MessageCompletion {
+                let snapshot = MessageSnapshot {
                     text,
                     outcome: MessageOutcome::Completed,
                 };
-                let completion = match content {
+                let snapshot = match content {
                     TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Full)
                     | TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary) => {
-                        ItemCompletion::Reasoning(completion)
+                        FinishedItem::Reasoning(snapshot)
                     }
                     TestMessageContent::Commentary | TestMessageContent::Response => {
-                        ItemCompletion::AgentMessage(completion)
+                        FinishedItem::AgentMessage(snapshot)
                     }
                 };
                 sink.send_wait(AdapterActivity::Item {
@@ -442,7 +442,7 @@ async fn run_prompt_inner(
                     thread_id: turn.thread_id.clone(),
                     turn_id: turn.turn_id.clone(),
                     item_id,
-                    event: ItemEvent::Completed(completion),
+                    event: ItemEvent::Completed(snapshot),
                 })
                 .await?;
             }
@@ -565,7 +565,7 @@ async fn run_prompt_inner(
                     thread_id: turn.thread_id.clone(),
                     turn_id: turn.turn_id.clone(),
                     item_id,
-                    event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+                    event: ItemEvent::Completed(FinishedItem::ToolCall(ToolSnapshot {
                         outcome: ToolOutcome::Succeeded,
                         descriptor: None,
                         output: None,
@@ -598,16 +598,16 @@ async fn run_prompt_inner(
                         }
                     }
                     forge_provider_api::testing::TestToolEvent::Completed { outcome } => {
-                        let completion = ToolCompletion {
+                        let snapshot = ToolSnapshot {
                             outcome,
                             descriptor: None,
                             output: None,
                             changes: ProviderChangeSet::default(),
                         };
                         ItemEvent::Completed(if command_items.contains(&id) {
-                            ItemCompletion::CommandExecution(completion)
+                            FinishedItem::CommandExecution(snapshot)
                         } else {
-                            ItemCompletion::ToolCall(completion)
+                            FinishedItem::ToolCall(snapshot)
                         })
                     }
                 };
@@ -624,7 +624,7 @@ async fn run_prompt_inner(
     let (outcome, failure) = match script.terminal {
         TestPromptTerminal::Completed => (
             TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
             },
             None,
         ),
@@ -662,7 +662,7 @@ async fn accept_prompt(
     accepted: &mut Option<tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>>,
     progress: &mut PromptProgress,
 ) -> Result<(), ProviderError> {
-    if matches!(progress.delivery, PromptDelivery::Accepted) {
+    if matches!(progress.prompt_state, PromptState::Accepted) {
         return Ok(());
     }
     let provider_session_id = session
@@ -679,9 +679,9 @@ async fn accept_prompt(
         )
         .into_bytes(),
     )
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
+    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown))?;
     if let Some(history) = &session.binding.provider_session_id {
-        session.receipts.lock().await.insert(
+        session.accepted_inputs.lock().await.insert(
             (request.submission_id.clone(), request.attempt_id.clone()),
             history.clone(),
         );
@@ -691,7 +691,7 @@ async fn accept_prompt(
         .clone()
         .record_accepted(Some(receipt))
         .await?;
-    progress.delivery = PromptDelivery::Accepted;
+    progress.prompt_state = PromptState::Accepted;
     let acceptance = InputAcceptance {
         submission_id: request.submission_id.clone(),
     };
@@ -709,7 +709,7 @@ async fn retain_terminal(
     _address: Option<TurnAddress>,
     outcome: TurnOutcome,
     covered: &[CoveredInput],
-    scripted_failure: Option<(ProviderFailureKind, Option<String>)>,
+    scripted_failure: Option<(ProviderErrorKind, Option<String>)>,
 ) -> Result<(), ProviderError> {
     if matches!(outcome, TurnOutcome::Interrupted) {
         *session.cancelled_submission.lock().await =
@@ -721,7 +721,7 @@ async fn retain_terminal(
     *session.history_boundary.lock().await = checkpoint.clone();
     if let Some(checkpoint) = &checkpoint {
         let mut histories = session.control.histories.lock().unwrap();
-        let history = histories.entry(session.owner.clone()).or_default();
+        let history = histories.entry(session.thread_id.clone()).or_default();
         if history.last() != Some(checkpoint) {
             history.push(checkpoint.clone());
         }
@@ -729,7 +729,7 @@ async fn retain_terminal(
     let (outcome, message) = match (outcome, scripted_failure) {
         (TurnOutcome::Failed { error, retry }, Some((kind, message))) => (
             TurnOutcome::Failed {
-                error: ProviderFailure::new(error.operation(), kind)
+                error: ProviderOperationError::new(error.operation(), kind)
                     .at_phase(error.phase(), error.disposition()),
                 retry,
             },
@@ -752,7 +752,7 @@ async fn retain_terminal(
             vec![],
             checkpoint,
         )
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?
         .with_failure_message(message),
     );
     Ok(())
@@ -761,5 +761,5 @@ async fn retain_terminal(
 /// Reject a scripted message step that names no started message, restarts one, or classifies
 /// prose as reasoning.
 fn scripted_message_failure() -> ProviderError {
-    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).into()
+    ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).into()
 }

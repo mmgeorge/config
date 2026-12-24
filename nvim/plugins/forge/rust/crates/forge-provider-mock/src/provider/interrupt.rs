@@ -28,14 +28,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::TurnInterrupt);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -56,7 +51,7 @@ impl MockProvider {
             Err(ProviderError::Failure { failure: cause, .. })
                 if matches!(
                     cause.kind(),
-                    ProviderFailureKind::SessionMissing | ProviderFailureKind::BindingClosed
+                    ProviderErrorKind::SessionMissing | ProviderErrorKind::BindingClosed
                 ) =>
             {
                 return Ok(());
@@ -86,17 +81,17 @@ impl MockProvider {
         }
     }
 
-    /// Hold an interrupt of a binding whose owner asked for unsettled interrupts.
+    /// Wait on an interrupt a test has held for this binding's thread.
     ///
     /// A held interrupt answers only once termination has removed its binding, as a killed
     /// process ends the requests still waiting on it.
     async fn hold_interrupt(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let Some(owner) = self
+        let Some(thread_id) = self
             .bindings
             .lock()
             .await
             .get(binding)
-            .map(|session| session.owner.clone())
+            .map(|session| session.thread_id.clone())
         else {
             return Ok(());
         };
@@ -104,7 +99,7 @@ impl MockProvider {
             .control
             .held_interrupt
             .lock_unpoisoned()
-            .contains(&owner)
+            .contains(&thread_id)
         {
             return Ok(());
         }
@@ -115,7 +110,7 @@ impl MockProvider {
             if !self.bindings.lock().await.contains_key(binding) {
                 return Err(failure(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             terminated.await;
@@ -129,7 +124,7 @@ impl MockProvider {
         binding: &BindingId,
         request: CancelRequest,
     ) -> Result<TurnInterruptResult, ProviderError> {
-        operation.dispatch(ProviderOperation::TurnInterrupt)?;
+        operation.start(ProviderOperation::TurnInterrupt)?;
         let scope = request.scope.clone();
         self.hold_interrupt(binding).await?;
         self.cancel_exact(binding, request).await?;
@@ -139,13 +134,8 @@ impl MockProvider {
         Ok(TurnInterruptResult {
             withdrawn: None,
             operation_id: operation.context.id().clone(),
-            thread_id: scope.thread_id.clone(),
-            turn_id: scope.turn_id().map_err(|_| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?,
+            thread_id: scope.thread_id,
+            turn_id: scope.turn_id,
             watermark: session.sink.watermark(),
         })
     }
@@ -178,7 +168,7 @@ impl MockProvider {
                 .ok_or_else(|| {
                     failure(
                         ProviderOperation::TurnInterrupt,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     )
                 })?;
             invocation.cancelled.send_replace(true);

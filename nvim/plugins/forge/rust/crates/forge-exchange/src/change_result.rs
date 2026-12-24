@@ -1,4 +1,4 @@
-use super::{ConversationSection, Exchange, ExchangeState};
+use super::{Exchange, ExchangeState};
 
 /// Borrows a saved comparison with both checkpoint identities present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,23 +37,15 @@ pub enum ExchangeChangeResult<'exchange> {
 impl Exchange {
     /// Select saved evidence, retaining earlier captures while work is unsettled or failed.
     pub fn change_result(&self) -> ExchangeChangeResult<'_> {
-        ConversationSection::whole(self).change_result()
-    }
-}
-
-impl<'source> ConversationSection<'source> {
-    /// Classify the saved comparison evidence owned by this section.
-    pub fn change_result(&self) -> ExchangeChangeResult<'source> {
-        let exchange = self.exchange;
-        if exchange.opening == super::ExchangeOpening::NativeAgent {
+        if self.opening == super::ExchangeOpening::NativeAgent {
             return ExchangeChangeResult::Delegated;
         }
-        let before = exchange.checkpoint_before.as_deref();
-        let after = exchange.checkpoint_after.as_deref();
-        let previous = match (before, after, exchange.checkpoint_diff_text.as_deref()) {
+        let before = self.checkpoint_before.as_deref();
+        let after = self.checkpoint_after.as_deref();
+        let previous = match (before, after, self.checkpoint_diff_text.as_deref()) {
             (Some(before), Some(after), Some(text)) => Some(CheckpointComparison {
                 text,
-                session_id: &exchange.session_id,
+                session_id: &self.session_id,
                 before,
                 after,
             }),
@@ -62,7 +54,7 @@ impl<'source> ConversationSection<'source> {
         // A failed exchange records its execution diagnostic in the close record.
         // Checkpoint evidence determines whether its edits are available.
         if self.state() != ExchangeState::Failed
-            && let Some(reason) = self.finalization_error()
+            && let Some(reason) = self.finalization_error.as_deref()
         {
             return ExchangeChangeResult::Unavailable { previous, reason };
         }
@@ -76,7 +68,7 @@ impl<'source> ConversationSection<'source> {
         if self.state() == ExchangeState::Cancelled
             && before.is_none()
             && after.is_none()
-            && self.turns().is_empty()
+            && self.turn.is_empty()
         {
             return ExchangeChangeResult::NotStarted;
         }
@@ -92,11 +84,9 @@ impl<'source> ConversationSection<'source> {
             },
             // A managed child shares its root's workspace, and the delegating exchange captures
             // the checkpoints that cover the child's edits.
-            // A managed child shares its root's workspace, and the delegating exchange captures
-            // the checkpoints that cover the child's edits.
             (None, None, _)
-                if exchange.agent_id
-                    != forge_thread_identity::primary_agent_id(&exchange.session_id) =>
+                if self.agent_id
+                    != forge_thread_identity::primary_agent_id(&self.session_id) =>
             {
                 ExchangeChangeResult::Delegated
             }

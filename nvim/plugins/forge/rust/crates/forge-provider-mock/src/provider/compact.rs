@@ -29,14 +29,13 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::ThreadCompact);
                     Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => {
-                                cleanup.close_binding(&cleanup_binding).await
-                            }
+                        if needs_cleanup {
+                            cleanup.close_binding(&cleanup_binding).await
+                        } else {
+                            Ok(())
                         }
                     })
                 },
@@ -56,28 +55,28 @@ impl MockProvider {
         let _admission = session.admission.lock().await;
         ensure_open(&session, ProviderOperation::ThreadCompact)?;
         request.validate_context(&operation.context)?;
-        if request.scope.thread_id() != &session.owner {
+        if request.scope.thread_id() != &session.thread_id {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let _operation = session.operation.lock().await;
-        operation.dispatch(ProviderOperation::ThreadCompact)?;
+        operation.start(ProviderOperation::ThreadCompact)?;
         let declined = self
             .control
             .declined_compaction
             .lock_unpoisoned()
-            .remove(&session.owner);
+            .remove(&session.thread_id);
         let (state, result) = match declined {
             // A declined request reports a failed attempt in the native side's own words and
-            // leaves the conversation as it was.
+            // leaves the thread as it was.
             Some(explanation) => (
                 CompactionState::Failed,
                 CompactionResult {
@@ -85,7 +84,7 @@ impl MockProvider {
                         |_| {
                             failure(
                                 ProviderOperation::ThreadCompact,
-                                ProviderFailureKind::Protocol,
+                                ProviderErrorKind::Protocol,
                             )
                         },
                     )?),
@@ -108,7 +107,7 @@ impl MockProvider {
         };
         let result = Compaction {
             id: operation.context.id().as_str().to_owned(),
-            thread_id: session.owner.clone().as_str().to_owned(),
+            thread_id: session.thread_id.clone().as_str().to_owned(),
             state,
             manual: true,
             started_at_ms: None,

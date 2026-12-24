@@ -37,7 +37,7 @@ pub struct RegionEdit {
     pub text: String,
 }
 
-/// Field state borrowed from its owner, without allocating a second text snapshot.
+/// Field state borrowed directly from the edit store.
 #[derive(Debug)]
 pub struct FieldSnapshot<'store> {
     pub text: &'store str,
@@ -83,7 +83,7 @@ pub struct SaveSubmission {
 
 #[derive(Debug)]
 struct SaveRecord {
-    owner: Arc<()>,
+    store_identity: Arc<()>,
     serial: u64,
     region: RegionId,
     revision: RegionRevision,
@@ -113,15 +113,6 @@ pub enum SaveOutcome {
     Uncertain,
 }
 
-/// Save settlement does not acknowledge newer local text or advance its region revision.
-#[derive(Debug, Eq, PartialEq)]
-pub struct SaveCompletion {
-    pub dirty: bool,
-    pub current_sequence: EditSequence,
-    pub superseded: bool,
-    pub uncertain: bool,
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub enum EditError {
     Invalid(&'static str),
@@ -133,7 +124,7 @@ pub enum EditError {
     AlreadySaving,
     UncertainSave,
     UnknownSave,
-    WrongOwner,
+    WrongDocument,
     DirtyRegion,
     RemoteConflict,
 }
@@ -143,6 +134,7 @@ impl std::fmt::Display for EditError {
         match self {
             Self::Invalid(message) | Self::Capacity(message) => formatter.write_str(message),
             Self::Contract(error) => error.fmt(formatter),
+            Self::WrongDocument => formatter.write_str("WrongOwner"),
             other => write!(formatter, "{other:?}"),
         }
     }
@@ -157,12 +149,12 @@ impl From<ContractError> for EditError {
 /// Owns accepted review text, saved baselines, and bounded save captures for one document lifetime.
 ///
 /// Region identities cannot be reused within this lifetime. Callers execute remote mutations in
-/// submission order, though completion delivery can arrive out of order. Layout changes never enter
+/// submission order, though acknowledgments can arrive out of order. Layout changes never enter
 /// this store. Methods require exclusive access, while immutable submissions can cross threads.
 #[derive(Debug)]
 pub struct EditStore {
     document: DocumentId,
-    owner: Arc<()>,
+    store_identity: Arc<()>,
     limits: EditLimits,
     budget: EditBudget,
     field: BTreeMap<RegionId, EditableField>,
@@ -206,7 +198,7 @@ impl PreparedRegionEdit<'_> {
     }
 }
 
-/// Reserves a complete capture without changing fields until the owner commits it.
+/// Reserves a complete capture without changing fields until it is applied.
 pub struct PreparedCapture<'store> {
     store: &'store mut EditStore,
     update: Vec<(Arc<StoredText>, EditAcknowledgement)>,
@@ -309,7 +301,7 @@ impl EditStore {
         let mut inserted = Vec::new();
         for edit in capture {
             if edit.document != self.document {
-                return Err(EditError::WrongOwner);
+                return Err(EditError::WrongDocument);
             }
             if !region.insert(edit.region.clone()) {
                 return Err(EditError::Invalid("duplicate captured field"));
@@ -375,7 +367,7 @@ impl EditStore {
         }
         Ok(Self {
             document,
-            owner: Arc::new(()),
+            store_identity: Arc::new(()),
             limits,
             budget,
             field: BTreeMap::new(),
@@ -431,7 +423,7 @@ impl EditStore {
         edit.base.validate()?;
         edit.sequence.validate()?;
         if edit.document != self.document {
-            return Err(EditError::WrongOwner);
+            return Err(EditError::WrongDocument);
         }
         if edit.sequence.0 == 0 {
             return Err(EditError::Invalid("local edit sequence must be positive"));
@@ -520,7 +512,7 @@ impl EditStore {
         }
         self.next_save += 1;
         let record = Arc::new(SaveRecord {
-            owner: Arc::clone(&self.owner),
+            store_identity: Arc::clone(&self.store_identity),
             serial: self.next_save,
             region: candidate.region,
             revision: candidate.revision,
@@ -538,13 +530,13 @@ impl EditStore {
     }
 
     /// Settles one remote result. Confirmed text advances only its submitted baseline.
-    /// Older delivery cannot replace a later confirmed baseline. Unknown results retain their
+    /// An earlier acknowledgment cannot replace a later confirmed baseline. Unknown results retain their
     /// capture and block further saves until reconcile_save observes remote text.
     pub fn complete_save(
         &mut self,
         submission: &SaveSubmission,
         outcome: SaveOutcome,
-    ) -> Result<SaveCompletion, EditError> {
+    ) -> Result<(), EditError> {
         let pending = self.pending_save(submission)?;
         if pending.uncertain {
             return Err(EditError::UncertainSave);
@@ -560,7 +552,6 @@ impl EditStore {
             field.baseline = Arc::clone(&record.text);
             field.settled_save = record.serial;
         }
-        let completion = settlement(field, superseded, uncertain);
         if uncertain {
             self.pending
                 .get_mut(&record.serial)
@@ -569,7 +560,7 @@ impl EditStore {
         } else {
             self.pending.remove(&record.serial);
         }
-        Ok(completion)
+        Ok(())
     }
 
     /// Reconciles an uncertain save from a fresh remote read, preserving current local text.
@@ -577,9 +568,9 @@ impl EditStore {
     pub fn reconcile_save(
         &mut self,
         submission: &SaveSubmission,
-        observed: String,
-    ) -> Result<SaveCompletion, EditError> {
-        self.validate_text(&observed)?;
+        remote_text: String,
+    ) -> Result<(), EditError> {
+        self.validate_text(&remote_text)?;
         let pending = self.pending_save(submission)?;
         if !pending.uncertain {
             return Err(EditError::Invalid("review save has no uncertain outcome"));
@@ -590,14 +581,13 @@ impl EditStore {
             .get(&record.region)
             .ok_or(EditError::UnknownRegion)?;
         if record.serial < field.settled_save {
-            let completion = settlement(field, true, false);
             self.pending.remove(&record.serial);
-            return Ok(completion);
+            return Ok(());
         }
-        let text = if record.text.value.as_ref() == observed {
+        let text = if record.text.value.as_ref() == remote_text {
             Arc::clone(&record.text)
         } else {
-            self.retain_text(field, observed)?
+            self.retain_text(field, remote_text)?
         };
         let field = self
             .field
@@ -606,9 +596,8 @@ impl EditStore {
         field.baseline = text;
         field.remote = None;
         field.settled_save = field.settled_save.max(record.serial);
-        let completion = settlement(field, false, false);
         self.pending.remove(&record.serial);
-        Ok(completion)
+        Ok(())
     }
 
     /// Retire a pending save only after it entered the uncertain state.
@@ -648,9 +637,9 @@ impl EditStore {
     pub fn restore_confirmed_baseline(
         &mut self,
         region: &RegionId,
-        observed: String,
+        remote_text: String,
     ) -> Result<(), EditError> {
-        self.validate_text(&observed)?;
+        self.validate_text(&remote_text)?;
         if self
             .pending
             .values()
@@ -659,7 +648,7 @@ impl EditStore {
             return Err(EditError::AlreadySaving);
         }
         let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;
-        let text = self.retain_text(field, observed)?;
+        let text = self.retain_text(field, remote_text)?;
         let field = self.field.get_mut(region).expect("validated review region");
         field.baseline = text;
         field.remote = None;
@@ -671,10 +660,10 @@ impl EditStore {
         &mut self,
         region: &RegionId,
         base: RegionRevision,
-        observed: String,
+        remote_text: String,
     ) -> Result<RegionRevision, EditError> {
         base.validate()?;
-        self.validate_text(&observed)?;
+        self.validate_text(&remote_text)?;
         let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;
         if field.revision != base
             || field.remote.is_some()
@@ -688,11 +677,11 @@ impl EditStore {
                 current: field.revision,
             });
         }
-        if field.current.value.as_ref() == observed {
+        if field.current.value.as_ref() == remote_text {
             return Ok(field.revision);
         }
         let revision = field.revision.next()?;
-        let text = self.budget.retain(observed)?;
+        let text = self.budget.retain(remote_text)?;
         let field = self.field.get_mut(region).expect("validated review region");
         field.current = Arc::clone(&text);
         field.baseline = text;
@@ -737,14 +726,14 @@ impl EditStore {
         })
     }
 
-    /// Merges a remote body without replacing a dirty local draft. Conflicting observations share
+    /// Merges a remote body without replacing a dirty local draft. Conflicting remote text shares
     /// the text budget and require explicit resolution before another save or region retirement.
     pub fn merge(
         &mut self,
         region: &RegionId,
-        observed: String,
+        remote_text: String,
     ) -> Result<MergeOutcome, EditError> {
-        let prepared = self.prepare_merge(vec![(region.clone(), observed)])?;
+        let prepared = self.prepare_merge(vec![(region.clone(), remote_text)])?;
         let outcome = *prepared.outcome(region)?;
         prepared.commit();
         Ok(outcome)
@@ -810,8 +799,8 @@ impl EditStore {
     }
 
     fn pending_save(&self, submission: &SaveSubmission) -> Result<&PendingSave, EditError> {
-        if !Arc::ptr_eq(&self.owner, &submission.record.owner) {
-            return Err(EditError::WrongOwner);
+        if !Arc::ptr_eq(&self.store_identity, &submission.record.store_identity) {
+            return Err(EditError::WrongDocument);
         }
         self.pending
             .get(&submission.record.serial)
@@ -831,14 +820,5 @@ impl SaveSubmission {
     }
     pub fn sequence(&self) -> EditSequence {
         self.record.sequence
-    }
-}
-
-fn settlement(field: &EditableField, superseded: bool, uncertain: bool) -> SaveCompletion {
-    SaveCompletion {
-        dirty: field.current.value != field.baseline.value,
-        current_sequence: field.sequence,
-        superseded,
-        uncertain,
     }
 }

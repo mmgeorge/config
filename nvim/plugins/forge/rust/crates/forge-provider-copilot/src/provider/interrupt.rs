@@ -4,7 +4,7 @@ use super::callbacks::NativeCallbackRouter;
 use super::{BindingState, CopilotProvider};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    CancelRequest, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    CancelRequest, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     TurnInterruptResult,
 };
 use forge_provider_runtime::error::failure;
@@ -23,22 +23,15 @@ impl CopilotProvider {
         let operation = crate::operation::current().ok_or_else(|| {
             failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::OperationConflict,
+                ProviderErrorKind::OperationConflict,
             )
         })?;
-        let receipt = |withdrawn| -> Result<TurnInterruptResult, ProviderError> {
-            Ok(TurnInterruptResult {
-                withdrawn,
-                operation_id: operation.context.id().clone(),
-                thread_id: request.scope.thread_id.clone(),
-                turn_id: request.scope.turn_id().map_err(|_| {
-                    failure(
-                        ProviderOperation::TurnInterrupt,
-                        ProviderFailureKind::WrongInvocation,
-                    )
-                })?,
-                watermark: state.sink.watermark(),
-            })
+        let interrupt_result = |withdrawn| TurnInterruptResult {
+            withdrawn,
+            operation_id: operation.context.id().clone(),
+            thread_id: request.scope.thread_id.clone(),
+            turn_id: request.scope.turn_id.clone(),
+            watermark: state.sink.watermark(),
         };
         if let Some(result) = state
             .cancellations
@@ -47,11 +40,11 @@ impl CopilotProvider {
             .get(&request.scope)
             .cloned()
         {
-            return receipt(result?);
+            return Ok(interrupt_result(result?));
         }
         if let Some(completed) = state.settlements.lock().await.get(&request.scope).cloned() {
             completed?;
-            return receipt(None);
+            return Ok(interrupt_result(None));
         }
         if !state
             .active
@@ -62,13 +55,13 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         let _admission = state.admission.lock().await;
         if let Some(completed) = state.settlements.lock().await.get(&request.scope).cloned() {
             completed?;
-            return receipt(None);
+            return Ok(interrupt_result(None));
         }
         // Revalidate under admission; an old interruption cannot select a successor.
         if !state
@@ -80,10 +73,10 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
-        crate::operation::dispatch_for(ProviderOperation::TurnInterrupt)?;
+        crate::operation::start_mutation_for(ProviderOperation::TurnInterrupt)?;
         let stop = state.interrupt_with_policy(request.input).await;
         // A failed stop does not prove the worker can join. Keep its handle for
         // the affected binding's close and report the bounded interrupt result.
@@ -99,7 +92,7 @@ impl CopilotProvider {
             .lock()
             .await
             .insert(request.scope.clone(), result.clone());
-        receipt(result?)
+        result.map(interrupt_result)
     }
 }
 
@@ -126,13 +119,13 @@ impl BindingState {
         self.turn.request_stop().map_err(|_| {
             failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             )
         })?;
         if !self.turn.is_active() {
             return Ok(());
         }
-        let session = self.session.read().await.clone();
+        let session = self.thread.read().await.clone();
         // Stop and writer admission share one state lock; every admitted frame
         // precedes abort, while handoffs attempted after stop are rejected.
         let interrupt = async {
@@ -143,8 +136,8 @@ impl BindingState {
             for (message, prompt) in self.turn.queued_steers() {
                 if let Some(prompt) = prompt {
                     match session.withdraw_unanswered(message.clone(), prompt).await? {
-                        crate::handle::Withdrawal::Removed | crate::handle::Withdrawal::Interrupted => continue,
-                        crate::handle::Withdrawal::Refused => {}
+                        crate::thread::Withdrawal::Removed | crate::thread::Withdrawal::Interrupted => continue,
+                        crate::thread::Withdrawal::Refused => {}
                     }
                 }
                 awaiting_start.push(message);
@@ -157,21 +150,21 @@ impl BindingState {
                     self.turn.withdrawal_candidate().map_err(|_| {
                         failure(
                             ProviderOperation::TurnInterrupt,
-                            ProviderFailureKind::Runtime,
+                            ProviderErrorKind::Runtime,
                         )
                     })?
             {
                 match session.withdraw_unanswered(message, prompt).await? {
-                    crate::handle::Withdrawal::Removed => {
+                    crate::thread::Withdrawal::Removed => {
                         self.turn.confirm_withdrawal(attempt);
                         self.turn.wait_inactive().await;
                         return Ok(());
                     }
-                    crate::handle::Withdrawal::Interrupted => {
+                    crate::thread::Withdrawal::Interrupted => {
                         self.turn.wait_inactive().await;
                         return Ok(());
                     }
-                    crate::handle::Withdrawal::Refused => {}
+                    crate::thread::Withdrawal::Refused => {}
                 }
             }
             // An abort before Copilot starts the accepted input's turn does not prevent that turn,
@@ -189,9 +182,9 @@ impl BindingState {
         {
             Ok(result) => result,
             Err(error) => Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Timeout,
+                    ProviderErrorKind::Timeout,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Collection,

@@ -180,11 +180,11 @@ async fn lfs_attributes_skip_cached_counts_and_all_source_reads() {
         "both filter=lfs -text\nuntracked filter=lfs -text\n",
     )
     .unwrap();
-    let (observed, timing) = repository.observe_with_timing(&store).await.unwrap();
-    assert_eq!(observed.path.len(), 2);
+    let (snapshot, timing) = repository.observe_with_timing(&store).await.unwrap();
+    assert_eq!(snapshot.path.len(), 2);
     assert_eq!(timing.line_stats_detail.source_reads, 0);
     assert_eq!(timing.line_stats_detail.skipped_pairs, 3);
-    assert!(observed.path.iter().all(|file| {
+    assert!(snapshot.path.iter().all(|file| {
         file.change.staged_stats == LineStats::Lfs
             && file.change.unstaged_stats == LineStats::Lfs
             && file.analysis.iter().all(Option::is_none)

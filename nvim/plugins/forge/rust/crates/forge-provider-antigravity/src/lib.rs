@@ -1,19 +1,19 @@
 //! Antigravity adapter for the Agent Client Protocol (ACP).
 //!
-//! [`REGISTRATION`] constructs an [`AcpProvider`] without starting a conversation.
+//! [`REGISTRATION`] constructs an [`AcpProvider`] without opening a thread.
 //! `provider.rs` owns the live bindings and routes Harness operations to files
 //! under `provider/`. The ACP requests and their replies meet in `transport/`.
 //!
-//! # Connection and session state
+//! # Threads and native sessions
 //!
 //! The default command is `agy acp --process-per-session`. Each binding gets
 //! its own connection. With [`AcpProvider::from_connector`], the caller supplies
 //! fresh [`AcpStreams`] for each connection and owns the peer's lifetime.
 //!
-//! `provider/open.rs` reserves the conversation so two bindings cannot write
+//! `provider/open.rs` reserves native history so two bindings cannot write
 //! the same history. `profile.rs` prepares a private CLI profile, linking
 //! durable history to Forge's state directory and keeping temporary history
-//! inside the profile. `conversation.rs` initializes ACP, passes the workspace
+//! inside the profile. `thread.rs` initializes ACP, passes the workspace
 //! and MCP servers to `session/new` or `session/resume`, and rejects a resume
 //! that returns a different session ID. `provider/close.rs` collects the
 //! transport before releasing history for another writer.
@@ -41,7 +41,7 @@
 //!   reply confirms the steer. The agent continues working on the same turn.
 //! - Without an earlier signal, the request's own reply confirms receipt.
 //!   The turn waits for every steer and uses the last reply for its outcome
-//!   and token counts. `session.rs` tracks when the agent consumes each steer.
+//!   and token counts. `callbacks.rs` tracks when the agent consumes each steer.
 //!
 //! `provider/interrupt.rs` targets the exact invocation. The transport blocks
 //! further sends and issues one `session/cancel` if replies are outstanding.
@@ -70,17 +70,18 @@
 //!   compaction when the agent supplies evidence of it.
 
 mod attachments;
-mod conversation;
+mod callbacks;
 mod error;
 mod events;
 mod input;
 mod kind;
+mod models;
 mod profile;
 mod provider;
 mod registration;
 mod resources;
 mod runtime;
-mod session;
+mod thread;
 mod tools;
 mod transport;
 

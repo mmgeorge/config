@@ -27,7 +27,7 @@ pub struct ContractDifference {
     pub identity: String,
     pub message: String,
     pub expected: String,
-    pub observed: String,
+    pub actual: String,
 }
 
 impl DeclarationContract {
@@ -80,12 +80,12 @@ impl DeclarationContract {
     pub fn changes(&self, actual: &Self) -> Vec<ContractDifference> {
         let mut differences = Vec::new();
         for (identity, required) in &self.declaration {
-            let observed = actual
+            let declarations = actual
                 .declaration
                 .get(identity)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let mut remaining = observed.iter().collect::<Vec<_>>();
+            let mut remaining = declarations.iter().collect::<Vec<_>>();
             for expected in required {
                 if let Some(position) = remaining
                     .iter()
@@ -96,15 +96,15 @@ impl DeclarationContract {
                     differences.push(ContractDifference {
                         identity: identity.clone(),
                         expected: expected.text.clone(),
-                        observed: observed
+                        actual: declarations
                             .iter()
                             .map(|item| item.text.as_str())
                             .collect::<Vec<_>>()
                             .join("\n"),
                         message: format!(
-                            "{identity}: expected {}; observed {}",
+                            "{identity}: expected {}; found {}",
                             expected.signature,
-                            observed
+                            declarations
                                 .iter()
                                 .map(|item| item.signature.as_str())
                                 .collect::<Vec<_>>()
@@ -114,14 +114,14 @@ impl DeclarationContract {
                 }
             }
         }
-        for (identity, observed) in &actual.declaration {
+        for (identity, declarations) in &actual.declaration {
             let mut remaining = self
                 .declaration
                 .get(identity)
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>();
-            for declaration in observed {
+            for declaration in declarations {
                 if let Some(position) = remaining
                     .iter()
                     .position(|expected| expected.signature == declaration.signature)
@@ -129,12 +129,12 @@ impl DeclarationContract {
                     remaining.remove(position);
                 } else if declaration.exposed
                     && (!self.declaration.contains_key(identity)
-                        || observed.len() > self.declaration[identity].len())
+                        || declarations.len() > self.declaration[identity].len())
                 {
                     differences.push(ContractDifference {
                         identity: identity.clone(),
                         expected: String::new(),
-                        observed: declaration.text.clone(),
+                        actual: declaration.text.clone(),
                         message: format!(
                             "{identity}: additional exposed declaration {}",
                             declaration.signature

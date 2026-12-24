@@ -1,9 +1,9 @@
 //! Copy native history from the live session or a verified boundary.
 
 use super::{CopilotProvider, RetainedFork};
-use crate::handle::ForkCut;
+use crate::fork_cut::ForkCut;
 use forge_provider_api::{
-    ForkSource, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ForkSource, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     SessionForkRequest,
 };
 use forge_provider_runtime::error::failure;
@@ -17,7 +17,7 @@ impl CopilotProvider {
         let operation = crate::operation::current().ok_or_else(|| {
             failure(
                 ProviderOperation::Inspect,
-                ProviderFailureKind::OperationConflict,
+                ProviderErrorKind::OperationConflict,
             )
         })?;
         let context = operation.context.clone();
@@ -26,7 +26,7 @@ impl CopilotProvider {
             if retained.context != context || retained.request != request {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             return retained.result.clone();
@@ -35,7 +35,7 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadFork,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         let (session_id, checkpoint, workspace, source) = match &request.source {
@@ -45,7 +45,7 @@ impl CopilotProvider {
                 if state.binding.provider_session_id.is_none() {
                     return Err(failure(
                         ProviderOperation::ThreadFork,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ));
                 }
                 let (session_id, checkpoint) = if let ForkSource::BindingCheckpoint {
@@ -57,10 +57,10 @@ impl CopilotProvider {
                     (provider_session_id.clone(), Some(checkpoint.clone()))
                 } else {
                     let id = forge_provider_api::ProviderSessionId::try_from(
-                        state.session.read().await.id().to_owned(),
+                        state.thread.read().await.native_session_id(),
                     )
                     .map_err(|_| {
-                        failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                        failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
                     })?;
                     (id, None)
                 };
@@ -76,7 +76,7 @@ impl CopilotProvider {
                 None,
             ),
         };
-        let unavailable = || failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected);
+        let unavailable = || failure(ProviderOperation::ThreadFork, ProviderErrorKind::Rejected);
         let (source, persisted_successor) = if source.is_none()
             && let Some(checkpoint) = &checkpoint
         {
@@ -97,7 +97,7 @@ impl CopilotProvider {
                     if candidates.next().is_some() {
                         return Err(failure(
                             ProviderOperation::ThreadFork,
-                            ProviderFailureKind::HistoryConflict,
+                            ProviderErrorKind::HistoryConflict,
                         ));
                     }
                     (Some(source), None)
@@ -115,13 +115,13 @@ impl CopilotProvider {
             if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             if state.unsafe_history.load(Ordering::Acquire) {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
-                    ProviderFailureKind::BindingInvalidated,
+                    ProviderErrorKind::BindingInvalidated,
                 ));
             }
             if checkpoint.is_some() {
@@ -129,11 +129,11 @@ impl CopilotProvider {
                     .require_native_idle(ProviderOperation::ThreadFork)
                     .await?;
             }
-            let session = state.session.read().await.clone();
-            if session.id() != session_id.as_str() {
+            let session = state.thread.read().await.clone();
+            if session.native_session_id() != session_id.as_str() {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             session.ensure_healthy()?;
@@ -154,9 +154,9 @@ impl CopilotProvider {
             (self.runtime.client(&workspace).await?, persisted_successor)
         };
         let unknown = ProviderError::from(
-            ProviderFailure::new(
+            ProviderOperationError::new(
                 ProviderOperation::ThreadFork,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             )
             .at_phase(
                 forge_provider_api::ProviderPhase::Observation,
@@ -180,7 +180,7 @@ impl CopilotProvider {
             .and_then(|id| {
                 Ok(forge_provider_api::ProviderForkResult::unprofiled(
                     id.try_into().map_err(|_| {
-                        failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                        failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
                     })?,
                 ))
             });

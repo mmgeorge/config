@@ -1,6 +1,6 @@
 use forge_provider_api::ProviderError;
 use forge_provider_bindings::cleanup::{
-    CleanupError, CleanupLedger, CleanupWorkKind, RetainedCleanupFailure,
+    CleanupError, CleanupLedger, CleanupWorkKind, RetainedCleanupError,
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -10,7 +10,7 @@ enum TestError {
     #[error(transparent)]
     Admission(#[from] CleanupError<ProviderError>),
     #[error(transparent)]
-    Collection(#[from] RetainedCleanupFailure<ProviderError>),
+    Collection(#[from] RetainedCleanupError<ProviderError>),
     #[error("retained work was dropped")]
     Release,
 }

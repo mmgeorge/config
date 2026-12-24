@@ -9,10 +9,10 @@ use crate::error::{combine_errors, failure};
 use crate::events::decode::Observation;
 use crate::transport::protocol::NativeMessage;
 use async_trait::async_trait;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::PromptRequest;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -29,7 +29,7 @@ impl NativeTurnId {
         if value.trim().is_empty() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             ));
         }
         Ok(Self(value))
@@ -58,7 +58,7 @@ pub(super) struct CollectedInvocation {
 pub(super) struct CodexTurnDriver {
     pub(super) session: Arc<CodexBinding>,
     pub(super) started_at_ms: i64,
-    pub(super) route_candidates: Mutex<Option<crate::transport::rpc::RoutingWindow>>,
+    pub(super) early_events: Mutex<Option<crate::transport::rpc::ThreadEventBuffer>>,
     pub(super) native_confirmation: Option<forge_provider_api::ResolvedModel>,
     pub(super) admission_model: Option<forge_provider_api::ResolvedModel>,
     pub(super) invalid_model: bool,
@@ -78,9 +78,9 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
         &self,
         start: forge_provider_api::NativeTurnStart,
     ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-        let _route_candidates = self.route_candidates.lock().await.take();
+        let _early_events = self.early_events.lock().await.take();
         start
-            .observed_with_native_id(
+            .publish_started_with_id(
                 self.started_at_ms,
                 forge_provider_api::TurnId::new(self.native_address.turn_id.as_str())?,
             )
@@ -129,11 +129,11 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
         }
         let cancel =
             self.cancel.lock().await.take().ok_or_else(|| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
             })?;
         let initial =
             self.initial_messages.lock().await.take().ok_or_else(|| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
             })?;
         observe_execution(NativeTurnObservation {
             session: self.session.clone(),
@@ -161,7 +161,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             active.cancel.send(()).map_err(|source| {
                 failure(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                 )
                 .with_source(source)
             })?;
@@ -178,13 +178,13 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             .normalization
             .lock()
             .await
-            .has_unresolved_sessions(&self.address)
+            .has_unresolved_commands(&self.address)
         {
             self.session.fenced.store(true, Ordering::Release);
             let error = ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Collection,
@@ -226,9 +226,7 @@ pub(super) async fn collect_invocation(
         address: forge_provider_api::TurnAddress {
             scope: scope.clone(),
             thread_id: scope.thread_id.clone(),
-            turn_id: scope
-                .turn_id()
-                .expect("admitted invocation has checked turn identity"),
+            turn_id: scope.turn_id.clone(),
         },
         completed,
         watermark: session.sink.watermark(),
@@ -307,32 +305,32 @@ impl<'a> NoticeParameters<'a> {
 }
 
 #[derive(Deserialize)]
-struct CompletionParameters<'a> {
+struct TurnEndParameters<'a> {
     #[serde(borrow)]
-    turn: Option<TurnCompletion<'a>>,
+    turn: Option<TurnEndFields<'a>>,
     #[serde(borrow)]
     error: Option<Observation<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize)]
-struct TurnCompletion<'a> {
+struct TurnEndFields<'a> {
     #[serde(borrow)]
     error: Option<Observation<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Default)]
-struct Completion {
+struct TurnErrorDetails {
     message: Option<String>,
     category: Option<forge_provider_api::retry::RetryCategory>,
 }
 
-impl CompletionParameters<'_> {
-    fn into_completion(self) -> Completion {
+impl TurnEndParameters<'_> {
+    fn error_details(self) -> TurnErrorDetails {
         let error = self
             .turn
             .map_or(self.error, |turn| turn.error)
             .and_then(Observation::known);
-        Completion {
+        TurnErrorDetails {
             message: error
                 .as_ref()
                 .and_then(|error| error.message.text())
@@ -423,8 +421,8 @@ async fn observe_execution(
     if native_agents {
         children.threads = std::mem::take(&mut *session.child_threads.lock().await);
     }
-    let mut parent_terminal = None::<Completion>;
-    let mut root_completion = None;
+    let mut parent_terminal = None::<TurnErrorDetails>;
+    let mut root_result = None;
     let mut active_parent_turn = Some(native_address.turn_id.clone());
     let mut queued = std::mem::take(&mut *session.pending_messages.lock().await);
     queued.extend(initial_messages);
@@ -480,7 +478,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::ExecutionFault::new(forge_provider_api::ExecutionFaultKind::TransportDisconnected),
+                    forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected),
                 )
                 .await);
             }
@@ -511,7 +509,6 @@ async fn observe_execution(
                     .lock()
                     .await
                     .normalize_retained(&message, &session.workspace)
-                    .await
                     .map_err(crate::events::normalization::decode_failure)?
                     .unwrap_or_default();
                 for event in events {
@@ -527,7 +524,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::ExecutionFault::InvalidRequiredEvent,
+                    forge_provider_api::ExecutionError::InvalidRequiredEvent,
                 )
                 .await);
             }
@@ -648,7 +645,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
+                    forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
                 )
                 .await);
             }
@@ -659,10 +656,10 @@ async fn observe_execution(
             && params.turn_id().map(NativeTurnId::new).transpose()? == active_parent_turn
         {
             Some(
-                CompletionParameters::deserialize(&message.params)
-                    .map(CompletionParameters::into_completion)
+                TurnEndParameters::deserialize(&message.params)
+                    .map(TurnEndParameters::error_details)
                     .map_err(|source| {
-                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                             .with_source(source)
                     })?,
             )
@@ -700,14 +697,14 @@ async fn observe_execution(
                         Ok(false) => {}
                         Err(error) => return Err(lose_observation(
                             &session, "Codex child completion reply recovery", &native_address, &descendants, error,
-                            forge_provider_api::ExecutionFault::InvalidRequiredEvent,
+                            forge_provider_api::ExecutionError::InvalidRequiredEvent,
                         ).await),
                     }
                 }
                 if let Err(error) = children.observe(&session, thread_id, &message).await {
                     return Err(lose_observation(
                         &session, "Codex child turn observation", &native_address, &descendants, error,
-                        forge_provider_api::ExecutionFault::InvalidRequiredEvent,
+                        forge_provider_api::ExecutionError::InvalidRequiredEvent,
                     ).await);
                 }
                 if cancelled && method == Some("turn/started")
@@ -730,8 +727,8 @@ async fn observe_execution(
                             "Codex turn/started reported a different root turn",
                             &native_address,
                             &descendants,
-                            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
-                            forge_provider_api::lifecycle::ExecutionFault::UnexpectedExecution,
+                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol),
+                            forge_provider_api::lifecycle::ExecutionError::UnexpectedExecution,
                         )
                         .await);
                     }
@@ -777,28 +774,27 @@ async fn observe_execution(
                 cleanup_errors.extend(errors);
             }
         }
-        let mut output = crate::events::normalization::CodexOutput::default();
         let mut normalization = session.normalization.lock().await;
-        if let Err(error) = normalization
-            .normalize(&message, &mut output, None, &session.workspace)
-            .await
-        {
-            drop(normalization);
-            return Err(lose_observation(
-                &session,
-                "Codex root event normalization",
-                &native_address,
-                &descendants,
-                crate::events::normalization::decode_failure(error),
-                forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
-            )
-            .await);
-        }
-        if let Some(observed) = normalization.terminal_evidence(&address) {
-            root_completion = Some(observed);
+        let output = match normalization.normalize(&message, &session.workspace) {
+            Ok(events) => events,
+            Err(error) => {
+                drop(normalization);
+                return Err(lose_observation(
+                    &session,
+                    "Codex root event normalization",
+                    &native_address,
+                    &descendants,
+                    crate::events::normalization::decode_failure(error),
+                    forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
+                )
+                .await);
+            }
+        };
+        if let Some(outcome) = normalization.terminal_evidence(&address) {
+            root_result = Some(outcome);
         }
         drop(normalization);
-        for event in output.event {
+        for event in output {
             if let Err(error) = publish_event(&session, event).await {
                 return Err(lose_observation(
                     &session,
@@ -806,7 +802,7 @@ async fn observe_execution(
                     &native_address,
                     &descendants,
                     error,
-                    forge_provider_api::lifecycle::ExecutionFault::EventStreamClosed,
+                    forge_provider_api::lifecycle::ExecutionError::EventStreamClosed,
                 )
                 .await);
             }
@@ -827,7 +823,7 @@ async fn observe_execution(
     }
 
     let covered_inputs = submissions.lock().await.clone();
-    let (native_outcome, completed_at_ms) = match root_completion {
+    let (native_outcome, completed_at_ms) = match root_result {
         Some(outcome) => outcome,
         None => {
             return Err(lose_observation(
@@ -838,7 +834,7 @@ async fn observe_execution(
                 crate::events::normalization::protocol_error(
                     "Codex turn/completed lacked terminal evidence",
                 ),
-                forge_provider_api::lifecycle::ExecutionFault::InvalidRequiredEvent,
+                forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
             )
             .await);
         }
@@ -890,7 +886,7 @@ async fn observe_execution(
         Some(
             forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
                 |source| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                         .with_source(source)
                 },
             )?,
@@ -898,7 +894,7 @@ async fn observe_execution(
     )
     .map(|turn| turn.with_failure_message(result.message))
     .map_err(|source| {
-        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source)
+        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
     })
 }
 
@@ -906,8 +902,8 @@ async fn close_lost_socket(session: &CodexBinding, cause: ProviderError) -> Prov
     if let Some(execution) = session.active.lock().await.as_ref() {
         execution.turn_updates.send_replace(None);
     }
-    let failure = forge_provider_api::ExecutionFault::new(
-        forge_provider_api::ExecutionFaultKind::TransportDisconnected,
+    let failure = forge_provider_api::ExecutionError::new(
+        forge_provider_api::ExecutionErrorKind::TransportDisconnected,
     )
     .at_provider_stage("Codex binding socket disconnected", &cause);
     let error = super::background::invalidate_background_observer(session, cause, failure).await;
@@ -920,13 +916,13 @@ async fn lose_observation(
     native_address: &NativeTurnAddress,
     descendants: &crate::events::descendants::DescendantTracker,
     primary: ProviderError,
-    failure_kind: forge_provider_api::lifecycle::ExecutionFault,
+    failure_kind: forge_provider_api::lifecycle::ExecutionError,
 ) -> ProviderError {
     if session.forced.load(Ordering::Acquire)
         && matches!(
             &primary,
             ProviderError::Failure { failure, .. }
-                if matches!(failure.kind(), ProviderFailureKind::Transport | ProviderFailureKind::BindingClosed)
+                if matches!(failure.kind(), ProviderErrorKind::Transport | ProviderErrorKind::BindingClosed)
         )
     {
         // Forced termination closes this turn's connection. Retain the disconnect as
@@ -957,7 +953,7 @@ async fn lose_observation(
     }
     session
         .sink
-        .fail(events::EventDeliveryError::Execution(failure_kind));
+        .fail(events::EventSendError::Execution(failure_kind));
     combine_errors(errors).expect_err("observation loss always preserves a primary failure")
 }
 
@@ -969,7 +965,7 @@ pub(super) async fn publish_event(
     let writer = session.sink.activity_writer();
     let address = session.normalization.lock().await.activity_address(&event);
     let writer = match address {
-        Some(address) => writer.register_observed_turn(address)?,
+        Some(address) => writer.register_child_turn(address)?,
         None => writer,
     };
     writer.send_wait(event).await.map_err(ProviderError::from)

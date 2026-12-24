@@ -1,4 +1,4 @@
-use super::pending_messages::PendingPayload;
+use super::pending_messages::PendingView;
 use super::session::SessionParent;
 use super::state_code::StateCode;
 use crate::preferences::SessionListPreference;
@@ -353,12 +353,12 @@ pub fn validate_thread_archive(
     connection: &Connection,
     session_id: &str,
     change_input_id: Option<&str>,
-    live: &[(String, PendingPayload)],
+    live: &[(String, PendingView)],
 ) -> Result<()> {
     if let Some(input_id) = change_input_id {
-        let queued = live.iter().any(|(owner, payload)| {
-            owner == session_id && matches!(payload, PendingPayload::StatusChange(input)
-                if input.message.id == input_id && matches!(input.message.turn().map(|turn| turn.kind()),
+        let queued = live.iter().any(|(input_session, view)| {
+            input_session == session_id && matches!(view, PendingView::StatusChange(input)
+                if input.id.as_str() == input_id && matches!(input.turn().map(|turn| turn.kind()),
                     Some(TurnKind::StatusDiff { context, .. }) if context.source.is_some()))
         });
         let linked: bool = connection.query_row(
@@ -412,7 +412,7 @@ pub fn status_change_list(
     connection: &Connection,
     root: &std::path::Path,
     scope: SourceScope,
-    live: &[(String, PendingPayload)],
+    live: &[(String, PendingView)],
 ) -> Result<Vec<StatusChangeLink>> {
     let SourceScope::Status {
         workspace,
@@ -450,19 +450,18 @@ pub fn status_change_list(
             location: row.get(6)?,
         });
     }
-    for (session_id, payload) in live {
-        let PendingPayload::StatusChange(input) = payload else {
+    for (session_id, view) in live {
+        let PendingView::StatusChange(input) = view else {
             continue;
         };
         // The reservation snapshot can precede the admission SELECT.
         if links
             .iter()
-            .any(|link| link.session_id == *session_id && link.input_id == input.message.id)
+            .any(|link| link.session_id == *session_id && link.input_id == input.id.as_str())
         {
             continue;
         }
-        let Some(TurnKind::StatusDiff { context, .. }) =
-            input.message.turn().map(|turn| turn.kind())
+        let Some(TurnKind::StatusDiff { context, .. }) = input.turn().map(|turn| turn.kind())
         else {
             continue;
         };
@@ -481,9 +480,9 @@ pub fn status_change_list(
             links.push(StatusChangeLink {
                 session_id: session_id.clone(),
                 exchange_id: None,
-                input_id: input.message.id.clone(),
+                input_id: input.id.as_str().to_owned(),
                 stream_id: None,
-                prompt: input.message.text.clone(),
+                prompt: input.text.clone(),
                 source: source.clone(),
                 location: context.location.clone(),
             });
@@ -506,16 +505,16 @@ pub fn status_change_list(
 pub fn thread_has_opening(
     connection: &Connection,
     fork_session_id: &str,
-    live: &[(String, PendingPayload)],
+    live: &[(String, PendingView)],
 ) -> Result<bool> {
     let queued = serde_json::to_string(
         &live
             .iter()
-            .filter_map(|(owner, payload)| {
-                let PendingPayload::DiscussionInput(input) = payload else {
+            .filter_map(|(input_session, view)| {
+                let PendingView::DiscussionInput(input) = view else {
                     return None;
                 };
-                (owner == fork_session_id).then_some(&input.message.id)
+                (input_session == fork_session_id).then_some(&input.id)
             })
             .collect::<Vec<_>>(),
     )?;
@@ -569,16 +568,16 @@ pub fn thread_list(
     connection: &Connection,
     root: &std::path::Path,
     scope: SourceScope,
-    live: &[(String, PendingPayload)],
+    live: &[(String, PendingView)],
 ) -> Result<Vec<ThreadLink>> {
     let queued = serde_json::to_string(
         &live
             .iter()
-            .filter_map(|(owner, payload)| {
-                let PendingPayload::DiscussionInput(input) = payload else {
+            .filter_map(|(input_session, view)| {
+                let PendingView::DiscussionInput(input) = view else {
                     return None;
                 };
-                Some((owner, &input.message.id))
+                Some((input_session, &input.id))
             })
             .collect::<Vec<_>>(),
     )?;
@@ -649,7 +648,7 @@ pub fn thread_exchange_select(
     detached: bool,
     selection: ExchangeSelection<'_>,
 ) -> Result<Vec<ThreadExchange>> {
-    // Keep the ordinary projection independent of the steer table.
+    // Read steering entries only when building a handoff.
     let steers = if include_handoff {
         "(SELECT json_group_array(json_object('text', steer_text.authored_text,
                         'after_response', json(CASE WHEN steer.display_at_ms > summary.response_at_ms
@@ -919,28 +918,27 @@ mod tests {
         assert!(!thread_has_opening(&connection, "pending", &[])?);
         let input =
             forge_exchange::input::InputMessage::queued(forge_exchange::input::InputDraft {
-                id: "pending-opening".into(),
+                id: forge_exchange::input::InputId::new("pending-opening").unwrap(),
                 text: "Pending question".into(),
-                purpose: forge_exchange::input::InputPurpose::User,
+                kind: forge_exchange::input::InputKind::User,
                 attachments: Vec::new(),
                 config: None,
                 intent: forge_exchange::input::InputIntent::Auto,
             });
-        let owners = crate::pending_messages::PendingInboxes::default();
-        let inbox = owners.attach("pending", std::sync::Arc::new(tokio::sync::Notify::new()));
-        inbox.publish_view(crate::pending_messages::PendingMessage::view(
-            "pending", &input, None, true,
-        )?);
+        let registry = crate::pending_messages::PendingInputRegistry::default();
+        let inputs = std::sync::Arc::default();
+        registry.attach("pending", &inputs);
+        inputs.publish_view(PendingView::DiscussionInput(std::sync::Arc::new(input)));
         assert!(thread_has_opening(
             &connection,
             "pending",
-            &owners.view_inputs()
+            &registry.view_inputs()
         )?);
-        owners.retire("pending", &inbox);
+        inputs.retire();
         assert!(!thread_has_opening(
             &connection,
             "pending",
-            &owners.view_inputs()
+            &registry.view_inputs()
         )?);
         Ok(())
     }

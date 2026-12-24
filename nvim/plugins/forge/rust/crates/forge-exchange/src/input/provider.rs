@@ -16,7 +16,7 @@ struct ProviderInputContent {
     /// Files explicitly admitted with this input, never discovered from its contents.
     attachments: Vec<super::InputAttachment>,
     #[serde(skip)]
-    authored_prompt_id: Option<super::PromptId>,
+    prompt_id: Option<super::PromptId>,
 }
 
 impl ProviderInput {
@@ -25,7 +25,7 @@ impl ProviderInput {
         Self(Arc::new(ProviderInputContent {
             turn,
             attachments: Vec::new(),
-            authored_prompt_id: None,
+            prompt_id: None,
         }))
     }
 
@@ -47,18 +47,28 @@ impl ProviderInput {
             Some(turn) => Self::new(turn.clone()),
             None => Self::from_user_text(message.text.clone()),
         };
-        input.with_authored_prompt_id(message.prompt_id())
+        input.with_prompt_id(message.prompt_id())
     }
 
-    /// Attach the saved authored prompt without changing the effective model input.
-    pub fn with_authored_prompt_id(mut self, prompt_id: Option<super::PromptId>) -> Self {
-        Arc::make_mut(&mut self.0).authored_prompt_id = prompt_id;
+    /// Attach the saved prompt without changing the effective model input.
+    pub fn with_prompt_id(mut self, prompt_id: Option<super::PromptId>) -> Self {
+        Arc::make_mut(&mut self.0).prompt_id = prompt_id;
         self
     }
 
-    /// Get the original immutable authored prompt carried by the live input.
-    pub fn authored_prompt_id(&self) -> Option<super::PromptId> {
-        self.0.authored_prompt_id
+    /// Get the original immutable prompt carried by the live input.
+    pub fn prompt_id(&self) -> Option<super::PromptId> {
+        self.0.prompt_id
+    }
+
+    /// Borrow all question replies in submission order.
+    pub fn replies(&self) -> Option<&[forge_provider_api::QuestionReply]> {
+        use forge_provider_api::forge::TurnKind;
+        match self.turn().kind() {
+            TurnKind::QuestionResponse { response } => Some(std::slice::from_ref(response)),
+            TurnKind::QuestionBatch { responses } => Some(responses),
+            _ => None,
+        }
     }
 
     /// Build a structured response to one of the model's questions.
@@ -103,7 +113,7 @@ impl ProviderInput {
         &self.0.turn
     }
 
-    /// Attach current question context to the input selected for delivery.
+    /// Attach current question context to outgoing provider input.
     pub fn with_open_questions(
         mut self,
         questions: forge_provider_api::forge::PendingQuestions,
@@ -124,7 +134,7 @@ impl ProviderInput {
         let ProviderInputContent {
             turn,
             attachments,
-            authored_prompt_id,
+            prompt_id,
         } = Arc::unwrap_or_clone(self.0);
         Self(Arc::new(ProviderInputContent {
             turn: turn
@@ -133,7 +143,7 @@ impl ProviderInput {
                 )
                 .with_pending_review(review),
             attachments,
-            authored_prompt_id,
+            prompt_id,
         }))
     }
 

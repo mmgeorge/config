@@ -1,18 +1,17 @@
 use super::*;
-use crate::protocol::question::{ContinueQuestion, PlanQuestionOwner};
-use crate::session::command::ExchangeContinuationAuthority as _;
-use crate::session::command::{CommandFailure, ExecuteCommandError, TaskCommandFailure};
+use crate::protocol::question::{ContinueQuestion, PlanQuestionSource};
+use crate::session::command::{CommandError, ExecuteCommandError, TaskCommandError};
 use crate::session::tasks::command::SessionCommand;
 
 /// Answer a review freshness check without admitting a task command.
 pub(super) async fn respond_plan_freshness(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
     use crate::protocol::plan::{PlanFreshness, StalePaths};
     let PlanFreshness { plan_id, digest } = request.decode_params()?;
-    let observer = controller.observer.clone();
+    let observer = handle.services.observer.clone();
     let paths =
         tokio::task::spawn_blocking(move || observer.plan_review_stale_paths(&plan_id, &digest))
             .await??;
@@ -23,25 +22,26 @@ pub(super) async fn respond_plan_freshness(
 
 /// Apply a task command and send its receipt when a caller is waiting.
 pub(super) async fn apply_command(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     command: &SessionCommand,
     request_id: Option<u64>,
     sink: &MessageSender,
 ) -> Result<()> {
+    let observer = &handle.services.observer;
     if matches!(
         command.action,
         crate::session::tasks::command::SessionAction::ReserveContinuation { .. }
     ) {
-        return apply_legacy_continuation(controller, command, request_id, sink).await;
+        return apply_legacy_continuation(handle, command, request_id, sink).await;
     }
     use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
     let id = CommandId::new(command.operation_id.clone())?;
     let result = async {
-        let previous = controller.executor.command_status(id.clone()).await?;
+        let previous = handle.sender.command_status(id.clone()).await?;
         let current = if previous.is_none() {
-            controller.task_controller.current().map_err(|_| {
-                ExecuteCommandError::Failed(CommandFailure::Task(
-                    TaskCommandFailure::StateUnavailable,
+            handle.services.tasks.current().map_err(|_| {
+                ExecuteCommandError::Failed(CommandError::Task(
+                    TaskCommandError::StateUnavailable,
                 ))
             })?
         } else {
@@ -53,23 +53,23 @@ pub(super) async fn apply_command(
                 TaskCommand::legacy_plan_id(&command.action),
             ) {
                 (crate::session::tasks::command::SessionAction::Execute { selection }, _) => {
-                    let store = crate::history::HistoryReader::current(&controller.data_root)
+                    let store = crate::history::ReadStore::current(&observer.data_root)
                         .map_err(|_| {
-                            ExecuteCommandError::Failed(CommandFailure::Task(
-                                TaskCommandFailure::StateUnavailable,
+                            ExecuteCommandError::Failed(CommandError::Task(
+                                TaskCommandError::StateUnavailable,
                             ))
                         })?;
                     match selection.plan_id.as_deref().filter(|id| *id != "last") {
                         Some(id) => store.load_plan(id),
                         None => store
-                            .list_plan(controller.observer.session_id())
+                            .list_plan(observer.session_id())
                             .map(|plans| {
                                 plans.into_iter().rev().find(|plan| plan.model_revision > 0)
                             }),
                     }
                     .map_err(|_| {
-                        ExecuteCommandError::Failed(CommandFailure::Task(
-                            TaskCommandFailure::StateUnavailable,
+                        ExecuteCommandError::Failed(CommandError::Task(
+                            TaskCommandError::StateUnavailable,
                         ))
                     })?
                 }
@@ -79,41 +79,32 @@ pub(super) async fn apply_command(
                     | crate::session::tasks::command::SessionAction::CancelPlan { review },
                     _,
                 ) => {
-                    let selected = review.plan_id.as_deref().or_else(|| {
-                        current.as_ref().and_then(|task| match &task.workflow {
-                            crate::session::tasks::WorkflowSnapshot::Plan { plan } => {
-                                Some(plan.artifact.id.as_str())
-                            }
-                            crate::session::tasks::WorkflowSnapshot::Implement { execution } => {
-                                Some(execution.record.plan_id.as_str())
-                            }
-                            crate::session::tasks::WorkflowSnapshot::Goal { .. } => None,
-                        })
-                    });
+                    let selected = review.plan_id.as_deref()
+                        .or_else(|| current.as_ref().and_then(|task| task.plan_id()));
                     match selected {
-                        Some(id) => crate::history::HistoryReader::current(&controller.data_root)
+                        Some(id) => crate::history::ReadStore::current(&observer.data_root)
                             .and_then(|store| {
                                 store
                                     .load_plan(id)
                                     .map_err(forge_history::StorageError::from)
                             })
                             .map_err(|_| {
-                                ExecuteCommandError::Failed(CommandFailure::Task(
-                                    TaskCommandFailure::StateUnavailable,
+                                ExecuteCommandError::Failed(CommandError::Task(
+                                    TaskCommandError::StateUnavailable,
                                 ))
                             })?,
                         None => None,
                     }
                 }
-                (_, Some(plan)) => crate::history::HistoryReader::current(&controller.data_root)
+                (_, Some(plan)) => crate::history::ReadStore::current(&observer.data_root)
                     .and_then(|store| {
                         store
                             .load_plan(plan)
                             .map_err(forge_history::StorageError::from)
                     })
                     .map_err(|_| {
-                        ExecuteCommandError::Failed(CommandFailure::Task(
-                            TaskCommandFailure::StateUnavailable,
+                        ExecuteCommandError::Failed(CommandError::Task(
+                            TaskCommandError::StateUnavailable,
                         ))
                     })?,
                 (_, None) => None,
@@ -153,9 +144,9 @@ pub(super) async fn apply_command(
             }
             // The command journal stores text. Retry normalization must still work
             // after a selected file changes or disappears.
-            let store = crate::history::HistoryReader::current(&controller.data_root)?;
+            let store = crate::history::ReadStore::current(&observer.data_root)?;
             let session = store
-                .load_session(controller.observer.session_id())?
+                .load_session(observer.session_id())?
                 .context("task session is missing")?;
             let workspace = std::path::Path::new(&session.workspace);
             for (text, selections) in selected {
@@ -171,8 +162,8 @@ pub(super) async fn apply_command(
             Ok(())
         };
         prepare_sources().map_err(|error| {
-            let failure = TaskCommandFailure::rejected_with_cause(&error);
-            ExecuteCommandError::Failed(CommandFailure::Task(failure))
+            let failure = TaskCommandError::rejected_with_cause(&error);
+            ExecuteCommandError::Failed(CommandError::Task(failure))
         })?;
         let intent = TaskCommand::from_session_action(
             &action,
@@ -180,14 +171,13 @@ pub(super) async fn apply_command(
             source_plan.as_ref(),
             previous.as_ref().map(|record| &record.request.command),
         )
-        .map_err(|error| ExecuteCommandError::Failed(CommandFailure::Task(error)))?;
+        .map_err(|error| ExecuteCommandError::Failed(CommandError::Task(error)))?;
         let owned_command = Command::Task(intent);
-        controller
+        handle
             .execute_command(
                 CommandRequest {
                     id,
                     command: owned_command.clone(),
-                    input_control: crate::session::command::InputControl::AtExecution,
                 },
                 sink,
             )
@@ -200,8 +190,8 @@ pub(super) async fn apply_command(
         Err(error) => {
             if let Some(request_id) = request_id {
                 let response = match &error {
-                    ExecuteCommandError::Failed(CommandFailure::Task(
-                        TaskCommandFailure::CommandRejected { stale_paths, .. },
+                    ExecuteCommandError::Failed(CommandError::Task(
+                        TaskCommandError::CommandRejected { stale_paths, .. },
                     )) if !stale_paths.is_empty() => Response::failure_with_details(
                         request_id,
                         error.code(),
@@ -210,8 +200,8 @@ pub(super) async fn apply_command(
                             paths: stale_paths.clone(),
                         },
                     )?,
-                    ExecuteCommandError::Failed(CommandFailure::Task(
-                        TaskCommandFailure::AwaitingAnswer { question_set },
+                    ExecuteCommandError::Failed(CommandError::Task(
+                        TaskCommandError::AwaitingAnswer { question_set },
                     )) => Response::failure_with_details(
                         request_id,
                         error.code(),
@@ -227,7 +217,7 @@ pub(super) async fn apply_command(
         }
     };
     if let Some(request_id) = request_id {
-        let response = controller.command_response(&owned_command, &result)?;
+        let response = handle.command_response(&owned_command, &result)?;
         sink.send_control_response(Response::success(request_id, response)?)
             .await?;
     }
@@ -236,7 +226,7 @@ pub(super) async fn apply_command(
 
 /// Normalize explicit question continuation before the root service chooses execution admission.
 pub(super) async fn apply_continuation(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -247,12 +237,12 @@ pub(super) async fn apply_continuation(
             .ok()
             .and_then(OperationIdentity::id);
     }
-    submit_continuation(controller, intent, Some(request.id), sink).await
+    submit_continuation(handle, intent, Some(request.id), sink).await
 }
 
 /// Route legacy resume and continue aliases through one immutable continuation envelope.
 async fn apply_legacy_continuation(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     command: &SessionCommand,
     request_id: Option<u64>,
     sink: &MessageSender,
@@ -264,7 +254,7 @@ async fn apply_legacy_continuation(
         _ => unreachable!("continuation routing selects explicit continue"),
     };
     submit_continuation(
-        controller,
+        handle,
         ContinueQuestion {
             operation_id: Some(command.operation_id.clone()),
             target: None,
@@ -279,38 +269,37 @@ async fn apply_legacy_continuation(
 
 /// Capture once for fresh admission; retries compare caller intent before reading mutable sources.
 async fn submit_continuation(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     ingress: ContinueQuestion,
     request_id: Option<u64>,
     sink: &MessageSender,
 ) -> Result<()> {
-    use crate::session::command::{Command, CommandId, CommandRequest, InputControl};
+    use crate::session::command::{Command, CommandId, CommandRequest};
     let id = CommandId::new(
         ingress
             .operation_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let previous = controller.executor.command_status(id.clone()).await?;
+    let previous = handle.sender.command_status(id.clone()).await?;
     let request = if let Some(previous) = previous {
-        let Command::ContinueWorkflow(request) = previous.request.command else {
+        let Command::ContinueWorkflow(request) = &previous.request.command else {
             crate::error::bail!("command identity was reused for a different intent");
         };
         ensure!(
-            continuation_matches(&ingress, &request),
+            continuation_matches(&ingress, request),
             "command identity was reused for a different continuation"
         );
-        request
+        request.clone()
     } else {
-        capture_continuation(controller, &ingress)?
+        capture_continuation(handle, &ingress)?
     };
     let command = Command::ContinueWorkflow(request);
-    let result = controller
+    let result = handle
         .execute_command(
             CommandRequest {
                 id,
                 command: command.clone(),
-                input_control: InputControl::AtExecution,
             },
             sink,
         )
@@ -320,7 +309,7 @@ async fn submit_continuation(
             if let Some(request_id) = request_id {
                 sink.send_control_response(Response::success(
                     request_id,
-                    controller.command_response(&command, &result)?,
+                    handle.command_response(&command, &result)?,
                 )?)
                 .await?;
             }
@@ -347,39 +336,24 @@ fn continuation_matches(
     request: &crate::session::command::WorkflowContinuationRequest,
 ) -> bool {
     use crate::session::command::{QuestionWorkflow, WorkflowContinuationTarget};
-    if ingress.message != request.message {
+    if ingress.message != request.message || ingress.completed_turn.is_some() {
         return false;
     }
-    if let Some(completed) = &ingress.completed_turn {
-        let WorkflowContinuationTarget::Exchange(selection) = &request.target else {
-            return false;
-        };
-        if selection.completed_turn() != completed {
-            return false;
-        }
-    }
     match (&ingress.target, &request.target) {
-        (None, WorkflowContinuationTarget::Plan(_) | WorkflowContinuationTarget::Exchange(_)) => {
-            true
-        }
+        (None, WorkflowContinuationTarget::Plan(_)) => true,
         (Some(target), WorkflowContinuationTarget::Questions(selection)) => {
-            let matches_owner = match target.owner {
-                PlanQuestionOwner::PlanReview => {
-                    matches!(selection.workflow, QuestionWorkflow::PlanReview(_))
+            let (source, source_id) = match &selection.workflow {
+                QuestionWorkflow::PlanReview(execution) => {
+                    (PlanQuestionSource::PlanReview, execution.source().id().as_str())
                 }
-                PlanQuestionOwner::Plan => {
-                    matches!(selection.workflow, QuestionWorkflow::Plan { .. })
+                QuestionWorkflow::Plan { source, .. } => {
+                    (PlanQuestionSource::Plan, source.id().as_str())
                 }
-                PlanQuestionOwner::Interaction => {
-                    matches!(selection.workflow, QuestionWorkflow::Exchange(_))
+                QuestionWorkflow::Exchange(exchange) => {
+                    (PlanQuestionSource::Interaction, exchange.id.as_str())
                 }
             };
-            let source_id = match &selection.workflow {
-                QuestionWorkflow::PlanReview(execution) => execution.source().id().as_str(),
-                QuestionWorkflow::Plan { source, .. } => source.id().as_str(),
-                QuestionWorkflow::Exchange(exchange) => exchange.id().as_str(),
-            };
-            matches_owner
+            target.source == source
                 && target.id == source_id
                 && target.set_id == selection.questions.id().as_str()
                 && target.revision == selection.questions.revision()
@@ -390,19 +364,14 @@ fn continuation_matches(
 
 /// Bind the current source once while preserving explicit plan, question, and turn constraints.
 fn capture_continuation(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     ingress: &ContinueQuestion,
 ) -> Result<crate::session::command::WorkflowContinuationRequest> {
     use crate::session::command::{
-        ExchangeContinuationSelection, PlanExecutionSelection, PlanQuestionSetSelection,
+        PlanExecutionSelection, PlanQuestionSetSelection,
         PlanSelection, QuestionContinuationSelection, QuestionWorkflow, TaskSelection,
         WorkflowContinuationRequest, WorkflowContinuationTarget,
     };
-    struct ExchangeSource {
-        selection: ExchangeContinuationSelection,
-        questions:
-            Option<Result<PlanQuestionSetSelection, crate::session::command::TaskCommandFailure>>,
-    }
     ensure!(
         ingress
             .message
@@ -410,32 +379,13 @@ fn capture_continuation(
             .is_none_or(|message| !message.trim().is_empty()),
         "continuation message must be nonempty"
     );
-    let snapshot = controller.observer.snapshot()?;
+    let snapshot = handle.services.observer.snapshot()?;
     let current = snapshot.session.active_task.as_ref();
-    let store = crate::history::HistoryReader::current(&controller.data_root)?;
-    let indexed_exchange = |id: &str| -> Result<Option<ExchangeSource>> {
-        store.read_snapshot(|| {
-            if !store.is_root_exchange(&snapshot.session.id, id)? {
-                return Ok(None);
-            }
-            store
-                .load_exchange_metadata(id)?
-                .as_ref()
-                .map(|exchange| {
-                    Ok(ExchangeSource {
-                        selection: ExchangeContinuationSelection::capture(exchange, current)?,
-                        questions: exchange
-                            .elicitation()
-                            .map(PlanQuestionSetSelection::capture),
-                    })
-                })
-                .transpose()
-        })
-    };
+    let store = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
     let target = if let Some(target) = &ingress.target {
         let (id, set_id, revision) = (&target.id, &target.set_id, target.revision);
-        let (questions, workflow) = match target.owner {
-            PlanQuestionOwner::PlanReview => {
+        let (questions, workflow) = match target.source {
+            PlanQuestionSource::PlanReview => {
                 let plan = store
                     .load_plan(id)?
                     .context("selected review plan is missing")?;
@@ -457,7 +407,7 @@ fn capture_continuation(
                 )?;
                 (questions, QuestionWorkflow::PlanReview(Box::new(execution)))
             }
-            PlanQuestionOwner::Plan => {
+            PlanQuestionSource::Plan => {
                 let plan = store.load_plan(id)?.context("selected plan is missing")?;
                 let task = current.context("selected plan task is missing")?;
                 ensure!(
@@ -477,22 +427,19 @@ fn capture_continuation(
                     },
                 )
             }
-            PlanQuestionOwner::Interaction => {
-                let retained;
-                let exchange = {
-                    retained = indexed_exchange(id)?;
-                    retained.as_ref()
-                }
-                .context("selected question exchange is missing")?;
-                let questions = exchange
-                    .questions
-                    .clone()
-                    .context("selected exchange questions are missing")??;
-                (
-                    questions,
-                    QuestionWorkflow::Exchange(exchange.selection.clone()),
-                )
-            }
+            PlanQuestionSource::Interaction => store.read_snapshot(|| {
+                ensure!(
+                    store.is_root_exchange(&snapshot.session.id, id)?,
+                    "selected question exchange is missing"
+                );
+                let exchange = store
+                    .load_exchange_metadata(id)?
+                    .context("selected question exchange is missing")?;
+                let questions = PlanQuestionSetSelection::capture(
+                    exchange.elicitation().context("selected exchange questions are missing")?,
+                )?;
+                Ok((questions, QuestionWorkflow::for_exchange(&exchange, current)))
+            })?,
         };
         ensure!(
             questions.id().as_str() == set_id && questions.revision() == revision,
@@ -526,13 +473,13 @@ fn capture_continuation(
 
 /// Execute a plan edit and refresh the review document when present.
 pub(super) async fn apply_plan_edit(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     sink: &MessageSender,
     syntax: &Arc<SourceAnalysis>,
 ) -> Result<()> {
     use crate::session::command::{
-        Command, CommandId, CommandRequest, InputControl, PlanEdit, TaskCommand,
+        Command, CommandId, CommandRequest, PlanEdit, TaskCommand,
     };
     let intent = decode_plan_edit(request)?;
     let id = CommandId::new(
@@ -542,34 +489,33 @@ pub(super) async fn apply_plan_edit(
             .and_then(OperationIdentity::id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let previous = controller.executor.command_status(id.clone()).await?;
+    let previous = handle.sender.command_status(id.clone()).await?;
     let edit = if let Some(previous) = previous {
-        let Command::Task(TaskCommand::EditPlan(edit)) = previous.request.command else {
+        let Command::Task(TaskCommand::EditPlan(edit)) = &previous.request.command else {
             crate::error::bail!("command identity was reused for a different edit");
         };
         ensure!(
             edit.request() == &intent,
             "command identity was reused for a different edit"
         );
-        edit
+        edit.clone()
     } else {
-        let plan = crate::history::HistoryReader::current(&controller.data_root)?
+        let plan = crate::history::ReadStore::current(&handle.services.observer.data_root)?
             .load_plan(intent.plan.as_str())?
             .context("selected plan is missing")?;
         ensure!(
-            plan.session_id == controller.observer.session_id(),
+            plan.session_id == handle.services.observer.session_id(),
             "plan belongs to another session"
         );
-        let current = controller.task_controller.current()?;
+        let current = handle.services.tasks.current()?;
         PlanEdit::capture(&plan, current.as_ref(), intent)?
     };
     let command = Command::Task(TaskCommand::EditPlan(edit));
-    match controller
+    match handle
         .execute_command(
             CommandRequest {
                 id,
                 command: command.clone(),
-                input_control: InputControl::AtExecution,
             },
             sink,
         )
@@ -586,7 +532,7 @@ pub(super) async fn apply_plan_edit(
                 .decode_params::<ReviewPresentation>()?
                 .review_document
             {
-                match refresh_edited_review(controller, &result, &document, syntax).await {
+                match refresh_edited_review(handle, &result, &document, syntax).await {
                     Ok(review) => ReviewRefresh::Updated {
                         review: Box::new(review),
                     },
@@ -603,7 +549,7 @@ pub(super) async fn apply_plan_edit(
                     review_error: None,
                 }
             };
-            let response = controller.command_response_with_review(&command, &result, refresh)?;
+            let response = handle.command_response_with_review(&command, &result, refresh)?;
             sink.send_control_response(Response::success(request.id, response)?)
                 .await?;
         }
@@ -725,7 +671,7 @@ enum RetainedReview<'a> {
 
 /// Rehydrate an identified review retry from its original intent before reading or saving UI documents.
 async fn normalize_review_retry(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &mut Request,
 ) -> Result<bool> {
     use crate::session::command::{
@@ -738,8 +684,8 @@ async fn normalize_review_retry(
     else {
         return Ok(false);
     };
-    let Some(record) = controller
-        .executor
+    let Some(record) = handle
+        .sender
         .command_status(CommandId::new(id)?)
         .await?
     else {
@@ -828,11 +774,11 @@ async fn normalize_review_retry(
 
 /// Rebuild only the retained edit revision; a newer plan cannot be reported as its completion.
 async fn refresh_edited_review(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     result: &crate::session::command::CommandResult,
     document: &forge_buffer::identity::DocumentId,
     syntax: &Arc<SourceAnalysis>,
-) -> Result<forge_plan_review::review_document::ReviewDelivery> {
+) -> Result<forge_plan_review::review_document::ReviewResponse> {
     let crate::session::command::CommandOutcome::Task(
         crate::session::command::TaskCommandOutcome::PlanEdited {
             source: selected,
@@ -844,14 +790,14 @@ async fn refresh_edited_review(
         crate::error::bail!("plan edit returned another command outcome");
     };
     let validate = || -> Result<()> {
-        let current = crate::history::HistoryReader::current(&controller.data_root)?
+        let current = crate::history::ReadStore::current(&handle.services.observer.data_root)?
             .load_plan(&plan.id)?
             .context("edited plan is missing")?;
         selected.validate(&current)?;
         Ok(())
     };
     validate()?;
-    let source = controller.observer.capture_plan_review(
+    let source = handle.services.observer.capture_plan_review(
         &plan.id,
         plan.review_digest
             .as_deref()
@@ -859,12 +805,12 @@ async fn refresh_edited_review(
     )?;
     let mut source =
         crate::session::planning::review_source::EditableReviewSource::try_from(source)?;
-    let expected_version = controller
+    let expected_version = handle
         .plan_review
         .prepare_update(document, &mut source)?;
-    analyze_plan_source(&mut source, syntax, &validate).await?;
+    source.analyze(syntax, || Ok(validate()?)).await?;
     validate()?;
-    controller
+    handle
         .plan_review
         .update(document, source, expected_version)
         .map_err(crate::HarnessError::from)
@@ -887,12 +833,12 @@ struct ReviewedCommand<Review> {
 
 /// Resolve retries before reading or saving an open review.
 pub(super) async fn normalize_review(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &mut Request,
     method: RuntimeMethod,
     reviewed_execute: bool,
 ) -> Result<()> {
-    if normalize_review_retry(controller, request).await? {
+    if normalize_review_retry(handle, request).await? {
         return Ok(());
     }
     let ReviewRequest { review } = request
@@ -902,7 +848,7 @@ pub(super) async fn normalize_review(
     let Some(input) = review else {
         return Ok(());
     };
-    save_review_draft(controller, request, &input.document)?;
+    save_review_draft(handle, request, &input.document)?;
     let review_document = matches!(
         method,
         RuntimeMethod::SessionPlanEntityRename
@@ -910,7 +856,7 @@ pub(super) async fn normalize_review(
             | RuntimeMethod::SessionPlanCheckUpdate
     )
     .then(|| input.document.clone());
-    let captured = controller.plan_review.submission(input)?;
+    let captured = handle.plan_review.submission(input)?;
     let source = ReviewSource::Editor;
     if reviewed_execute {
         #[derive(serde::Serialize)]
@@ -941,7 +887,7 @@ pub(super) async fn normalize_review(
 }
 
 fn save_review_draft(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &mut Request,
     document: &forge_buffer::identity::DocumentId,
 ) -> Result<()> {
@@ -959,7 +905,7 @@ fn save_review_draft(
     let digest = draft
         .draft_source_digest
         .context("plan annotation capture requires its saved source digest")?;
-    controller
+    handle
         .plan_review
         .save_annotations(document, &digest, annotation)?;
     discard_review_draft(request);

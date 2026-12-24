@@ -72,7 +72,7 @@ end
 ---  composer when the fork is refused, from `composer_draft.take`.
 
 ---Clear a session command and retain its draft for a refused opening.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return fun(): boolean
 function M.take_session_command(state)
   local composer = assert(state.composer_buf)
@@ -184,7 +184,7 @@ function M.open_config(editor)
   })
 end
 
---- Open the permission controls for the currently addressed conversation.
+--- Open the permission controls for the selected session.
 ---@param editor? table
 function M.open_permissions(editor)
   local state = editor and editor.target.session or session.harness
@@ -214,7 +214,7 @@ function M.open_permissions(editor)
 end
 
 ---Toggle the session's tui-test permission through its command owner.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param completed? fun(applied: boolean)
 function M.toggle_tui_test(state, completed)
   if not state.session or state.tui_test_pending then
@@ -259,7 +259,7 @@ function M.open_background_picker()
     if not current() then return end
     if failure then notifications.error(failure, "Select Background Terminal") return end
     -- The picker lists this live read, so the status count adopts it rather than a stale push.
-    if state.presentation and state.presentation.terminals then state.presentation.terminals.adopt(inventory) end
+    if state.transcript_view and state.transcript_view.terminals then state.transcript_view.terminals.adopt(inventory) end
     if not inventory.supported then
       notifications.warn("The current provider does not support background terminals", "ForgeHarness")
       return
@@ -273,7 +273,7 @@ function M.open_background_picker()
       rpc.active.document(session_id, { operation = "terminate_terminal", id = id }, function(_, terminate_failure)
         if not current() then return end
         if terminate_failure then notifications.error(terminate_failure, "Select Background Terminal") end
-        if state.presentation and state.presentation.terminals then state.presentation.terminals.refresh() end
+        if state.transcript_view and state.transcript_view.terminals then state.transcript_view.terminals.refresh() end
       end)
     end, { empty_text = "No background terminals are running." })
   end)

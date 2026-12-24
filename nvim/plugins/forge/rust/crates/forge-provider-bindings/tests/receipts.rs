@@ -1,10 +1,10 @@
 use forge_provider_api::{
-    CoveredInput, DeliveryAttemptId, InvocationScope, SubmissionId, lifecycle::LifecycleError,
+    CoveredInput, SendAttemptId, InvocationScope, SubmissionId, lifecycle::LifecycleError,
 };
-use forge_provider_bindings::session_execution::{
-    DeliveryState, ExecutionReadiness, ExecutionState,
+use forge_provider_bindings::invocations::{
+    InvocationLedger, SendState, SettlementStatus,
 };
-use forge_thread_identity::ThreadOwner;
+use forge_thread_identity::ThreadIdentity;
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
@@ -15,16 +15,16 @@ enum TestError {
 /// A prompt's acceptance cannot acknowledge a separately admitted steer.
 #[test]
 fn acceptance_belongs_to_one_admitted_attempt() -> Result<(), TestError> {
-    let owner = ThreadOwner::root("recovery");
+    let owner = ThreadIdentity::root("recovery");
     let scope = InvocationScope::new(owner.clone(), "exchange");
-    let mut state = ExecutionState::new(owner);
+    let mut state = InvocationLedger::new(owner);
     let prompt = CoveredInput::new(
         SubmissionId::try_from("prompt")?,
-        DeliveryAttemptId::new("prompt-attempt")?,
+        SendAttemptId::new("prompt-attempt")?,
     );
     let steering = CoveredInput::new(
         SubmissionId::try_from("steering")?,
-        DeliveryAttemptId::new("steering-attempt")?,
+        SendAttemptId::new("steering-attempt")?,
     );
     state.admit(
         scope.clone(),
@@ -38,30 +38,52 @@ fn acceptance_belongs_to_one_admitted_attempt() -> Result<(), TestError> {
     )?;
     let prompt_id = prompt.submission_id();
     let steering_id = steering.submission_id();
-    state.delivery(&scope, prompt_id, DeliveryState::Failed)?;
+    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendState::Failed)?;
     assert!(matches!(
-        state.readiness(&scope)?,
-        ExecutionReadiness::InputFailed
+        state.settlement_status(&scope)?,
+        SettlementStatus::InputFailed
     ));
     assert_eq!(
-        state.validate_acceptance(&scope, steering_id, steering.attempt_id()),
-        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
+        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        Err(LifecycleError::SendConflict(steering_id.clone()))
     );
-    state.delivery(&scope, prompt_id, DeliveryState::Accepted)?;
-    state.validate_acceptance(&scope, prompt_id, prompt.attempt_id())?;
+    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendState::Accepted)?;
     assert_eq!(
-        state.validate_acceptance(&scope, steering_id, steering.attempt_id()),
-        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
+        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        Err(LifecycleError::SendConflict(steering_id.clone()))
     );
-    state.delivery(&scope, steering_id, DeliveryState::Accepted)?;
-    state.validate_acceptance(&scope, steering_id, steering.attempt_id())?;
+    state.record_send(&scope, steering_id, steering.attempt_id(), SendState::Accepted)?;
     assert_eq!(
-        state.validate_acceptance(&scope, steering_id, prompt.attempt_id()),
-        Err(LifecycleError::DeliveryConflict(steering_id.clone()))
+        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        Err(LifecycleError::SendConflict(steering_id.clone()))
     );
     assert!(matches!(
-        state.readiness(&scope)?,
-        ExecutionReadiness::Waiting
+        state.settlement_status(&scope)?,
+        SettlementStatus::Waiting
     ));
+    Ok(())
+}
+
+#[test]
+fn a_start_for_another_thread_or_turn_leaves_the_prompt_unstarted() -> Result<(), TestError> {
+    let owner = ThreadIdentity::root("garden");
+    let scope = InvocationScope::new(owner.clone(), "planting");
+    let other = InvocationScope::new(ThreadIdentity::root("orchard"), "pruning");
+    let mut ledger = InvocationLedger::new(owner);
+    ledger.admit(
+        scope.clone(),
+        SubmissionId::try_from("prompt")?,
+        SendAttemptId::new("attempt")?,
+    )?;
+    for (thread, turn) in [
+        (&other.thread_id, &scope.turn_id),
+        (&scope.thread_id, &other.turn_id),
+    ] {
+        assert_eq!(
+            ledger.started(&scope, thread, turn),
+            Err(LifecycleError::OwnershipMismatch)
+        );
+    }
+    assert!(ledger.cancel_unstarted(&scope)?);
     Ok(())
 }

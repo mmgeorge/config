@@ -89,13 +89,13 @@
 ([
   (function_declaration) (generator_function_declaration) (class_declaration)
   (lexical_declaration) (variable_declaration) (export_statement)
-] @structure (#set! projection.root))
-([(class_static_block) (expression_statement)] @structure (#set! projection.drop))
-((class_body) @structure (#set! projection.group ";"))
-((statement_block) @structure (#set! projection.group))
+] @structure (#set! overview.root))
+([(class_static_block) (expression_statement)] @structure (#set! overview.drop))
+((class_body) @structure (#set! overview.group ";"))
+((statement_block) @structure (#set! overview.group))
 (export_statement
-  value: [(arrow_function body: (_) @projection.body)
-          (function_expression body: (_) @projection.body)]) @structure
-(export_statement value: (_) (#set! projection.default_value)) @structure
+  value: [(arrow_function body: (_) @overview.body)
+          (function_expression body: (_) @overview.body)]) @structure
+(export_statement value: (_) (#set! overview.default_value)) @structure
 (export_statement value: [(class) (identifier) (function_expression)]
-  (#set! projection.literal_export)) @structure
+  (#set! overview.literal_export)) @structure

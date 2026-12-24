@@ -1,11 +1,7 @@
-//! Harness session and agent ownership of provider conversations.
+//! Translate between Forge's session and agent IDs and a provider's thread ID.
 //!
-//! Providers address conversations only by [`ThreadId`]. Harness owns the pair that gives a
-//! thread its meaning: the visible Harness session and the agent within it. Every root
-//! thread identity is derived from its owner, and an adapter derives an observed child's
-//! thread from its parent with [`ThreadId::child`], so Harness resolves the owner of any
-//! admitted thread from the identity alone, before routing, without a mutable table that
-//! could disagree with the adapter.
+//! A session has one root thread. Its provider can derive child threads with
+//! [`ThreadId::child`]. The ID encodes both parts so routing needs no lookup table.
 
 use forge_provider_api::{AgentId, EventScope, InvocationScope, ThreadId, TurnAddress};
 use serde::{Deserialize, Serialize};
@@ -44,24 +40,22 @@ impl std::fmt::Display for SessionId {
     }
 }
 
-/// Identifies the root session and the single agent that owns a provider runtime.
+/// A session and the agent that runs one of its provider threads.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(try_from = "RawThreadOwner")]
-pub struct ThreadOwner {
-    /// Identifies the visible Harness session shared by the root and children.
+#[serde(try_from = "RawThreadIdentity")]
+pub struct ThreadIdentity {
+    /// Visible session shared by the root and its children.
     session_id: SessionId,
-    /// Identifies the independent conversation owner within that session.
+    /// Agent within that session.
     agent_id: AgentId,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum ThreadOwnerError {
-    #[error("provider execution owner has an empty session identity")]
+pub enum ThreadIdentityError {
+    #[error("thread has an empty session ID")]
     EmptySession,
-    #[error("provider execution owner has an empty agent identity")]
+    #[error("thread has an empty agent ID")]
     EmptyAgent,
-    #[error("provider execution owner belongs to another session")]
-    SessionMismatch,
     #[error("provider thread identity was not issued by Harness")]
     ForeignThread(#[source] forge_provider_api::identity::HostThreadIdentityError),
     /// A thread identity contains an invalid agent identity.
@@ -69,28 +63,28 @@ pub enum ThreadOwnerError {
     InvalidAgent(#[source] forge_provider_api::agent::AgentIdError),
 }
 
-impl From<ThreadOwnerError> for forge_provider_api::ProviderError {
-    fn from(error: ThreadOwnerError) -> Self {
+impl From<ThreadIdentityError> for forge_provider_api::ProviderError {
+    fn from(error: ThreadIdentityError) -> Self {
         Self::failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
-            forge_provider_api::ProviderFailureKind::Protocol,
+            forge_provider_api::ProviderErrorKind::Protocol,
         )
         .with_source(error)
     }
 }
 
 #[derive(Deserialize)]
-struct RawThreadOwner {
+struct RawThreadIdentity {
     session_id: SessionId,
     agent_id: AgentId,
 }
 
-impl TryFrom<RawThreadOwner> for ThreadOwner {
-    type Error = ThreadOwnerError;
+impl TryFrom<RawThreadIdentity> for ThreadIdentity {
+    type Error = ThreadIdentityError;
 
     /// Validate identities loaded from storage or transport.
-    fn try_from(raw: RawThreadOwner) -> Result<Self, Self::Error> {
-        let RawThreadOwner {
+    fn try_from(raw: RawThreadIdentity) -> Result<Self, Self::Error> {
+        let RawThreadIdentity {
             session_id,
             agent_id,
         } = raw;
@@ -98,14 +92,14 @@ impl TryFrom<RawThreadOwner> for ThreadOwner {
     }
 }
 
-impl ThreadOwner {
-    /// Create an owner from nonempty session and agent identities.
-    pub fn new(session_id: SessionId, agent_id: AgentId) -> Result<Self, ThreadOwnerError> {
+impl ThreadIdentity {
+    /// Validate the session and agent IDs of a thread.
+    pub fn new(session_id: SessionId, agent_id: AgentId) -> Result<Self, ThreadIdentityError> {
         if session_id.as_str().trim().is_empty() {
-            return Err(ThreadOwnerError::EmptySession);
+            return Err(ThreadIdentityError::EmptySession);
         }
         if agent_id.as_str().trim().is_empty() {
-            return Err(ThreadOwnerError::EmptyAgent);
+            return Err(ThreadIdentityError::EmptyAgent);
         }
         Ok(Self {
             session_id,
@@ -113,14 +107,14 @@ impl ThreadOwner {
         })
     }
 
-    /// Resolve the owner of a thread identity that Harness or an adapter's child derivation issued.
-    pub fn from_thread_id(thread_id: &ThreadId) -> Result<Self, ThreadOwnerError> {
+    /// Decode a thread ID issued by Forge or derived for a child agent.
+    pub fn from_thread_id(thread_id: &ThreadId) -> Result<Self, ThreadIdentityError> {
         let (session_id, agent_id) = thread_id
             .host_parts()
-            .map_err(ThreadOwnerError::ForeignThread)?;
+            .map_err(ThreadIdentityError::ForeignThread)?;
         Self::new(
             session_id.into(),
-            AgentId::new(agent_id).map_err(ThreadOwnerError::InvalidAgent)?,
+            AgentId::new(agent_id).map_err(ThreadIdentityError::InvalidAgent)?,
         )
     }
 
@@ -129,18 +123,18 @@ impl ThreadOwner {
         &self.session_id
     }
 
-    /// Get the independent conversation owner identity.
+    /// Get the agent ID within this session.
     pub fn agent_id(&self) -> &AgentId {
         &self.agent_id
     }
 
-    /// Get the stable provider conversation identity of this owner.
+    /// Encode the identity as a provider thread ID.
     pub fn thread_id(&self) -> ThreadId {
         ThreadId::host(self.session_id.as_str(), self.agent_id.as_str())
-            .expect("validated owner identity produces a nonempty thread identity")
+            .expect("validated session and agent IDs produce a nonempty thread ID")
     }
 
-    /// Encode the complete owner for storage. Runtime maps use `ThreadOwner` directly.
+    /// Encode the session and agent IDs for storage.
     pub fn runtime_key(&self) -> String {
         let Self {
             session_id,
@@ -150,97 +144,81 @@ impl ThreadOwner {
             .expect("two string identities always have a JSON representation")
     }
 
-    /// Resolve the primary conversation without selecting any child runtime.
+    /// Get the root thread of a registered session.
     pub fn root(session_id: impl Into<String>) -> Self {
+        Self::try_root(session_id).expect("registered session IDs are nonempty")
+    }
+
+    /// Validate the session ID before opening a root thread.
+    pub fn try_root(session_id: impl Into<String>) -> Result<Self, ThreadIdentityError> {
         let session_id = session_id.into();
-        Self::new(
-            session_id.clone().into(),
-            AgentId::new(primary_agent_id(&session_id))
-                .expect("registered root owner creates a nonempty agent identity"),
-        )
-        .expect("root owners require a registered nonempty session identity")
+        let agent_id = AgentId::new(primary_agent_id(&session_id))
+            .expect("the primary agent suffix is nonempty");
+        Self::new(session_id.into(), agent_id)
     }
 
-    /// Validate an explicit owner before using it as a provider connection key.
-    pub fn resolve(owner: &Option<Self>, session_id: &str) -> Result<Self, ThreadOwnerError> {
-        if session_id.trim().is_empty() {
-            return Err(ThreadOwnerError::EmptySession);
-        }
-        let owner = owner.clone().unwrap_or_else(|| Self::root(session_id));
-        if owner.session_id != SessionId::from(session_id) {
-            return Err(ThreadOwnerError::SessionMismatch);
-        }
-        if owner.agent_id.as_str().is_empty() {
-            return Err(ThreadOwnerError::EmptyAgent);
-        }
-        Ok(owner)
-    }
-
-    /// Distinguish child authority from the root's workflow authority.
+    /// Check whether this is the session's primary thread.
     pub fn is_root(&self) -> bool {
         self.agent_id.as_str() == primary_agent_id(self.session_id.as_str())
     }
 }
 
-impl From<ThreadOwner> for ThreadId {
-    fn from(owner: ThreadOwner) -> Self {
-        owner.thread_id()
+impl From<ThreadIdentity> for ThreadId {
+    fn from(thread: ThreadIdentity) -> Self {
+        thread.thread_id()
     }
 }
 
-impl From<&ThreadOwner> for ThreadId {
-    fn from(owner: &ThreadOwner) -> Self {
-        owner.thread_id()
+impl From<&ThreadIdentity> for ThreadId {
+    fn from(thread: &ThreadIdentity) -> Self {
+        thread.thread_id()
     }
 }
 
-/// Resolve the Harness owner of a provider-facing address.
-///
-/// Harness admits only addresses whose thread it can attribute, rejecting foreign identities at
-/// the provider event boundary, so resolution after admission cannot fail.
-pub trait ScopeOwner {
-    /// Get the thread identity that names the address's conversation.
-    fn owner_thread(&self) -> &ThreadId;
+/// Read the thread of a request or event already validated by Forge.
+pub trait ThreadScope {
+    /// Borrow the provider ID without decoding it.
+    fn thread_id(&self) -> &ThreadId;
 
-    /// Get the Harness owner of the address's conversation.
-    fn owner(&self) -> ThreadOwner {
-        ThreadOwner::from_thread_id(self.owner_thread())
-            .expect("admitted provider addresses carry Harness-attributable thread identities")
+    /// Decode the session and agent for routing within Forge.
+    fn thread(&self) -> ThreadIdentity {
+        ThreadIdentity::from_thread_id(self.thread_id())
+            .expect("validated provider events carry a Forge thread ID")
     }
 }
 
-impl ScopeOwner for InvocationScope {
-    fn owner_thread(&self) -> &ThreadId {
+impl ThreadScope for InvocationScope {
+    fn thread_id(&self) -> &ThreadId {
         &self.thread_id
     }
 }
 
-impl ScopeOwner for EventScope {
-    fn owner_thread(&self) -> &ThreadId {
-        self.thread_id()
+impl ThreadScope for EventScope {
+    fn thread_id(&self) -> &ThreadId {
+        EventScope::thread_id(self)
     }
 }
 
-impl ScopeOwner for forge_provider_api::SessionRequest {
-    fn owner_thread(&self) -> &ThreadId {
+impl ThreadScope for forge_provider_api::SessionRequest {
+    fn thread_id(&self) -> &ThreadId {
         &self.thread_id
     }
 }
 
-impl ScopeOwner for forge_provider_api::ForkTarget {
-    fn owner_thread(&self) -> &ThreadId {
+impl ThreadScope for forge_provider_api::ForkTarget {
+    fn thread_id(&self) -> &ThreadId {
         &self.thread_id
     }
 }
 
-impl ScopeOwner for forge_provider_api::testing::PendingTestResponse {
-    fn owner_thread(&self) -> &ThreadId {
+impl ThreadScope for forge_provider_api::testing::PendingTestResponse {
+    fn thread_id(&self) -> &ThreadId {
         &self.thread_id
     }
 }
 
-impl ScopeOwner for TurnAddress {
-    fn owner_thread(&self) -> &ThreadId {
+impl ThreadScope for TurnAddress {
+    fn thread_id(&self) -> &ThreadId {
         &self.scope.thread_id
     }
 }

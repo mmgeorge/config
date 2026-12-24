@@ -1,9 +1,12 @@
 //! Editor operations for the active session's input queue.
 pub use crate::session::input::{InputAction, InputOperation, InputSnapshot, InputUpdate};
-pub use forge_exchange::input::{AttachmentSelection, InputChoice, InputConfig};
 pub use forge_exchange::input::{
-    InputDelivery, InputDraft, InputIntent, InputMessage, InputPurpose, InputSubmissionTarget,
+    AttachmentSelection, InputChoice, InputConfig, InputEditId, InputId, InputRevision, PromptDraft,
 };
+pub use forge_exchange::input::{
+    InputStatus, InputDraft, InputIntent, InputMessage, InputKind, InputSubmissionTarget,
+};
+use forge_exchange::input::EmptyIdentityError;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
@@ -52,20 +55,14 @@ impl ApplyInput {
         }
     }
 
-    pub fn submit(id: &str, text: &str, intent: InputIntent) -> Self {
-        let message = InputMessage::queued(InputDraft {
-            id: id.into(),
-            text: text.into(),
-            purpose: InputPurpose::User,
-            attachments: Vec::new(),
-            config: None,
-            intent,
-        });
-        Self::new(
+    /// Submit a text prompt using its input ID as the operation ID.
+    pub fn submit(id: &str, text: &str, intent: InputIntent) -> Result<Self, EmptyIdentityError> {
+        Self::submit_draft(
             id,
-            InputAction::Submit {
-                message: Box::new(message),
-            },
+            id,
+            intent,
+            crate::attachment::PromptDraft { text: text.into(), attachments: Vec::new() },
+            None,
         )
     }
 
@@ -76,22 +73,22 @@ impl ApplyInput {
         intent: InputIntent,
         draft: crate::attachment::PromptDraft,
         authored: Option<crate::attachment::PromptDraft>,
-    ) -> Self {
+    ) -> Result<Self, EmptyIdentityError> {
         let message = InputMessage::queued(InputDraft {
-            id: id.into(),
+            id: InputId::new(id)?,
             text: draft.text,
-            purpose: InputPurpose::User,
+            kind: InputKind::User,
             attachments: draft.attachments,
             config: None,
             intent,
         })
         .with_authored_draft(authored);
-        Self::new(
+        Ok(Self::new(
             operation_id,
             InputAction::Submit {
                 message: Box::new(message),
             },
-        )
+        ))
     }
 }
 
@@ -120,21 +117,9 @@ pub struct CancelReceipt {
     pub input_suspended: bool,
     pub input: InputSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub restored_drafts: Vec<RestoredDraft>,
+    pub restored_drafts: Vec<PromptDraft>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub restored_draft_ids: Vec<RestoredDraftId>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RestoredDraft {
-    pub text: String,
-    pub attachments: Vec<AttachmentSelection>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RestoredDraftId {
-    pub id: String,
-    pub revision: u64,
+    pub restored_draft_ids: Vec<InputRevision>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,14 +141,15 @@ impl RpcRequest for GetState {
 /// The session and its input queue observed at one live publication boundary.
 #[derive(Debug, Deserialize)]
 pub struct ActiveState {
-    pub session: crate::session::HarnessSession,
+    pub session: crate::session::SessionInfo,
     pub status: SessionStatus,
     pub input: InputSnapshot,
     pub live_publication: PublicationBoundary,
     pub questions: forge_exchange::question::QuestionSnapshot,
     pub artifact: Vec<crate::session::planning::ArtifactSummary>,
     pub agent: AgentState,
-    pub observed_agents: Vec<crate::session::agents::ObservedAgent>,
+    #[serde(rename = "observed_agents")]
+    pub children: Vec<crate::session::agents::Agent>,
     #[serde(default)]
     pub prompt_recall: bool,
     pub prompt_history: Option<Vec<crate::attachment::PromptDraft>>,
@@ -180,7 +166,7 @@ impl ActiveState {
 }
 
 /// Full snapshots and incremental updates carry the same workflow phase.
-pub use crate::session::state_machine::{SessionPhase as SessionStatus, WorkflowActivity};
+pub use crate::session::phase::{SessionPhase as SessionStatus, WorkflowActivity};
 
 #[derive(Debug, Deserialize)]
 pub struct PublicationBoundary {
@@ -307,17 +293,27 @@ impl InterruptReceipt {
     }
 }
 
-/// Project the latest exchange state when one exists, otherwise the agent's own lifecycle.
+/// Lifecycle recorded with a saved agent identity.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycle {
+    Starting,
+    Ready,
+    Closing,
+    Closed,
+}
+
+/// Decode the last assignment or the saved agent lifecycle before its first assignment.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum AgentSummaryState {
     /// Preserve the identity's opening or closing state before its first assignment.
-    Agent(crate::session::agents::AgentState),
+    Agent(AgentLifecycle),
     /// Show the most recent assignment's lifecycle.
     Exchange(crate::session::ExchangeState),
 }
 
-/// Publish the latest assignment and cumulative tool usage for a managed child.
+/// Read a saved managed-agent summary from an older host.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AgentSummary {
     pub state: AgentSummaryState,

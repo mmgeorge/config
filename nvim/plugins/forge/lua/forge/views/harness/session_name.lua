@@ -4,7 +4,7 @@ local client = require("forge.client")
 local notifications = require("forge.infra.notifications")
 
 ---Discard an automatic result if Stop or undo removed its prompt.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param exchange_id? string
 function M.forget_opening(state, exchange_id)
   if exchange_id and state.rename_request and state.rename_request.opening_exchange_id == exchange_id then
@@ -12,7 +12,7 @@ function M.forget_opening(state, exchange_id)
   end
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param name string
 ---@param opening_exchange_id? string Only automatic names belong to the opening exchange.
 ---@param refresh fun()
@@ -72,7 +72,7 @@ function M.rename(state, name, opening_exchange_id, refresh)
     save(vim.trim(result.text), true)
   end
   if not opening_exchange_id then progress("Generating session name…") end
-  require("forge.integrations.generation").utility_config(current, function(config, failure)
+  require("forge.integrations.background_settings").utility_config(current, function(config, failure)
     if not current() then return end
     if not config then receive(nil, failure) return end
     rpc.active.document(session_id, {

@@ -69,7 +69,7 @@ where
     Ok(rows.map(|rows| rows.into_iter().filter_map(OptionalField::known).collect()))
 }
 
-/// Read a projected string from a borrowed frame without copying large file contents.
+/// Read a string field from a borrowed frame without copying large file contents.
 /// Use only on a pre-parsed value, which consumes even a mismatched field.
 pub(crate) fn optional_text<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

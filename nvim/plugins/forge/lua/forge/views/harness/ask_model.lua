@@ -8,7 +8,7 @@ local model_options = require("forge.shared.prompt.model_options")
 ---@field service_tier? string
 
 ---Resolve the current Ask selection against the source session and its catalog.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param model_list table[]?
 ---@return ForgeAskModelSelection
 function M.selection(state, model_list)
@@ -19,8 +19,8 @@ function M.selection(state, model_list)
     service_tier = selected.service_tier }
 end
 
----Commit Ask settings for this session's provider.
----@param state ForgeHarnessPresentationState
+---Save Ask settings for this session's provider.
+---@param state ForgeHarnessViewState
 ---@param selection ForgeAskModelSelection
 ---@param callback fun(failure?: string)
 function M.configure(state, selection, callback)

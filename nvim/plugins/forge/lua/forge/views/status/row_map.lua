@@ -1,4 +1,4 @@
--- Addresses in the visible Status projection. All rows here are zero based.
+-- Addresses in the Status buffer. All rows here are zero based.
 local M = {}
 local buffer = require("forge.buffer")
 
@@ -52,7 +52,7 @@ local function body(session, file, cache)
         end
       elseif type(anchor) == "table" then
         item.before, item.after = coordinate(anchor.before, offset), coordinate(anchor.after, offset)
-        local relative = require("forge.node_projection").source_position(session, node.id,
+        local relative = require("forge.block_view").source_position(session, node.id,
           { row = offset, column = 0 }).row
         item.owner, item.text = anchor.owner, session.source_entry[node.id].text[relative + 1]
         item.index = #rows.source + 1
@@ -157,7 +157,7 @@ function M.next_file(session, id, pending)
   return neighbors(session, id, 1, pending) or neighbors(session, id, -1, pending)
 end
 
----Capture one semantic position before replacing the projection.
+---Capture one semantic position before replacing the visible blocks.
 ---@param session ForgeStatusReplica
 ---@param row integer
 ---@param cache table
@@ -224,14 +224,14 @@ function M.match(session, old, cache)
   local heading = file_heading(session, file)
   if not heading then return nil, missing_file(session, old) end
   if not old.item then return nil, heading end
-  if not session.sequence.node[old.item.block] and session.projection.source.sequence.node[old.item.block] then
-    local original = session.projection.source.sequence:position(old.item.block)
+  if not session.sequence.node[old.item.block] and session.block_view.source.sequence.node[old.item.block] then
+    local original = session.block_view.source.sequence:position(old.item.block)
     local closest
     for _, record in pairs(session.source_fold.record) do
       local owner = record.owner
       if session.sequence.node[owner] then
-        local first = session.projection.source.sequence:position(owner)
-        local last = session.projection.source.sequence:position(record.fold["end"].block)
+        local first = session.block_view.source.sequence:position(owner)
+        local last = session.block_view.source.sequence:position(record.fold["end"].block)
         if first and last and first < original and last >= original and (not closest or first > closest) then
           heading, closest = { row = M.physical(session, owner, record.fold.start.row), column = 0 }, first
         end

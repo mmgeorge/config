@@ -3,8 +3,29 @@
 use crate::heading::{HeadingDisplay, HeadingMeasurements};
 use forge_buffer::width::LayoutWidth;
 
-/// Show only the model and thinking level observed for this child.
-pub fn observed_heading_text(name: &str, model: Option<&str>, state: &str) -> String {
+pub mod summary;
+
+/// Identify the child displayed in place of the parent history.
+pub struct SelectedChild {
+    pub parent_id: forge_provider_api::ExchangeId,
+    pub key: forge_exchange::agent::ChildHistoryKey,
+}
+
+/// Child inspection data borrowed from the owning session record.
+pub struct ChildView<'a> {
+    pub id: String,
+    pub parent_exchange_id: &'a forge_provider_api::ExchangeId,
+    pub name: &'a str,
+    pub model: Option<String>,
+    pub task: Option<&'a str>,
+    pub state: forge_exchange::agent::AgentState,
+    /// Time of the last event when provider updates are unavailable.
+    pub unavailable_at_ms: Option<i64>,
+    pub exchanges: &'a [forge_exchange::Exchange],
+}
+
+/// Format a child agent's heading using the reported model.
+pub fn child_heading(name: &str, model: Option<&str>, state: &str) -> String {
     match model {
         Some(model) => format!("Agent {name} · {model} · {state}"),
         None => format!("Agent {name} · {state}"),
@@ -119,7 +140,7 @@ pub struct AgentResultRow {
 
 impl AgentResultRow {
     /// Build the result columns for a native child using its task name.
-    pub fn observed(
+    pub fn new(
         name: &str,
         profile_model: Option<String>,
         status: &str,

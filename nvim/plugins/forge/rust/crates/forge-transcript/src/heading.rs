@@ -1,9 +1,9 @@
+use crate::blocks;
 use std::ops::Range;
 
 use forge_exchange::ExchangeState;
 
 use crate::error::Result;
-use crate::transcript::TranscriptRenderer;
 use forge_buffer::{
     block::{BufferBlock, Decoration, TextPosition, TextRange},
     identity::BlockId,
@@ -106,7 +106,7 @@ pub struct HeadingText {
 }
 
 impl HeadingText {
-    /// Wrap a heading and project file count spans onto the resulting rows.
+    /// Wrap a heading and place file count spans onto the resulting rows.
     pub fn render(
         self,
         width: LayoutWidth<'_>,
@@ -159,7 +159,7 @@ fn activity_heading_block(
     summary: &str,
     finished: bool,
 ) -> Result<BufferBlock> {
-    let mut block = TranscriptRenderer::new(width)?.literal(id, summary, 2)?;
+    let mut block = blocks::literal(width, id, summary, 2)?;
     let capture = if finished {
         "ForgeHarnessThought"
     } else {
@@ -176,7 +176,7 @@ fn activity_heading_block(
         capture: capture.into(),
         priority: 100,
     });
-    TranscriptRenderer::heading_marker(&mut block, capture);
+    blocks::heading_marker(&mut block, capture);
     Ok(block)
 }
 

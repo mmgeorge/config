@@ -14,7 +14,7 @@ use forge_harness::{
         input::{GetInput, SubmitPrompt},
         session::{NewSessionRequest, ResumeSession, SessionSnapshot},
     },
-    session::presentation::session::PresentationRequest,
+    session::timeline::ViewRequest,
     session::provider::{
         ProviderId, ProviderLaunch,
         mock_response::{MockReply, MockResponseCommand},
@@ -336,7 +336,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     assert!(broker.child.wait().unwrap().success());
     // Both prompts were acknowledged at acceptance, so the durable exchange records carry the
     // cancellation that shutdown committed before its terminal response.
-    let store = forge_harness::history::SqliteStore::open(data.path()).unwrap();
+    let store = forge_harness::history::HistoryStore::open(data.path()).unwrap();
     for session_id in [fixture_session_id.as_str(), child] {
         let exchanges = store.list_exchange(session_id).unwrap();
         assert_eq!(exchanges.len(), 1, "{session_id}");
@@ -412,7 +412,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     assert_conflict(blocked.read_response(5));
 
     let verify_unowned = |broker: &mut BrokerProcess, first_id: u64| {
-        let open = PresentationRequest::Open {
+        let open = ViewRequest::Open {
             document: forge_buffer::identity::DocumentId("saved".into()),
             view: forge_buffer::identity::ViewId("saved".into()),
             width: Default::default(),

@@ -130,12 +130,9 @@ async fn resolve_submission(
         })
         .await?;
     let preview = deadline
-        .wait(crate::session::checks::preview_plan(
-            workspace,
-            validated.design(),
-        ))
+        .wait(crate::session::checks::preview_plan(validated.design()))
         .await?;
-    validated.install_preview(preview)?;
+    validated.set_check_preview(preview)?;
     deadline.remaining()?;
     Ok(validated)
 }

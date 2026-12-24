@@ -1,10 +1,10 @@
-//! Revision publication follows complete validation of the candidate document.
+//! Publish block and region edits after validating the resulting document.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::ContractError;
-use crate::block::BufferBlock;
+use crate::block::{BufferBlock, TextPosition};
 use crate::editable::{
     AcceptedLocalEdit, EditAcknowledgement, LocalEdit, LocalEditRejection, LocalEditResult,
     rebase_fold_endpoint, replace_region,
@@ -31,8 +31,8 @@ impl<'document> IntoIterator for &'document BufferDocument {
     }
 }
 
-/// A validated edit retains its body and affected fold owners and exclusively borrows its document.
-/// Dropping the preparation leaves text, revisions, and accepted sequences unchanged.
+/// A validated edit reserves its new text and affected fold headers.
+/// Dropping it leaves text, revisions, and accepted sequences unchanged.
 pub struct ValidatedEdit<'document> {
     replacement: PreparedDocumentEdit<'document>,
     acknowledgement: EditAcknowledgement,
@@ -139,30 +139,16 @@ impl BufferDocument {
             .block(&block.id)
             .ok_or(ContractError("replacement block is missing"))?;
         let previous_rows = previous.text.row_count();
-        let mut edits = Vec::new();
-        if previous_rows != block.text.row_count() {
-            for owner in self.sequence.fold_endpoint_owner(&block.id) {
-                if owner.id == block.id {
-                    continue;
+        let next_rows = block.text.row_count();
+        let mut edits = if previous_rows == next_rows {
+            Vec::new()
+        } else {
+            self.rebase_fold_ends(&block.id, |end| {
+                if end.row == previous_rows && end.column == 0 {
+                    end.row = next_rows;
                 }
-                let mut replacement = owner.clone();
-                for fold in &mut replacement.metadata.fold {
-                    if fold.end.block == block.id
-                        && fold.end.position.row == previous_rows
-                        && fold.end.position.column == 0
-                    {
-                        fold.end.position.row = block.text.row_count();
-                    }
-                }
-                if replacement.metadata != owner.metadata {
-                    let index = self.sequence.index(&owner.id).expect("indexed fold owner");
-                    edits.push(SequenceEdit {
-                        range: index..index + 1,
-                        block: vec![replacement],
-                    });
-                }
-            }
-        }
+            })
+        };
         let index = self
             .sequence
             .index(&block.id)
@@ -175,7 +161,7 @@ impl BufferDocument {
     }
 
     /// Replaces a materialized subtree and rebases enclosing fold endpoints atomically.
-    /// Owners outside the replacement retain their identity when the old endpoint disappears.
+    /// Fold headers outside the replacement keep their identity when the old endpoint disappears.
     pub fn splice(
         &mut self,
         range: Range<usize>,
@@ -186,17 +172,17 @@ impl BufferDocument {
             let previous = range.start.checked_sub(1)?;
             self.sequence.range(previous..previous + 1).ok()?.next()
         });
-        let mut owners = HashMap::new();
+        let mut headers = HashMap::new();
         for (offset, removed) in self.sequence.range(range.clone())?.enumerate() {
-            for owner in self.sequence.fold_endpoint_owner(&removed.id) {
+            for header in self.sequence.fold_headers_ending_at(&removed.id) {
                 let index = self
                     .sequence
-                    .index(&owner.id)
-                    .ok_or(ContractError("fold owner is missing"))?;
+                    .index(&header.id)
+                    .ok_or(ContractError("fold header is missing"))?;
                 if range.contains(&index) {
                     continue;
                 }
-                let replacement = owners.entry(index).or_insert_with(|| owner.clone());
+                let replacement = headers.entry(index).or_insert_with(|| header.clone());
                 for fold in &mut replacement.metadata.fold {
                     if fold.end.block != removed.id {
                         continue;
@@ -224,7 +210,7 @@ impl BufferDocument {
                 }
             }
         }
-        let mut edits = owners
+        let mut edits = headers
             .into_iter()
             .filter_map(|(index, replacement)| {
                 (self.block(&replacement.id)?.metadata != replacement.metadata).then_some(
@@ -356,25 +342,9 @@ impl BufferDocument {
         let inserted_end = replacement_block.metadata.editable_region[region_index]
             .range
             .end;
-        let mut edits = Vec::new();
-        for owner in self.sequence.fold_endpoint_owner(&block.id) {
-            if owner.id == block.id {
-                continue;
-            }
-            let mut replacement = owner.clone();
-            for fold in &mut replacement.metadata.fold {
-                if fold.end.block == block.id {
-                    rebase_fold_endpoint(&mut fold.end.position, &region.range, inserted_end);
-                }
-            }
-            if replacement.metadata != owner.metadata {
-                let position = self.sequence.index(&owner.id).expect("indexed fold owner");
-                edits.push(SequenceEdit {
-                    range: position..position + 1,
-                    block: vec![replacement],
-                });
-            }
-        }
+        let mut edits = self.rebase_fold_ends(&block.id, |end| {
+            rebase_fold_endpoint(end, &region.range, inserted_end);
+        });
         edits.push(SequenceEdit {
             range: position..position + 1,
             block: vec![replacement_block],
@@ -386,6 +356,39 @@ impl BufferDocument {
             replacement,
             acknowledgement,
         })))
+    }
+
+    fn rebase_fold_ends(
+        &self,
+        block: &BlockId,
+        rebase: impl Fn(&mut TextPosition),
+    ) -> Vec<SequenceEdit> {
+        let mut edits = Vec::new();
+        for header in self.sequence.fold_headers_ending_at(block) {
+            if &header.id == block {
+                continue;
+            }
+            let mut replacement = None;
+            for (index, fold) in header.metadata.fold.iter().enumerate() {
+                if &fold.end.block != block {
+                    continue;
+                }
+                let mut end = fold.end.position;
+                rebase(&mut end);
+                if end != fold.end.position {
+                    let next = replacement.get_or_insert_with(|| header.clone());
+                    next.metadata.fold[index].end.position = end;
+                }
+            }
+            if let Some(replacement) = replacement {
+                let position = self.sequence.index(&header.id).expect("indexed fold header");
+                edits.push(SequenceEdit {
+                    range: position..position + 1,
+                    block: vec![replacement],
+                });
+            }
+        }
+        edits
     }
 
     pub fn edit(

@@ -80,7 +80,7 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
     let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
     let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
     service
-        .project_review(&input, &annotation, &mut change, &diff, &syntax)
+        .render_review(&input, &annotation, &mut change, &diff, &syntax)
         .await?;
     service.annotation_view(&parent, &annotation, view.clone(), Some(Default::default()))?;
     let excerpt = service.annotation_snapshot(&parent, &annotation)?;
@@ -103,7 +103,7 @@ async fn annotated_source_keeps_file_coordinates_in_a_local_excerpt() -> Result<
         .find(|block| block.id == restored.block)
         .and_then(|block| block.metadata.source_anchor.as_ref())
         .context("missing source anchor after changing context")?;
-    assert_eq!(restored_anchor.owner, original_anchor.owner);
+    assert_eq!(restored_anchor.scope, original_anchor.scope);
     assert_eq!(restored_anchor.before, original_anchor.before);
     assert_eq!(restored_anchor.after, original_anchor.after);
     Ok(())

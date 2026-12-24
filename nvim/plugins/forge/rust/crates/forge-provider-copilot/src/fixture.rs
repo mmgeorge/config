@@ -126,11 +126,11 @@ pub(super) fn assistant<'input>(
 pub(super) fn completed(tool_call_id: &str, success: bool) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Completion<'a> {
+    struct ToolExecutionResult<'a> {
         tool_call_id: &'a str,
         success: bool,
     }
-    Completion {
+    ToolExecutionResult {
         tool_call_id,
         success,
     }

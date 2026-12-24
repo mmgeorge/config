@@ -62,8 +62,8 @@ function M.title(task)
   return task.plan.artifact.title
 end
 
----Only commands from the displayed owner can mark its committed policy as pending.
----@param state ForgeHarnessPresentationState
+---Only commands from the displayed owner can show a pending change to the saved policy.
+---@param state ForgeHarnessViewState
 ---@return boolean
 function M.permission_pending(state)
   local pending = state.pending_permission
@@ -77,7 +77,7 @@ end
 ---@param select fun(value: table)
 local function choose(host, title, options, select)
   picker.open({ owner = "harness-task", host = host,
-    page_list = { { id = "task", title = title, option_list = options, empty_message = "No matching tasks or plans in this conversation." } },
+    page_list = { { id = "task", title = title, option_list = options, empty_message = "No matching tasks or plans in this session." } },
     on_confirm = function(result) select(result.option.value) end,
   })
 end

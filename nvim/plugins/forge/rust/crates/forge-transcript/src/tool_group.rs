@@ -1,5 +1,6 @@
 //! Measure occupied time and refresh headings for retained groups of calls.
 
+use crate::blocks;
 use std::collections::HashMap;
 
 use crate::error::Result;
@@ -12,8 +13,7 @@ use forge_buffer::{
 
 use crate::{
     heading::{heading_width, tool_tally_label},
-    tool::ToolOutputView,
-    transcript::TranscriptRenderer,
+    tool_output::ToolOutputView,
 };
 
 /// Retain the tally and occupied time for one visible Tools group.
@@ -122,7 +122,10 @@ impl ToolGroupSummary {
             && let Some(elapsed_ms) = self.elapsed(now)
         {
             return (
-                format!("▸ Tools · {}", tool_tally_label(self.counter.into(), None, "")),
+                format!(
+                    "▸ Tools · {}",
+                    tool_tally_label(self.counter.into(), None, "")
+                ),
                 Some((now.wall_ms, elapsed_ms)),
             );
         }
@@ -228,7 +231,7 @@ pub fn refresh_tool_group_heading(
     label: &str,
 ) -> Result<BufferBlock> {
     let profile = heading_width(width, previous);
-    let mut block = TranscriptRenderer::new(profile)?.literal(previous.id.clone(), label, 2)?;
+    let mut block = blocks::literal(profile, previous.id.clone(), label, 2)?;
     block.metadata = previous.metadata.clone();
     block.metadata.clocks.clear();
     for span in &mut block.metadata.decoration {
@@ -236,6 +239,6 @@ pub fn refresh_tool_group_heading(
             span.range.end.row = block.text.row_count();
         }
     }
-    TranscriptRenderer::resolve_marker(&mut block)?;
+    blocks::resolve_marker(&mut block)?;
     Ok(block)
 }

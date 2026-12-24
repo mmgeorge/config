@@ -8,7 +8,7 @@ use crate::comment::{
     CommentKind, CommentMutationOutcome, CommentOperation, CommentState, CommentTarget,
     GithubCommentRemote,
 };
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 
 const FIELDS: &str = "__typename id databaseId: fullDatabaseId body url viewerDidAuthor";
 
@@ -57,7 +57,7 @@ impl GithubCommentRemote for GithubClient {
         target: CommentTarget,
     ) -> Pin<
         Box<
-            dyn Future<Output = crate::error::Result<Option<CommentState>, RemoteFailure>>
+            dyn Future<Output = crate::error::Result<Option<CommentState>, RemoteError>>
                 + Send
                 + '_,
         >,
@@ -142,7 +142,7 @@ impl GithubClient {
     async fn read_comment_at(
         &self,
         target: CommentTarget,
-    ) -> Result<Option<CommentState>, RemoteFailure> {
+    ) -> Result<Option<CommentState>, RemoteError> {
         target
             .validate()
             .map_err(|error| invalid(&error).with_source(error))?;
@@ -266,15 +266,15 @@ impl GithubClient {
 
 fn decode_data<Data: serde::de::DeserializeOwned>(
     response: ApiResponse,
-) -> Result<Data, RemoteFailure> {
+) -> Result<Data, RemoteError> {
     response
         .into_json::<super::GraphResponse<Data>>()?
         .data
         .ok_or_else(|| invalid("comment response omitted data"))
 }
 
-fn invalid(failure: impl std::fmt::Display) -> RemoteFailure {
-    RemoteFailure {
+fn invalid(failure: impl std::fmt::Display) -> RemoteError {
+    RemoteError {
         kind: RemoteFailureKind::InvalidResponse,
         message: diagnostic(&failure.to_string()),
         source: None,
@@ -282,7 +282,7 @@ fn invalid(failure: impl std::fmt::Display) -> RemoteFailure {
 }
 
 fn mutation_result(
-    result: crate::error::Result<Result<Option<CommentState>, RemoteFailure>>,
+    result: crate::error::Result<Result<Option<CommentState>, RemoteError>>,
 ) -> CommentMutationOutcome {
     let rejected = result.as_ref().err().is_some_and(request_not_sent);
     match remote_result(result) {

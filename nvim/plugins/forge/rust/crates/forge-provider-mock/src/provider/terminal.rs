@@ -27,14 +27,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::TerminalList);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -45,9 +40,9 @@ impl MockProvider {
         operation: MockOperation,
         _binding: &BindingId,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        operation.admit(ProviderOperation::TerminalList)?;
+        operation.check_admission(ProviderOperation::TerminalList)?;
         Err(
-            capability::UnsupportedCapability(capability::ProviderFeature::BackgroundTerminals)
+            capability::UnsupportedCapabilityError(capability::ProviderFeature::BackgroundTerminals)
                 .into(),
         )
     }
@@ -84,14 +79,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::TerminalTerminate);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -103,9 +93,9 @@ impl MockProvider {
         _binding: &BindingId,
         _terminal: &forge_provider_api::terminal::TerminalId,
     ) -> Result<(), ProviderError> {
-        operation.admit(ProviderOperation::TerminalTerminate)?;
+        operation.check_admission(ProviderOperation::TerminalTerminate)?;
         Err(
-            capability::UnsupportedCapability(capability::ProviderFeature::BackgroundTermination)
+            capability::UnsupportedCapabilityError(capability::ProviderFeature::BackgroundTermination)
                 .into(),
         )
     }

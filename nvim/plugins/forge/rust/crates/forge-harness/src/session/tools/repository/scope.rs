@@ -18,7 +18,7 @@ use forge_syntax::workers::WorkPriority;
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum ObservedHead {
+enum HeadInfo {
     Unborn {
         reference_hex: String,
     },
@@ -35,7 +35,7 @@ enum ObservedHead {
 struct RepositoryPage<'a> {
     session: &'a str,
     interaction: &'a str,
-    head: &'a ObservedHead,
+    head: &'a HeadInfo,
     items: &'a [RepositoryRecord],
     total: usize,
     next_offset: Option<usize>,
@@ -43,22 +43,22 @@ struct RepositoryPage<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct ObservedPath {
+struct PathInfo {
     path_hex: String,
     display: String,
 }
 
 #[derive(serde::Serialize)]
 struct PathChanges {
-    path: ObservedPath,
-    origin: Option<ObservedPath>,
+    path: PathInfo,
+    origin: Option<PathInfo>,
     staged: &'static str,
     unstaged: &'static str,
 }
 
 #[derive(serde::Serialize)]
 struct FileState {
-    path: ObservedPath,
+    path: PathInfo,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
@@ -74,8 +74,8 @@ struct FileHunk {
 
 #[derive(serde::Serialize)]
 struct FileChanges {
-    path: ObservedPath,
-    origin: Option<ObservedPath>,
+    path: PathInfo,
+    origin: Option<PathInfo>,
     state: &'static str,
     hunks: Vec<FileHunk>,
     old_identity: String,
@@ -85,7 +85,7 @@ struct FileChanges {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum RepositoryRecord {
-    Path(ObservedPath),
+    Path(PathInfo),
     Status(PathChanges),
     State(FileState),
     Diff(FileChanges),
@@ -108,22 +108,10 @@ pub struct RepositoryToolScope {
     diff: Arc<DiffEngine>,
     active: AtomicBool,
     cancelled: Arc<AtomicBool>,
-    authority: std::sync::RwLock<Option<crate::session::tasks::TaskAuthority>>,
+    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
 }
 
 pub(crate) struct RepositoryToolLease(Arc<RepositoryToolScope>);
-
-impl RepositoryToolLease {
-    pub(crate) fn bind_authority(
-        &self,
-        authority: Option<crate::session::tasks::TaskAuthority>,
-    ) -> Result<()> {
-        *self.0.authority.write().map_err(|_| {
-            crate::error::HarnessError::Poisoned("repository authority lock poisoned")
-        })? = authority;
-        Ok(())
-    }
-}
 
 impl Drop for RepositoryToolLease {
     fn drop(&mut self) {
@@ -142,6 +130,7 @@ impl RepositoryToolScope {
         cancelled: Arc<AtomicBool>,
         repository: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
+        callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<(Arc<Self>, RepositoryToolLease)> {
         ensure!(
             !session.is_empty() && !interaction.is_empty(),
@@ -160,7 +149,7 @@ impl RepositoryToolScope {
             diff,
             active: AtomicBool::new(true),
             cancelled,
-            authority: std::sync::RwLock::new(None),
+            callback_permit,
         });
         Ok((Arc::clone(&scope), RepositoryToolLease(scope)))
     }
@@ -170,15 +159,8 @@ impl RepositoryToolScope {
             self.active.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire),
             "repository inspection belongs to an inactive interaction"
         );
-        if let Some(authority) = self
-            .authority
-            .read()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("repository authority lock poisoned")
-            })?
-            .clone()
-        {
-            authority.validate_scope()?;
+        if let Some(callback_permit) = &self.callback_permit {
+            callback_permit.validate_scope()?;
         }
         Ok(())
     }
@@ -242,9 +224,9 @@ impl RepositoryToolScope {
             .as_ref()
             .context("repository has no worktree")?;
         let mut paths = Vec::new();
-        for observed in &snapshot.path {
-            self.authorize(&repository, &observed.change.path).await?;
-            let path = forge_git::validate_path(root, &observed.change.path)?;
+        for entry in &snapshot.path {
+            self.authorize(&repository, &entry.change.path).await?;
+            let path = forge_git::validate_path(root, &entry.change.path)?;
             if path.is_file() {
                 paths.push(path);
             }
@@ -332,14 +314,14 @@ impl RepositoryToolScope {
                 })
                 .collect();
             let head = match &snapshot.head {
-                HeadState::Unborn { reference } => ObservedHead::Unborn {
+                HeadState::Unborn { reference } => HeadInfo::Unborn {
                     reference_hex: hex::encode(reference),
                 },
-                HeadState::Attached { reference, target } => ObservedHead::Attached {
+                HeadState::Attached { reference, target } => HeadInfo::Attached {
                     reference_hex: hex::encode(reference),
                     object: target.to_string(),
                 },
-                HeadState::Detached { target } => ObservedHead::Detached {
+                HeadState::Detached { target } => HeadInfo::Detached {
                     object: target.to_string(),
                 },
             };
@@ -354,26 +336,26 @@ impl RepositoryToolScope {
             };
             let capacity = MAX_REPLY_BYTES
                 .saturating_sub(forge_tools::encoded_size(&page(&[], Some(selected.len())))? + 1);
-            for observed in selected.iter().skip(input.offset).take(limit) {
-                self.authorize(&repository, &observed.change.path).await?;
+            for entry in selected.iter().skip(input.offset).take(limit) {
+                self.authorize(&repository, &entry.change.path).await?;
                 if let PathState::Tracked {
                     relocation: Some(relocation),
                     ..
-                } = &observed.change.state
+                } = &entry.change.state
                 {
                     self.authorize(&repository, &relocation.origin).await?;
                 }
                 let record = if is_diff {
-                    self.file_diff(&repository, &observed.change, input.side)
+                    self.file_diff(&repository, &entry.change, input.side)
                         .await?
                 } else if name == "repository_changed_paths" {
-                    RepositoryRecord::Path(path_value(&observed.change.path))
+                    RepositoryRecord::Path(path_value(&entry.change.path))
                 } else {
                     RepositoryRecord::Status(PathChanges {
-                        path: path_value(&observed.change.path),
-                        origin: relocation_value(&observed.change),
-                        staged: change_name(observed.change.staged),
-                        unstaged: change_name(observed.change.unstaged),
+                        path: path_value(&entry.change.path),
+                        origin: relocation_value(&entry.change),
+                        staged: change_name(entry.change.staged),
+                        unstaged: change_name(entry.change.unstaged),
                     })
                 };
                 if !append_record(&mut result, &mut retained, record, capacity)? {
@@ -541,14 +523,14 @@ impl RepositoryToolScope {
     }
 }
 
-fn path_value(path: &RepositoryPath) -> ObservedPath {
-    ObservedPath {
+fn path_value(path: &RepositoryPath) -> PathInfo {
+    PathInfo {
         path_hex: hex::encode(path.raw()),
         display: path.display_label(),
     }
 }
 
-fn relocation_value(path: &PathRecord) -> Option<ObservedPath> {
+fn relocation_value(path: &PathRecord) -> Option<PathInfo> {
     match &path.state {
         PathState::Tracked {
             relocation: Some(relocation),

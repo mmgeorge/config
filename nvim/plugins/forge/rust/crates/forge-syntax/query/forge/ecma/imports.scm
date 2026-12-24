@@ -1,5 +1,5 @@
 (import_statement source: (_)? @import.source
-  (#set! summary.ignore) (#set! contract.ignore) (#set! projection.group)) @import
+  (#set! summary.ignore) (#set! contract.ignore) (#set! overview.group)) @import
 (export_statement source: (_)? @import.source
   (#set! export)) @import
 

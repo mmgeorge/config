@@ -6,7 +6,7 @@ use forge_exchange::{Exchange, ToolTimeoutRecord, turn::ToolCall};
 
 use super::super::{
     identity::row_id,
-    notice::{self, NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice},
+    notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite, StatusNotice},
     state_code::StateCode,
 };
 
@@ -40,8 +40,8 @@ pub fn retain(
             params![session_id, exchange_id, turn_id, item_id, outcome(record),],
         )?;
         ensure!(changed == 1, "tool timeout has no committed tool opening");
-        let call = exchange.tools().find_map(|(owner, call)| {
-            (owner.provider() == address && call.id == item_id).then_some(call)
+        let call = exchange.tools().find_map(|(turn, call)| {
+            (turn.provider() == address && call.id == item_id).then_some(call)
         });
         let key = format!("tool-timeout:{turn_id}:{item_id}");
         let details = forge_protocol::codec::to_string(record)?;
@@ -49,7 +49,7 @@ pub fn retain(
         notice::insert_row(
             connection,
             NoticeRowWrite {
-                owner: NoticeOwner::Tool {
+                location: NoticeLocation::Tool {
                     session_id,
                     exchange_id,
                     turn_id,
@@ -57,7 +57,7 @@ pub fn retain(
                 },
                 item_id: Some(&key),
                 detail_json: Some(&details),
-                display_at_ms: record.observed_at_ms,
+                display_at_ms: record.timed_out_at_ms,
                 heading: &heading,
                 body: None,
                 kind: NoticeKind::Status(StatusNotice::ToolTimeout),

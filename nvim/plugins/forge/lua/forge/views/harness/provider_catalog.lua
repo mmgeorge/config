@@ -35,7 +35,7 @@ end
 ---@param method function
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
----@param owner? ForgeHarnessPresentationState
+---@param owner? ForgeHarnessViewState
 local function request_catalog(cache, method, force, callback, owner)
   owner = owner or session.harness
   local owner_session_id = owner.session and owner.session.id
@@ -63,7 +63,7 @@ end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
----@param owner? ForgeHarnessPresentationState
+---@param owner? ForgeHarnessViewState
 function M.skills(force, callback, owner)
   request_catalog(skill_cache, rpc.active.provider_skill_list, force, callback, owner)
 end
@@ -84,7 +84,7 @@ end
 
 ---@param force boolean?
 ---@param callback fun(value: table[]?, error: string?)
----@param owner? ForgeHarnessPresentationState The source session for a view outside the Harness transcript.
+---@param owner? ForgeHarnessViewState The source session for a view outside the Harness transcript.
 function M.models(force, callback, owner)
   local state = owner or session.harness
   local provider = state.session and state.session.provider
@@ -111,7 +111,7 @@ function M.models(force, callback, owner)
           if context.id == context_id then active_context = context break end
         end
         if active_context then active_context.token_limit = context_size
-        else model.observed_context_token_limit = context_size end
+        else model.live_context_token_limit = context_size end
       end
     end
     callback(models, nil)

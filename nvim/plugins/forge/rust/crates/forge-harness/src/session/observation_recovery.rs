@@ -1,21 +1,21 @@
 //! Retain observation-generation recovery inside the exchange owner.
 
 use super::{
-    provider_lifecycle::{ProviderInitialization, ProviderLifecycleFailure},
-    services::ExecutionServices,
+    provider_lifecycle::{ProviderInitialization, ProviderLifecycleError},
+    services::SessionServices,
 };
 use crate::session::provider::{
-    Provider, ProviderError, ThreadOwner,
-    session_execution::{EventQueue, RegistryError, ThreadRegistry},
+    Provider, ProviderError, SessionId,
+    threads::{EventQueue, RegistryError, ProviderRuntime},
 };
-use crate::session::state::SessionState;
+use crate::session::Session;
 use std::sync::Arc;
 use tokio::{
     sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, oneshot},
     task::JoinHandle,
 };
 
-type Reply = oneshot::Sender<Result<(), ProviderLifecycleFailure>>;
+type Reply = oneshot::Sender<Result<(), ProviderLifecycleError>>;
 
 /// Bound a requested restart that waits for the owner to become idle.
 ///
@@ -25,7 +25,7 @@ const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120
 /// Bound the restart's own work, from collecting the old provider to initializing the new one.
 const RESTART_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Keep the selected inbox, recovery work, and all observers until committed handoff.
+/// Keep the selected queue, recovery work, and all observers until committed handoff.
 #[derive(Default)]
 pub(super) struct Restart {
     target: Option<Arc<EventQueue>>,
@@ -44,18 +44,18 @@ enum Stage {
     #[default]
     Idle,
     Requested,
-    Collecting(JoinHandle<Result<Lease, ProviderLifecycleFailure>>),
+    Collecting(JoinHandle<Result<Lease, ProviderLifecycleError>>),
     Draining(Lease),
-    Replacing(JoinHandle<Result<Replacement, ProviderLifecycleFailure>>),
-    Initializing(JoinHandle<Result<ProviderInitialization, ProviderLifecycleFailure>>),
+    Replacing(JoinHandle<Result<Replacement, ProviderLifecycleError>>),
+    Initializing(JoinHandle<Result<ProviderInitialization, ProviderLifecycleError>>),
     Failed,
 }
 
 pub(super) struct Lease {
     provider: Arc<Provider>,
-    registry: Arc<ThreadRegistry>,
-    inbox: Arc<EventQueue>,
-    owner: ThreadOwner,
+    registry: Arc<ProviderRuntime>,
+    queue: Arc<EventQueue>,
+    session_id: SessionId,
     _control: OwnedSemaphorePermit,
     retirement: OwnedRwLockWriteGuard<()>,
     configuration: tokio::sync::OwnedMutexGuard<()>,
@@ -63,14 +63,14 @@ pub(super) struct Lease {
 
 pub(super) struct Replacement {
     lease: Lease,
-    inbox: Arc<EventQueue>,
+    queue: Arc<EventQueue>,
 }
 
 /// Keep collected native evidence without publishing an uncommitted replacement.
 enum RecoveryEvidence {
     Binding {
         _provider: Arc<Provider>,
-        _inbox: Arc<EventQueue>,
+        _queue: Arc<EventQueue>,
     },
     Initialized {
         _initialized: ProviderInitialization,
@@ -81,13 +81,13 @@ enum RecoveryEvidence {
 pub(super) enum RecoveryEvent {
     /// The restart outlived its deadline; the owner fails with the stage it stopped in.
     Deadline,
-    Collected(Result<Lease, ProviderLifecycleFailure>),
-    Replaced(Result<Replacement, ProviderLifecycleFailure>),
-    Initialized(Result<ProviderInitialization, ProviderLifecycleFailure>),
+    Collected(Result<Lease, ProviderLifecycleError>),
+    Replaced(Result<Replacement, ProviderLifecycleError>),
+    Initialized(Result<ProviderInitialization, ProviderLifecycleError>),
 }
 
 impl Restart {
-    /// Attach recovery observers to the exact inbox selected by the service listener.
+    /// Attach recovery observers to the exact queue selected by the service listener.
     pub(super) fn request(
         &mut self,
         target: Arc<EventQueue>,
@@ -95,15 +95,15 @@ impl Restart {
         reply: Reply,
     ) {
         if self.closing {
-            let _ = reply.send(Err(ProviderLifecycleFailure::ControllerClosed));
+            let _ = reply.send(Err(ProviderLifecycleError::SessionClosed));
             return;
         }
         if self.blocked {
-            let _ = reply.send(Err(ProviderLifecycleFailure::StateUnavailable));
+            let _ = reply.send(Err(ProviderLifecycleError::StateUnavailable));
             return;
         }
         if !Arc::ptr_eq(&target, current) {
-            let _ = reply.send(Err(ProviderLifecycleFailure::GenerationChanged));
+            let _ = reply.send(Err(ProviderLifecycleError::ProviderChanged));
             return;
         }
         if self
@@ -111,7 +111,7 @@ impl Restart {
             .as_ref()
             .is_some_and(|current| !Arc::ptr_eq(current, &target))
         {
-            let _ = reply.send(Err(ProviderLifecycleFailure::GenerationChanged));
+            let _ = reply.send(Err(ProviderLifecycleError::ProviderChanged));
             return;
         }
         self.target = Some(target);
@@ -160,9 +160,9 @@ impl Restart {
     pub(super) fn advance(
         &mut self,
         quiescent: bool,
-        session_state: &mut SessionState,
-        services: &ExecutionServices,
-    ) -> Result<bool, ProviderLifecycleFailure> {
+        live: &mut Session,
+        services: &SessionServices,
+    ) -> Result<bool, ProviderLifecycleError> {
         if self.blocked {
             return Ok(false);
         }
@@ -170,59 +170,59 @@ impl Restart {
             let target = self
                 .target
                 .as_ref()
-                .expect("requested recovery retains its inbox");
+                .expect("requested recovery retains its queue");
             if !Arc::ptr_eq(target, &services.observer.session_events()) {
                 // No recovery effect started: reject this stale request without changing the healthy replacement.
-                self.finish(Err(ProviderLifecycleFailure::GenerationChanged));
+                self.finish(Err(ProviderLifecycleError::ProviderChanged));
                 return Ok(true);
             }
             if self.failed_step.is_none()
                 && !target.is_closed()
-                && !services.tasks.configuration_is_uncertain()
+                && !services.observer.session_cache.configuration_is_uncertain()
             {
                 self.finish(Ok(()));
                 return Ok(true);
             }
-            if services.tasks.configuration_is_uncertain() {
-                session_state
+            if services.observer.session_cache.configuration_is_uncertain() {
+                live
                     .recover_pending_configuration()
-                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
+                    .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
             }
-            let provider = session_state.provider_handle();
-            let registry = session_state.execution_registry();
-            let inbox = target.clone();
-            let owner = ThreadOwner::root(services.observer.session_id());
+            let provider = live.provider_handle();
+            let registry = live.provider_threads();
+            let queue = target.clone();
+            let session_id = SessionId::from(services.observer.session_id());
             let control = services.control.clone();
             let lane = services.provider.lane.clone();
-            let configuration = services.tasks.configuration_lane();
+            let configuration = services.observer.session_cache.configuration_lane();
             self.deadline = Some(tokio::time::Instant::now() + RESTART_DEADLINE);
             self.stage = Stage::Collecting(tokio::spawn(async move {
                 let control = control
                     .acquire_owned()
                     .await
-                    .map_err(|_| ProviderLifecycleFailure::ControllerClosed)?;
+                    .map_err(|_| ProviderLifecycleError::SessionClosed)?;
                 let retirement = lane.write_owned().await;
                 let configuration = configuration.lock_owned().await;
-                match registry.fence(&owner).await {
+                match registry.fence(&session_id).await {
                     Ok(()) => {}
                     // The driver has joined. Drain its retained observation before replacement.
                     Err(ProviderError::Execution(failure)) => {
-                        tracing::warn!(session_id = %owner.session_id(), %failure, "provider observation ended");
+                        tracing::warn!(session_id = %session_id, %failure, "provider observation ended");
                     }
                     Err(error @ ProviderError::Cleanup(_)) => {
-                        tracing::warn!(session_id = %owner.session_id(), %error, "execution collection failed");
+                        tracing::warn!(session_id = %session_id, %error, "execution collection failed");
                         registry
-                            .retire_failed_execution(&owner, error)
+                            .retire_failed_binding(&session_id, error)
                             .await
-                            .map_err(ProviderLifecycleFailure::Provider)?;
+                            .map_err(ProviderLifecycleError::Provider)?;
                     }
-                    Err(error) => return Err(ProviderLifecycleFailure::Provider(error)),
+                    Err(error) => return Err(ProviderLifecycleError::Provider(error)),
                 }
                 Ok(Lease {
                     provider,
                     registry,
-                    inbox,
-                    owner,
+                    queue,
+                    session_id,
                     _control: control,
                     retirement,
                     configuration,
@@ -231,22 +231,22 @@ impl Restart {
         }
         if let Stage::Draining(lease) = &self.stage {
             if !lease
-                .inbox
+                .queue
                 .ready_for_replacement()
-                .map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?
+                .map_err(|_| ProviderLifecycleError::ObservationUnavailable)?
             {
                 // Only the owner consumes the last old-generation observations.
-                let events = session_state.drain_session_events();
+                let events = live.drain_session_events();
                 match events {
                     Ok(events) => {
                         for event in events {
                             services
                                 .publications
-                                .publish(event, None)
-                                .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
+                                .publish(event)
+                                .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
                         }
                     }
-                    Err(error) if lease.inbox.ready_for_replacement().unwrap_or(false) => {
+                    Err(error) if lease.queue.ready_for_replacement().unwrap_or(false) => {
                         services
                             .publications
                             .publish(
@@ -260,38 +260,37 @@ impl Restart {
                                     },
                                 )
                                 .expect("provider diagnostic is serializable"),
-                                None,
                             )
-                            .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
+                            .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
                     }
-                    Err(_) => return Err(ProviderLifecycleFailure::ObservationUnavailable),
+                    Err(_) => return Err(ProviderLifecycleError::ObservationUnavailable),
                 }
             }
             if lease
-                .inbox
+                .queue
                 .ready_for_replacement()
-                .map_err(|_| ProviderLifecycleFailure::ObservationUnavailable)?
+                .map_err(|_| ProviderLifecycleError::ObservationUnavailable)?
             {
                 let Stage::Draining(lease) = std::mem::replace(&mut self.stage, Stage::Idle) else {
                     unreachable!()
                 };
                 self.stage = Stage::Replacing(tokio::spawn(async move {
                     let classify =
-                        |error: crate::session::provider::session_execution::RegistryError| {
-                            ProviderLifecycleFailure::Provider(
+                        |error: crate::session::provider::threads::RegistryError| {
+                            ProviderLifecycleError::Provider(
                                 crate::session::provider::lifecycle_error::classify(
                                     forge_provider_api::ProviderOperation::ThreadOpen,
                                     error.into(),
                                 ),
                             )
                         };
-                    let inbox = match lease.registry.replace(lease.owner.clone()).await {
-                        Ok(inbox) => inbox,
+                    let queue = match lease.registry.replace(&lease.session_id).await {
+                        Ok(queue) => queue,
                         Err(RegistryError::Retirement(error)) => {
-                            recover_uncollected(&lease.registry, &lease.owner, error).await?;
+                            recover_uncollected(&lease.registry, &lease.session_id, error).await?;
                             lease
                                 .registry
-                                .observer(lease.owner.clone())
+                                .event_queue(&lease.session_id)
                                 .map_err(|error| classify(error.into()))?
                         }
                         Err(error) => return Err(classify(error)),
@@ -303,7 +302,7 @@ impl Restart {
                             .await
                             .map_err(|error| classify(error.into()))?;
                     }
-                    Ok(Replacement { lease, inbox })
+                    Ok(Replacement { lease, queue })
                 }));
             }
         }
@@ -322,7 +321,7 @@ impl Restart {
     }
 
     /// Block replacement without discarding a live native recovery worker.
-    pub(super) fn block(&mut self, failure: ProviderLifecycleFailure) {
+    pub(super) fn block(&mut self, failure: ProviderLifecycleError) {
         self.blocked = true;
         self.deadline = None;
         for reply in self.replies.drain(..) {
@@ -342,7 +341,7 @@ impl Restart {
     fn retain_fenced(&mut self, lease: Lease) {
         self.uncommitted = Some(RecoveryEvidence::Binding {
             _provider: lease.provider.clone(),
-            _inbox: lease.inbox.clone(),
+            _queue: lease.queue.clone(),
         });
         drop(lease);
     }
@@ -354,7 +353,7 @@ impl Restart {
     pub(super) fn close_pending(&mut self) -> bool {
         self.closing = true;
         if matches!(self.stage, Stage::Requested | Stage::Draining(_)) {
-            self.finish(Err(ProviderLifecycleFailure::ControllerClosed));
+            self.finish(Err(ProviderLifecycleError::SessionClosed));
             return true;
         }
         false
@@ -367,15 +366,15 @@ impl Restart {
             match &mut self.stage {
                 Stage::Collecting(task) => RecoveryEvent::Collected(
                     task.await
-                        .unwrap_or(Err(ProviderLifecycleFailure::ObservationUnavailable)),
+                        .unwrap_or(Err(ProviderLifecycleError::ObservationUnavailable)),
                 ),
                 Stage::Replacing(task) => RecoveryEvent::Replaced(
                     task.await
-                        .unwrap_or(Err(ProviderLifecycleFailure::ObservationUnavailable)),
+                        .unwrap_or(Err(ProviderLifecycleError::ObservationUnavailable)),
                 ),
                 Stage::Initializing(task) => RecoveryEvent::Initialized(
                     task.await
-                        .unwrap_or(Err(ProviderLifecycleFailure::ObservationUnavailable)),
+                        .unwrap_or(Err(ProviderLifecycleError::ObservationUnavailable)),
                 ),
                 Stage::Idle | Stage::Requested | Stage::Draining(_) | Stage::Failed => {
                     std::future::pending().await
@@ -392,9 +391,9 @@ impl Restart {
     pub(super) fn apply(
         &mut self,
         event: RecoveryEvent,
-        session_state: &mut SessionState,
-        services: &ExecutionServices,
-    ) -> Result<bool, ProviderLifecycleFailure> {
+        live: &mut Session,
+        services: &SessionServices,
+    ) -> Result<bool, ProviderLifecycleError> {
         if matches!(event, RecoveryEvent::Deadline) {
             // Every stage has this timed exit, so a restart that cannot finish ends as an
             // unavailable session with its cause instead of holding later prompts forever.
@@ -407,7 +406,7 @@ impl Restart {
                 Stage::Initializing(_) => "initializing the provider",
                 Stage::Idle | Stage::Failed => return Ok(false),
             };
-            let failure = ProviderLifecycleFailure::RestartOverdue(stage);
+            let failure = ProviderLifecycleError::RestartOverdue(stage);
             for reply in self.replies.drain(..) {
                 let _ = reply.send(Err(failure.clone()));
             }
@@ -420,7 +419,7 @@ impl Restart {
                 RecoveryEvent::Replaced(Ok(replacement)) => {
                     self.uncommitted = Some(RecoveryEvidence::Binding {
                         _provider: replacement.lease.provider.clone(),
-                        _inbox: replacement.inbox,
+                        _queue: replacement.queue,
                     });
                     drop(replacement.lease);
                 }
@@ -440,49 +439,47 @@ impl Restart {
             // The in-flight job returned and no longer owns the recovery guards.
             // Session shutdown owns the collected binding and any pending initialization.
             self.stage = Stage::Idle;
-            return Err(ProviderLifecycleFailure::ControllerClosed);
+            return Err(ProviderLifecycleError::SessionClosed);
         }
         self.stage = Stage::Idle;
         match event {
             RecoveryEvent::Deadline => unreachable!("deadline retains its original recovery stage"),
             RecoveryEvent::Collected(lease) => self.stage = Stage::Draining(lease?),
             RecoveryEvent::Replaced(replacement) => {
-                let Replacement { lease, inbox } = replacement?;
-                if !Arc::ptr_eq(&lease.provider, &session_state.provider_handle())
-                    || !Arc::ptr_eq(&lease.inbox, &services.observer.session_events())
+                let Replacement { lease, queue } = replacement?;
+                if !Arc::ptr_eq(&lease.provider, &live.provider_handle())
+                    || !Arc::ptr_eq(&lease.queue, &services.observer.session_events())
                 {
-                    return Err(ProviderLifecycleFailure::GenerationChanged);
+                    return Err(ProviderLifecycleError::ProviderChanged);
                 }
                 services
-                    .tasks
-                    .reset_configuration_generation()
-                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
-                session_state
+                    .observer
+                    .session_cache
+                    .clear_configuration_uncertainty();
+                live
                     .clear_effective_capabilities()
-                    .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;
-                let inbox = if lease.provider.session_lost() {
-                    let inbox = session_state
+                    .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
+                let queue = if lease.provider.session_lost() {
+                    let queue = live
                         .replace_invalidated_instance()
                         .map_err(|error| {
-                            ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                            ProviderLifecycleError::SessionUnavailable(error.to_string())
                         })?;
-                    services.provider.replace(session_state.provider_handle());
-                    inbox
+                    services.provider.replace(live.provider_handle());
+                    queue
                 } else {
-                    inbox
+                    queue
                 };
-                services.observer.replace_session_events(inbox);
-                let provider = session_state.provider_handle();
-                // Publish the new inbox under retirement; release guards before initialization observes it.
+                services.observer.replace_session_events(queue);
+                let provider = live.provider_handle();
+                // Publish the new queue under retirement; release guards before initialization observes it.
                 drop(lease.configuration);
                 drop(lease.retirement);
                 drop(lease._control);
-                self.stage = Stage::Initializing(tokio::spawn(
-                    services.provider_lifecycle.prepare(provider),
-                ));
+                self.stage = Stage::Initializing(tokio::spawn((services.reopen_thread)(provider)));
             }
             RecoveryEvent::Initialized(initialized) => {
-                initialized?.commit(session_state)?;
+                initialized?.apply(live)?;
                 return Ok(true);
             }
         }
@@ -490,13 +487,13 @@ impl Restart {
     }
 
     /// Release every observer only after success or an explicit retained recovery failure.
-    pub(super) fn finish(&mut self, result: Result<(), ProviderLifecycleFailure>) {
+    pub(super) fn finish(&mut self, result: Result<(), ProviderLifecycleError>) {
         if matches!(
             self.stage,
             Stage::Collecting(_) | Stage::Replacing(_) | Stage::Initializing(_)
         ) {
             // An observation result cannot dispose the only handle to native work still running.
-            self.block(ProviderLifecycleFailure::StateUnavailable);
+            self.block(ProviderLifecycleError::StateUnavailable);
             return;
         }
         for reply in self.replies.drain(..) {
@@ -513,22 +510,18 @@ impl Restart {
     }
 }
 
-/// Escalate only a failed retirement of this owner. A joined observer can retain a diagnostic.
+/// Retry the failed close and preserve both errors if the provider still cannot stop.
 async fn recover_uncollected(
-    registry: &ThreadRegistry,
-    owner: &ThreadOwner,
+    registry: &ProviderRuntime,
+    session_id: &SessionId,
     primary: ProviderError,
-) -> Result<(), ProviderLifecycleFailure> {
-    let session_id = owner.session_id();
-    match registry.recover_failed_retirement(owner, &primary).await {
-        Ok(diagnostic) => {
-            tracing::info!(
-                %session_id, error = diagnostic.as_ref().map(tracing::field::display),
-                "provider binding retired"
-            );
+) -> Result<(), ProviderLifecycleError> {
+    match registry.recover_failed_close(session_id, &primary).await {
+        Ok(()) => {
+            tracing::info!(%session_id, "provider binding retired");
             Ok(())
         }
-        Err(termination) => Err(ProviderLifecycleFailure::Provider(
+        Err(termination) => Err(ProviderLifecycleError::Provider(
             ProviderError::Combined {
                 primary: Box::new(primary),
                 secondary: vec![termination],

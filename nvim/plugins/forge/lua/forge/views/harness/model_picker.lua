@@ -147,7 +147,7 @@ local function show(options, owner, pinned_id_set)
   end
   if options.hide_context then
     for _, model in ipairs(source_model_list) do
-      model.context_window, model.observed_context_token_limit = nil, nil
+      model.context_window, model.live_context_token_limit = nil, nil
     end
   end
   local provider = options.provider

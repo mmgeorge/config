@@ -1,7 +1,7 @@
 use super::record::{SavedCheck as CheckRecord, outstanding, runs_in_order};
 use super::*;
 
-const EXCHANGE: ExchangeOwner<'static> = ExchangeOwner {
+const EXCHANGE: ExchangeKey<'static> = ExchangeKey {
     session_id: "root",
     exchange_id: "1",
 };
@@ -54,7 +54,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
     assert!(outstanding(&connection, EXCHANGE)?.is_empty());
     assert!(runtime::history(&connection, &objects, "other")?.is_empty());
     let retained = runtime::history(&connection, &objects, "root")?;
-    assert_eq!(retained[0].owner.exchange_id(), Some(EXCHANGE.exchange_id));
+    assert_eq!(retained[0].placement.exchange_id(), Some(EXCHANGE.exchange_id));
     assert_eq!(retained[0].state, CheckState::Failed);
     assert_eq!(retained[0].commands[0].exit_code, Some(1));
     assert_eq!(retained[0].commands[0].output_bytes, 12);
@@ -71,7 +71,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
 fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
     let mut connection = fixture()?;
     let transaction = connection.transaction()?;
-    let check = CheckOwner {
+    let check = CheckKey {
         exchange: EXCHANGE,
         check_id: "run",
     };
@@ -129,24 +129,24 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
 fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<()> {
     let mut connection = fixture()?;
     let transaction = connection.transaction()?;
-    let original = CheckOwner {
+    let original = CheckKey {
         exchange: EXCHANGE,
         check_id: "run-z",
     };
-    let repeated_definition = CheckOwner {
+    let repeated_definition = CheckKey {
         exchange: EXCHANGE,
         check_id: "run-a",
     };
-    let other_exchange = ExchangeOwner {
+    let other_exchange = ExchangeKey {
         session_id: "other",
         exchange_id: "2",
     };
-    let other = CheckOwner {
+    let other = CheckKey {
         exchange: other_exchange,
         ..original
     };
-    let wrong_session = CheckOwner {
-        exchange: ExchangeOwner {
+    let wrong_session = CheckKey {
+        exchange: ExchangeKey {
             session_id: "other",
             ..EXCHANGE
         },

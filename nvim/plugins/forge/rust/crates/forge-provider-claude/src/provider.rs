@@ -10,7 +10,6 @@ mod history;
 mod input;
 mod interrupt;
 mod open;
-mod operation;
 mod prompt;
 mod retract;
 mod steer;
@@ -18,24 +17,25 @@ mod terminal;
 mod turn;
 mod usage;
 
-use self::operation::{OperationRecord, Operations};
-use self::turn::ActiveExecution;
+use self::turn::ActiveInvocation;
 use crate::process::{ClaudeLauncher, ProcessLauncher};
-use crate::recovery::RepairJournal;
-use crate::session::ClaudeSessionState;
-use crate::transport::conversation::ClaudeConversation;
+use crate::stopped_input::StoppedInputRepair;
+use crate::thread_events::ThreadEvents;
+use crate::transport::thread::ClaudeThread;
 use async_trait::async_trait;
 use forge_provider_api::events::ProviderEventSink;
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
 };
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase, ThreadId,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
+use forge_provider_runtime::operations::Operations;
 use forge_provider_runtime::pending_input::PendingInputs;
 use forge_provider_runtime::resource_cleanup::ResourceCleanup;
+use forge_provider_runtime::settlement::Settlements;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,38 +86,18 @@ struct ClaudeBinding {
     interactive: bool,
     binding: SessionBinding,
     name: Arc<forge_provider_runtime::thread_name::ThreadName>,
-    owner: ThreadId,
-    conversation: Arc<ClaudeConversation>,
-    repair: Option<RepairJournal>,
-    state: Arc<ClaudeSessionState>,
+    thread: ClaudeThread,
+    repair: Option<StoppedInputRepair>,
+    events: Arc<ThreadEvents>,
     sink: ProviderEventSink,
     cleanup: ResourceCleanup,
     selection: Mutex<forge_provider_api::session::ResourceOverrides>,
-    native_model: Mutex<forge_provider_api::ModelSelection>,
     operation: Mutex<()>,
     steering: RwLock<()>,
-    covered_inputs: std::sync::Mutex<
-        HashMap<forge_provider_api::InvocationScope, Vec<forge_provider_api::CoveredInput>>,
-    >,
-    active: std::sync::Mutex<Option<ActiveExecution>>,
-    settlements: std::sync::Mutex<
-        HashMap<
-            forge_provider_api::InvocationScope,
-            Arc<OperationRecord<forge_provider_api::CompletedTurn>>,
-        >,
-    >,
-    collection_watermarks: std::sync::Mutex<
-        HashMap<forge_provider_api::InvocationScope, forge_provider_api::EventSequence>,
-    >,
+    active: std::sync::Mutex<Option<ActiveInvocation>>,
+    settlements: Settlements,
     close_task: Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>,
     history_released: AtomicBool,
-    rejected_inputs: Mutex<
-        Vec<(
-            forge_provider_api::InvocationScope,
-            forge_provider_api::SubmissionId,
-            forge_provider_api::DeliveryAttemptId,
-        )>,
-    >,
     ledger: Mutex<Vec<LedgerTurn>>,
     /// Latest known checkpoint in the history this binding keeps.
     fork_point: std::sync::Mutex<Option<HistoryTip>>,
@@ -139,53 +119,27 @@ impl HistoryTip {
 }
 
 impl ClaudeBinding {
-    /// Add accepted steering coverage only to its original retained prompt.
-    fn cover_input(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        input: forge_provider_api::CoveredInput,
-    ) -> Result<(), ProviderError> {
-        let mut inputs = self.covered_inputs.lock_unpoisoned();
-        let covered = inputs
-            .get_mut(scope)
-            .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?;
-        if let Some(retained) = covered
-            .iter()
-            .find(|retained| retained.submission_id() == input.submission_id())
-        {
-            if retained != &input {
-                return Err(failure(
-                    ProviderOperation::TurnSteer,
-                    ProviderFailureKind::Protocol,
-                ));
-            }
-        } else {
-            covered.push(input);
-        }
-        Ok(())
-    }
-
-    /// Check whether native input preparation or a prompt worker is still running.
+    /// Check whether a prompt has been admitted and still owns the foreground invocation.
     fn has_active_prompt(&self) -> bool {
         self.active.lock_unpoisoned().is_some()
     }
 
     /// Derive current binding support from the registry descriptor and the live process.
     async fn capabilities(&self) -> forge_provider_api::capability::CapabilityManifest {
-        if let Some(manifest) = self.state.effective_capabilities().await {
+        if let Some(manifest) = self.events.effective_capabilities().await {
             return manifest;
         }
         let descriptor = crate::REGISTRATION.registration().descriptor();
         let mut manifest =
             forge_provider_api::capability::CapabilityManifest::from_descriptor(descriptor);
-        manifest.provider_version = self.conversation.version().await;
+        manifest.provider_version = self.thread.version().await;
         manifest
     }
 
     /// Revoke new work before asynchronous transport collection begins.
     async fn invalidate(&self, cause: ProviderError) {
-        self.state.invalidate_binding(cause).await;
-        self.state.revoke_callbacks().await;
+        self.events.invalidate_binding(cause).await;
+        self.events.wait_for_callbacks().await;
     }
 
     /// Fence post-write results after the final await against interruption and pending collection.
@@ -195,7 +149,7 @@ impl ClaudeBinding {
         operation: ProviderOperation,
     ) -> Result<(), ProviderError> {
         if let Err(error) = context.check_admission(operation) {
-            self.state.close_admission();
+            self.events.close_admission();
             return Err(operation_failure(
                 operation,
                 &error,
@@ -203,7 +157,7 @@ impl ClaudeBinding {
                 FailureDisposition::Invalidated,
             ));
         }
-        match self.state.ensure_admission(operation) {
+        match self.events.ensure_admission(operation) {
             Ok(()) => Ok(()),
             Err(error) => match &error {
                 ProviderError::Failure {
@@ -220,29 +174,10 @@ impl ClaudeBinding {
         }
     }
 
-    /// Wait for exactly one retained invocation's collector without selecting current work.
-    async fn settlement(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::CompletedTurn, ProviderError> {
-        let record = self
-            .settlements
-            .lock_unpoisoned()
-            .get(scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        record.wait().await
-    }
-
     /// Require no foreground turn, compaction, or other operation before a native mutation.
     async fn require_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        if self.has_active_prompt() || self.state.has_active_work().await {
-            return Err(failure(operation, ProviderFailureKind::ExecutionActive));
+        if self.has_active_prompt() || self.events.has_active_work().await {
+            return Err(failure(operation, ProviderErrorKind::ExecutionActive));
         }
         Ok(())
     }
@@ -256,7 +191,7 @@ impl ClaudeBinding {
         operation: ProviderOperation,
     ) -> Result<bool, ProviderError> {
         context.check_admission(operation)?;
-        self.state.ensure_admission(operation)?;
+        self.events.ensure_admission(operation)?;
         self.sink.check()?;
         if self.binding.provider_session_id.as_ref() != Some(history) {
             return Ok(false);
@@ -275,10 +210,10 @@ impl ClaudeBinding {
             journal.contains_checkpoint(checkpoint.as_str(), live_checkpoint.as_deref())
         })
         .await
-        .map_err(|error| crate::recovery::failure(operation, error.into()))?
-        .map_err(|error| crate::recovery::failure(operation, error))?;
+        .map_err(|error| crate::stopped_input::failure(operation, error.into()))?
+        .map_err(|error| crate::stopped_input::failure(operation, error))?;
         context.check_admission(operation)?;
-        self.state.ensure_admission(operation)?;
+        self.events.ensure_admission(operation)?;
         Ok(found)
     }
 }
@@ -290,7 +225,7 @@ struct HistoryReservation {
     cleanup: ResourceCleanup,
 }
 
-/// Own Claude Code processes, retained conversations, native event decoding, and completion.
+/// Own Claude Code bindings and their native threads.
 #[derive(Clone)]
 pub struct ClaudeProvider {
     launcher: Arc<dyn ClaudeLauncher>,
@@ -307,7 +242,7 @@ pub struct ClaudeProvider {
     shutdown_task: Arc<Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>>,
     operations: Arc<Operations>,
     pending_inputs: Arc<PendingInputs>,
-    unstarted_sessions: crate::transport::conversation::UnstartedSessions,
+    unstarted_threads: crate::transport::thread::UnstartedThreads,
 }
 
 impl ClaudeProvider {
@@ -316,7 +251,7 @@ impl ClaudeProvider {
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         Ok(Self::with_launcher(
@@ -325,7 +260,7 @@ impl ClaudeProvider {
         ))
     }
 
-    /// Create an owner that uses the supplied launcher for discovery and every conversation.
+    /// Create an owner that uses the supplied launcher for discovery and every thread.
     /// The runtime root holds pending history repair records.
     pub fn with_launcher(launcher: Arc<dyn ClaudeLauncher>, runtime_root: PathBuf) -> Self {
         Self {
@@ -341,16 +276,16 @@ impl ClaudeProvider {
             shutdown_task: Arc::new(Mutex::new(None)),
             operations: Arc::new(Operations::new()),
             pending_inputs: Arc::new(PendingInputs::new()),
-            unstarted_sessions: Default::default(),
+            unstarted_threads: Default::default(),
         }
     }
 
-    /// Resolve Claude's versioned repair record for a durable native conversation.
-    fn repair_journal(&self, session: &str) -> Option<RepairJournal> {
-        RepairJournal::new(
+    /// Resolve Claude's versioned repair record for a durable native thread.
+    fn stopped_input_repair(&self, session_id: &str) -> Option<StoppedInputRepair> {
+        StoppedInputRepair::new(
             &self.runtime_root,
             self.launcher.transcript_projects()?,
-            session,
+            session_id,
         )
     }
 
@@ -364,7 +299,7 @@ impl ClaudeProvider {
             .lock_unpoisoned()
             .get(id)
             .cloned()
-            .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
+            .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
     }
 }
 
@@ -377,20 +312,20 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         let mut native_agents = false;
         let manifest = match binding {
             Some(id) => {
-                let session = self.binding(id, ProviderOperation::Inspect)?;
-                let manifest = session
-                    .state
+                let bound = self.binding(id, ProviderOperation::Inspect)?;
+                let manifest = bound
+                    .events
                     .effective_capabilities()
                     .await
                     .ok_or_else(|| {
                         failure(
                             ProviderOperation::Inspect,
-                            ProviderFailureKind::Initialization,
+                            ProviderErrorKind::Initialization,
                         )
                     })?;
-                let selection = session.selection.lock().await;
-                native_agents = session.interactive && selection.native_agents;
-                session.state.ensure_admission(ProviderOperation::Inspect)?;
+                let selection = bound.selection.lock().await;
+                native_agents = bound.interactive && selection.native_agents;
+                bound.events.ensure_admission(ProviderOperation::Inspect)?;
                 manifest
             }
             None => forge_provider_api::CapabilityManifest::from_descriptor(
@@ -405,17 +340,17 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
-        self.rename_session(binding, name)
+        self.queue_thread_name(binding, name)
     }
 
-    fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
-        forge_provider_api::input::ImageAttachmentDelivery::Inline
+    fn image_input(&self) -> forge_provider_api::input::ImageInput {
+        forge_provider_api::input::ImageInput::Inline
     }
 
-    fn recovered_image_attachment_delivery(
+    fn recovered_image_input(
         &self,
-    ) -> forge_provider_api::input::ImageAttachmentDelivery {
-        forge_provider_api::input::ImageAttachmentDelivery::SourcePath
+    ) -> forge_provider_api::input::ImageInput {
+        forge_provider_api::input::ImageInput::SourcePath
     }
 
     async fn thread_open(
@@ -532,7 +467,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         &self,
         operations: forge_provider_api::provider::TemporaryGenerationOperations,
     ) -> Result<(), ProviderError> {
-        self.release_generation(operations).await
+        self.operations.release_utility(&operations).await
     }
 
     async fn context_breakdown(

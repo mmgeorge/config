@@ -263,7 +263,7 @@ impl Drop for ControlServer {
     }
 }
 
-/// Finish admitted tool effects even if shutdown interrupts reading or writing their HTTP exchange.
+/// Finish admitted tool calls even if shutdown interrupts the HTTP connection.
 async fn serve(
     socket: tokio::net::TcpStream,
     path: &str,
@@ -507,7 +507,7 @@ async fn respond(
                 let mut responses = Vec::new();
                 for message in batch {
                     ensure!(!stopping.is_cancelled(), "control endpoint retired");
-                    if let Some(response) = dispatch(message, handler, identity, &session).await? {
+                    if let Some(response) = handle_request(message, handler, identity, &session).await? {
                         responses.push(response);
                     }
                 }
@@ -519,7 +519,7 @@ async fn respond(
         }
         HttpPayload::Single(message) => {
             ensure!(!stopping.is_cancelled(), "control endpoint retired");
-            let Some(response) = dispatch(message, handler, identity, &session).await? else {
+            let Some(response) = handle_request(message, handler, identity, &session).await? else {
                 return Ok(HttpResponse::empty("202 Accepted"));
             };
             crate::codec::to_vec(&response)?
@@ -532,8 +532,8 @@ async fn respond(
     })
 }
 
-/// Dispatch one message from an established MCP session and encode its JSON-RPC response.
-async fn dispatch(
+/// Handle an MCP message and return its JSON-RPC response when it requests one.
+async fn handle_request(
     message: Member,
     handler: &dyn ControlEndpoint,
     identity: uuid::Uuid,
@@ -603,7 +603,7 @@ async fn tool_result(
     }
 }
 
-/// Bound socket output independently of the admitted effects that produced it.
+/// Bound the time spent writing the HTTP response.
 async fn write_response(
     socket: &mut (impl AsyncWriteExt + Unpin),
     response: &HttpResponse,

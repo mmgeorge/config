@@ -1,9 +1,8 @@
 //! Validate retained planned test choices against captured check definitions.
 
-mod execution;
+mod planned_test_execution;
 pub mod inputs;
-mod inventory;
+mod discovery;
 mod resolution;
 
-pub use execution::PlannedTestExecution;
-pub use inventory::PlannedInventory;
+pub use planned_test_execution::PlannedTestExecution;

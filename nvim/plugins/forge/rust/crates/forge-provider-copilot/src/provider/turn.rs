@@ -2,10 +2,10 @@
 
 use super::BindingState;
 use super::callbacks::NativeCallbackRouter;
-use crate::handle::CopilotSession;
-use crate::sessions::CopilotSessions;
+use crate::thread::CopilotThread;
+use crate::thread_registry::ThreadRegistry;
 use async_trait::async_trait;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -17,9 +17,9 @@ pub(super) struct CopilotTurnDriver {
     pub(super) start:
         Mutex<Option<tokio::sync::oneshot::Sender<forge_provider_api::NativeTurnStart>>>,
     pub(super) state: Arc<BindingState>,
-    pub(super) sessions: Arc<CopilotSessions>,
-    pub(super) session: Arc<CopilotSession>,
-    pub(super) dispatch: Option<crate::operation::Admission>,
+    pub(super) threads: Arc<ThreadRegistry>,
+    pub(super) thread: Arc<CopilotThread>,
+    pub(super) send_operation: Option<Arc<crate::operation::NativeOperation>>,
     pub(super) submission: forge_provider_api::SubmissionId,
 }
 
@@ -33,7 +33,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CopilotTurnDriver
         if let Some(sender) = self.start.lock().await.take() {
             sender
                 .send(start)
-                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
+                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?;
         }
         self.native.join().await
     }
@@ -41,21 +41,21 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CopilotTurnDriver
     async fn interrupt(&self) -> Result<(), ProviderError> {
         self.state.interrupt().await
     }
-    /// Collect callbacks and delivery history before the runner may certify completion.
+    /// Collect callbacks and input history before returning the turn result.
     async fn collect(&self) -> Result<(), ProviderError> {
         let outcome = self.native.join().await;
-        let never_dispatched = self
-            .dispatch
+        let send_not_started = self
+            .send_operation
             .as_ref()
-            .is_some_and(|operation| !operation.dispatched());
-        let history = if never_dispatched {
+            .is_some_and(|operation| !operation.mutation_started());
+        let history = if send_not_started {
             Ok(())
         } else {
-            self.sessions
-                .mark_submitted(&self.state.owner, &self.session)
+            self.threads
+                .mark_submitted(&self.state.owner, &self.thread)
                 .await
         };
-        if never_dispatched || matches!(outcome, Err(ProviderError::InputNotConsumed(_))) {
+        if send_not_started || matches!(outcome, Err(ProviderError::InputNotConsumed(_))) {
             self.state
                 .unconsumed
                 .lock()

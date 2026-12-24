@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 
 /// Address the exchange and turn that own a display observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TurnOwner {
+pub struct TurnRowIds {
     pub exchange_id: i64,
     pub turn_id: i64,
 }

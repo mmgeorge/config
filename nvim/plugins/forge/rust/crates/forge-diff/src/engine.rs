@@ -173,12 +173,12 @@ struct AnalysisInterest {
 }
 
 struct AnalysisWork {
-    // Drop input bytes before the completion guard releases their reservation.
+    // Drop input bytes before the job guard releases their reservation.
     request: DiffRequest,
-    completion: AnalysisCompletion,
+    guard: AnalysisJobGuard,
 }
 
-struct AnalysisCompletion {
+struct AnalysisJobGuard {
     engine: Arc<DiffEngine>,
     key: Arc<ComparisonKey>,
     job: Arc<AnalysisJob>,
@@ -418,7 +418,7 @@ impl DiffEngine {
                 state.job.insert(key.clone(), Arc::clone(&job));
                 let work = AnalysisWork {
                     request,
-                    completion: AnalysisCompletion {
+                    guard: AnalysisJobGuard {
                         engine: Arc::clone(self),
                         key,
                         job: Arc::clone(&job),
@@ -538,7 +538,7 @@ impl Drop for AnalysisInterest {
 
 impl AnalysisWork {
     fn run(mut self) {
-        let job = &self.completion;
+        let job = &self.guard;
         let budget = &job.budget;
         let result = match budget.check() {
             Err(reason) => Err(engine_stop(reason)),
@@ -556,13 +556,12 @@ impl AnalysisWork {
             diff.attach(Some(&job.engine.comparisons.budget), overlay)?;
             Ok(Arc::new(diff))
         });
-        self.completion.publish(outcome);
+        self.guard.publish(outcome);
     }
 }
 
-impl AnalysisCompletion {
+impl AnalysisJobGuard {
     fn publish(&mut self, outcome: Result<Arc<Diff>, EngineError>) {
-        if self.published { return; }
         self.published = true;
         let interval = self.budget.profile().measure("comparison.publish");
         let mut state = self.engine.state.lock().expect("diff engine state poisoned");
@@ -595,8 +594,11 @@ impl AnalysisCompletion {
     }
 }
 
-impl Drop for AnalysisCompletion {
+impl Drop for AnalysisJobGuard {
     fn drop(&mut self) {
+        if self.published {
+            return;
+        }
         let error = match self.budget.check() {
             Ok(()) => EngineError::WorkerFailed,
             Err(WorkStop::Cancelled) => EngineError::Cancelled,
@@ -699,8 +701,8 @@ fn analyze_local(
         source: source.as_ref().map(|side| side.identity()),
         matcher: matcher.key(),
     };
-    let resident = engine.and_then(|engine| engine.comparisons.budget.get(key));
-    let mut handle = if let Some(handle) = resident {
+    let cached = engine.and_then(|engine| engine.comparisons.budget.get(key));
+    let mut handle = if let Some(handle) = cached {
         handle
     } else {
         let raw = match engine {

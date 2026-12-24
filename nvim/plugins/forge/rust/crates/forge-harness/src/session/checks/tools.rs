@@ -3,7 +3,7 @@ use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
 use crate::error::{Context, Result, ensure};
 use crate::history::preferences::WorkspaceExclusion;
 use crate::session::approvals::matcher::PermissionTarget;
-use crate::session::provider::ScopeOwner;
+use crate::session::provider::ThreadScope;
 use crate::{
     session::provider::{HarnessEventSink, PromptMode},
     session::{ApprovalMode, CheckShell},
@@ -68,7 +68,7 @@ enum ToolResult<'a> {
     },
     Started {
         #[serde(flatten)]
-        admission: super::owner::ToolCheckAdmission,
+        ids: super::tool_runs::CheckRunIds,
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace: Option<&'a Path>,
     },
@@ -155,35 +155,35 @@ pub(crate) struct CheckToolScope {
     shell: CheckShell,
     mode: PromptMode,
     permission: ApprovalMode,
-    permissions: Arc<crate::session::provider::approval::PermissionCoordinator>,
+    permissions: Arc<crate::session::provider::approval::Approvals>,
     scope: crate::session::provider::InvocationScope,
     editing: Arc<AtomicBool>,
     check_setup_active: bool,
     cancelled: tokio::sync::watch::Receiver<bool>,
     authorization: HarnessEventSink,
-    delivery: Arc<Mutex<Option<CheckDelivery>>>,
-    task_authority: Option<crate::session::tasks::TaskAuthority>,
+    updates: Arc<Mutex<Option<CheckToolUpdates>>>,
+    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
 }
 
 #[derive(Clone)]
-struct CheckDelivery {
-    lifecycle: Option<crate::session::state::publication::SessionUpdateSink>,
+struct CheckToolUpdates {
+    sink: Option<crate::session::updates::SessionUpdateSink>,
 }
 
-/// Binds check operations to the live root turn and its setup/write authority.
-pub(crate) struct CheckAuthority {
-    pub task_authority: Option<crate::session::tasks::TaskAuthority>,
+/// Settings, permissions, and cancellation for check tools in the live root turn.
+pub(crate) struct CheckToolContext {
+    pub callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     pub task_id: Option<String>,
     pub shell: CheckShell,
     pub mode: PromptMode,
     pub permission: ApprovalMode,
-    pub permissions: Arc<crate::session::provider::approval::PermissionCoordinator>,
+    pub permissions: Arc<crate::session::provider::approval::Approvals>,
     pub scope: crate::session::provider::InvocationScope,
     pub authorization_sink: HarnessEventSink,
     pub editing: Arc<AtomicBool>,
     pub check_setup_active: bool,
     pub cancelled: tokio::sync::watch::Receiver<bool>,
-    pub sink: Option<crate::session::state::publication::SessionUpdateSink>,
+    pub sink: Option<crate::session::updates::SessionUpdateSink>,
 }
 
 /// Allow model-owned checks outside check setup and planning modes.
@@ -194,19 +194,19 @@ fn permits_model_run(mode: &PromptMode, check_setup_active: bool) -> bool {
 pub(crate) struct CheckToolLease(Arc<CheckToolScope>);
 
 impl CheckToolLease {
-    /// Rebind presentation without replacing the invocation's tool authority.
+    /// Update the session sink while the interaction is active.
     pub(crate) fn bind_lifecycle(
         &self,
-        sink: Option<crate::session::state::publication::SessionUpdateSink>,
+        sink: Option<crate::session::updates::SessionUpdateSink>,
     ) -> Result<()> {
-        let mut delivery =
-            self.0.delivery.lock().map_err(|_| {
-                crate::error::HarnessError::Poisoned("check delivery lock poisoned")
+        let mut updates =
+            self.0.updates.lock().map_err(|_| {
+                crate::error::HarnessError::Poisoned("check updates lock poisoned")
             })?;
-        let delivery = delivery
+        let updates = updates
             .as_mut()
             .context("check tools belong to an inactive interaction")?;
-        delivery.lifecycle = sink;
+        updates.sink = sink;
         Ok(())
     }
 }
@@ -214,9 +214,9 @@ impl CheckToolLease {
 impl Drop for CheckToolLease {
     fn drop(&mut self) {
         self.0
-            .delivery
+            .updates
             .lock()
-            .expect("check delivery lock poisoned")
+            .expect("check updates lock poisoned")
             .take();
     }
 }
@@ -227,7 +227,7 @@ impl CheckToolScope {
         &self.runner.data_root
     }
 
-    /// Bind immutable invocation authority while retaining the foreground owner's revocation lease.
+    /// Bind an authenticated invocation to the existing interaction's lifetime.
     pub(crate) fn bind_invocation(
         &self,
         scope: crate::session::provider::InvocationScope,
@@ -235,7 +235,7 @@ impl CheckToolScope {
     ) -> Result<Arc<Self>> {
         self.validate_live()?;
         ensure!(
-            scope.owner() == self.scope.owner()
+            scope.thread_id() == self.scope.thread_id()
                 && scope.exchange_id == self.scope.exchange_id
                 && authorization.invocation_scope()? == &scope,
             "check invocation belongs to another interaction"
@@ -252,8 +252,8 @@ impl CheckToolScope {
             check_setup_active: self.check_setup_active,
             cancelled: self.cancelled.clone(),
             authorization,
-            delivery: Arc::clone(&self.delivery),
-            task_authority: self.task_authority.clone(),
+            updates: Arc::clone(&self.updates),
+            callback_permit: self.callback_permit.clone(),
         }))
     }
 
@@ -264,16 +264,16 @@ impl CheckToolScope {
 
     /// Reject discovery after its requesting invocation loses ownership or is cancelled.
     fn validate_live(&self) -> Result<()> {
-        if let Some(authority) = &self.task_authority {
-            authority.validate_scope()?;
+        if let Some(task) = &self.callback_permit {
+            task.validate_scope()?;
         }
         ensure!(
             !*self.cancelled.borrow()
                 && self
-                    .delivery
+                    .updates
                     .lock()
                     .map_err(|_| crate::error::HarnessError::Poisoned(
-                        "check delivery lock poisoned"
+                        "check updates lock poisoned"
                     ))?
                     .is_some(),
             "check tools belong to an inactive interaction"
@@ -283,10 +283,10 @@ impl CheckToolScope {
 
     pub(crate) fn open(
         runner: Arc<CheckSupervisor>,
-        authority: CheckAuthority,
+        context: CheckToolContext,
     ) -> (Arc<Self>, CheckToolLease) {
-        let CheckAuthority {
-            task_authority,
+        let CheckToolContext {
+            callback_permit,
             task_id,
             shell,
             mode,
@@ -298,7 +298,7 @@ impl CheckToolScope {
             check_setup_active,
             cancelled,
             sink,
-        } = authority;
+        } = context;
         let scope = Arc::new(Self {
             runner,
             task_id,
@@ -311,8 +311,8 @@ impl CheckToolScope {
             check_setup_active,
             cancelled,
             authorization: authorization_sink,
-            delivery: Arc::new(Mutex::new(Some(CheckDelivery { lifecycle: sink }))),
-            task_authority,
+            updates: Arc::new(Mutex::new(Some(CheckToolUpdates { sink }))),
+            callback_permit,
         });
         (Arc::clone(&scope), CheckToolLease(scope))
     }
@@ -326,7 +326,7 @@ impl CheckToolScope {
         self.invoke_inner(name, arguments, None).await
     }
 
-    /// Preserve authenticated host tool identity when requesting owner-controlled check work.
+    /// Preserve authenticated tool identity when requesting check work from the session loop.
     pub(crate) async fn invoke_with_identity<'de, D>(
         &self,
         name: &str,
@@ -352,16 +352,16 @@ impl CheckToolScope {
         D::Error: Send + Sync + 'static,
         crate::HarnessError: From<D::Error>,
     {
-        if let Some(authority) = &self.task_authority {
-            authority.validate_scope()?;
+        if let Some(task) = &self.callback_permit {
+            task.validate_scope()?;
             if !forge_tools::is_read_only(name) {
-                authority.admit_mutation()?;
+                task.admit_mutation()?;
             }
         }
-        let delivery = self
-            .delivery
+        let updates = self
+            .updates
             .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Poisoned("check updates lock poisoned"))?
             .clone()
             .context("check tools belong to an inactive interaction")?;
         ensure!(
@@ -481,23 +481,23 @@ impl CheckToolScope {
                 ensure!(
                     !*self.cancelled.borrow()
                         && self
-                            .delivery
+                            .updates
                             .lock()
                             .map_err(|_| crate::error::HarnessError::Poisoned(
-                                "check delivery lock poisoned"
+                                "check updates lock poisoned"
                             ))?
                             .is_some(),
                     "check configuration was interrupted during review"
                 );
                 let published = self
                     .runner
-                    .configure_with_authority(
-                        self.runner.executor(self.scope.exchange_id.as_str())?,
+                    .replace_definitions(
+                        self.runner.exchange_placement(self.scope.exchange_id.as_str())?,
                         request,
                         directory,
-                        delivery.lifecycle.as_ref(),
+                        updates.sink.as_ref(),
                         Some(&self.editing),
-                        self.task_authority.as_ref(),
+                        self.callback_permit.as_ref(),
                     )
                     .await?;
                 ToolResult::Edited {
@@ -556,7 +556,7 @@ impl CheckToolScope {
                 let retained_request = RunRequest::from(invocation.clone());
                 let run = self.runner.prepare_invocation(
                     workspace.as_deref().unwrap_or(&self.runner.workspace),
-                    self.runner.executor(self.scope.exchange_id.as_str())?,
+                    self.runner.exchange_placement(self.scope.exchange_id.as_str())?,
                     invocation,
                     self.task_id.clone(),
                     self.shell,
@@ -566,16 +566,15 @@ impl CheckToolScope {
                     self.review_external_run(workspace, &run).await?;
                 }
                 return self.respond(ToolResult::Started {
-                    admission: self
+                    ids: self
                         .runner
-                        .owner_sender()?
+                        .requests()?
                         .start(
                             self.scope.clone(),
-                            self.task_authority.clone(),
+                            self.callback_permit.clone(),
                             call_id,
                             retained_request,
                             run,
-                            delivery.lifecycle,
                             self.cancelled.clone(),
                         )
                         .await?,
@@ -603,7 +602,7 @@ impl CheckToolScope {
             "check_cancel" => {
                 let id = RunQuery::deserialize(arguments)?.run_id;
                 self.runner
-                    .owner_sender()?
+                    .requests()?
                     .cancel(self.scope.clone(), id.to_owned())
                     .await?;
                 ToolResult::Cancelled {
@@ -618,8 +617,8 @@ impl CheckToolScope {
 
     /// Encode the result under the still-current task scope.
     fn respond(&self, result: ToolResult<'_>) -> Result<String> {
-        if let Some(authority) = &self.task_authority {
-            authority.validate_scope()?;
+        if let Some(task) = &self.callback_permit {
+            task.validate_scope()?;
         }
         let stopped_runs = if matches!(
             result,
@@ -703,7 +702,7 @@ impl CheckToolScope {
     async fn review_external_run(
         &self,
         workspace: &Path,
-        run: &super::PreparedCheckRun,
+        run: &super::LiveCheckRun,
     ) -> Result<()> {
         let mode = self.approval_mode()?;
         ensure!(
@@ -760,7 +759,7 @@ impl CheckToolScope {
     fn approval_mode(&self) -> Result<ApprovalMode> {
         Ok(self
             .permissions
-            .approval_mode(&self.scope.owner())?
+            .approval_mode(&self.scope.thread())?
             .unwrap_or(self.permission))
     }
 
@@ -799,9 +798,9 @@ impl CheckToolScope {
             "check operation was not authorized"
         );
         ensure!(
-            self.delivery
+            self.updates
                 .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("check delivery lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Poisoned("check updates lock poisoned"))?
                 .is_some()
                 && !*self.cancelled.borrow(),
             "check operation was interrupted during authorization"
@@ -1121,21 +1120,22 @@ impl CheckSupervisor {
         self.catalog(task_id)
     }
 
-    pub(super) async fn configure_with_authority(
+    /// Replace the check definitions and their helpers for the requested workspace.
+    pub(super) async fn replace_definitions(
         &self,
-        owner: crate::session::updates::TimelineOwner,
+        placement: crate::session::timeline::TimelinePlacement,
         request: ConfigureChecks,
         directory: PathBuf,
-        sink: Option<&crate::session::state::publication::SessionUpdateSink>,
+        sink: Option<&crate::session::updates::SessionUpdateSink>,
         editing: Option<&AtomicBool>,
-        authority: Option<&crate::session::tasks::TaskAuthority>,
+        task: Option<&crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<Catalog> {
         self.publish_definitions(
-            owner,
+            placement,
             DefinitionEdit::Replace { request, directory },
             sink,
             editing,
-            authority,
+            task,
         )
         .await
     }
@@ -1146,18 +1146,18 @@ impl CheckSupervisor {
         check_id: String,
         expected_revision: String,
         change: UserDefinitionChange,
-        sink: Option<&crate::session::state::publication::SessionUpdateSink>,
+        sink: Option<&crate::session::updates::SessionUpdateSink>,
     ) -> Result<Catalog> {
         let reservation = match change {
             UserDefinitionChange::Delete => Some(super::CheckReservation::acquire(
                 &self.data_root,
                 &self.workspace,
-                super::CheckPurpose::Prepare,
+                super::CheckPurpose::Edit,
             )?),
         };
         let result = self
             .publish_definitions(
-                self.session_owner(),
+                self.session_placement(),
                 DefinitionEdit::EditOne {
                     check_id,
                     expected_revision,
@@ -1199,22 +1199,22 @@ impl CheckSupervisor {
 
     async fn publish_definitions(
         &self,
-        owner: crate::session::updates::TimelineOwner,
+        placement: crate::session::timeline::TimelinePlacement,
         edit: DefinitionEdit,
-        sink: Option<&crate::session::state::publication::SessionUpdateSink>,
+        sink: Option<&crate::session::updates::SessionUpdateSink>,
         editing: Option<&AtomicBool>,
-        authority: Option<&crate::session::tasks::TaskAuthority>,
+        task: Option<&crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<Catalog> {
-        if let Some(authority) = authority {
-            authority.validate_scope()?;
-            authority.admit_mutation()?;
+        if let Some(task) = task {
+            task.validate_scope()?;
+            task.admit_mutation()?;
         }
         ensure!(
-            owner.session_id() == self.session_id,
+            placement.session_id() == self.session_id,
             "check configuration crosses sessions"
         );
         crate::history::writer::HistoryWriter::lease_for(&self.data_root)?
-            .validate_timeline_owner(&owner)?;
+            .validate_timeline_placement(&placement)?;
         ensure!(
             self.active()?.is_none(),
             "check setup cannot change an active run"
@@ -1317,7 +1317,7 @@ impl CheckSupervisor {
             editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
             "Check editing was disabled before configuration publication"
         );
-        let commit = |written_helpers: &mut usize| {
+        let write_configuration = |written_helpers: &mut usize| {
             validate_directory()?;
             ensure!(
                 editing.is_none_or(|permission| permission.load(Ordering::Acquire)),
@@ -1354,9 +1354,9 @@ impl CheckSupervisor {
                 .map_err(|error| error.error)?;
             Ok::<_, crate::error::HarnessError>(())
         };
-        let publication = || {
+        let save_configuration = || {
             let mut written_helpers = 0;
-            let result = commit(&mut written_helpers);
+            let result = write_configuration(&mut written_helpers);
             if result.is_err() {
                 for (path, previous, source) in &helpers[..written_helpers] {
                     super::config::reject_links(&directory, path)?;
@@ -1371,15 +1371,15 @@ impl CheckSupervisor {
             }
             result
         };
-        match authority {
-            Some(authority) => authority.commit(publication)?,
-            None => publication()?,
+        match task {
+            Some(task) => task.while_current(save_configuration)?,
+            None => save_configuration()?,
         }
         drop(config_lock);
         let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
         let mut run = self.new_run(
             &self.workspace,
-            owner,
+            placement,
             snapshot,
             None,
             CheckShell::default(),
@@ -1387,18 +1387,14 @@ impl CheckSupervisor {
         )?;
 
         run.state = super::CheckState::Skipped;
-        run.completed_at_ms = Some(super::supervisor::now_ms());
+        run.completed_at_ms = Some(forge_exchange::checks::now_ms());
         run.record(
             super::CheckEventKind::ConfigurationSaved,
             None,
             format!("Check configuration saved · {definition_count} definitions"),
         );
-        let run = run.into_record();
-        if let Some(authority) = authority {
-            self.publish_with_authority(&run, sink, authority)?;
-        } else {
-            self.publish(&run, sink).await?;
-        }
+        self.save_configuration_run(run.into_record(), sink, task)
+            .await?;
         self.catalog(None)
     }
 }

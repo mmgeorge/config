@@ -40,7 +40,7 @@ function M.prepare(directory, base_commit, head_commit, callback)
   }, function(metadata, failure)
     if failure then callback(nil, failure) return end
     if type(metadata) ~= "table" or type(metadata.title) ~= "string" or type(metadata.body) ~= "string" then
-      callback(nil, "Invalid native PR preparation response")
+      callback(nil, "Invalid pull request form returned by the host")
       return
     end
     callback(metadata)

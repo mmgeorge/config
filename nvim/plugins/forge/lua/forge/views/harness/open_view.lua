@@ -25,7 +25,7 @@ local function valid_window(win) return win and vim.api.nvim_win_is_valid(win) e
 ---@field on_ready? fun(result: table)
 ---@field on_error? fun(failure: string)
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param result table
 ---@param activation? ForgeHarnessStartActivation
 local function apply_snapshot(state, result, activation)
@@ -67,7 +67,7 @@ local function finish_start(state, result, start_error, callback)
   if callback and callback.on_ready then callback.on_ready(result) end
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param target_session_id? string
 ---@param callback? ForgeHarnessStartActivation
 ---@param require_live? boolean
@@ -136,13 +136,13 @@ function M.open(target_session_id, require_live, activation)
     return
   end
   -- A reopen can run before the previous tab's WinClosed cleanup.
-  local detached, failure = require("forge.views.harness.workspace").detach(state)
+  local detached, failure = require("forge.views.harness.pane_lock").detach(state)
   if not detached then
     if activation and activation.on_error then
-      activation.on_error(failure or "Harness presentation cleanup did not complete")
+      activation.on_error(failure or "Harness transcript cleanup did not complete")
       return
     end
-    notifications.error(failure or "Harness presentation cleanup did not complete", "ForgeHarness")
+    notifications.error(failure or "Harness transcript cleanup did not complete", "ForgeHarness")
     return
   end
   if state.startup_trace then state.startup_trace.finish("superseded") end
@@ -173,7 +173,7 @@ function M.open(target_session_id, require_live, activation)
 end
 
 ---Focus or reopen the explicitly activated session, if one is bound.
----@param on_open? fun(state: ForgeHarnessPresentationState)
+---@param on_open? fun(state: ForgeHarnessViewState)
 ---@return boolean
 function M.open_active(on_open)
   local session_id = session.active_session_id()
@@ -190,7 +190,7 @@ function M.open_active(on_open)
 end
 
 ---Describe the pending work that keeps this view on its current session.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return string? work A phrase such as "a running turn", or nil when the session holds none.
 function M.session_pending_work(state)
   if state.switching_provider == true then return "a provider switch in progress" end
@@ -253,7 +253,7 @@ function M.provider_switch_available()
 end
 
 ---Resume this view's saved session after its host stops, keeping the composer draft unsent.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param require_live? boolean
 ---@return boolean handled False when the view is not waiting for its host; true when the return
 ---  started, is already running, or was refused with its reason reported.
@@ -288,7 +288,7 @@ function M.reconnect(state, require_live)
 end
 
 ---@class ForgeHarnessProviderDestination
----@field kind "new"|"resume"|"fork" A fork starts a fresh native conversation for the provider,
+---@field kind "new"|"resume"|"fork" A fork starts a new provider thread,
 ---  seeded by a one-time handoff of the source chat, and needs an idle source.
 ---@field session_id? string
 ---@field open_mode? "current"|"tab" Place the destination in the current view by default.
@@ -314,7 +314,7 @@ function M.switch_provider(provider, destination, target_state)
     notifications.error("Unknown Harness provider: " .. tostring(provider), "Harness provider")
     return false
   end
-  -- Only a fork reads the source conversation, so only a fork needs it idle. New and resume
+  -- Only a fork reads the source session, so only a fork needs it idle. New and resume
   -- leave a busy source running in the background.
   local refusal = destination.kind == "fork" and M.provider_switch_refusal(state) or M.provider_open_refusal(state)
   if refusal then
@@ -362,11 +362,11 @@ function M.switch_provider(provider, destination, target_state)
       end
     end)
   end
-  local on_execution_settled = destination.persist_default ~= false
+  local on_provider_opened = destination.persist_default ~= false
     and function(ready) if ready then save_default() end end or nil
   if destination.kind == "resume" then
     session_navigation.resume(destination.session_id, {
-      open_mode = open_mode, on_settled = settle, on_execution_settled = on_execution_settled, on_failed = failed,
+      open_mode = open_mode, on_settled = settle, on_provider_opened = on_provider_opened, on_failed = failed,
       on_abandoned = settle,
     })
     return true
@@ -405,7 +405,7 @@ function M.switch_provider(provider, destination, target_state)
     if open_mode == "tab" then settle() end
     session_navigation.activate(result, {
       source_state = state, open_mode = open_mode, focus = focus, insert = insert, startup = startup,
-      on_execution_settled = on_execution_settled,
+      on_provider_opened = on_provider_opened,
       on_settled = open_mode == "current" and settle or nil,
     })
   end
@@ -457,7 +457,7 @@ function M.new_session(name, options)
   -- whatever mode the user has entered since.
   if replace_current and vim.api.nvim_get_current_win() == source_state.composer_win then vim.cmd("stopinsert") end
   startup.mark("layout.ready")
-  startup.mark("session.new.dispatch")
+  startup.mark("session.new.request")
   local selection = options and options.selection
   client.session_create({
     source_session_id = source_session_id, workspace = expected, name = name, provider = selection and selection.provider,
@@ -503,9 +503,9 @@ function M.new_session(name, options)
     local initial_prompt = options and options.initial_prompt
     local opened_id = result and result.session and result.session.id
     if initial_prompt and opened_id and target_state.session and target_state.session.id == opened_id then
-      local presentation = target_state.presentation
+      local transcript_view = target_state.transcript_view
       local function submit(ready)
-        if ready and target_state.presentation == presentation
+        if ready and target_state.transcript_view == transcript_view
           and target_state.session and target_state.session.id == opened_id
           and target_state.timeline_tab and vim.api.nvim_tabpage_is_valid(target_state.timeline_tab)
           and (not expected or session_navigation.same_workspace(target_state.session.workspace, expected))
@@ -520,7 +520,7 @@ function M.new_session(name, options)
 end
 
 ---Keep unowned startup drafts out of session history and the input pipeline.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param command? string
 ---@return boolean
 function M.admit_composer_input(state, command)
@@ -547,7 +547,7 @@ function M.admit_composer_input(state, command)
 end
 
 ---Send an opening message to the new session without interpreting composer commands.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param prompt string|ForgePromptDraft
 ---@param completed? fun(failure?:string)
 ---@return boolean transferred Whether the new composer took ownership of the prompt.

@@ -779,7 +779,7 @@ impl Definition {
             }
         }
         Ok(Some(CheckOperation {
-            prepare: invocation.operation == Operation::Fix,
+            edits_sources: invocation.operation == Operation::Fix,
             command: mapping.argv[0].clone(),
             args: Some(args),
             inputs: None,

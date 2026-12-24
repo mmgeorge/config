@@ -25,7 +25,7 @@ use configure::validate_model_selection;
 use fixtures::MockControl;
 use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
 use forge_provider_api::{
-    ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     approval::ApprovalMode,
     compaction::CompactionResult,
     events::{self, ProviderEventSink},
@@ -42,9 +42,9 @@ use forge_provider_api::{
     turn::TurnOutcome,
     *,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, reject_before_dispatch};
+use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, reject_before_send};
 use input::{MockInputPhase, MockSteering, render_turn};
-use operation::{MockOperation, MockOperations, NativeDispatch};
+use operation::{MockOperation, MockOperations};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -54,8 +54,8 @@ use tokio::sync::{Mutex, watch};
 use forge_provider_runtime::pending_input::{PendingInput, PendingInputs};
 
 type SettlementResult = Result<CompletedTurn, ProviderError>;
-type AcceptedInputOwners =
-    Arc<Mutex<HashMap<(SubmissionId, DeliveryAttemptId), ProviderSessionId>>>;
+type AcceptedInputThreads =
+    Arc<Mutex<HashMap<(SubmissionId, SendAttemptId), ProviderSessionId>>>;
 
 /// Native provider-neutral mock used by shared Harness acceptance and lifecycle flows.
 #[derive(Clone)]
@@ -64,8 +64,8 @@ pub(crate) struct MockProvider {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     admission: Arc<Mutex<()>>,
     closed_bindings: Arc<Mutex<HashMap<BindingId, Result<(), ProviderError>>>>,
-    receipts: AcceptedInputOwners,
-    owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
+    accepted_inputs: AcceptedInputThreads,
+    thread_bindings: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     control: Arc<MockControl>,
     operations: Arc<MockOperations>,
     shutdown_lock: Arc<Mutex<()>>,
@@ -80,8 +80,8 @@ impl MockProvider {
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             admission: Arc::new(Mutex::new(())),
             closed_bindings: Arc::new(Mutex::new(HashMap::new())),
-            receipts: Arc::new(Mutex::new(HashMap::new())),
-            owners: Arc::new(Mutex::new(HashMap::new())),
+            accepted_inputs: Arc::new(Mutex::new(HashMap::new())),
+            thread_bindings: Arc::new(Mutex::new(HashMap::new())),
             control: Arc::new(MockControl::new(runtime_root)),
             operations: Arc::new(MockOperations::new()),
             shutdown_lock: Arc::new(Mutex::new(())),
@@ -102,7 +102,7 @@ impl MockProvider {
     ) -> Result<Arc<MockSession>, ProviderError> {
         if self.closed_bindings.lock().await.contains_key(id) {
             return Err(
-                ProviderFailure::new(operation, ProviderFailureKind::BindingClosed)
+                ProviderOperationError::new(operation, ProviderErrorKind::BindingClosed)
                     .at_phase(ProviderPhase::Admission, FailureDisposition::Closed)
                     .into(),
             );
@@ -112,7 +112,7 @@ impl MockProvider {
             .await
             .get(id)
             .cloned()
-            .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
+            .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
     }
 }
 
@@ -303,8 +303,8 @@ impl Provider for MockProvider {
 struct MockSession {
     todos: Mutex<Vec<forge_provider_api::Todo>>,
     binding: SessionBinding,
-    owner: ThreadId,
-    receipts: AcceptedInputOwners,
+    thread_id: ThreadId,
+    accepted_inputs: AcceptedInputThreads,
     sink: ProviderEventSink,
     _resource_lease: Option<Arc<dyn session::ResourceLease>>,
     selection: Mutex<session::ResourceOverrides>,
@@ -344,15 +344,15 @@ fn ensure_open(session: &MockSession, operation: ProviderOperation) -> Result<()
     let state = *session.state.lock_unpoisoned();
     match state {
         MockBindingState::Open => Ok(()),
-        MockBindingState::Closing => Err(ProviderFailure::new(
+        MockBindingState::Closing => Err(ProviderOperationError::new(
             operation,
-            ProviderFailureKind::BindingClosed,
+            ProviderErrorKind::BindingClosed,
         )
         .at_phase(ProviderPhase::Admission, FailureDisposition::Invalidated)
         .into()),
-        MockBindingState::Invalidated => Err(ProviderFailure::new(
+        MockBindingState::Invalidated => Err(ProviderOperationError::new(
             operation,
-            ProviderFailureKind::BindingInvalidated,
+            ProviderErrorKind::BindingInvalidated,
         )
         .at_phase(ProviderPhase::Admission, FailureDisposition::Invalidated)
         .into()),
@@ -370,7 +370,7 @@ async fn wait_settlement(
         receiver.changed().await.map_err(|_| {
             failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::Unknown,
+                ProviderErrorKind::Unknown,
             )
         })?;
     }

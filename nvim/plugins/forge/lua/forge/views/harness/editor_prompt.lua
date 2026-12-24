@@ -150,7 +150,7 @@ end
 ---@param prompt ForgeEditorPrompt
 local function submit(session_id, prompt)
   local state = session.harness_by_id[session_id]
-  local failure = state and (state.start_failure or state.startup_failure or state.host_error or activity.unavailable_reason(state))
+  local failure = state and (state.start_failure or state.provider_open_failure or state.host_error or activity.unavailable_reason(state))
   if failure then
     notifications.error(failure, prompt.title)
     prompt.completed(false)
@@ -213,7 +213,7 @@ local function open_session(prompt)
         else for _, pending in ipairs(prompts) do pending.completed(false) end end
       end, state)
     end
-    session_open.when_settled(state, configure)
+    session_open.when_provider_opened(state, configure)
   end)
 end
 
@@ -232,7 +232,7 @@ local function open_editor(title, target, send)
   local sending = false
   local function submit_draft()
     if sending then return end
-    if prompt_editor.dispatch_command(editor) then return end
+    if prompt_editor.run_command(editor) then return end
     prompt_editor.submit(editor, function(draft)
       if vim.trim(draft.text) == "" and #draft.attachments == 0 then return end
       local command = require("forge.shared.prompt.slash_command").parse(draft.text)

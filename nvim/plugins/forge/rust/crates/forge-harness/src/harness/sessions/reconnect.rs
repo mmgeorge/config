@@ -1,10 +1,10 @@
-//! Return a coherent owner snapshot before releasing its output lease.
+//! Send a session snapshot before releasing its output lease.
 
 use super::*;
 
 /// Send the current state before attaching the reconnecting transport to live notifications.
 pub(super) async fn respond(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
@@ -26,7 +26,7 @@ pub(super) async fn respond(
             return Ok(());
         }
     };
-    let snapshot = match controller.executor.reconnect_snapshot(cursor).await {
+    let snapshot = match handle.sender.reconnect_snapshot(cursor).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
             sink.send_response(Response::failure(
@@ -38,7 +38,7 @@ pub(super) async fn respond(
             return Ok(());
         }
     };
-    let (payload, confirmation) = snapshot.into_parts();
+    let payload = snapshot.response;
     #[derive(serde::Serialize)]
     struct Acknowledgment<'a> {
         receipt_id: Option<&'a str>,
@@ -47,7 +47,7 @@ pub(super) async fn respond(
         runtime_epoch: &'a str,
     }
     let acknowledgment = SessionEvent::new(
-        controller.observer.session_id().to_owned(),
+        handle.services.observer.session_id().to_owned(),
         forge_protocol::contract::SessionEventName::PublicationConfirmed,
         Acknowledgment {
             receipt_id: None,
@@ -59,9 +59,9 @@ pub(super) async fn respond(
     sink.send_response(Response::success(request.id, payload)?)
         .await?;
     // The response has already completed; a lost confirmation must never produce a second RPC reply.
-    if controller
-        .executor
-        .confirm_reconnect_to(confirmation, Some(sink.clone()))
+    if handle
+        .sender
+        .confirm_reconnect_to(snapshot.lease, Some(sink.clone()))
         .await
         .is_err()
     {

@@ -5,9 +5,9 @@ use super::session::CodexBinding;
 use super::turn::publish_event;
 use crate::error::failure;
 use crate::transport::requests;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderFailure};
+use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,13 +23,13 @@ impl CodexProvider {
         let Some([terminal_binding, terminal_id]) = identity else {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         };
         if terminal_binding != binding.as_str() {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         let session = self.binding(binding).await?;
@@ -38,7 +38,7 @@ impl CodexProvider {
         if session.is_fenced() {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         let thread_id = session.history_id();
@@ -58,7 +58,7 @@ impl CodexProvider {
         if !matches!(result, Ok(TerminalTermination { terminated: true })) {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         Ok(())
@@ -130,14 +130,14 @@ async fn read_binding_terminals(
     if session.is_fenced() {
         return Err(failure(
             ProviderOperation::TerminalList,
-            ProviderFailureKind::BindingClosed,
+            ProviderErrorKind::BindingClosed,
         ));
     }
     let observation = session.observations.clone().read_owned().await;
     if *observation {
         return Err(failure(
             ProviderOperation::TerminalList,
-            ProviderFailureKind::SessionMissing,
+            ProviderErrorKind::SessionMissing,
         ));
     }
     let waited = session
@@ -168,7 +168,7 @@ async fn read_binding_terminals(
                 .await?;
             let page = page.map_err(|source| {
                 ProviderError::from_failure(
-                    forge_provider_api::ProviderFailure::terminal_inventory(
+                    forge_provider_api::ProviderOperationError::terminal_inventory(
                         ProviderOperation::TerminalList,
                         forge_provider_api::terminal::TerminalInventoryError::MissingInventory,
                     ),
@@ -191,7 +191,7 @@ async fn read_binding_terminals(
             });
             let parsed =
                 forge_provider_runtime::terminal::parse_snapshot(rows).map_err(|error| {
-                    forge_provider_api::ProviderFailure::terminal_inventory(
+                    forge_provider_api::ProviderOperationError::terminal_inventory(
                         ProviderOperation::TerminalList,
                         error,
                     )
@@ -202,7 +202,7 @@ async fn read_binding_terminals(
                         .map_err(|source| {
                             failure(
                                 ProviderOperation::TerminalList,
-                                ProviderFailureKind::Protocol,
+                                ProviderErrorKind::Protocol,
                             )
                             .with_source(source)
                         })?,
@@ -215,12 +215,12 @@ async fn read_binding_terminals(
             if !seen.insert(next.to_owned()) {
                 return Err(failure(
                     ProviderOperation::TerminalList,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 ));
             }
             cursor = Some(next.to_owned());
         }
-        Ok(forge_provider_api::terminal::TerminalInventory::observed(
+        Ok(forge_provider_api::terminal::TerminalInventory::complete(
             terminal,
         ))
     }
@@ -270,9 +270,9 @@ pub(super) fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::tas
                     previous = None;
                     let failure = match error {
                         ProviderError::Failure { failure, .. } => failure,
-                        _ => ProviderFailure::new(
+                        _ => ProviderOperationError::new(
                             ProviderOperation::TerminalList,
-                            ProviderFailureKind::Runtime,
+                            ProviderErrorKind::Runtime,
                         )
                         .at_phase(
                             forge_provider_api::ProviderPhase::Observation,
@@ -331,7 +331,7 @@ pub(super) async fn stop_background_commands_using(
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })?;
         owned.entry(thread).or_default().insert(item);
@@ -346,7 +346,7 @@ pub(super) async fn stop_background_commands_using(
             let process_id = row.process_id.as_deref().ok_or_else(|| {
                 failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
             })?;
             let result = rpc
@@ -362,7 +362,7 @@ pub(super) async fn stop_background_commands_using(
             if result.is_err() {
                 return Err(failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 ));
             }
         }
@@ -374,7 +374,7 @@ pub(super) async fn stop_background_commands_using(
         }) {
             return Err(failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
             ));
         }
     }
@@ -425,7 +425,7 @@ async fn terminal_inventory_rpc(
         let mut page = page.map_err(|source| {
             failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             )
             .with_source(source)
         })?;
@@ -437,7 +437,7 @@ async fn terminal_inventory_rpc(
         if !seen.insert(next.to_owned()) {
             return Err(failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             ));
         }
         cursor = Some(next);

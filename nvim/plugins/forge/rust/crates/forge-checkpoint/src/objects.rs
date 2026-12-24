@@ -107,7 +107,7 @@ impl ObjectStore {
         self.publish(temporary, object_id)
     }
 
-    /// Captures a regular file with bounded buffers and rejects observed changes during acquisition.
+    /// Capture a regular file with bounded buffers and reject changes during the read.
     pub fn put_file(&self, source: &Path) -> Result<String> {
         let mut file = fs::File::open(source)
             .with_context(|| format!("open checkpoint source {}", source.display()))?;
@@ -291,7 +291,7 @@ impl ObjectStore {
         Ok(object_id)
     }
 
-    /// Load verified bytes from an immutable object, rejecting observed changes.
+    /// Load and verify the bytes of an immutable object.
     pub fn get(&self, object_id: &str) -> Result<Vec<u8>> {
         let path = self.path(object_id)?;
         read_immutable_file(&path, object_id, &mut || Ok(()))
@@ -311,7 +311,7 @@ impl ObjectStore {
         );
         ensure!(
             before == file_stamp(&source.metadata()?)?,
-            "Harness object changed during restoration preparation"
+            "Harness object changed while staging the restore"
         );
         verified.rewind()?;
         let parent = destination
@@ -473,11 +473,11 @@ pub(crate) fn source_stamp_from_metadata(
     path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<Option<FileStamp>> {
-    let observed = file_stamp(metadata)?;
+    let source_metadata_stamp = file_stamp(metadata)?;
     #[cfg(unix)]
     {
         let _ = path;
-        Ok(Some(observed))
+        Ok(Some(source_metadata_stamp))
     }
     #[cfg(not(unix))]
     {
@@ -489,7 +489,7 @@ pub(crate) fn source_stamp_from_metadata(
         {
             metadata_stamp.identity = None;
         }
-        Ok((metadata_stamp == observed).then_some(stamp))
+        Ok((metadata_stamp == source_metadata_stamp).then_some(stamp))
     }
 }
 

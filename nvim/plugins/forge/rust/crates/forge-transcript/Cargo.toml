@@ -9,15 +9,21 @@ license.workspace = true
 thiserror = { workspace = true }
 forge-buffer = { workspace = true }
 forge-checks = { workspace = true }
+forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
 forge-exchange = { workspace = true }
+forge-history = { workspace = true }
 forge-markdown = { workspace = true }
+forge-plan = { workspace = true }
+forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-shell = { workspace = true }
 forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+stacker = { workspace = true }
 strip-ansi-escapes = { workspace = true }
+tempfile = { workspace = true }
 tree-sitter = { workspace = true }
 
 [dev-dependencies]

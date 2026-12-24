@@ -106,7 +106,7 @@ macro_rules! identity {
 
 identity!(
     ThreadId,
-    "Identify a host-registered provider conversation."
+    "Identify a host-registered provider thread."
 );
 impl ThreadId {
     /// Derive the thread identity of an observed child agent of `self`.
@@ -167,6 +167,39 @@ identity!(
     TurnId,
     "Identify one host-admitted response cycle within a thread."
 );
+macro_rules! string_id {
+    ($name:ident, $description:literal) => {
+        #[doc = $description]
+        #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+        impl $name {
+            /// Get the original identity text.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(formatter)
+            }
+        }
+    };
+}
+
+string_id!(ExchangeId, "Identify an exchange in the session history.");
+string_id!(TaskId, "Identify a task in the session.");
+
 identity!(
     ItemId,
     "Identify one item retained under its original thread and turn."

@@ -362,7 +362,7 @@ fn read_side(
         }
         ContentResult::Missing => return Ok(Side::Text(SourceVersion::empty(representation))),
         ContentResult::Unavailable(reason) => {
-            return Err(super::SourceUnavailable(format!("source unavailable: {reason:?}")).into());
+            return Err(super::SourceUnavailableError(format!("source unavailable: {reason:?}")).into());
         }
     };
     let Some(storage) = storage else {

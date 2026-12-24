@@ -268,7 +268,7 @@ impl DiffPresenter {
         self
     }
 
-    /// Emits a streamed group heading once across consecutive bounded deliveries.
+    /// Emits a streamed group heading once across consecutive pages.
     /// Failed formatting leaves the previous group unchanged.
     pub fn begin_hunk(
         &mut self,
@@ -315,7 +315,7 @@ impl DiffPresenter {
         self.heading(id, change.fitted_header(width, path, suffix)?)
     }
 
-    /// Projects a semantic diff row with optional one-based old/new declaration lines.
+    /// Render a semantic diff row with optional one-based old/new declaration lines.
     pub fn summary(
         &self,
         id: BlockId,
@@ -335,7 +335,7 @@ impl DiffPresenter {
             lines.map(|line| line.map(|line| line as usize)),
             line_width,
         );
-        crate::projection::append_change_row(
+        crate::blocks::append_change_row(
             &mut block.metadata,
             0,
             change,
@@ -424,7 +424,7 @@ impl DiffPresenter {
                     Some(source_line + 1),
                 ]
             };
-            crate::projection::append_change_row(
+            crate::blocks::append_change_row(
                 &mut block.metadata,
                 row,
                 change,
@@ -432,11 +432,11 @@ impl DiffPresenter {
                 self.options.indent,
             )?;
             if inline && visible && let Some(pair) = pair {
-                crate::projection::append_inline(&mut block.metadata, row, text,
+                crate::blocks::append_inline(&mut block.metadata, row, text,
                     pair.removed, pair.added, RowChange::Added.style().3, false)?;
             }
             if let Some(syntax) = syntax {
-                crate::projection::append_syntax_fragment(
+                crate::blocks::append_syntax_fragment(
                     &mut block.metadata,
                     syntax,
                     forge_syntax::syntax::SyntaxPoint {
@@ -528,12 +528,12 @@ impl DiffPresenter {
             metadata: Default::default(),
         };
         block.metadata.layout = self.options.layout.clone();
-        crate::projection::append_display_row(
+        crate::blocks::append_display_row(
             &mut block.metadata,
             0,
             row,
             group,
-            crate::projection::RowSyntax {
+            crate::blocks::RowSyntax {
                 hide_delimiter_changes: self.hide_delimiter_changes,
                 old,
                 new,
@@ -544,7 +544,7 @@ impl DiffPresenter {
         Ok(block)
     }
 
-    /// Projects a bounded delivery that may cross group boundaries without losing gutter widths.
+    /// Render a page that may cross group boundaries without losing gutter widths.
     pub fn batch<'group>(
         &self,
         id: BlockId,
@@ -562,12 +562,12 @@ impl DiffPresenter {
         for (index, row) in rows.iter().enumerate() {
             let group =
                 group(row.group_index).ok_or(ContractError("diff display group is missing"))?;
-            crate::projection::append_display_row(
+            crate::blocks::append_display_row(
                 &mut block.metadata,
                 index,
                 row,
                 group,
-                crate::projection::RowSyntax {
+                crate::blocks::RowSyntax {
                     old,
                     new,
                     hide_delimiter_changes: self.hide_delimiter_changes,
@@ -581,7 +581,7 @@ impl DiffPresenter {
 
     /// Attaches an exclusive fold endpoint without changing caller-owned identities.
     pub fn fold(header: &mut BufferBlock, id: FoldId, end: BlockAnchor, policy: FoldPolicy) {
-        crate::projection::fold_header(header, id, end, policy.closed, policy.collapse_children);
+        crate::blocks::fold_header(header, id, end, policy.closed, policy.collapse_children);
         header.metadata.fold[0].expand_children = policy.expand_children;
     }
 
@@ -591,7 +591,7 @@ impl DiffPresenter {
         id: BlockId,
         chunks: Vec<TextChunk>,
     ) -> Result<BufferBlock, ContractError> {
-        let mut block = crate::projection::header(id, chunks, self.options.indent)?;
+        let mut block = crate::blocks::header(id, chunks, self.options.indent)?;
         block.metadata.layout = self.options.layout.clone();
         Ok(block)
     }

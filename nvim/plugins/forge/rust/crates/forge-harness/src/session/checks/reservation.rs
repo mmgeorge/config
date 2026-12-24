@@ -17,14 +17,14 @@ impl MutationReservation {
         Self::acquire_scoped(root, workspace, None)
     }
 
-    /// Borrow the caller's write protection, or acquire independent access when no owner exists.
+    /// Borrow a caller's write reservation or acquire an independent reservation.
     pub(crate) fn acquire_scoped(
         root: &Path,
         workspace: &Path,
         scope: Option<&RepositoryScope>,
     ) -> Result<Self> {
         Ok(Self(Arc::new(Mutex::new(Some(
-            CheckReservation::acquire_scoped(root, workspace, super::CheckPurpose::Prepare, scope)?,
+            CheckReservation::acquire_scoped(root, workspace, super::CheckPurpose::Edit, scope)?,
         )))))
     }
 
@@ -51,8 +51,8 @@ impl MutationReservation {
         let mut reservation = self.0.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("mutation reservation lock poisoned")
         })?;
-        if let Some(owned) = reservation.as_ref() {
-            owned.published()?;
+        if let Some(check_reservation) = reservation.as_ref() {
+            check_reservation.published()?;
         }
         reservation.take();
         Ok(())
@@ -63,7 +63,7 @@ impl MutationReservation {
 #[derive(Debug)]
 pub(crate) struct CheckReservation {
     execution: RepositoryExecution,
-    _owner: RepositoryReservation,
+    _reservation: RepositoryReservation,
 }
 
 impl CheckReservation {
@@ -82,7 +82,7 @@ impl CheckReservation {
         Ok(self.execution.unresolved(reason)?)
     }
 
-    /// Admit verification alongside readers, or preparation only with no competing owner.
+    /// Reserve shared read access for verification or exclusive write access for edits.
     pub(crate) fn acquire(
         root: &Path,
         workspace: &Path,
@@ -100,16 +100,16 @@ impl CheckReservation {
     ) -> Result<Self> {
         let access = match purpose {
             super::CheckPurpose::Verify => RepositoryAccess::Read,
-            super::CheckPurpose::Prepare => RepositoryAccess::Write,
+            super::CheckPurpose::Edit => RepositoryAccess::Write,
         };
-        let owner = match scope {
+        let reservation = match scope {
             Some(scope) => scope.borrow(workspace, access)?,
             None => RepositoryReservation::acquire(root, workspace, access)?,
         };
-        let execution = owner.scope().enter(workspace, access)?;
+        let execution = reservation.scope().enter(workspace, access)?;
         Ok(Self {
             execution,
-            _owner: owner,
+            _reservation: reservation,
         })
     }
 }

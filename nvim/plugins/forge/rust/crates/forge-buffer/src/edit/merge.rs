@@ -2,12 +2,11 @@ use super::*;
 
 pub struct PreparedFieldMerge<'store> {
     store: &'store mut EditStore,
-    field: BTreeMap<RegionId, EditableField>,
-    outcome: BTreeMap<RegionId, MergeOutcome>,
+    fields: BTreeMap<RegionId, (EditableField, MergeOutcome)>,
 }
 impl PreparedFieldMerge<'_> {
     pub fn snapshot(&self, region: &RegionId) -> Result<FieldSnapshot<'_>, EditError> {
-        let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;
+        let (field, _) = self.fields.get(region).ok_or(EditError::UnknownRegion)?;
         Ok(FieldSnapshot {
             text: &field.current.value,
             baseline: &field.baseline.value,
@@ -20,10 +19,11 @@ impl PreparedFieldMerge<'_> {
         })
     }
     pub fn outcome(&self, region: &RegionId) -> Result<&MergeOutcome, EditError> {
-        self.outcome.get(region).ok_or(EditError::UnknownRegion)
+        let (_, outcome) = self.fields.get(region).ok_or(EditError::UnknownRegion)?;
+        Ok(outcome)
     }
     pub fn commit(self) {
-        for (region, field) in self.field {
+        for (region, (field, _)) in self.fields {
             *self
                 .store
                 .field
@@ -35,16 +35,15 @@ impl PreparedFieldMerge<'_> {
 impl EditStore {
     pub fn prepare_merge(
         &mut self,
-        observed: Vec<(RegionId, String)>,
+        remote_fields: Vec<(RegionId, String)>,
     ) -> Result<PreparedFieldMerge<'_>, EditError> {
-        if observed.is_empty() {
+        if remote_fields.is_empty() {
             return Err(EditError::Capacity("merge field admission is full"));
         }
-        let mut candidate = BTreeMap::new();
-        let mut outcome = BTreeMap::new();
-        for (region, observed) in observed {
-            self.validate_text(&observed)?;
-            if candidate.contains_key(&region) {
+        let mut fields = BTreeMap::new();
+        for (region, remote_text) in remote_fields {
+            self.validate_text(&remote_text)?;
+            if fields.contains_key(&region) {
                 return Err(EditError::Invalid("duplicate merge region"));
             }
             let current = self.field.get(&region).ok_or(EditError::UnknownRegion)?;
@@ -56,17 +55,17 @@ impl EditStore {
                 return Err(EditError::AlreadySaving);
             }
             let mut field = current.clone();
-            let result = if current.baseline.value.as_ref() == observed {
+            let result = if current.baseline.value.as_ref() == remote_text {
                 field.remote = None;
                 MergeOutcome::Unchanged
-            } else if current.current.value.as_ref() == observed {
+            } else if current.current.value.as_ref() == remote_text {
                 field.baseline = Arc::clone(&field.current);
                 field.remote = None;
                 MergeOutcome::Converged
             } else {
                 let clean =
                     current.current.value == current.baseline.value && current.remote.is_none();
-                let text = self.retain_text(current, observed)?;
+                let text = self.retain_text(current, remote_text)?;
                 if clean {
                     field.revision = current.revision.next()?;
                     field.current = Arc::clone(&text);
@@ -79,13 +78,8 @@ impl EditStore {
                     MergeOutcome::Conflict
                 }
             };
-            candidate.insert(region.clone(), field);
-            outcome.insert(region, result);
+            fields.insert(region, (field, result));
         }
-        Ok(PreparedFieldMerge {
-            store: self,
-            field: candidate,
-            outcome,
-        })
+        Ok(PreparedFieldMerge { store: self, fields })
     }
 }

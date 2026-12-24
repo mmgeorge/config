@@ -1,6 +1,6 @@
 //! Decide which failures invalidate execution, independently of how an adapter stops work.
 use crate::error::HarnessError;
-use forge_provider_api::{FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind};
+use forge_provider_api::{FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind};
 
 /// Select the smallest scope that can settle the failed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,9 +28,9 @@ impl Recovery {
     /// Classify a returned native result before choosing whether to close its reader.
     pub(crate) fn native(
         error: &ProviderError,
-        ticket: Option<&crate::session::provider::session_execution::SettlementTicket>,
+        ticket: Option<&crate::session::provider::threads::SettlementTicket>,
     ) -> Self {
-        use ProviderFailureKind as Kind;
+        use ProviderErrorKind as Kind;
         // Terminal evidence permits reuse only. Delivery and retry policy stay unchanged.
         if let ProviderError::Failure { failure, .. } = error.outcome()
             && ticket.and_then(|ticket| ticket.terminal_failure) == Some(*failure)
@@ -60,12 +60,12 @@ impl Recovery {
     }
 
     /// Recognize refusals before a foreground invocation was admitted.
-    pub(crate) fn admission(error: &HarnessError) -> Self {
+    pub(crate) fn turn_start(error: &HarnessError) -> Self {
         match error {
-            HarnessError::Context { source, .. } => Self::admission(source),
-            HarnessError::PromptRefused(_)
-            | HarnessError::RequestNotAdmitted(_)
-            | HarnessError::InputRejection(_) => Self::Keep,
+            HarnessError::Context { source, .. } => Self::turn_start(source),
+            HarnessError::PromptRejectedError(_)
+            | HarnessError::RequestAdmissionError(_)
+            | HarnessError::InputRejectedError(_) => Self::Keep,
             HarnessError::ProviderError(error) => Self::native(error, None),
             _ => Self::unsettled(error),
         }
@@ -81,20 +81,20 @@ impl Recovery {
                 .fold(Self::foreground(source), |action, error| {
                     action.merge(Self::foreground(error))
                 }),
-            HarnessError::TurnCancelled(_)
+            HarnessError::TurnCancelledError(_)
             | HarnessError::TaskProgressRolledBack(_)
-            | HarnessError::TurnRetracted(_)
+            | HarnessError::TurnWithdrawnError(_)
             | HarnessError::Io(_)
-            | HarnessError::InputRejection(_)
-            | HarnessError::StaleTask(_) => Self::Interrupt,
+            | HarnessError::InputRejectedError(_)
+            | HarnessError::StaleTaskError(_) => Self::Interrupt,
             HarnessError::ProviderError(error) => match Self::provider(error) {
                 // Outside native completion an unrelated operation can fail while work is live.
                 Self::Keep => Self::Interrupt,
                 recovery => recovery,
             },
-            HarnessError::ExecutionFault(_) => Self::ReplaceSession,
+            HarnessError::ExecutionError(_) => Self::ReplaceSession,
             HarnessError::Settlement(_) => Self::ReplaceSession,
-            HarnessError::StorageError(_) | HarnessError::CommandJournalError(_) => {
+            HarnessError::StorageError(_) | HarnessError::CommandRecordError(_) => {
                 Self::Block(BlockReason::Storage)
             }
             _ if super::failure::storage_failure(error) => Self::Block(BlockReason::Storage),
@@ -147,16 +147,16 @@ impl Recovery {
     }
 
     fn provider(error: &ProviderError) -> Self {
-        use crate::session::provider::session_execution::HostEffectsUnconfirmed;
+        use crate::session::provider::threads::UnconfirmedToolError;
         use ProviderError as Error;
         if error
             .attached_sources()
             .iter()
-            .any(|source| source.is::<HostEffectsUnconfirmed>())
+            .any(|source| source.is::<UnconfirmedToolError>())
         {
             return if error
                 .primary_failure()
-                .is_some_and(|failure| failure.kind() == ProviderFailureKind::Persistence)
+                .is_some_and(|failure| failure.kind() == ProviderErrorKind::Persistence)
             {
                 Self::Block(BlockReason::Storage)
             } else {
@@ -189,8 +189,8 @@ impl Recovery {
         )
     }
 
-    fn disposition(failure: ProviderFailure) -> Self {
-        use ProviderFailureKind as Kind;
+    fn disposition(failure: ProviderOperationError) -> Self {
+        use ProviderErrorKind as Kind;
         match failure.kind() {
             Kind::Persistence => Self::Block(BlockReason::Storage),
             Kind::BindingClosed

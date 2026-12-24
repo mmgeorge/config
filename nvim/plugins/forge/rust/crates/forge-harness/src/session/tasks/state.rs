@@ -1,20 +1,12 @@
 use crate::error::{Result, ensure};
 use serde::Serialize;
 
-use super::active::TaskSnapshot;
+use super::task::TaskSnapshot;
 use super::{TaskStatus, WorkflowSnapshot};
 use crate::session::goals::GoalState;
 use crate::session::planning::{PlanExecutionState, PlanState};
 
 pub use forge_exchange::task::TaskPhase;
-
-/// Select work from the committed phase rather than from caller-supplied flags.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TaskNextAction {
-    Model,
-    Wait,
-    Finished,
-}
 
 /// Preserve the concrete interruption independently from the workflow's phase.
 #[derive(Clone, Debug, Serialize)]
@@ -130,11 +122,7 @@ pub(super) fn suspension_reason(
             | GoalState::Blocked
             | GoalState::Cleared => SuspensionReason::GoalReportedBlocked,
         },
-        WorkflowSnapshot::Plan { plan }
-            if plan.artifact.generation.budget.turn_count
-                >= plan.artifact.generation.budget.max_turn_count
-                || plan.artifact.generation.budget.consecutive_no_progress
-                    >= plan.artifact.generation.budget.max_consecutive_no_progress =>
+        WorkflowSnapshot::Plan { plan } if plan.artifact.generation.budget.exhausted() =>
         {
             stalled(&plan.artifact.generation.budget)
         }
@@ -161,10 +149,7 @@ pub(super) fn snapshot_status(snapshot: &WorkflowSnapshot) -> TaskStatus {
             GoalState::Blocked | GoalState::Stalled => TaskStatus::Blocked,
         },
         WorkflowSnapshot::Plan { plan } if plan.paused => {
-            if plan.artifact.generation.budget.turn_count
-                >= plan.artifact.generation.budget.max_turn_count
-                || plan.artifact.generation.budget.consecutive_no_progress
-                    >= plan.artifact.generation.budget.max_consecutive_no_progress
+            if plan.artifact.generation.budget.exhausted()
             {
                 TaskStatus::Blocked
             } else {
@@ -173,12 +158,7 @@ pub(super) fn snapshot_status(snapshot: &WorkflowSnapshot) -> TaskStatus {
         }
         WorkflowSnapshot::Plan { plan } => match plan.artifact.state {
             PlanState::AwaitingInput | PlanState::AwaitingReview => TaskStatus::Waiting,
-            PlanState::Failed
-                if plan.artifact.generation.budget.turn_count
-                    >= plan.artifact.generation.budget.max_turn_count
-                    || plan.artifact.generation.budget.consecutive_no_progress
-                        >= plan.artifact.generation.budget.max_consecutive_no_progress =>
-            {
+            PlanState::Failed if plan.artifact.generation.budget.exhausted() => {
                 TaskStatus::Blocked
             }
             PlanState::Failed => TaskStatus::Failed,

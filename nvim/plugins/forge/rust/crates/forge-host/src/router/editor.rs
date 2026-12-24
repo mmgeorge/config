@@ -1,4 +1,4 @@
-use super::{reply, send_completed_result};
+use super::{reply, send_result};
 use crate::error::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::identity::DocumentId;
@@ -58,7 +58,7 @@ pub(super) async fn route(
         Route::TextInitialize => {
             let params: forge_spelling::contract::InitializeRequest = request.take_params()?;
             let result = text.initialize(params).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::EditorPreferences => {
             #[derive(serde::Deserialize)]
@@ -70,17 +70,17 @@ pub(super) async fn route(
                 forge_harness::settings::PortableSettings::editor_preferences(params.paths)
             })
             .await??;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::HarperSettings => {
             let params: forge_harness::harper_settings::Request = request.take_params()?;
             let result = tokio::task::spawn_blocking(move || params.apply()).await??;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::TextCorrect => {
             let params: forge_spelling::contract::CorrectRequest = request.take_params()?;
             let result = text.correct(params).await?;
-            send_completed_result(sink, request.id, result).await?;
+            send_result(sink, request.id, result).await?;
         }
         Route::RepositorySourceDocument => {
             let params: SourceRequest = request.take_params()?;

@@ -9,7 +9,7 @@ use forge_diff::{DisplayHunk, DisplaySource, DisplayState, RowCoordinates};
 
 /// Retain the matching result and formatting position across consecutive pages.
 #[derive(Clone)]
-pub struct ComparisonProjection {
+pub struct ComparisonPager {
     counts: forge_diff::LineCounts,
     cursor: DisplayCursor,
     syntax: [Option<forge_syntax::syntax::HighlightedSource>; 2],
@@ -20,7 +20,7 @@ pub struct ComparisonProjection {
     complete: bool,
 }
 
-impl ComparisonProjection {
+impl ComparisonPager {
     /// Published source rows, excluding headings.
     pub fn loaded_rows(&self) -> usize {
         self.next_row
@@ -108,7 +108,7 @@ impl ComparisonProjection {
     }
 }
 
-impl ComparisonProjection {
+impl ComparisonPager {
     /// Emit only the new rows and each hunk heading at its first occurrence.
     pub fn prepare(
         &mut self,

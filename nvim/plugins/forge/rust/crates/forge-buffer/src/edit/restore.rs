@@ -103,7 +103,7 @@ impl EditStore {
             .map(|pending| {
                 Ok::<_, EditError>(PendingSave {
                     record: Arc::new(SaveRecord {
-                        owner: Arc::clone(&self.owner),
+                        store_identity: Arc::clone(&self.store_identity),
                         serial: serial.expect("validated restore serial"),
                         region: region.clone(),
                         revision: pending.revision,

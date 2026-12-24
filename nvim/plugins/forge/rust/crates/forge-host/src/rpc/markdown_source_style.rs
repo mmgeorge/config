@@ -66,7 +66,7 @@ pub(crate) async fn style(
         .await
         .map_err(crate::HostError::from)
         .map_err(|failure| failure.context("Markdown source style analysis failed"))?;
-    let block = forge_diff_view::projection::markdown_source_block(id, &source, &syntax)?;
+    let block = forge_diff_view::blocks::markdown_source_block(id, &source, &syntax)?;
     Ok(SourceStyleResult { generation, block })
 }
 

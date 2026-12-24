@@ -219,7 +219,8 @@ pub enum McpQuery {
     /// Read configured definitions without starting or waiting for MCP servers.
     Configured(QueryContext),
     /// Read the latest available readiness without fetching tools or context attribution.
-    Observed(QueryContext),
+    #[serde(rename = "Observed")]
+    Active(QueryContext),
     /// Load tool details for one expanded server without holding up status reads.
     Details { context: QueryContext, name: String },
 }
@@ -228,7 +229,7 @@ impl McpQuery {
     /// Get the discovery target without mixing workspace observations and live bindings.
     pub fn context(&self) -> &QueryContext {
         match self {
-            Self::Configured(context) | Self::Observed(context) | Self::Details { context, .. } => {
+            Self::Configured(context) | Self::Active(context) | Self::Details { context, .. } => {
                 context
             }
         }

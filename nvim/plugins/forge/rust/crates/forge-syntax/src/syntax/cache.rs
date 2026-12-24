@@ -36,7 +36,7 @@ impl SourceCache {
         self.entries.insert(key, (self.sequence, root));
     }
 
-    /// Count resident allocations once regardless of the number of live consumers.
+    /// Count cached allocations once regardless of the number of live consumers.
     pub(super) fn usage(&self, active_jobs: usize) -> super::SyntaxUsage {
         let mut usage = super::SyntaxUsage {
             active_jobs,

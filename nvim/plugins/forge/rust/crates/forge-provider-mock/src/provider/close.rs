@@ -27,14 +27,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::ThreadClose);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -46,7 +41,7 @@ impl MockProvider {
         operation: MockOperation,
         binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        operation.dispatch(ProviderOperation::ThreadClose)?;
+        operation.start(ProviderOperation::ThreadClose)?;
         self.close_binding(binding).await
     }
 
@@ -62,10 +57,10 @@ impl MockProvider {
             .control
             .failing_close
             .lock_unpoisoned()
-            .contains(&session.owner)
+            .contains(&session.thread_id)
         {
             return Err(ProviderError::from(
-                ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+                ProviderOperationError::new(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
                     .at_phase(
                         forge_provider_api::ProviderPhase::Collection,
                         FailureDisposition::Invalidated,
@@ -82,7 +77,7 @@ impl MockProvider {
                 invocation.settled.subscribe()
             })
         };
-        self.control.cancel_thread(Some(&session.owner));
+        self.control.cancel_thread(Some(&session.thread_id));
         drop(admission);
         let settlement_failure = if let Some(mut settled) = active {
             wait_settlement(&mut settled).await.err()
@@ -91,10 +86,12 @@ impl MockProvider {
         };
         if session.isolated {
             session
-                .receipts
+                .accepted_inputs
                 .lock()
                 .await
-                .retain(|_, owner| Some(&*owner) != session.binding.provider_session_id.as_ref());
+                .retain(|_, native_thread| {
+                    Some(&*native_thread) != session.binding.provider_session_id.as_ref()
+                });
         }
         let result = match settlement_failure {
             Some(ProviderError::Failure {
@@ -114,7 +111,7 @@ impl MockProvider {
             .await
             .insert(binding.clone(), result.clone());
         self.bindings.lock().await.remove(binding);
-        self.release_owner(binding, &session.owner).await;
+        self.remove_thread_binding(binding, &session.thread_id).await;
         result
     }
 
@@ -138,7 +135,7 @@ impl MockProvider {
         Ok(())
     }
 
-    /// Forget a binding at once: cancel its turn and release its owner without settlement.
+    /// Forget a binding at once: cancel its turn and remove its thread binding without settlement.
     ///
     /// The mock has no process, so ending the binding's state is the whole guarantee.
     async fn terminate_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
@@ -150,26 +147,26 @@ impl MockProvider {
         if let Some(invocation) = session.active.lock().await.as_ref() {
             invocation.cancelled.send_replace(true);
         }
-        self.control.cancel_thread(Some(&session.owner));
+        self.control.cancel_thread(Some(&session.thread_id));
         self.control
             .failing_close
             .lock_unpoisoned()
-            .remove(&session.owner);
+            .remove(&session.thread_id);
         self.closed_bindings
             .lock()
             .await
             .insert(binding.clone(), Ok(()));
-        self.release_owner(binding, &session.owner).await;
+        self.remove_thread_binding(binding, &session.thread_id).await;
         Ok(())
     }
 
     /// Wake held calls whenever their binding disappears, including after orderly close.
-    async fn release_owner(&self, binding: &BindingId, owner: &forge_provider_api::ThreadId) {
-        let mut owners = self.owners.lock().await;
-        if owners.get(owner) == Some(binding) {
-            owners.remove(owner);
-            self.control.held_interrupt.lock_unpoisoned().remove(owner);
-            self.control.held_steer.lock_unpoisoned().remove(owner);
+    async fn remove_thread_binding(&self, binding: &BindingId, thread_id: &forge_provider_api::ThreadId) {
+        let mut thread_bindings = self.thread_bindings.lock().await;
+        if thread_bindings.get(thread_id) == Some(binding) {
+            thread_bindings.remove(thread_id);
+            self.control.held_interrupt.lock_unpoisoned().remove(thread_id);
+            self.control.held_steer.lock_unpoisoned().remove(thread_id);
         }
         self.control.terminated.notify_waiters();
     }

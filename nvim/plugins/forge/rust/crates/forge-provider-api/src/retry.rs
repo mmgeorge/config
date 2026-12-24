@@ -12,25 +12,23 @@ pub enum RetryCategory {
 
 /// Retain canonical native permission to retry after shared delivery and effect checks.
 #[derive(Clone, Debug)]
-pub struct RetryableFailure {
+pub struct RetryableError {
     address: TurnAddress,
     category: RetryCategory,
     result: crate::TurnResult,
 }
 
-impl RetryableFailure {
+impl RetryableError {
     /// Create retry authorization only from a retained failed turn that explicitly permits it.
     pub fn new(
         address: TurnAddress,
         result: &crate::TurnResult,
         category: RetryCategory,
     ) -> Result<Self, crate::ProviderError> {
-        if address.thread_id != address.scope.thread_id
-            || address.scope.turn_id().as_ref() != Ok(&address.turn_id)
-        {
-            return Err(crate::ProviderFailure::new(
+        if !address.scope.matches_turn(&address.thread_id, &address.turn_id) {
+            return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
-                crate::ProviderFailureKind::WrongInvocation,
+                crate::ProviderErrorKind::WrongInvocation,
             )
             .into());
         }
@@ -49,9 +47,9 @@ impl RetryableFailure {
             | crate::turn::TurnOutcome::Failed {
                 retry: crate::turn::RetryDecision::NotAllowed,
                 ..
-            } => Err(crate::ProviderFailure::new(
+            } => Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
-                crate::ProviderFailureKind::Rejected,
+                crate::ProviderErrorKind::Rejected,
             )
             .into()),
         }
@@ -86,7 +84,7 @@ impl RetryableFailure {
     }
 }
 
-impl fmt::Display for RetryableFailure {
+impl fmt::Display for RetryableError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(message) = self.result.failure_message() {
             return formatter.write_str(message);
@@ -99,4 +97,4 @@ impl fmt::Display for RetryableFailure {
     }
 }
 
-impl std::error::Error for RetryableFailure {}
+impl std::error::Error for RetryableError {}

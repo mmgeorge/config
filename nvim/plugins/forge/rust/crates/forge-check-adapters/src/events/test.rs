@@ -184,12 +184,12 @@ impl TestEventSink {
         }
     }
 
-    /// Get live counts without inferring a plan from observed case output.
+    /// Get live counts without inferring a test plan from case output.
     pub fn progress(&self) -> Arc<TestProgress> {
         Arc::clone(&self.progress)
     }
 
-    /// Reconcile completion, requested coverage, and process exit while retaining partial results.
+    /// Validate the final record, requested coverage, and exit status while retaining partial results.
     pub fn finish(mut self, exit: Option<RunExit>, cancelled: bool) -> TestRunResult {
         let covered = self.covered_items();
         let not_found = self

@@ -1,8 +1,7 @@
 use super::error::{ToolContext, ToolError, ToolResult, ensure};
-use super::runtime::ControlToolRuntime;
-use super::{ControlToolInvocation, ControlToolResult};
+use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime};
 use crate::session::provider::HarnessEventSink;
-use crate::session::provider::approval::{ApprovalResolution, PermissionCoordinator};
+use crate::session::provider::approval::{ApprovalResolution, Approvals};
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
 use forge_tools::report::{Create, Kind};
 use std::fs;
@@ -13,7 +12,7 @@ use std::sync::Arc;
 /// Bind report review to the originating invocation and the host's configured location.
 pub(crate) struct Scope {
     data_root: PathBuf,
-    permissions: Arc<PermissionCoordinator>,
+    permissions: Arc<Approvals>,
     events: HarnessEventSink,
 }
 
@@ -21,7 +20,7 @@ impl Scope {
     /// Capture the original event sink for the review and its cancellation.
     pub(crate) fn new(
         data_root: PathBuf,
-        permissions: Arc<PermissionCoordinator>,
+        permissions: Arc<Approvals>,
         events: HarnessEventSink,
     ) -> Self {
         Self {
@@ -124,12 +123,9 @@ pub(super) async fn execute(
             ApprovalResolution::TimedOut => "The review timed out.",
             _ => "The draft was not approved.",
         };
-        return Ok(ControlToolResult {
-            effect: None,
-            message: format!(
-                "{reason} Nothing was saved. Wait for the user before proposing another draft."
-            ),
-        });
+        return Ok(ControlToolResult::text(format!(
+            "{reason} Nothing was saved. Wait for the user before proposing another draft."
+        )));
     }
 
     runtime.ensure_submission_active()?;
@@ -146,8 +142,8 @@ pub(super) async fn execute(
             .map_err(|failure| failure.error)
             .with_context(|| format!("Create report {}", path.display()))
     };
-    if let Some(authority) = runtime.context.task_authority() {
-        authority.commit(|| Ok(publish()))??;
+    if let Some(callback_permit) = runtime.context.callback_permit() {
+        callback_permit.while_current(|| Ok(publish()))??;
     } else {
         publish()?;
     }

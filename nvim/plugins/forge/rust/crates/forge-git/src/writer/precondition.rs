@@ -73,20 +73,20 @@ pub(super) struct WritePrecondition {
 }
 
 impl WritePrecondition {
-    pub(super) fn validate_observed(
+    pub(super) fn validate_snapshots(
         &self,
         head: &HeadState,
-        observed: &[crate::snapshot::ObservedPath],
+        source_snapshots: &[crate::snapshot::PathSnapshot],
     ) -> Result<()> {
         ensure!(
             self.head == *head,
             "HEAD changed since the displayed observation; refresh Forge"
         );
-        for source in observed {
+        for source in source_snapshots {
             let target = self
                 .path
                 .get(&source.change.path)
-                .context("observed source was not prepared")?;
+                .context("source snapshot was not prepared")?;
             if target.worktree_policy == WorktreePolicy::Current {
                 continue;
             }
@@ -126,7 +126,7 @@ impl WritePrecondition {
                 "selected index changed since the displayed observation; refresh Forge"
             );
             if let Some((stamp, _)) = &target.worktree
-                && source.worktree != WorktreeStamp::Unobserved
+                && source.worktree != WorktreeStamp::Unchecked
             {
                 ensure!(
                     stamp == &source.worktree,
@@ -147,7 +147,7 @@ impl WritePrecondition {
                     );
                 }
                 if let Some((stamp, _)) = &origin.worktree
-                    && source.origin != Some(WorktreeStamp::Unobserved)
+                    && source.origin != Some(WorktreeStamp::Unchecked)
                 {
                     ensure!(
                         Some(stamp) == source.origin.as_ref(),
@@ -555,7 +555,7 @@ fn validate_ancestors(
 
 /// Returns the selected paths that still have content or an index entry for `git add` to match.
 /// Whole-file staging captures no precondition, so another writer may stage a deletion between
-/// preparation and execution. A path absent from both the worktree and the index already has its
+/// source capture and the Git write. A path absent from both the worktree and the index already has its
 /// deletion staged, and Git rejects it as an unmatched pathspec rather than treating it as a no-op.
 pub(super) fn stageable_paths(
     repository: &RepositoryState,

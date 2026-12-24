@@ -1124,6 +1124,7 @@ dependencies = [
  "forge-provider-api",
  "forge-test-support",
  "forge-trace",
+ "forge-transcript",
  "merman",
  "serde",
  "serde_json",
@@ -1298,7 +1299,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-github-documents"
+name = "forge-github-view"
 version = "0.1.0"
 dependencies = [
  "forge-buffer",
@@ -1348,7 +1349,6 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "forge-thread-identity",
- "forge-timeline",
  "forge-tools",
  "forge-trace",
  "forge-transcript",
@@ -1412,6 +1412,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml_edit",
+ "tracing",
  "uuid",
 ]
 
@@ -1425,7 +1426,7 @@ dependencies = [
  "forge-diff-view",
  "forge-git",
  "forge-github",
- "forge-github-documents",
+ "forge-github-view",
  "forge-harness",
  "forge-harness-service",
  "forge-markdown",
@@ -1935,6 +1936,7 @@ dependencies = [
  "forge-test-support",
  "forge-thread-identity",
  "forge-tools",
+ "forge-transcript",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1962,23 +1964,6 @@ dependencies = [
  "forge-provider-api",
  "serde",
  "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "forge-timeline"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-checks",
- "forge-diff-view",
- "forge-exchange",
- "forge-markdown",
- "forge-provider-api",
- "forge-syntax",
- "forge-transcript",
- "serde",
- "tempfile",
  "thiserror",
 ]
 
@@ -2021,16 +2006,22 @@ version = "0.1.0"
 dependencies = [
  "forge-buffer",
  "forge-checks",
+ "forge-diff",
  "forge-diff-view",
  "forge-exchange",
+ "forge-history",
  "forge-markdown",
+ "forge-plan",
+ "forge-protocol",
  "forge-provider-api",
  "forge-shell",
  "forge-syntax",
  "forge-test-support",
  "serde",
  "serde_json",
+ "stacker",
  "strip-ansi-escapes",
+ "tempfile",
  "thiserror",
  "tree-sitter",
 ]

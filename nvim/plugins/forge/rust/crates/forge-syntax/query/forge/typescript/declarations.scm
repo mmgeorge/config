@@ -116,10 +116,10 @@
 ([
   (function_signature) (abstract_class_declaration) (interface_declaration) (enum_declaration)
   (type_alias_declaration) (internal_module) (ambient_declaration)
-] @structure (#set! projection.root))
-([(enum_assignment) (property_signature) (public_field_definition)] @structure (#set! projection.field))
-((enum_body) @structure (#set! projection.group ","))
-((object_type) @structure (#set! projection.group ";"))
+] @structure (#set! overview.root))
+([(enum_assignment) (property_signature) (public_field_definition)] @structure (#set! overview.field))
+((enum_body) @structure (#set! overview.group ","))
+((object_type) @structure (#set! overview.group ";"))
 ([
   (required_parameter pattern: (identifier) @parameter.position)
   (optional_parameter pattern: (identifier) @parameter.position)

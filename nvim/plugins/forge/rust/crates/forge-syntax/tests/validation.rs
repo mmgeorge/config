@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tree_sitter::{Node, Parser};
 
 #[test]
-fn admission_and_projection_preserve_complete_configuration() {
+fn declaration_overview_validates_and_preserves_complete_configuration() {
     for (path, source, filetype, language) in [
         (".gitignore", "# Keep\n!/src\n", "gitignore", None),
         ("app.csproj", "<Project/>\r\n", "xml", None),

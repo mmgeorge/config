@@ -12,7 +12,7 @@ local notifications = require("forge.infra.notifications")
 local picker = require("forge.views.picker")
 local picker_host = require("forge.views.harness.picker_host")
 local prompt_history = require("forge.views.harness.prompt_history")
-local question_presentation = require("forge.views.harness.question_presentation")
+local plan_questions = require("forge.views.harness.plan_question.session")
 local queue_editor = require("forge.views.harness.queue_editor")
 local recap = require("forge.views.harness.recap")
 local rpc = require("forge.rpc")
@@ -107,7 +107,7 @@ function M.synchronize_state(callback, target_state)
       return
     end
     if result and result.session and result.session.id ~= session_id then
-      local failure = "Snapshot belongs to another conversation"
+      local failure = "Snapshot belongs to another session"
       diagnostic.set(state, "sync_error", failure,
         { owner = session_id, category = "protocol", severity = "error", recovery = "reconnect" })
       settle_state_sync(state, nil, failure)
@@ -151,17 +151,17 @@ function M.synchronize_state(callback, target_state)
     approval.reconcile(state, M.forget_held_popup)
     local elicitation = state.active_elicitation and state.active_elicitation.elicitation
     if not elicitation then
-      question_presentation.reset(state)
+      plan_questions.reset(state)
       if state.plan_question_open then
         require("forge.views.harness.plan_question").close(state)
         state.plan_question_open = false
       end
     end
-    if elicitation and state.plan_question_open and question_presentation.should_present(state) then
+    if elicitation and state.plan_question_open and plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
       state.plan_question_open = false
     end
-    if elicitation then vim.schedule(function() M.reconcile_question_presentation(state) end) end
+    if elicitation then vim.schedule(function() M.maybe_open_plan_question(state) end) end
     if #state.approval > 0 then vim.schedule(function() M.present_approval(false, state) end) end
     winbar.render(state)
     if result.owner_publication then
@@ -176,13 +176,13 @@ end
 local function on_event(state, event, payload)
   if event == "session_readiness" then
     if payload.runtime_epoch ~= state.runtime_epoch or payload.request_id ~= state.attachment_request_id then return end
-    state.execution_ready = payload.execution_ready == true
-    state.startup_failure = type(payload.error) == "string" and payload.error or nil
-    local settled = state.on_execution_settled
-    state.on_execution_settled = nil
-    if settled then settled(state.execution_ready, state.startup_failure) end
-    if state.startup_trace then state.startup_trace.execution(state.execution_ready, state.startup_failure) end
-    if state.startup_failure then notifications.error(state.startup_failure, "ForgeHarness") end
+    state.provider_ready = payload.execution_ready == true
+    state.provider_open_failure = type(payload.error) == "string" and payload.error or nil
+    local on_provider_opened = state.on_provider_opened
+    state.on_provider_opened = nil
+    if on_provider_opened then on_provider_opened(state.provider_ready, state.provider_open_failure) end
+    if state.startup_trace then state.startup_trace.provider_opened(state.provider_ready, state.provider_open_failure) end
+    if state.provider_open_failure then notifications.error(state.provider_open_failure, "ForgeHarness") end
     winbar.refresh(state)
     return
   end
@@ -225,15 +225,15 @@ local function on_event(state, event, payload)
       -- A question raised while the session read busy, such as the execution settings an
       -- automatic plan acceptance asks for while its command applies, could not open then.
       if was_busy and not activity.busy(state) then
-        vim.schedule(function() M.reconcile_question_presentation(state) end)
+        vim.schedule(function() M.maybe_open_plan_question(state) end)
       end
     end
     return
   end
   if event == "host_stopped" then
-    local settled = state.on_execution_settled
-    state.on_execution_settled = nil
-    if settled then settled(false, payload.message) end
+    local on_provider_opened = state.on_provider_opened
+    state.on_provider_opened = nil
+    if on_provider_opened then on_provider_opened(false, payload.message) end
     diagnostic.set(state, "host_error", payload.message,
       { owner = tostring(client.host_get_generation()), category = "host", severity = payload.expected and "info" or "error",
         recovery = "reconnect", clear_when = "new host generation" })
@@ -243,7 +243,7 @@ local function on_event(state, event, payload)
     state.approval, state.dismissed_approval_id, state.turn_status = {}, nil, nil
     approval.reconcile(state, M.forget_held_popup)
     require("forge.views.harness.plan_question").close(state)
-    if state.presentation and state.presentation.terminals then state.presentation.terminals.close() end
+    if state.transcript_view and state.transcript_view.terminals then state.transcript_view.terminals.close() end
     winbar.refresh(state)
     return
   end
@@ -283,13 +283,13 @@ local function on_event(state, event, payload)
     end
     if state.status.kind == "awaiting_plan_review" and not review_questions then
       state.active_elicitation = nil
-      question_presentation.reset(state)
+      plan_questions.reset(state)
     end
     -- A question the host raises on its own, such as automatic acceptance asking for execution
     -- settings, arrives only in the snapshot, so a status that awaits an answer the editor does
     -- not hold reads it.
-    if state.status.kind == "awaiting_input" and not question_presentation.holds_question(state) then M.synchronize_state(nil, state) end
-    if state.active_elicitation then vim.schedule(function() M.reconcile_question_presentation(state) end) end
+    if state.status.kind == "awaiting_input" and not plan_questions.has_pending_decision(state) then M.synchronize_state(nil, state) end
+    if state.active_elicitation then vim.schedule(function() M.maybe_open_plan_question(state) end) end
     winbar.schedule_render(state)
   elseif event == "provider_event" then
     if require("forge.event_contract").route("provider", payload.kind) == "ignore" then return end
@@ -390,20 +390,20 @@ local function on_event(state, event, payload)
     winbar.refresh(state)
     M.synchronize_state(nil, state)
   elseif event == "question" then
-    if not question_presentation.receive(state, payload, true) then return end
-    if state.plan_question_open and question_presentation.should_present(state) then
+    if not plan_questions.receive(state, payload, true) then return end
+    if state.plan_question_open and plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
       state.plan_question_open = false
     end
-    vim.schedule(function() M.reconcile_question_presentation(state) end)
+    vim.schedule(function() M.maybe_open_plan_question(state) end)
     winbar.schedule_render(state)
   elseif event == "question_updated" then
-    if not question_presentation.receive(state, payload, false) then return end
-    if question_presentation.should_present(state) then
+    if not plan_questions.receive(state, payload, false) then return end
+    if plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
       state.plan_question_open = false
     end
-    vim.schedule(function() M.reconcile_question_presentation(state) end)
+    vim.schedule(function() M.maybe_open_plan_question(state) end)
     winbar.schedule_render(state)
   elseif event == "question_answered" then
     if state.plan_question_open then
@@ -411,11 +411,11 @@ local function on_event(state, event, payload)
       state.plan_question_open = false
     end
     state.active_elicitation = nil
-    question_presentation.reset(state)
+    plan_questions.reset(state)
     M.synchronize_state(nil, state)
   elseif event == "question_withdrawn" then
     state.active_elicitation = nil
-    question_presentation.reset(state)
+    plan_questions.reset(state)
     M.synchronize_state(nil, state)
   elseif event == "plan_question" then
     state.active_plan = payload.plan or state.active_plan
@@ -452,7 +452,7 @@ end
 
 ---Identify the notice that announces a held popup, so it leaves when the popup opens or its
 ---request ends instead of at the notifier's timeout.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param kind string
 ---@return string
 local function held_notice_id(state, kind)
@@ -498,11 +498,11 @@ function M.reopen_question(synchronized, target_state)
     notifications.warn("No Harness approval or question awaits feedback", "ForgeHarness")
     return
   end
-  M.present_plan_question(true, state)
+  M.open_plan_question(true, state)
 end
 
 ---@param result table
----@param options? {present_questions?: boolean, on_execution_settled?: fun(ready: boolean, failure?: string)}
+---@param options? {present_questions?: boolean, on_provider_opened?: fun(ready: boolean, failure?: string)}
 function M.activate_snapshot(result, options, target_state)
   local state = target_state or session.harness
   local previous_session = state.session and state.session.id
@@ -517,17 +517,17 @@ function M.activate_snapshot(result, options, target_state)
   state.input_baseline = prepared and prepared.input
   state.startup_publication = prepared and prepared.publication
   state.attachment_request_id = prepared and prepared.request_id
-  state.execution_ready = prepared == nil or prepared.execution_ready == true
-  local previous = state.on_execution_settled
-  state.on_execution_settled = nil
-  state.startup_failure = nil
-  if state.startup_trace and state.execution_ready then state.startup_trace.execution(true) end
+  state.provider_ready = prepared == nil or prepared.execution_ready == true
+  local previous = state.on_provider_opened
+  state.on_provider_opened = nil
+  state.provider_open_failure = nil
+  if state.startup_trace and state.provider_ready then state.startup_trace.provider_opened(true) end
   if previous and (previous_session ~= state.session.id or previous_epoch ~= state.runtime_epoch) then
     previous(false, "Harness opening was replaced")
   else
-    session_open.when_settled(state, previous)
+    session_open.when_provider_opened(state, previous)
   end
-  session_open.when_settled(state, options and options.on_execution_settled)
+  session_open.when_provider_opened(state, options and options.on_provider_opened)
   state.initial_snapshot_pending = nil
   if previous_session ~= state.session.id then state.queue, state.queue_edit = {}, nil end
   approval.reconcile(state, M.forget_held_popup)
@@ -543,7 +543,7 @@ function M.activate_snapshot(result, options, target_state)
 end
 
 ---Listen only to publications owned by the attached session.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function subscribe(state)
   if state.unsubscribe then state.unsubscribe() end
   state.unsubscribe = client.session_events_subscribe(function(event, payload, event_session_id)
@@ -572,7 +572,7 @@ local function typing_mode()
   return mode == "i" or mode == "R" or mode == "c"
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function owns_focus(state)
   if session.selected_harness() ~= state then return false end
   local win = vim.api.nvim_get_current_win()
@@ -641,10 +641,10 @@ function M.present_approval(reopen, target_state)
   })
 end
 
-function M.present_plan_question(force, target_state)
-  question_presentation.present_plan_question(target_state or session.harness, force, {
+function M.open_plan_question(force, target_state)
+  plan_questions.open_plan_question(target_state or session.harness, force, {
     owns_focus = owns_focus, picker_host = picker_host.for_session, hold_while_typing = M.hold_while_typing,
-    reconcile = M.reconcile_question_presentation, render = winbar.render, synchronize = M.synchronize_state,
+    reconcile = M.maybe_open_plan_question, render = winbar.render, synchronize = M.synchronize_state,
   })
 end
 
@@ -655,10 +655,10 @@ end
 ---and focus change that can lift a blocker calls it. Only a successful open marks the question
 ---presented, so a deferral leaves it for the next call.
 ---@param state table
-function M.reconcile_question_presentation(state)
+function M.maybe_open_plan_question(state)
   if not state.session or state.plan_question_open or state.question_clarification then return end
-  if not question_presentation.should_present(state) then return end
-  M.present_plan_question(false, state)
+  if not plan_questions.should_open(state) then return end
+  M.open_plan_question(false, state)
 end
 
 vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "TabEnter" }, {
@@ -678,7 +678,7 @@ vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "TabEnter" }, {
 function M.present_held_prompts(target_state)
   local state = target_state or session.harness
   if not owns_focus(state) or typing_mode() then return end
-  if not question_presentation.holds_question(state) then return end
+  if not plan_questions.has_pending_decision(state) then return end
   if picker.is_open() then
     picker.when_idle(function() M.present_held_prompts(state) end)
     return
@@ -687,7 +687,7 @@ function M.present_held_prompts(target_state)
   if picker.is_open() then return end
   M.present_approval(false, state)
   if picker.is_open() or state.approval_open then return end
-  M.reconcile_question_presentation(state)
+  M.maybe_open_plan_question(state)
   local questions = require("forge.views.harness.questions")
   if not picker.is_open() and state.questions_auto_pending and questions.count(state) > 0 then
     state.questions_auto_pending = nil
@@ -696,8 +696,8 @@ function M.present_held_prompts(target_state)
 end
 
 ---Attach a live view to its input queue, mappings and host publications.
----@param state ForgeHarnessPresentationState Live view with mounted transcript and composer buffers.
----@param bind fun(state: ForgeHarnessPresentationState)
+---@param state ForgeHarnessViewState Live view with mounted transcript and composer buffers.
+---@param bind fun(state: ForgeHarnessViewState)
 function M.attach(state, bind)
   local baseline = state.input_baseline
   state.input_baseline = nil
@@ -735,7 +735,7 @@ function M.attach(state, bind)
     function() return session.harness == state and state.composer_buf == composer_buffer end,
     function(reserved) turn_control.cancel_turn(reserved) end, turn_control.reserve_stop, turn_control.withdraw_reserved_stop)
   if state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win) then
-    require("forge.views.harness.workspace").attach(state)
+    require("forge.views.harness.pane_lock").attach(state)
   end
   prompt_history.attach(state.composer_buf)
 
@@ -794,10 +794,10 @@ function M.finish_queue_edit(state, text, unqueue)
   if saved_draft and not recovered then
     notifications.info("Your earlier draft was saved to prompt history; press Up to recall it.", "ForgeHarness")
   end
-  if state.presentation and not recovered then state.presentation.follow_tail() end
+  if state.transcript_view and not recovered then state.transcript_view.follow_tail() end
 end
 
----Recover an edit after delivery won its reservation, keeping edits on other messages.
+---Recover an edit after sending won its reservation, keeping edits on other messages.
 ---@param state table
 function M.settle_delivered_edit(state)
   if queue_editor.delivered(state) then M.finish_queue_edit(state, composer_draft.trimmed_text(state.composer_buf), false) end

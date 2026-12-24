@@ -3,7 +3,7 @@
 use forge_checks::CheckState;
 use forge_exchange::{
     ExchangeOutcome, ExchangeState, HistoryDisposition,
-    question::{QuestionDelivery, QuestionMessageKind, QuestionRequirement},
+    question::{AnswerRoute, QuestionMessageKind, QuestionRequirement},
     task::TaskKind,
     turn::MessageState,
 };
@@ -14,12 +14,12 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 /// An integer a stored-state decoder does not recognize.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[error("unknown {state} storage code {code}")]
-pub struct UnknownStateCode {
+pub struct UnknownStateCodeError {
     state: &'static str,
     code: i64,
 }
 
-impl UnknownStateCode {
+impl UnknownStateCodeError {
     /// Create a decoding error for an unassigned value in a stored enum.
     pub fn new(state: &'static str, code: i64) -> Self {
         Self { state, code }
@@ -32,7 +32,7 @@ pub trait StoredState: Copy {
     fn storage_code(self) -> i64;
 
     /// Decode a code from SQLite, rejecting any value outside the known variants.
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode>;
+    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError>;
 }
 
 /// Use a domain value as an integer-backed SQLite parameter or result.
@@ -66,10 +66,10 @@ macro_rules! stored_state {
                 }
             }
 
-            fn decode_storage_code(code: i64) -> Result<Self, $crate::state_code::UnknownStateCode> {
+            fn decode_storage_code(code: i64) -> Result<Self, $crate::state_code::UnknownStateCodeError> {
                 match code {
                     $($code => Ok(Self::$variant),)+
-                    _ => Err($crate::state_code::UnknownStateCode::new(stringify!($state), code)),
+                    _ => Err($crate::state_code::UnknownStateCodeError::new(stringify!($state), code)),
                 }
             }
         }
@@ -144,8 +144,8 @@ impl StoredState for ExchangeOutcome {
         self.state().storage_code()
     }
 
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
-        let error = || UnknownStateCode::new("ExchangeOutcome", code);
+    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
+        let error = || UnknownStateCodeError::new("ExchangeOutcome", code);
         let state = ExchangeState::decode_storage_code(code).map_err(|_| error())?;
         Self::try_from(state).map_err(|_| error())
     }
@@ -159,5 +159,5 @@ stored_state!(MessageState {
 
 stored_state!(ResolutionSource { User = 0, Timeout = 1 });
 stored_state!(QuestionRequirement { Optional = 0, Required = 1 });
-stored_state!(QuestionDelivery { Message = 0, ToolResult = 1 });
+stored_state!(AnswerRoute { Message = 0, ToolResult = 1 });
 stored_state!(QuestionMessageKind { Clarification = 0, Reply = 1, Answer = 2, Correction = 3 });

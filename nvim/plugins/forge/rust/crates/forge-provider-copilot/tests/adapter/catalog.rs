@@ -241,7 +241,7 @@ async fn session_overrides_target_only_named_native_resources() {
     assert!(skills.iter().all(|skill| skill.enabled));
     assert!(!skills.iter().any(|skill| skill.name == "drift"));
     let servers = provider
-        .mcp_list(context("servers"), McpQuery::Observed(binding.clone()))
+        .mcp_list(context("servers"), McpQuery::Active(binding.clone()))
         .await
         .unwrap();
     assert_eq!(servers[0].status, McpStatus::Disabled);
@@ -256,7 +256,7 @@ async fn session_overrides_target_only_named_native_resources() {
         .await
         .unwrap();
     let servers = provider
-        .mcp_list(context("after"), McpQuery::Observed(binding))
+        .mcp_list(context("after"), McpQuery::Active(binding))
         .await
         .unwrap();
     assert!(servers.iter().all(|server| server.enabled));

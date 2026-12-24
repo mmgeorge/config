@@ -67,7 +67,7 @@ impl SendTiming {
 }
 
 /// Outcome of attempting to send a message as one bounded frame.
-pub enum InlineDelivery {
+pub enum InlineSend {
     /// Bytes published on the ordinary lane, including the terminating newline.
     Sent { bytes: usize },
     /// No bytes published. The caller can send the message as a multipart transfer.
@@ -234,7 +234,7 @@ impl MessageSender {
         sender
     }
 
-    /// Records a response before transport can fail, without changing event delivery.
+    /// Records a response before transport can fail, without changing event publication.
     pub fn observe_responses(
         &self,
         observer: impl Fn(&Response) -> io::Result<()> + Send + Sync + 'static,
@@ -303,7 +303,7 @@ impl MessageSender {
             .event_sequence
             .fetch_add(1, Ordering::Relaxed)
             .to_string();
-        let completion = TransferComplete::from(&transfer);
+        let end = TransferComplete::from(&transfer);
         for part in transfer {
             self.send_wait_traced(
                 Message::Event(SessionEvent {
@@ -325,7 +325,7 @@ impl MessageSender {
                 event: "event.complete".into(),
                 payload: serde_json::value::to_raw_value(&EventPart {
                     transfer_id: &transfer_id,
-                    part: completion,
+                    part: end,
                 })
                 .map_err(io::Error::other)?,
             }),
@@ -449,15 +449,15 @@ impl MessageSender {
         &self,
         message: &impl Serialize,
         mut timing: Option<&mut SendTiming>,
-    ) -> io::Result<InlineDelivery> {
+    ) -> io::Result<InlineSend> {
         let frame = self
             .reserve_frame_wait(false, timing.as_deref_mut())
             .await?;
         let started = Instant::now();
         match self.encode_and_publish(frame, message, timing, FrameTrace::default()) {
-            Ok(bytes) => Ok(InlineDelivery::Sent { bytes }),
+            Ok(bytes) => Ok(InlineSend::Sent { bytes }),
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                Ok(InlineDelivery::NeedsTransfer {
+                Ok(InlineSend::NeedsTransfer {
                     probe_us: started.elapsed().as_micros(),
                 })
             }
@@ -834,23 +834,23 @@ mod tests {
 
     #[derive(Debug, thiserror::Error)]
     #[error("typed output cause")]
-    struct TypedOutputCause;
+    struct OutputSourceError;
 
     #[test]
     fn failure_latch_preserves_the_original_io_error_source() {
         let (sender, receiver) = channel();
-        let returned = sender.record_failure(io::Error::other(TypedOutputCause));
+        let returned = sender.record_failure(io::Error::other(OutputSourceError));
         let received = receiver.check().unwrap_err();
 
         for error in [&returned, &received] {
             let mut source = std::error::Error::source(error);
             let mut found = false;
             while let Some(cause) = source {
-                found |= cause.is::<TypedOutputCause>()
+                found |= cause.is::<OutputSourceError>()
                     || cause
                         .downcast_ref::<io::Error>()
                         .and_then(io::Error::get_ref)
-                        .is_some_and(|inner| inner.is::<TypedOutputCause>());
+                        .is_some_and(|inner| inner.is::<OutputSourceError>());
                 source = cause.source();
             }
             assert!(
@@ -907,7 +907,7 @@ mod tests {
             drop(first);
             assert!(matches!(
                 send.await.unwrap(),
-                InlineDelivery::Sent { bytes: 3 }
+                InlineSend::Sent { bytes: 3 }
             ));
         }
         assert_eq!(message.0.get(), 1);

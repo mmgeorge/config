@@ -5,7 +5,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{objects::ObjectStore, pending_messages::PendingMessage};
 use forge_checks::CheckState;
 use forge_exchange::{
-    checks::{CheckRun, completion::result_message_id},
+    checks::{
+        CheckRun,
+        result::{has_reportable_failure, result, result_message_id},
+    },
     input::ProviderInput,
 };
 use forge_provider_api::forge::TurnKind;
@@ -18,10 +21,10 @@ use super::super::{
             reference_put,
         },
     },
-    exchange::ExchangeOwner,
+    exchange::ExchangeKey,
     state_code::StateCode,
 };
-use super::{CheckOwner, CheckRunState, FINDING, INVOCATION, record};
+use super::{CheckKey, CheckRunState, FINDING, INVOCATION, record};
 
 const TOOL_RECEIPT: &str = "tool_receipt";
 
@@ -43,7 +46,7 @@ pub fn visit_record_artifacts(
 }
 
 /// Read tool checks belonging to a stopped exchange.
-pub fn retired_event_check_results(
+pub fn retired_check_results(
     connection: &Connection,
     session_id: &str,
 ) -> Result<Vec<String>> {
@@ -61,16 +64,15 @@ pub fn retired_event_check_results(
 }
 
 /// A session-owned check has no exchange settlement obligation.
-pub fn event_check_write(
+pub fn save_check_run(
     connection: &mut Connection,
     objects: &ObjectStore,
-    refresh_closed: fn(&Connection, ExchangeOwner<'_>) -> Result<()>,
     run: &CheckRun,
     tool_receipt: Option<&[u8]>,
 ) -> Result<Option<Vec<PendingMessage>>> {
-    if run.owner.exchange_id().is_none() {
+    let Some(exchange_id) = run.placement.exchange_id() else {
         return Ok(None);
-    }
+    };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(receipt) = tool_receipt {
         reference_put(
@@ -83,14 +85,10 @@ pub fn event_check_write(
         )?;
     }
     let pending = write(&transaction, objects, run)?;
-    let exchange_id = run
-        .owner
-        .exchange_id()
-        .context("check result requires an exchange owner")?;
-    refresh_closed(
+    crate::exchange_summary::refresh_closed(
         &transaction,
-        ExchangeOwner {
-            session_id: run.owner.session_id(),
+        ExchangeKey {
+            session_id: run.placement.session_id(),
             exchange_id,
         },
     )?;
@@ -98,17 +96,17 @@ pub fn event_check_write(
     Ok(Some(pending))
 }
 
-/// Admit a check using the exchange owner and prepared invocation captured in memory.
+/// Record a check and its invocation from the live exchange.
 pub fn admit_live_check(
     connection: &mut Connection,
     objects: &ObjectStore,
     run: &CheckRun,
     tool_receipt: Option<&[u8]>,
 ) -> Result<()> {
-    let owner = run_owner(run)?;
+    let key = check_key(run)?;
     let name = run_definition_name(run);
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    record::admit_live(&transaction, owner, run.started_at_ms, name)?;
+    record::admit_live(&transaction, key, run.started_at_ms, name)?;
     let facts = forge_protocol::codec::to_string(
         &forge_exchange::checks::facts::CheckRunFacts::capture(run),
     )?;
@@ -124,7 +122,7 @@ pub fn admit_live_check(
         write_new_reference(&transaction, objects, &run.id, TOOL_RECEIPT, None, receipt)?;
     }
     if run.state == CheckState::Running {
-        owner.start(&transaction, run.started_at_ms)?;
+        key.start(&transaction, run.started_at_ms)?;
     }
     transaction.commit()?;
     Ok(())
@@ -132,9 +130,9 @@ pub fn admit_live_check(
 
 /// Start a queued check using the row identity committed when it was admitted.
 pub fn start_live_check(connection: &mut Connection, run: &CheckRun) -> Result<()> {
-    let owner = run_owner(run)?;
+    let key = check_key(run)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    owner.start(&transaction, run.started_at_ms)?;
+    key.start(&transaction, run.started_at_ms)?;
     transaction.commit()?;
     Ok(())
 }
@@ -146,14 +144,14 @@ pub fn finish_live_check(
     run: &CheckRun,
     owes_result: bool,
 ) -> Result<Vec<PendingMessage>> {
-    let owner = run_owner(run)?;
+    let key = check_key(run)?;
     let completed_at_ms = run
         .completed_at_ms
         .context("live check has no completion time")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    persist_finished_run(&transaction, objects, owner, run, completed_at_ms)?;
+    persist_finished_run(&transaction, objects, key, run, completed_at_ms)?;
     let pending = if owes_result {
-        let message = prepare_result(run, owner.exchange.exchange_id, result_message_id(&run.id))?;
+        let message = prepare_result(run, key.exchange.exchange_id, result_message_id(&run.id))?;
         vec![message]
     } else {
         Vec::new()
@@ -166,16 +164,15 @@ pub fn finish_live_check(
 pub fn finish_retired_check(
     connection: &mut Connection,
     objects: &ObjectStore,
-    refresh_closed: fn(&Connection, ExchangeOwner<'_>) -> Result<()>,
     run: &CheckRun,
 ) -> Result<()> {
-    let owner = run_owner(run)?;
+    let key = check_key(run)?;
     let completed_at_ms = run
         .completed_at_ms
         .context("retired check has no completion time")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    persist_finished_run(&transaction, objects, owner, run, completed_at_ms)?;
-    refresh_closed(&transaction, owner.exchange)?;
+    persist_finished_run(&transaction, objects, key, run, completed_at_ms)?;
+    crate::exchange_summary::refresh_closed(&transaction, key.exchange)?;
     transaction.commit()?;
     Ok(())
 }
@@ -189,9 +186,9 @@ pub fn save_live_check_finding(
     owes_result: bool,
 ) -> Result<Option<PendingMessage>> {
     let exchange_id = partial
-        .owner
+        .placement
         .exchange_id()
-        .context("check finding requires an exchange owner")?;
+        .context("check finding requires an exchange")?;
     let [command] = partial.commands.as_slice() else {
         crate::bail!("check finding must contain one finished command");
     };
@@ -205,7 +202,7 @@ pub fn save_live_check_finding(
 }
 
 /// Read committed tool receipts for the session or a single authenticated exchange.
-pub fn event_check_tool_receipts(
+pub fn load_check_tool_receipts(
     connection: &Connection,
     objects: &ObjectStore,
     session_id: &str,
@@ -240,9 +237,9 @@ pub(super) fn write(
     objects: &ObjectStore,
     run: &CheckRun,
 ) -> Result<Vec<PendingMessage>> {
-    let owner = run_owner(run)?;
-    let exchange_id = owner.exchange.exchange_id;
-    let mut existing = owner.current(connection)?;
+    let key = check_key(run)?;
+    let exchange_id = key.exchange.exchange_id;
+    let mut existing = key.current(connection)?;
     if existing.is_none() {
         let name = run_definition_name(run);
         let automatic = run
@@ -250,20 +247,20 @@ pub(super) fn write(
             .as_ref()
             .is_some_and(|context| context.automatic);
         if automatic {
-            owner.admit_with_policy(connection, run.started_at_ms, name, true)?;
+            key.admit_with_policy(connection, run.started_at_ms, name, true)?;
         } else {
-            owner.admit(connection, run.started_at_ms, name)?;
+            key.admit(connection, run.started_at_ms, name)?;
         }
         write_record(connection, objects, run, INVOCATION)?;
         if run.state == CheckState::Running || run.completed_at_ms.is_some() {
-            owner.start(connection, run.started_at_ms)?;
+            key.start(connection, run.started_at_ms)?;
         }
-        existing = owner.current(connection)?;
+        existing = key.current(connection)?;
     } else {
         let invocation = read_record(connection, objects, &run.id, INVOCATION)?
             .context("check execution has no retained invocation")?;
         ensure!(
-            invocation.owner == run.owner
+            invocation.placement == run.placement
                 && invocation.revision == run.revision
                 && invocation.started_at_ms == run.started_at_ms,
             "check result changed its admitted invocation"
@@ -273,7 +270,7 @@ pub(super) fn write(
                 .as_ref()
                 .is_some_and(|record| record.state == CheckRunState::Command(CheckState::Pending))
         {
-            owner.start(connection, run.started_at_ms)?;
+            key.start(connection, run.started_at_ms)?;
         }
     }
     if let Some(completed_at) = run.completed_at_ms {
@@ -285,28 +282,28 @@ pub(super) fn write(
             .as_ref()
             .is_some_and(|record| record.state == CheckRunState::Command(CheckState::Running))
         {
-            owner.collect(connection, completed_at, exit_code)?;
+            key.collect(connection, completed_at, exit_code)?;
         }
         if let Some(record) = existing
-            && let Some(previous) = record.load_result(connection, objects, owner.exchange)?
+            && let Some(previous) = record.load_result(connection, objects, key.exchange)?
         {
             ensure!(&previous == run, "check result changed after collection");
             return Ok(Vec::new());
         }
-        persist_finished_run(connection, objects, owner, run, completed_at)?;
+        persist_finished_run(connection, objects, key, run, completed_at)?;
         return prepare_owed_result(connection, run, exchange_id, result_message_id(&run.id));
     }
     Ok(Vec::new())
 }
 
-fn run_owner(run: &CheckRun) -> Result<CheckOwner<'_>> {
+fn check_key(run: &CheckRun) -> Result<CheckKey<'_>> {
     let exchange_id = run
-        .owner
+        .placement
         .exchange_id()
-        .context("check result requires an exchange owner")?;
-    Ok(CheckOwner {
-        exchange: ExchangeOwner {
-            session_id: run.owner.session_id(),
+        .context("check result requires an exchange")?;
+    Ok(CheckKey {
+        exchange: ExchangeKey {
+            session_id: run.placement.session_id(),
             exchange_id,
         },
         check_id: &run.id,
@@ -329,7 +326,7 @@ pub(super) fn write_finding(
     command: &forge_exchange::checks::CommandCheck,
 ) -> Result<()> {
     ensure!(
-        forge_exchange::checks::completion::has_reportable_failure(command),
+        has_reportable_failure(command),
         "a check finding requires a finished failure"
     );
     let evidence = forge_protocol::codec::to_vec(command)?;
@@ -372,7 +369,7 @@ fn write_new_reference(
 fn persist_finished_run(
     connection: &Connection,
     objects: &ObjectStore,
-    owner: CheckOwner<'_>,
+    key: CheckKey<'_>,
     run: &CheckRun,
     completed_at_ms: i64,
 ) -> Result<()> {
@@ -386,7 +383,7 @@ fn persist_finished_run(
         None,
         &forge_protocol::codec::to_vec(run)?,
     )?;
-    owner.finish(
+    key.finish(
         connection,
         completed_at_ms,
         run.state,
@@ -407,8 +404,8 @@ fn prepare_owed_result(
     exchange_id: &str,
     message_id: String,
 ) -> Result<Vec<PendingMessage>> {
-    let session_id = run.owner.session_id();
-    let tool_delivery = connection.query_row(
+    let session_id = run.placement.session_id();
+    let owes_result = connection.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM exchange JOIN artifact_reference AS receipt
                ON receipt.owner_kind = 'check' AND receipt.owner_id = ?1 AND receipt.role = 'tool_receipt'
@@ -419,7 +416,7 @@ fn prepare_owed_result(
         params![run.id, exchange_id, session_id, StateCode(forge_exchange::HistoryDisposition::Current)],
         |row| row.get::<_, bool>(0),
     )?;
-    if !tool_delivery {
+    if !owes_result {
         return Ok(Vec::new());
     }
     let message = prepare_result(run, exchange_id, message_id)?;
@@ -427,10 +424,10 @@ fn prepare_owed_result(
 }
 
 fn prepare_result(run: &CheckRun, exchange_id: &str, message_id: String) -> Result<PendingMessage> {
-    let result = forge_exchange::checks::completion::result(run, exchange_id);
+    let result = result(run, exchange_id);
     PendingMessage::prepare(
         message_id,
-        run.owner.session_id().to_owned(),
+        run.placement.session_id().to_owned(),
         &ProviderInput::kind(TurnKind::CheckResult { result }),
     )
 }
@@ -440,16 +437,11 @@ fn prepare_partial_result(
     exchange_id: &str,
     ordinal: usize,
 ) -> Result<PendingMessage> {
-    let result = forge_exchange::checks::completion::result(run, exchange_id);
     let message_id = format!("{}:failure:{ordinal}", result_message_id(&run.id),);
-    PendingMessage::prepare(
-        message_id,
-        run.owner.session_id().to_owned(),
-        &ProviderInput::kind(TurnKind::CheckResult { result }),
-    )
+    prepare_result(run, exchange_id, message_id)
 }
 
-impl CheckOwner<'_> {
+impl CheckKey<'_> {
     /// Load a saved exchange check of any live session by identity, for a handoff that cites it.
     ///
     /// `None` means no undeleted session owns the run, or, with `workspace`, none in that
@@ -470,7 +462,7 @@ fn saved_run_by_id(
     run_id: &str,
     workspace: Option<&str>,
 ) -> Result<Option<CheckRun>> {
-    let owner: Option<(String, String)> = connection
+    let run_ids: Option<(String, String)> = connection
         .prepare_cached(
             "SELECT CAST(run.exchange_id AS TEXT), exchange.session_id FROM \"check\" AS run
              JOIN exchange ON exchange.id = run.exchange_id
@@ -482,17 +474,17 @@ fn saved_run_by_id(
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
-    let Some((exchange_id, session_id)) = owner else {
+    let Some((exchange_id, session_id)) = run_ids else {
         return Ok(None);
     };
-    let owner = CheckOwner {
-        exchange: ExchangeOwner {
+    let key = CheckKey {
+        exchange: ExchangeKey {
             session_id: &session_id,
             exchange_id: &exchange_id,
         },
         check_id: run_id,
     };
-    retained_run(connection, objects, owner).map(Some)
+    retained_run(connection, objects, key).map(Some)
 }
 
 /// Rebuild results from the committed artifacts and lifecycle of this session's runs.
@@ -522,14 +514,14 @@ pub fn history_since(
     let mut history = Vec::new();
     for identity in identities {
         let (exchange_id, id) = identity?;
-        let owner = CheckOwner {
-            exchange: ExchangeOwner {
+        let key = CheckKey {
+            exchange: ExchangeKey {
                 session_id,
                 exchange_id: &exchange_id,
             },
             check_id: &id,
         };
-        history.push(retained_run(connection, objects, owner)?);
+        history.push(retained_run(connection, objects, key)?);
     }
     Ok(history)
 }
@@ -538,21 +530,21 @@ pub fn history_since(
 fn retained_run(
     connection: &Connection,
     objects: &ObjectStore,
-    owner: CheckOwner<'_>,
+    key: CheckKey<'_>,
 ) -> Result<CheckRun> {
-    let id = owner.check_id;
-    let saved = owner
+    let id = key.check_id;
+    let saved = key
         .current(connection)?
         .context("check does not belong to the selected exchange")?;
-    let run = if let Some(run) = saved.load_result(connection, objects, owner.exchange)? {
+    let run = if let Some(run) = saved.load_result(connection, objects, key.exchange)? {
         run
     } else {
         record::stored_run(connection, objects, id)?
     };
     ensure!(
         run.id == id
-            && run.owner.session_id() == owner.exchange.session_id
-            && run.owner.exchange_id() == Some(owner.exchange.exchange_id),
+            && run.placement.session_id() == key.exchange.session_id
+            && run.placement.exchange_id() == Some(key.exchange.exchange_id),
         "retained check belongs to another exchange"
     );
     Ok(run)

@@ -2,10 +2,10 @@ use super::AcpProvider;
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure};
+use forge_provider_runtime::error::LockUnpoisoned;
 
 impl AcpProvider {
     /// Revoke an exact binding before publishing interruption, then retain all close phases.
@@ -20,13 +20,13 @@ impl AcpProvider {
         let provider = self.clone();
         let observation = interruption.failure(operation, phase, FailureDisposition::Invalidated);
         let cause = observation.clone();
-        if let Ok(session) = self.binding(&binding, operation) {
-            session.close_prompt_admission();
+        if let Ok(thread) = self.binding(&binding, operation) {
+            thread.close_prompt_admission();
         }
         Interruption::new(observation, async move {
-            let session = provider.binding(&binding, operation)?;
-            session.invalidate(cause).await;
-            provider.close_session(&binding).await
+            let thread = provider.binding(&binding, operation)?;
+            thread.invalidate(cause).await;
+            provider.close_thread(&binding).await
         })
     }
 
@@ -58,7 +58,7 @@ impl AcpProvider {
             {
                 Ok(_) => Ok(()),
                 Err(ProviderError::Failure { failure, .. })
-                    if failure.kind() == ProviderFailureKind::WrongInvocation =>
+                    if failure.kind() == ProviderErrorKind::WrongInvocation =>
                 {
                     Ok(())
                 }
@@ -87,7 +87,7 @@ impl AcpProvider {
         {
             Ok(_) => Ok(()),
             Err(ProviderError::Failure { failure, .. })
-                if failure.kind() == ProviderFailureKind::WrongInvocation =>
+                if failure.kind() == ProviderErrorKind::WrongInvocation =>
             {
                 Ok(())
             }
@@ -101,22 +101,14 @@ impl AcpProvider {
         request: forge_provider_api::CancelRequest,
     ) -> Result<(), ProviderError> {
         self.pending_inputs.cancel(binding, &request.scope).await;
-        let session = self.binding(binding, ProviderOperation::TurnInterrupt)?;
-        let record = session
+        let thread = self.binding(binding, ProviderOperation::TurnInterrupt)?;
+        let record = thread
             .settlements
-            .lock_unpoisoned()
-            .get(&request.scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        if let Some(result) = record.result.lock().await.clone() {
+            .record(&request.scope, ProviderOperation::TurnInterrupt)?;
+        if let Some(result) = record.result() {
             return forge_provider_runtime::turn_runner::interrupt_outcome(result);
         }
-        let task = session
+        let task = thread
             .active
             .lock_unpoisoned()
             .as_ref()
@@ -125,13 +117,12 @@ impl AcpProvider {
         if let Some(task) = task {
             task.interrupt().await?;
         }
-        session
-            .state
+        thread
+            .native
+            .callbacks()
             .revoke_invocation_callbacks(&request.scope)
             .await;
-        forge_provider_runtime::turn_runner::interrupt_outcome(
-            session.settlement(&request.scope).await,
-        )
+        forge_provider_runtime::turn_runner::interrupt_outcome(record.wait().await)
     }
 }
 
@@ -159,29 +150,17 @@ pub(super) async fn turn_interrupt(
                 provider
                     .cancel_invocation(&binding, request.clone())
                     .await?;
-                let session = provider.binding(&binding, ProviderOperation::TurnInterrupt)?;
+                let thread = provider.binding(&binding, ProviderOperation::TurnInterrupt)?;
+                let watermark = thread
+                    .settlements
+                    .record(&request.scope, ProviderOperation::TurnInterrupt)?
+                    .watermark()?;
                 Ok(forge_provider_api::TurnInterruptResult {
                     withdrawn: None,
                     operation_id,
-                    thread_id: request.scope.thread_id.clone(),
-                    turn_id: request.scope.turn_id().map_err(|source| {
-                        failure(
-                            ProviderOperation::TurnInterrupt,
-                            ProviderFailureKind::Protocol,
-                        )
-                        .with_source(source)
-                    })?,
-                    watermark: session
-                        .collection_watermarks
-                        .lock_unpoisoned()
-                        .get(&request.scope)
-                        .copied()
-                        .ok_or_else(|| {
-                            failure(
-                                ProviderOperation::TurnInterrupt,
-                                ProviderFailureKind::Protocol,
-                            )
-                        })?,
+                    thread_id: request.scope.thread_id,
+                    turn_id: request.scope.turn_id,
+                    watermark,
                 })
             },
             move |interruption| {

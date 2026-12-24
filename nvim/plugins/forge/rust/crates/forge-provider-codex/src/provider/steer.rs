@@ -4,11 +4,11 @@ use super::CodexProvider;
 use super::input::{
     interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text,
 };
-use super::recovery::delivery_token;
+use super::recovery::input_recovery_token;
 use crate::error::failure;
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::{BindingId, SteeringAcceptance, SteeringRequest};
 
 impl CodexProvider {
@@ -22,13 +22,13 @@ impl CodexProvider {
         if request.scope.thread_id != session.owner {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         if session.stream.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         let _admission = session.admission.lock().await;
@@ -38,7 +38,7 @@ impl CodexProvider {
             let Some(execution) = active.as_ref() else {
                 return Err(failure(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             };
             if execution.scope != request.scope
@@ -50,7 +50,7 @@ impl CodexProvider {
             {
                 return Err(failure(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             }
             (
@@ -58,8 +58,8 @@ impl CodexProvider {
                 execution.submissions.clone(),
             )
         };
-        let submission_id = request.delivery.submission_id().cloned();
-        let receipt = request.delivery.receipt().cloned();
+        let submission_id = request.source.submission_id().cloned();
+        let receipt = request.source.receipt().cloned();
         let covered_input = receipt
             .as_ref()
             .map(|receipt| {
@@ -69,7 +69,7 @@ impl CodexProvider {
             })
             .transpose()?;
         if let (Some(receipt), Some(submission_id)) = (&receipt, &submission_id) {
-            let token = delivery_token(
+            let token = input_recovery_token(
                 &session,
                 submission_id,
                 covered_input
@@ -117,7 +117,7 @@ impl CodexProvider {
             .acknowledge("turn/steer", params, ProviderOperation::TurnSteer)
             .await;
         if let Err(error) = result {
-            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged && (failure.kind() == ProviderFailureKind::Rejected || failure.phase() == forge_provider_api::ProviderPhase::Admission))
+            if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged && (failure.kind() == ProviderErrorKind::Rejected || failure.phase() == forge_provider_api::ProviderPhase::Admission))
             {
                 if let Some(receipt) = receipt {
                     receipt.record_rejected(error.clone()).await?;
@@ -132,7 +132,7 @@ impl CodexProvider {
             return Err(interrupt_and_fence(&session, &expected_turn_id, primary).await);
         }
         if let (Some(receipt), Some(submission_id)) = (receipt, submission_id) {
-            let accepted_token = match delivery_token(
+            let accepted_token = match input_recovery_token(
                 &session,
                 &submission_id,
                 covered_input

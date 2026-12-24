@@ -3,13 +3,13 @@
 use super::session::CodexBinding;
 use crate::error::failure;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 
 /// Name the native history and exact input attempt for the live callback.
-pub(super) fn delivery_token(
+pub(super) fn input_recovery_token(
     session: &CodexBinding,
     submission: &forge_provider_api::SubmissionId,
-    attempt: &forge_provider_api::DeliveryAttemptId,
+    attempt: &forge_provider_api::SendAttemptId,
     operation: ProviderOperation,
 ) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
     let thread = session.history_id();
@@ -19,7 +19,7 @@ pub(super) fn delivery_token(
         submission.as_str(),
         attempt.as_str(),
     ])
-    .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))?;
+    .map_err(|source| failure(operation, ProviderErrorKind::Protocol).with_source(source))?;
     forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))
+        .map_err(|source| failure(operation, ProviderErrorKind::Protocol).with_source(source))
 }

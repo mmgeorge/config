@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-forge-timeline = { workspace = true }
 forge-transcript = { workspace = true }
 forge-history = { workspace = true }
 forge-exchange = { workspace = true }

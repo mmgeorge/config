@@ -13,7 +13,7 @@ pub struct ReviewFiles {
     pub files: Vec<FileHeading>,
     pub loaded: BTreeSet<String>,
     /// Presentation only, scoped to this captured revision and visibility filter.
-    pub(super) gaps: HashMap<String, forge_diff_view::projection::GapExtent>,
+    pub(super) gaps: HashMap<String, forge_diff_view::blocks::GapExtent>,
     pub(super) saved: HashMap<String, u32>,
     pub(super) pinned: BTreeSet<u32>,
     comparisons: HashMap<String, OnceLock<FileComparison>>,

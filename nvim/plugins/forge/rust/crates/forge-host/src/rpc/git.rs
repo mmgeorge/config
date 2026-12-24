@@ -7,7 +7,7 @@ use crate::error::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_git::command::{CommandProgress, CommandStream};
 use forge_git::mutation::OperationId;
-use forge_git::writer::{GitWriteAction, TargetCompletion, WriteOutcome};
+use forge_git::writer::{GitWriteAction, WriteTargetState, WriteOutcome};
 use forge_protocol::message::Response;
 use forge_protocol::message::{Message, RequestEvent};
 use forge_protocol::outbound::MessageSender;
@@ -97,7 +97,7 @@ pub struct TraceEvent {
 #[derive(Serialize)]
 struct Trace<'a> {
     host_id: &'a str,
-    trace: forge_git::coordinator::MutationTracePage,
+    trace: forge_git::write_queue::MutationTracePage,
 }
 
 #[derive(Serialize)]
@@ -164,7 +164,7 @@ pub(crate) async fn request(
                         .await
                         .map_err(|error| {
                             forge_git::GitError::external(
-                                "Git progress delivery exceeded its bounded wait",
+                                "Sending Git progress exceeded its bounded wait",
                                 error,
                             )
                         })??;
@@ -240,7 +240,8 @@ pub(crate) struct WriteReceipt<'a> {
 #[derive(Serialize)]
 struct TargetReceipt<'a> {
     path: Option<String>,
-    completion: &'static str,
+    #[serde(rename = "completion")]
+    state: &'static str,
     diagnostic: Option<&'a str>,
     exit_code: Option<i32>,
 }
@@ -252,11 +253,11 @@ pub(crate) fn receipt(outcome: &WriteOutcome) -> WriteReceipt<'_> {
         .iter()
         .map(|target| TargetReceipt {
             path: target.path.as_ref().map(|path| STANDARD.encode(path.raw())),
-            completion: match target.completion {
-                TargetCompletion::Completed => "completed",
-                TargetCompletion::Rejected => "rejected",
-                TargetCompletion::OutcomeUnknown => "outcome_unknown",
-                TargetCompletion::NotStarted => "not_started",
+            state: match target.state {
+                WriteTargetState::Completed => "completed",
+                WriteTargetState::Rejected => "rejected",
+                WriteTargetState::OutcomeUnknown => "outcome_unknown",
+                WriteTargetState::NotStarted => "not_started",
             },
             diagnostic: target.diagnostic.as_deref(),
             exit_code: target.exit_code,
@@ -267,7 +268,7 @@ pub(crate) fn receipt(outcome: &WriteOutcome) -> WriteReceipt<'_> {
         success: outcome
             .target
             .iter()
-            .all(|target| target.completion == TargetCompletion::Completed),
+            .all(|target| target.state == WriteTargetState::Completed),
         target,
         affected: outcome
             .affected

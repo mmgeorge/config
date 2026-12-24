@@ -1,7 +1,7 @@
-//! Normalize checkpoint aliases into durable owner commands.
+//! Decode checkpoint requests and queue rollback commands.
 use super::*;
 use crate::protocol::rollback::{ApplyRollback, PrepareRollback, RestorePreview, RestoreResult};
-use crate::session::command::{Command, CommandId, CommandOutcome, CommandRequest, InputControl};
+use crate::session::command::{Command, CommandId, CommandOutcome, CommandRequest};
 use crate::session::rollback::{
     PreparedRollbackToken, RollbackCommand, RollbackOutcome, RollbackSelection,
 };
@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 /// Reuse retained intent before capturing mutable preview or journal authority.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     method: RuntimeMethod,
     sink: &MessageSender,
@@ -19,9 +19,9 @@ pub(super) async fn apply(
             .id()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     )?;
-    let command = if let Some(previous) = controller.executor.command_status(id.clone()).await? {
-        let command = previous.request.command;
-        let matches = match &command {
+    let command = if let Some(previous) = handle.sender.command_status(id.clone()).await? {
+        let command = &previous.request.command;
+        let matches = match command {
             Command::Rollback(command) => rollback_matches(command, method, request)?,
             _ => false,
         };
@@ -29,23 +29,22 @@ pub(super) async fn apply(
             matches,
             "command identity was reused for a different intent"
         );
-        command
+        command.clone()
     } else {
-        let command = capture_rollback(controller, method, request).await?;
+        let command = capture_rollback(handle, method, request).await?;
         Command::Rollback(
-            controller
-                .session_state
+            handle
+                .session
                 .lock()
                 .await
                 .capture_rollback(&command)?,
         )
     };
-    let result = controller
+    let result = handle
         .execute_command(
             CommandRequest {
                 id,
                 command,
-                input_control: InputControl::AtExecution,
             },
             sink,
         )
@@ -54,20 +53,20 @@ pub(super) async fn apply(
         Ok(result) => {
             let body = match &result.outcome {
                 CommandOutcome::Rollback(outcome) => rollback_response(outcome),
-                _ => crate::error::bail!("owner returned a different command family"),
+                _ => crate::error::bail!("session returned an outcome for a different command"),
             };
             #[derive(serde::Serialize)]
             struct Undo {
                 id: String,
                 operation_id: String,
                 #[serde(flatten)]
-                state: crate::protocol::CommandCompletionState,
+                state: crate::protocol::TaskCommandStatus,
                 action: &'static str,
             }
             #[derive(serde::Serialize)]
             struct Completed {
                 #[serde(flatten)]
-                body: OwnerReply,
+                body: RollbackReply,
                 command_result: crate::session::command::CommandResult,
                 #[serde(flatten)]
                 undo: Option<Undo>,
@@ -75,7 +74,7 @@ pub(super) async fn apply(
             let undo = (method == RuntimeMethod::SessionCommandApply).then(|| Undo {
                 id: result.id.as_str().to_owned(),
                 operation_id: result.id.as_str().to_owned(),
-                state: crate::protocol::CommandCompletionState::Completed,
+                state: crate::protocol::TaskCommandStatus::Completed,
                 action: "undo",
             });
             Response::success(
@@ -95,7 +94,7 @@ pub(super) async fn apply(
 
 /// Capture fresh authority only after ruling out a retained command with this identity.
 async fn capture_rollback(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     method: RuntimeMethod,
     request: &Request,
 ) -> Result<RollbackCommand> {
@@ -104,11 +103,11 @@ async fn capture_rollback(
             let input = PrepareRollback::deserialize(&request.params)?;
             ensure!(
                 !input.exchange_id.trim().is_empty(),
-                "owner command requires exchange_id"
+                "rollback command requires exchange_id"
             );
             let latest = match input.latest_exchange_id {
                 Some(latest) => latest,
-                None => controller.observer.latest_rollback_exchange()?,
+                None => handle.services.observer.latest_rollback_exchange_id()?,
             };
             Ok(RollbackCommand::Prepare(RollbackSelection::new(
                 input.exchange_id,
@@ -125,23 +124,23 @@ async fn capture_rollback(
                 "unknown rollback scope"
             );
             if target.scope.as_deref() == Some("conversation") {
-                return Ok(RollbackCommand::Apply(target.conversation_token()?));
+                return Ok(RollbackCommand::Apply(target.thread_token()?));
             }
             let input = ApplyRollback::deserialize(&request.params)?;
             ensure!(
                 !input.preview_id.trim().is_empty(),
-                "owner command requires preview_id"
+                "rollback command requires preview_id"
             );
             Ok(RollbackCommand::Apply(
-                controller
-                    .session_state
+                handle
+                    .session
                     .lock()
                     .await
                     .rollback_token(&input.preview_id)?,
             ))
         }
         RuntimeMethod::SessionExchangeRecovery => {
-            let revision = controller.session_state.lock().await.restore_revision()?;
+            let revision = handle.session.lock().await.restore_revision()?;
             if let Some(expected) = RollbackTarget::deserialize(&request.params)?.preview_id {
                 ensure!(expected == revision.preview_id, "restore journal changed");
             }
@@ -154,9 +153,9 @@ async fn capture_rollback(
         RuntimeMethod::SessionCommandApply => Ok(RollbackCommand::Apply(
             Undo::deserialize(&request.params)?
                 .rollback
-                .conversation_token()?,
+                .thread_token()?,
         )),
-        _ => crate::error::bail!("unsupported owner command alias"),
+        _ => crate::error::bail!("unsupported rollback request"),
     }
 }
 
@@ -179,12 +178,12 @@ struct RollbackTarget {
 }
 
 impl RollbackTarget {
-    fn conversation_token(self) -> Result<PreparedRollbackToken> {
+    fn thread_token(self) -> Result<PreparedRollbackToken> {
         ensure!(
             self.scope.as_deref() == Some("conversation"),
             "undo requires conversation rollback scope"
         );
-        Ok(PreparedRollbackToken::Conversation {
+        Ok(PreparedRollbackToken::Thread {
             selection: RollbackSelection::new(
                 text(self.exchange_id, "exchange_id")?,
                 text(self.latest_exchange_id, "latest_exchange_id")?,
@@ -221,11 +220,11 @@ fn rollback_matches(
                 && preview_id == &text(target.preview_id, "preview_id")?
         }
         (
-            RollbackCommand::Apply(PreparedRollbackToken::Conversation { selection }),
+            RollbackCommand::Apply(PreparedRollbackToken::Thread { selection }),
             RuntimeMethod::SessionExchangeRollbackApply,
         ) => target.matches(selection)?,
         (
-            RollbackCommand::Apply(PreparedRollbackToken::Conversation { selection }),
+            RollbackCommand::Apply(PreparedRollbackToken::Thread { selection }),
             RuntimeMethod::SessionCommandApply,
         ) => {
             requested_action(request) == Some("undo")
@@ -251,13 +250,13 @@ fn rollback_matches(
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-pub(super) enum OwnerReply {
+pub(super) enum RollbackReply {
     Preview(RestorePreview),
     Restored(RestoreResult),
 }
 
-/// Preserve preview pagination and restore completion fields expected by existing clients.
-fn rollback_response(outcome: &RollbackOutcome) -> OwnerReply {
+/// Encode the rollback preview or restore result for the editor.
+fn rollback_response(outcome: &RollbackOutcome) -> RollbackReply {
     match outcome {
         RollbackOutcome::Prepared {
             token,
@@ -267,9 +266,9 @@ fn rollback_response(outcome: &RollbackOutcome) -> OwnerReply {
             let PreparedRollbackToken::Workspace { preview_id, .. } = token else {
                 unreachable!("only workspace preparation returns a preview")
             };
-            OwnerReply::Preview(RestorePreview::page(preview_id, *files, warnings, 0))
+            RollbackReply::Preview(RestorePreview::page(preview_id, *files, warnings, 0))
         }
-        RollbackOutcome::Restored => OwnerReply::Restored(RestoreResult { restored: true }),
+        RollbackOutcome::Restored => RollbackReply::Restored(RestoreResult { restored: true }),
     }
 }
 
@@ -277,5 +276,5 @@ fn rollback_response(outcome: &RollbackOutcome) -> OwnerReply {
 fn text(value: Option<String>, field: &str) -> Result<String> {
     value
         .filter(|text| !text.trim().is_empty())
-        .with_context(|| format!("owner command requires {field}"))
+        .with_context(|| format!("rollback command requires {field}"))
 }

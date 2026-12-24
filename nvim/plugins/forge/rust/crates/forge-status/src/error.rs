@@ -280,8 +280,8 @@ macro_rules! ensure {
 }
 
 pub(crate) use {bail, ensure, rejected};
-impl From<forge_git::content::SourceUnavailable> for StatusError {
-    fn from(source: forge_git::content::SourceUnavailable) -> Self {
+impl From<forge_git::content::SourceUnavailableError> for StatusError {
+    fn from(source: forge_git::content::SourceUnavailableError) -> Self {
         Self::from(forge_git::GitError::from(source))
     }
 }
@@ -289,6 +289,6 @@ impl From<forge_git::content::SourceUnavailable> for StatusError {
 impl StatusError {
     /// Identify a missing source that still permits whole-file operations.
     pub(crate) fn source_unavailable(&self) -> bool {
-        matches!(self.kind(), Self::Git(error) if matches!(error.kind(), forge_git::GitError::SourceUnavailable(_)))
+        matches!(self.kind(), Self::Git(error) if matches!(error.kind(), forge_git::GitError::SourceUnavailableError(_)))
     }
 }

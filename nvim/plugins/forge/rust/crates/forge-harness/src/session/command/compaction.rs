@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Compact this session's retained model context; the owner selects collection and continuation.
+/// Request compaction of the session's provider thread.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContextCompactionRequest {}
@@ -19,19 +19,21 @@ pub(crate) struct ContextCompactionOutcome {
 /// Distinguish a declined request from a failed provider operation even when both carry text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "compaction_failure", rename_all = "snake_case")]
-pub enum ContextCompactionFailure {
+pub enum ContextCompactionError {
     /// The normalized capability does not support an explicit compaction operation.
     #[error("context compaction is unavailable for this session")]
     Unsupported,
-    /// No native conversation exists yet; there is no context operation to target.
-    #[error("the session has no conversation to compact yet")]
-    NoConversation,
-    /// Native return or worker observation did not establish completed context replacement.
-    #[error("context compaction completion was not confirmed")]
+    /// The provider thread has yet to open.
+    #[serde(rename = "no_conversation")]
+    #[error("the session has no provider thread to compact yet")]
+    NoThread,
+    /// The provider has not confirmed context replacement.
+    #[error("context compaction was not confirmed")]
     Unconfirmed,
-    /// The result cannot mutate a different conversation or task revision.
-    #[error("compaction authority changed before the result could apply")]
-    AuthorityChanged,
+    /// The result belongs to a different task revision or provider thread.
+    #[serde(rename = "authority_changed")]
+    #[error("the task or provider thread changed before compaction returned")]
+    SessionChanged,
     /// The provider answered the request without compacting and said why, such as
     /// "Nothing to compact."; its words are the user's explanation.
     #[error("context was not compacted: {explanation}")]
@@ -46,22 +48,21 @@ pub enum ContextCompactionFailure {
         || format!(" ({kind:?})"), |message| format!(": {message}")
     ))]
     Provider {
-        kind: forge_provider_api::ProviderFailureKind,
+        kind: forge_provider_api::ProviderErrorKind,
         #[serde(skip)]
         message: Option<String>,
     },
 }
 
-impl ContextCompactionFailure {
+impl ContextCompactionError {
     /// Preserve a returned provider error separately from the provider's compaction evidence.
     pub(crate) fn from_error(error: &crate::error::HarnessError) -> Self {
-        use crate::session::state::CompactionEvidenceError;
+        use crate::session::CompactionEvidenceError;
 
         match error.kind() {
             crate::error::HarnessError::CompactionEvidenceError(
-                CompactionEvidenceError::AuthorityChanged
-                | CompactionEvidenceError::ConversationChanged,
-            ) => Self::AuthorityChanged,
+                CompactionEvidenceError::SessionChanged | CompactionEvidenceError::ThreadChanged,
+            ) => Self::SessionChanged,
             crate::error::HarnessError::CompactionEvidenceError(
                 CompactionEvidenceError::Unconfirmed,
             ) => Self::Unconfirmed,
@@ -96,9 +97,9 @@ impl ContextCompactionFailure {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Unsupported => "compaction_unsupported",
-            Self::NoConversation => "compaction_no_conversation",
+            Self::NoThread => "compaction_no_conversation",
             Self::Unconfirmed => "compaction_unconfirmed",
-            Self::AuthorityChanged => "compaction_authority_changed",
+            Self::SessionChanged => "compaction_authority_changed",
             Self::Declined { .. } => "compaction_declined",
             Self::TimedOut => "compaction_timeout",
             Self::Provider { .. } => "compaction_provider_failed",

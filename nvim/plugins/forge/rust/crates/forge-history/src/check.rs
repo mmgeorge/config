@@ -3,8 +3,8 @@ use crate::ensure;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::{artifact::record::ArtifactId, exchange::ExchangeOwner};
-use crate::state_code::{StoredState, UnknownStateCode};
+use super::{artifact::record::ArtifactId, exchange::ExchangeKey};
+use crate::state_code::{StoredState, UnknownStateCodeError};
 use forge_checks::CheckState;
 use forge_exchange::ExchangeState;
 
@@ -21,8 +21,8 @@ const FINDING: &str = "finding";
 /// Writes require a caller-owned transaction. Roll back the enclosing operation
 /// on error so the row, its artifacts, and any owed message commit together.
 #[derive(Clone, Copy, Debug)]
-pub struct CheckOwner<'check> {
-    pub exchange: ExchangeOwner<'check>,
+pub struct CheckKey<'check> {
+    pub exchange: ExchangeKey<'check>,
     pub check_id: &'check str,
 }
 
@@ -33,7 +33,7 @@ pub enum CheckRunState {
     Collecting,
 }
 
-impl CheckOwner<'_> {
+impl CheckKey<'_> {
     /// Admit one check on its owning exchange with its original name and timestamp.
     pub fn admit(self, connection: &Connection, occurred_at_ms: i64, name: &str) -> Result<()> {
         self.admit_with_policy(connection, occurred_at_ms, name, false)
@@ -134,13 +134,13 @@ impl StoredState for CheckRunState {
         }
     }
 
-    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCode> {
+    fn decode_storage_code(code: i64) -> Result<Self, UnknownStateCodeError> {
         if code == 11 {
             return Ok(Self::Collecting);
         }
         CheckState::decode_storage_code(code)
             .map(Self::Command)
-            .map_err(|_| UnknownStateCode::new("CheckRunState", code))
+            .map_err(|_| UnknownStateCodeError::new("CheckRunState", code))
     }
 }
 

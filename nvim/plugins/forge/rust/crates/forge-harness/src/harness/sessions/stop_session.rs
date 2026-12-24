@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Stop the current owner without resolving an inactive session from disk.
+/// Stop a live session without loading an inactive session from disk.
 pub(super) async fn respond(
     registry: &SessionRegistry,
     session_id: &str,
@@ -21,81 +21,77 @@ pub(super) async fn respond(
     Ok(())
 }
 
-/// Fence new work, retain the controller through collection, then release its lease and slot.
+/// Fence new work, retain the handle through collection, then release its lease and slot.
 async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
-    // Coordinate with explicit resume only while claiming the owner. Other sessions can
-    // continue to open while this one collects its native work.
+    // Mark the session as closing before allowing other sessions to open during shutdown.
     let reopen = registry.reopen.lock().await;
-    let controllers = registry.controller_by_id.write().await;
-    let Some(controller) = controllers.get(session_id).cloned() else {
-        return registry
-            .stopped_epoch(session_id)?
+    let mut sessions = registry.sessions.write().await;
+    let Some(handle) = sessions.handles.get(session_id).cloned() else {
+        return sessions
+            .stopped_epochs
+            .get(session_id)
+            .cloned()
             .context("Harness session is not active");
     };
-    let Ok(_stop) = controller.stop_request.try_lock() else {
+    let Ok(_stop) = handle.stop_request.try_lock() else {
         crate::error::bail!("Harness session is already closing");
     };
-    let runtime_epoch = controller.observer.runtime_epoch().to_owned();
-    registry
-        .stopped_epoch_by_id
-        .lock()
-        .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?
+    let runtime_epoch = handle.services.observer.runtime_epoch().to_owned();
+    sessions
+        .stopped_epochs
         .insert(session_id.to_owned(), runtime_epoch.clone());
-    controller.input_stopping.store(true, Ordering::Release);
-    controller.input.close_admission();
-    drop(controllers);
+    handle.begin_shutdown();
+    drop(sessions);
     drop(reopen);
 
-    // A timeout drops the waiter. The registry retains the same controller and its joins for a retry.
-    tokio::time::timeout(Duration::from_secs(60), collect(&controller, session_id))
+    // A timeout drops the waiter. The registry retains the same handle and its joins for a retry.
+    tokio::time::timeout(Duration::from_secs(60), collect(&handle, session_id))
         .await
         .context("Harness session stop did not settle before its deadline")??;
 
-    controller.session_state.lock().await.release_lease()?;
-    controller.execution.close();
-    controller.control.close();
-    registry.controller_by_id.write().await.remove(session_id);
+    handle.session.lock().await.release_lease()?;
+    handle.services.provider_slot.close();
+    handle.services.control.close();
+    registry.sessions.write().await.handles.remove(session_id);
     Ok(runtime_epoch)
 }
 
-/// Settle all controller work and retire the provider and document state.
-async fn collect(controller: &SessionControl, session_id: &str) -> Result<()> {
+/// Settle all handle work and retire the provider and document state.
+async fn collect(handle: &SessionHandle, session_id: &str) -> Result<()> {
     let mut failure = None;
-    controller.stop_inherited_model_resolution();
-    if let Err(error) = controller.plan_review.close_all() {
-        retain_failure(&mut failure, error);
+    if let Err(error) = handle.plan_review.close_all() {
+        retain_shutdown_failure(&mut failure, error);
     }
-    // A failed shutdown still owns its workers and execution slot. Leave them
-    // intact for the next close request before attempting controller teardown.
-    if let Err(error) = controller.finish_exchange_owner().await {
+    // Keep the workers and provider slot available for a retry if the session task fails to stop.
+    if let Err(error) = handle.finish_session_task().await {
         return Err(match failure {
             Some(primary) => primary.with_secondary(error),
             None => error,
         });
     }
-    if let Some(control) = controller.provider_handle().mock_response_control() {
+    if let Some(control) = handle.provider_handle().mock_response_control() {
         control.cancel_session(session_id);
     }
-    if let Err(error) = controller.finish_prompt_workers().await {
-        retain_failure(&mut failure, error);
+    if let Err(error) = handle.finish_prompt_workers().await {
+        retain_shutdown_failure(&mut failure, error);
     }
     {
-        let mut startup = controller.provider_startup.lock().await;
+        let mut startup = handle.provider_startup.lock().await;
         if let Some(task) = startup.as_mut() {
             let outcome = (&mut *task).await;
             let startup_failure = task.failure();
             startup.take();
             if let Err(error) = outcome {
-                retain_failure(&mut failure, crate::error::HarnessError::from(error));
+                retain_shutdown_failure(&mut failure, error);
             }
-            // Stop can close the controller before startup commits its provider identity.
+            // Stop can close the handle before startup commits its provider identity.
             if let Some(error) = startup_failure
                 && !matches!(
                     error,
-                    crate::session::provider_lifecycle::ProviderLifecycleFailure::ControllerClosed
+                    crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed
                 )
             {
-                retain_failure(
+                retain_shutdown_failure(
                     &mut failure,
                     crate::error::HarnessError::from(error)
                         .context("provider startup failed during session stop"),
@@ -103,48 +99,29 @@ async fn collect(controller: &SessionControl, session_id: &str) -> Result<()> {
             }
         }
     }
-    if let Err(error) = controller.finish_session_events().await {
-        retain_failure(&mut failure, error);
+    if let Err(error) = handle.finish_session_events().await {
+        retain_shutdown_failure(&mut failure, error);
     }
-    if let Err(error) = controller.stop_session_tasks("during session stop").await {
-        retain_failure(&mut failure, error);
+    if let Err(error) = handle.stop_session_tasks("during session stop").await {
+        retain_shutdown_failure(&mut failure, error);
     }
 
-    let execution = controller.session_state.lock().await.execution_registry();
+    let execution = handle.session.lock().await.provider_threads();
     if let Err(error) = execution
-        .forget(&crate::session::provider::ThreadOwner::root(session_id))
+        .forget(&crate::session::provider::SessionId::from(session_id))
         .await
         .context("forget the stopped provider session")
     {
-        retain_failure(&mut failure, error);
+        retain_shutdown_failure(&mut failure, error);
     }
-    if let Err(error) = controller.drain_provider().await {
-        retain_failure(&mut failure, error);
+    if let Err(error) = handle.drain_provider().await {
+        retain_shutdown_failure(&mut failure, error);
     }
-    match controller.presentation.lock() {
-        Ok(mut presentation) => {
-            if let Err(error) = presentation.close_all() {
-                retain_failure(&mut failure, error);
-            }
-        }
-        Err(_) => retain_failure(
-            &mut failure,
-            crate::error::HarnessError::Poisoned("session presentation lock poisoned"),
-        ),
+    if let Err(error) = handle.close_transcript() {
+        retain_shutdown_failure(&mut failure, error);
     }
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-fn retain_failure(
-    failure: &mut Option<crate::error::HarnessError>,
-    secondary: impl Into<crate::error::HarnessError>,
-) {
-    let secondary = secondary.into();
-    *failure = Some(match failure.take() {
-        Some(primary) => primary.with_secondary(secondary),
-        None => secondary,
-    });
 }

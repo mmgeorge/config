@@ -3,7 +3,7 @@
 use crate::tools::permission::HOST_TOOL_SERVER;
 use forge_provider_api::catalog::ResourceScope;
 use forge_provider_api::session::ResourceOverrides;
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -34,7 +34,7 @@ struct Server {
 }
 
 /// Check reserved names and record enabled servers for the permission boundary.
-pub(super) fn prepare(
+pub(super) fn configure_servers(
     workspace: &str,
     profile: &Path,
     overrides: &ResourceOverrides,
@@ -48,7 +48,7 @@ pub(super) fn prepare(
             Ok(None) => continue,
             Err(error) => {
                 return Err(ProviderError::from_failure(
-                    ProviderFailure::new(operation, ProviderFailureKind::Rejected),
+                    ProviderOperationError::new(operation, ProviderErrorKind::Rejected),
                     Some(format!("Cannot read {} ({})", path.display(), error.kind())),
                 ));
             }
@@ -86,7 +86,7 @@ fn apply(
     for (name, server) in &mut config.servers {
         if name == HOST_TOOL_SERVER || overrides.mcp.iter().any(|extra| extra.name == *name) {
             return Err(ProviderError::from_failure(
-                ProviderFailure::new(ProviderOperation::ThreadOpen, ProviderFailureKind::Rejected),
+                ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Rejected),
                 Some(format!("Native MCP server name {name:?} is already reserved")),
             ));
         }
@@ -95,9 +95,9 @@ fn apply(
         {
             if scope == ResourceScope::Workspace {
                 return Err(ProviderError::from_failure(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::ThreadOpen,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ),
                     Some(format!(
                         "Antigravity cannot override workspace MCP server {name:?} without editing {}",

@@ -2,11 +2,10 @@
 use crate::Result;
 use crate::ensure;
 use forge_plan::PlanState;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 pub mod execution_record;
 pub mod record;
 pub mod runtime;
-pub use record::{get, list};
 crate::stored_state!(PlanState {
     ConfiguringChecks = 0,
     Generating = 1,
@@ -58,22 +57,6 @@ pub fn freeze_version(
     )?;
     ensure!(changed == 1, "plan revision already has committed metadata");
     Ok(())
-}
-pub fn frozen_version(
-    connection: &Connection,
-    row: &PlanRow,
-    revision: u32,
-) -> Result<Option<u64>> {
-    let version = connection
-        .query_row(
-            "SELECT json_extract(frozen_revisions_json, ?3) FROM plan
-         WHERE id = ?1 AND session_id = ?2",
-            params![row.id, row.session_id, revision_key(revision)],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(version)
 }
 
 /// Address a frozen document version within its owning plan's revision map.

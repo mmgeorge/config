@@ -21,6 +21,7 @@ forge-provider-api = { workspace = true }
 forge-provider-fixtures = { workspace = true }
 async-trait = { workspace = true }
 forge-tools = { workspace = true }
+forge-transcript = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive"] }

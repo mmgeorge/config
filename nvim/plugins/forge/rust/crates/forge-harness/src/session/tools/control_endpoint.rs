@@ -128,10 +128,10 @@ mod binding_tests {
     use super::*;
     use forge_provider_api::control::{ToolCallId, ToolReply};
 
-    struct FixedDispatch(ToolReply);
+    struct FixedReply(ToolReply);
 
     #[async_trait]
-    impl ProviderTools for FixedDispatch {
+    impl ProviderTools for FixedReply {
         async fn call(
             &self,
             _: &crate::session::provider::InvocationScope,
@@ -168,12 +168,12 @@ mod binding_tests {
             "fixture-turn",
         );
         let original: Arc<dyn ProviderTools> =
-            Arc::new(FixedDispatch(ToolReply::succeeded("original")));
+            Arc::new(FixedReply(ToolReply::succeeded("original")));
         endpoint.bind(&scope, original.clone());
         assert_eq!(endpoint.call(call()).await.unwrap().message, "original");
 
         let successor: Arc<dyn ProviderTools> =
-            Arc::new(FixedDispatch(ToolReply::failed("successor")));
+            Arc::new(FixedReply(ToolReply::failed("successor")));
         endpoint.bind(&scope, successor.clone());
         endpoint.unbind(original.as_ref());
         let successor_reply = endpoint.call(call()).await.unwrap();

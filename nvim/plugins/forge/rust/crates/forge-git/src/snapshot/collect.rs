@@ -49,7 +49,8 @@ pub struct MetadataStamp {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorktreeStamp {
-    Unobserved,
+    /// No filesystem metadata read for this path.
+    Unchecked,
     Missing,
     File(MetadataStamp),
     Directory(MetadataStamp),
@@ -76,8 +77,9 @@ pub struct IndexStamp {
     pub shared: Vec<IndexFileStamp>,
 }
 
+/// Captured Git change and filesystem metadata for one path.
 #[derive(Clone, Debug)]
-pub struct ObservedPath {
+pub struct PathSnapshot {
     pub change: PathRecord,
     pub worktree: WorktreeStamp,
     pub origin: Option<WorktreeStamp>,
@@ -85,7 +87,7 @@ pub struct ObservedPath {
     pub worktree_count: Option<super::WorktreeLineCount>,
 }
 
-impl PartialEq for ObservedPath {
+impl PartialEq for PathSnapshot {
     fn eq(&self, other: &Self) -> bool {
         // Cache admission does not change the repository state being compared.
         self.change == other.change
@@ -94,13 +96,13 @@ impl PartialEq for ObservedPath {
     }
 }
 
-impl Eq for ObservedPath {}
+impl Eq for PathSnapshot {}
 
 pub(crate) struct CollectedObservation {
     pub head: HeadState,
     pub index: IndexStamp,
     pub provider: crate::reader::StatusProvider,
-    pub path: Vec<ObservedPath>,
+    pub path: Vec<PathSnapshot>,
     pub timing: ObservationTiming,
 }
 
@@ -170,15 +172,15 @@ fn collect_with(
             .path
             .iter()
             .map(|change| PathStamp {
-                worktree: WorktreeStamp::Unobserved,
-                origin: rename_origin(change).map(|_| WorktreeStamp::Unobserved),
+                worktree: WorktreeStamp::Unchecked,
+                origin: rename_origin(change).map(|_| WorktreeStamp::Unchecked),
             })
             .collect()
     } else {
         read_path_stamps(root, initial.path.iter(), check)?
     };
     for (change, stamp) in initial.path.into_iter().zip(stamp) {
-        path.push(ObservedPath {
+        path.push(PathSnapshot {
             analysis: Default::default(),
             change,
             worktree: stamp.worktree,
@@ -220,27 +222,27 @@ fn collect_with(
     let line_stats_ms = phase_started.elapsed().as_millis();
     if !sample_metadata {
         // Line statistics stamp only the worktree files whose text they read. A deletion, a binary
-        // file, or a submodule would stay unobserved, and a document reconciling against an
-        // unobserved path must assume its worktree side changed on every refresh.
-        for observed in &mut path {
-            let staged_only = matches!(observed.change.state, super::PathState::Tracked { .. })
-                && observed.change.unstaged == super::ChangeKind::Unchanged;
-            if staged_only || observed.worktree != WorktreeStamp::Unobserved {
+        // file, or a submodule would lack a stamp, and a document reconciling against
+        // a path without a stamp must assume its worktree side changed on every refresh.
+        for path_snapshot in &mut path {
+            let staged_only = matches!(path_snapshot.change.state, super::PathState::Tracked { .. })
+                && path_snapshot.change.unstaged == super::ChangeKind::Unchanged;
+            if staged_only || path_snapshot.worktree != WorktreeStamp::Unchecked {
                 continue;
             }
             check()?;
-            observed.worktree = read_worktree_stamp(root, &observed.change.path)?;
+            path_snapshot.worktree = read_worktree_stamp(root, &path_snapshot.change.path)?;
         }
     }
     let phase_started = Instant::now();
     if verify_metadata {
-        let stamp = read_path_stamps(root, path.iter().map(|observed| &observed.change), check)?;
-        for (observed, stamp) in path.iter().zip(stamp) {
+        let stamp = read_path_stamps(root, path.iter().map(|snapshot| &snapshot.change), check)?;
+        for (path_snapshot, stamp) in path.iter().zip(stamp) {
             check()?;
-            if observed.worktree != stamp.worktree {
+            if path_snapshot.worktree != stamp.worktree {
                 return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
             }
-            if observed.origin != stamp.origin {
+            if path_snapshot.origin != stamp.origin {
                 return Err(crate::GitError::RenameOriginChangedDuringObservation);
             }
         }
@@ -494,7 +496,7 @@ pub(crate) fn worktree_stamp_at(path: &Path) -> Result<WorktreeStamp> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(WorktreeStamp::Missing),
-        Err(error) => return Err(error).context("inspect observed worktree path"),
+        Err(error) => return Err(error).context("inspect worktree path"),
     };
     let stamp = metadata_stamp(&metadata)?;
     Ok(if metadata.is_symlink() {
@@ -618,7 +620,7 @@ mod tests {
         let local = shared.to_thread_local();
         for change_index in [false, true] {
             let mut calls = 0;
-            let observed = collect_with(
+            let collected = collect_with(
                 &local,
                 &identity,
                 CollectionMode::IndexConfirmation,
@@ -635,7 +637,7 @@ mod tests {
             assert_eq!(calls, 1);
             if change_index {
                 assert!(
-                    observed
+                    collected
                         .err()
                         .unwrap()
                         .to_string()
@@ -643,7 +645,7 @@ mod tests {
                 );
             } else {
                 assert!(matches!(
-                    observed.unwrap().path[0].worktree,
+                    collected.unwrap().path[0].worktree,
                     WorktreeStamp::File(_)
                 ));
             }

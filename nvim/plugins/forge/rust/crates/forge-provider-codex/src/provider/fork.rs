@@ -10,7 +10,7 @@ use crate::security::CodexSecurity;
 use crate::transport::requests::{History, OpenThread};
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -55,7 +55,7 @@ impl CodexProvider {
             if session.history_id() != thread_id {
                 return Err(failure(
                     ProviderOperation::ThreadFork,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             if let Some(checkpoint) = &checkpoint {
@@ -63,7 +63,7 @@ impl CodexProvider {
                 if session.active.lock().await.is_some() {
                     return Err(failure(
                         ProviderOperation::ThreadFork,
-                        ProviderFailureKind::ExecutionActive,
+                        ProviderErrorKind::ExecutionActive,
                     ));
                 }
                 if !session
@@ -76,7 +76,7 @@ impl CodexProvider {
                 {
                     return Err(failure(
                         ProviderOperation::ThreadFork,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ));
                 }
             }
@@ -117,14 +117,14 @@ impl CodexProvider {
                 .request::<ThreadReply>("thread/fork", parameters, ProviderOperation::ThreadFork)
                 .await?;
             let reply = value.map_err(|source| {
-                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
             let id = reply.thread.and_then(|thread| thread.id).ok_or_else(|| {
-                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
             })?;
             let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|source| {
-                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+                failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
             let operation = crate::operation::current()

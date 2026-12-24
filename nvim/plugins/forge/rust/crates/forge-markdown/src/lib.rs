@@ -1,4 +1,4 @@
-//! Render Markdown and project suggestion fences into generated buffer blocks.
+//! Render Markdown and suggestion fences as buffer blocks.
 
 pub mod markdown;
 pub mod suggestion;

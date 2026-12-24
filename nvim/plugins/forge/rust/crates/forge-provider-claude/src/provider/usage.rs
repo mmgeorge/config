@@ -1,4 +1,4 @@
-//! Read context and usage from the session serving the binding.
+//! Read the bound thread's context and usage.
 
 use super::ClaudeProvider;
 use forge_provider_api::retained_operation::without_cleanup;
@@ -16,10 +16,10 @@ impl ClaudeProvider {
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let session = self.binding(binding, OPERATION)?;
-        session.state.ensure_admission(OPERATION)?;
-        session
-            .conversation
+        let bound = self.binding(binding, OPERATION)?;
+        bound.events.ensure_admission(OPERATION)?;
+        bound
+            .thread
             .inspect_context(&context)
             .await
             .map(Some)
@@ -39,9 +39,9 @@ impl ClaudeProvider {
                 ProviderOperation::UsageRead,
                 binding.clone(),
                 async move {
-                    let session = provider.bindings.lock_unpoisoned().get(&binding).cloned();
-                    match session {
-                        Some(session) => Ok(session.conversation.usage_snapshot().await),
+                    let bound = provider.bindings.lock_unpoisoned().get(&binding).cloned();
+                    match bound {
+                        Some(bound) => Ok(bound.thread.usage_snapshot().await),
                         None => Ok(None),
                     }
                 },

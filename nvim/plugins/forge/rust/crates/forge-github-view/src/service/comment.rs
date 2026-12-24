@@ -1,0 +1,473 @@
+use super::*;
+use crate::comments::CommentId;
+use crate::review::{
+    CommentRequest, CommentSettlement, PreparedComment, ReviewCommentCommand, ReviewCommentSnapshot,
+};
+use forge_github::comment::{CommentKind, CommentOperation, CommentResult, CommentState};
+use forge_github::error::GithubError;
+use forge_github::recovery::RecoveryPhase;
+use forge_github::review_mutation::{RecoveryResolution, ReviewMutation, ReviewMutationRequest};
+
+#[derive(Debug, Serialize)]
+pub struct ReviewCommentResult {
+    pub snapshot: ReviewCommentSnapshot,
+    pub remote: Option<CommentResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<forge_buffer::patch::BufferPatch>,
+}
+
+struct CommentCapture {
+    parent_node_id: String,
+    comment: CommentId,
+    sequence: u64,
+    operation_id: String,
+    mutation: ReviewMutation,
+}
+
+impl ReviewService {
+    /// Load, edit, delete, reconcile, resolve, or recover a published comment. Settlement writes
+    /// replace only published draft fields, so saved review drafts survive.
+    pub async fn comment(
+        &self,
+        id: &DocumentId,
+        capture: Vec<forge_buffer::edit::RegionEdit>,
+        command: ReviewCommentCommand,
+    ) -> Result<ReviewCommentResult> {
+        ensure!(
+            capture.iter().all(|edit| &edit.document == id),
+            "capture belongs to another review"
+        );
+        if let ReviewCommentCommand::Snapshot { comment } = command {
+            ensure!(capture.is_empty(), "snapshot cannot adopt a capture");
+            let owner = self.owner(id)?;
+            let snapshot = owner
+                .document
+                .lock()
+                .expect("review document poisoned")
+                .comment_snapshot(comment)?;
+            return Ok(ReviewCommentResult {
+                snapshot,
+                remote: None,
+                patch: None,
+            });
+        }
+        let job = Arc::clone(&self.job_admission)
+            .try_acquire_owned()
+            .context("review job admission is full")?;
+        let guard = self.remote_guard(id)?;
+        let service = self.clone();
+        let (sender, receiver) = oneshot::channel();
+        self.spawn(async move {
+            let _job = job;
+            let result = async {
+                let (prepared, capture, resource) = {
+                    let mut document = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned");
+                    document.capture_draft(capture)?;
+                    let prepared = document.prepare_comment(command)?;
+                    let capture = capture_comment(&document, &prepared)?;
+                    let resource = pull_request_resource(&document.target);
+                    (prepared, capture, resource)
+                };
+                if let PreparedComment::Recovery {
+                    comment,
+                    resolution,
+                } = prepared
+                {
+                    let retained = service
+                        .github
+                        .recovery_inspect(resource.clone())
+                        .await?
+                        .context("comment has no retained recovery operation")?;
+                    let captured = retained.capture.submitted;
+                    ensure!(
+                        captured.resource == resource
+                            && captured.draft_target.as_deref()
+                                == Some(format!("native-comment:{}", comment.0).as_str()),
+                        "retained operation belongs to another comment draft"
+                    );
+                    let phase = if let Some(resolution) = resolution {
+                        service
+                            .github
+                            .recovery_resolve(
+                                guard.owner.remote.clone(),
+                                resource.clone(),
+                                retained.capture.operation_id.clone(),
+                                resolution,
+                            )
+                            .await?
+                            .state
+                    } else {
+                        retained.state
+                    };
+                    let kind = comment_kind(&captured.mutation)?;
+                    captured.edit_sequence.context("retained comment has no edit sequence")?;
+                    let remote = match &phase {
+                        RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => {
+                            decode_confirmation(&phase, &captured.mutation, kind)?
+                        }
+                        RecoveryPhase::Rejected { diagnostic }
+                        | RecoveryPhase::UserClosedUnknown { diagnostic } => {
+                            CommentResult::Rejected {
+                                message: diagnostic.clone(),
+                            }
+                        }
+                        _ => crate::error::bail!("comment outcome remains unresolved"),
+                    };
+                    let _publication = guard.owner.publication.lock().await;
+                    let draft = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .comment_settlement_draft(comment, &remote)?;
+                    service
+                        .settle_draft_patch(resource, captured.operation_id, draft)
+                        .await?;
+                    let snapshot = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .recover_comment(comment, &remote)?;
+                    return Ok(ReviewCommentResult {
+                        snapshot,
+                        remote: Some(remote),
+                        patch: None,
+                    });
+                }
+                let PreparedComment::Remote {
+                    request,
+                    settlement,
+                } = prepared
+                else {
+                    let PreparedComment::Snapshot(snapshot) = prepared else {
+                        unreachable!("recovery and remote comments returned above");
+                    };
+                    let _publication = guard.owner.publication.lock().await;
+                    service.write_published_draft(&guard.owner, resource).await?;
+                    return Ok(ReviewCommentResult {
+                        snapshot,
+                        remote: None,
+                        patch: None,
+                    });
+                };
+                if let Some(capture) = capture {
+                    let outcome = async {
+                        let actor = guard
+                            .owner
+                            .remote
+                            .read_actor(resource.repository.clone())
+                            .await
+                            .map_err(|error| GithubError::from(error).not_started())?;
+                        service
+                            .github
+                            .review_mutation(
+                                guard.owner.remote.clone(),
+                                ReviewMutationRequest {
+                                    parent_node_id: Some(capture.parent_node_id.clone()),
+                                    resource: resource.clone(),
+                                    operation_id: capture.operation_id.clone(),
+                                    actor_node_id: actor.node_id,
+                                    edit_sequence: Some(capture.sequence),
+                                    draft_target: Some(format!(
+                                        "native-comment:{}",
+                                        capture.comment.0
+                                    )),
+                                    mutation: capture.mutation.clone(),
+                                },
+                            )
+                            .await
+                    }
+                    .await;
+                    let translated = match &outcome {
+                        Ok(record) => match &record.state {
+                            RecoveryPhase::Confirmed { .. } => {
+                                decode_confirmation(
+                                    &record.state,
+                                    &capture.mutation,
+                                    comment_kind(&capture.mutation)?,
+                                )
+                            }
+                            RecoveryPhase::Rejected { diagnostic } => Ok(CommentResult::Rejected {
+                                message: diagnostic.clone(),
+                            }),
+                            RecoveryPhase::OutcomeUnknown { diagnostic } => {
+                                Ok(CommentResult::OutcomeUnknown {
+                                    message: diagnostic.clone(),
+                                })
+                            }
+                            _ => Ok(CommentResult::OutcomeUnknown {
+                                message: "comment operation has no terminal outcome".into(),
+                            }),
+                        },
+                        Err(failure) if failure.is_not_started() => {
+                            Ok(CommentResult::Rejected {
+                                message: failure.to_string(),
+                            })
+                        }
+                        Err(failure) => Ok(CommentResult::OutcomeUnknown {
+                            message: failure.to_string(),
+                        }),
+                    }?;
+                    let _publication = guard.owner.publication.lock().await;
+                    if let Ok(record) = &outcome
+                        && matches!(
+                            record.state,
+                            RecoveryPhase::Confirmed { .. } | RecoveryPhase::Rejected { .. }
+                        )
+                    {
+                        let draft = guard
+                            .owner
+                            .document
+                            .lock()
+                            .expect("review document poisoned")
+                            .comment_settlement_draft(capture.comment, &translated)?;
+                        service
+                            .settle_draft_patch(resource, capture.operation_id, draft)
+                            .await?;
+                    }
+                    let snapshot = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .settle_comment(settlement, Some(&translated))?;
+                    outcome?;
+                    return Ok(ReviewCommentResult {
+                        snapshot,
+                        remote: Some(translated),
+                        patch: None,
+                    });
+                }
+                let CommentRequest::Existing { target, operation } = request;
+                let mut recovery = None;
+                if let CommentSettlement::Reconcile { comment, .. } = &settlement {
+                    recovery = service.github.recovery_inspect(resource.clone()).await?;
+                    if let Some(record) = &recovery {
+                        ensure!(
+                            record.capture.submitted.draft_target.as_deref()
+                                == Some(format!("native-comment:{}", comment.0).as_str()),
+                            "another captured comment requires recovery"
+                        );
+                        if matches!(
+                            record.state,
+                            RecoveryPhase::DispatchPossible | RecoveryPhase::OutcomeUnknown { .. }
+                        ) {
+                            recovery = Some(
+                                service
+                                    .github
+                                    .recovery_resolve(
+                                        guard.owner.remote.clone(),
+                                        resource.clone(),
+                                        record.capture.operation_id.clone(),
+                                        RecoveryResolution::Link {
+                                            remote_id: target.database_id,
+                                        },
+                                    )
+                                    .await?,
+                            );
+                        }
+                    }
+                }
+                let remote_comment = service
+                    .github
+                    .comment(guard.owner.remote.clone(), target, operation)
+                    .await?;
+                let _publication = guard.owner.publication.lock().await;
+                if let Some(record) = recovery
+                    && let CommentSettlement::Reconcile { comment, .. } = &settlement
+                {
+                    let draft = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned")
+                        .comment_settlement_draft(*comment, &remote_comment)?;
+                    service
+                        .settle_draft_patch(resource.clone(), record.capture.operation_id, draft)
+                        .await?;
+                }
+                let (snapshot, draft) = {
+                    let mut document = guard
+                        .owner
+                        .document
+                        .lock()
+                        .expect("review document poisoned");
+                    let snapshot = document.settle_comment(settlement, Some(&remote_comment))?;
+                    (
+                        snapshot,
+                        document.owned_patch(crate::review::DraftOwner::Published)?,
+                    )
+                };
+                service.write_draft_patch(resource, draft).await?;
+                Ok(ReviewCommentResult {
+                    snapshot,
+                    remote: Some(remote_comment),
+                    patch: None,
+                })
+            }
+            .await;
+            let result = match result {
+                Ok(result) => {
+                    service
+                        .publish_comment_result(guard.owner.clone(), result)
+                        .await
+                }
+                Err(failure) => Err(failure),
+            };
+            drop(guard);
+            let _ = sender.send(result);
+        })?;
+        receiver
+            .await
+            .context("review comment operation ended without a result")?
+    }
+
+    async fn publish_comment_result(
+        &self,
+        owner: Arc<RetainedReview>,
+        mut result: ReviewCommentResult,
+    ) -> Result<ReviewCommentResult> {
+        let _publication = owner.publication.lock().await;
+        let materialized = owner
+            .document
+            .lock()
+            .expect("review document poisoned")
+            .buffer
+            .is_some();
+        if !materialized {
+            result.snapshot = owner
+                .document
+                .lock()
+                .expect("review document poisoned")
+                .comment_snapshot(result.snapshot.comment)?;
+            return Ok(result);
+        }
+        let analysis = self
+            .analysis
+            .as_ref()
+            .context("comment analysis service is unavailable")?;
+        let permit = analysis
+            .reserve(
+                forge_syntax::workers::WorkPriority::Foreground,
+                forge_syntax::workers::WorkBudget::new(2 * 1024 * 1024, None),
+            )
+            .map_err(GithubViewError::AnalysisAdmission)?;
+        let ticket = permit.ticket();
+        let document_owner = owner.clone();
+        let (sender, receiver) = oneshot::channel();
+        permit.submit(move |_| {
+            let result = (|| -> Result<ReviewCommentResult> {
+                let mut document = document_owner
+                    .document
+                    .lock()
+                    .expect("review document poisoned");
+                result.snapshot = document.comment_snapshot(result.snapshot.comment)?;
+                result.patch = document.update_comment_rows(&result.snapshot)?;
+                Ok(result)
+            })();
+            let _ = sender.send(result);
+        });
+        let result = receiver
+            .await
+            .context("comment update ended without a result");
+        ticket.completed().await;
+        result?
+    }
+}
+
+fn capture_comment(
+    document: &ReviewDocument,
+    prepared: &PreparedComment,
+) -> Result<Option<CommentCapture>> {
+    let PreparedComment::Remote {
+        request,
+        settlement,
+    } = prepared
+    else {
+        return Ok(None);
+    };
+    let comment = match settlement {
+        CommentSettlement::Save { comment } => *comment,
+        _ => return Ok(None),
+    };
+    let (mutation, operation_id) = match request {
+        CommentRequest::Existing { target, operation } => {
+            let (mutation, receipt) = match operation {
+                CommentOperation::Edit { body, receipt } => (
+                    match target.kind {
+                        CommentKind::IssueComment => ReviewMutation::ConversationEdit {
+                            comment_id: target.database_id,
+                            body: body.clone(),
+                        },
+                        CommentKind::PullRequestReviewComment => ReviewMutation::InlineEdit {
+                            comment_id: target.database_id,
+                            body: body.clone(),
+                        },
+                    },
+                    receipt,
+                ),
+                CommentOperation::Delete { receipt } => (
+                    match target.kind {
+                        CommentKind::IssueComment => ReviewMutation::ConversationDelete {
+                            comment_id: target.database_id,
+                        },
+                        CommentKind::PullRequestReviewComment => ReviewMutation::InlineDelete {
+                            comment_id: target.database_id,
+                        },
+                    },
+                    receipt,
+                ),
+                CommentOperation::Reconcile => return Ok(None),
+            };
+            (mutation, receipt.clone())
+        }
+    };
+    Ok(Some(CommentCapture {
+        parent_node_id: document.target.node_id.clone(),
+        comment,
+        sequence: document.comment_snapshot(comment)?.sequence.0,
+        operation_id,
+        mutation,
+    }))
+}
+
+fn comment_kind(mutation: &ReviewMutation) -> Result<CommentKind> {
+    match mutation {
+        ReviewMutation::ConversationCreate { .. }
+        | ReviewMutation::ConversationEdit { .. }
+        | ReviewMutation::ConversationDelete { .. } => Ok(CommentKind::IssueComment),
+        ReviewMutation::InlineCreate { .. }
+        | ReviewMutation::ReplyCreate { .. }
+        | ReviewMutation::InlineEdit { .. }
+        | ReviewMutation::InlineDelete { .. } => Ok(CommentKind::PullRequestReviewComment),
+        _ => crate::error::bail!("retained operation is not a native comment mutation"),
+    }
+}
+
+fn decode_confirmation(
+    phase: &RecoveryPhase,
+    mutation: &ReviewMutation,
+    kind: CommentKind,
+) -> Result<CommentResult> {
+    if matches!(
+        mutation,
+        ReviewMutation::ConversationDelete { .. } | ReviewMutation::InlineDelete { .. }
+    ) {
+        return Ok(CommentResult::Confirmed { state: None });
+    }
+    let receipt = phase.confirmed_comment()?;
+    let state = CommentState {
+        kind,
+        id: receipt.node_id,
+        database_id: receipt.id,
+        body: receipt.body,
+        url: receipt.html_url,
+        viewer_did_author: true,
+    };
+    Ok(CommentResult::Confirmed { state: Some(state) })
+}

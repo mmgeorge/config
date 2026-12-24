@@ -1,4 +1,4 @@
-//! Bind broker observations to shared syntax. Reuse graph results only for verified source views.
+//! Cache captured source text and declaration analysis for plan revisions.
 
 use super::FunctionBody;
 use crate::error::Result;
@@ -17,7 +17,7 @@ tokio::task_local! {
     static ACTIVE: Arc<PlanAnalysisCache>;
 }
 
-/// Keep the previous resolver cache's entry budget. Evict one oldest entry at a time.
+/// Maximum entries in a source or declaration cache.
 pub const CAPACITY: usize = 512;
 
 #[derive(Default)]
@@ -26,25 +26,26 @@ pub struct PlanAnalysisCache {
     pub(crate) resolution: crate::declaration::ResolutionCache,
     analysis: Mutex<AnalysisStore>,
     runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
-    inputs: Mutex<Entries<Input, Arc<Observed>>>,
+    inputs: Mutex<Entries<SourceText, Arc<CachedSource>>>,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct Input(Arc<String>);
+struct SourceText(Arc<String>);
 
-impl std::borrow::Borrow<str> for Input {
+impl std::borrow::Borrow<str> for SourceText {
     fn borrow(&self) -> &str {
         &self.0
     }
 }
 
-pub struct Observed {
-    text: Input,
+/// Shared source bytes and any parsed trees built without the syntax runtime.
+pub struct CachedSource {
+    text: SourceText,
     version: Result<SourceVersion, SourceError>,
     local: Mutex<Vec<Arc<forge_syntax::syntax::ParsedSource>>>,
 }
 
-impl Observed {
+impl CachedSource {
     /// Borrow the exact bytes retained for a captured source.
     pub fn text(&self) -> &str {
         &self.text.0
@@ -64,7 +65,7 @@ impl SourceProvider for PlanAnalysisCache {
         use forge_syntax::syntax::{ParsedSource, SyntaxError};
         let budget = self.budget();
         budget.check().map_err(|_| SyntaxError::Deadline)?;
-        let input = self.observe(text);
+        let input = self.cache_source(text);
         let version = input.version.clone().map_err(SyntaxError::from)?;
         if let Some(runtime) = &self.runtime {
             return runtime.parse_inline(version, language, &budget);
@@ -86,7 +87,7 @@ impl SourceProvider for PlanAnalysisCache {
 }
 
 impl PlanAnalysisCache {
-    /// Count the entries retained by a single broker.
+    /// Add the entries retained by this plan analysis cache.
     pub fn account(&self, counts: &mut PlanCacheCounts) {
         counts.presentations += self.presentations.entry_count();
         counts.resolvers += self.resolution.entry_count();
@@ -121,13 +122,13 @@ impl PlanAnalysisCache {
         forge_syntax::syntax::INPUTS.sync_scope(self.clone(), || ACTIVE.sync_scope(self, work))
     }
 
-    /// Bind a draft, immutable object or transformation to one shared byte allocation.
-    pub fn observe(&self, text: &str) -> Arc<Observed> {
+    /// Reuse the exact source bytes across analysis and repeated plan reads.
+    pub fn cache_source(&self, text: &str) -> Arc<CachedSource> {
         if let Some(input) = self.inputs.lock().unwrap().values.get(text) {
             return input.clone();
         }
-        let key = Input(Arc::new(text.to_owned()));
-        let value = Arc::new(Observed {
+        let key = SourceText(Arc::new(text.to_owned()));
+        let value = Arc::new(CachedSource {
             version: SourceVersion::from_shared(key.0.clone(), Representation::Raw),
             text: key.clone(),
             local: Mutex::default(),
@@ -142,24 +143,22 @@ impl PlanAnalysisCache {
 }
 pub use forge_syntax::syntax::{Callables, Indexed, Positions};
 
-type Slot<T> = Mutex<Option<Arc<T>>>;
-
 #[derive(Default)]
-struct Analysis {
+struct DeclarationResults {
     proposal: once_cell::sync::OnceCell<(String, Vec<FunctionBody>)>,
-    exposure: Slot<super::conformance::Exposure>,
+    exposure: Mutex<Option<Arc<super::conformance::Exposure>>>,
 }
 
 /// Look up borrowed text without allocating a copy on every hit. The same path can
 /// have simultaneous baseline, proposal and workspace versions.
 #[derive(Default)]
 struct AnalysisStore {
-    paths: BTreeMap<String, BTreeMap<Input, Arc<Analysis>>>,
-    order: VecDeque<(String, Input)>,
+    paths: BTreeMap<String, BTreeMap<SourceText, Arc<DeclarationResults>>>,
+    order: VecDeque<(String, SourceText)>,
 }
 
 impl AnalysisStore {
-    fn entry(&mut self, path: &str, text: Input) -> Arc<Analysis> {
+    fn entry(&mut self, path: &str, text: SourceText) -> Arc<DeclarationResults> {
         if let Some(value) = self
             .paths
             .get(path)
@@ -167,7 +166,7 @@ impl AnalysisStore {
         {
             return value.clone();
         }
-        let value = Arc::new(Analysis::default());
+        let value = Arc::new(DeclarationResults::default());
         self.paths
             .entry(path.into())
             .or_default()
@@ -222,12 +221,12 @@ pub(crate) fn exposure(
     let Some(cache) = active() else {
         return build().map(Arc::new);
     };
-    let observed = cache.observe(text);
+    let source = cache.cache_source(text);
     let entry = cache
         .analysis
         .lock()
         .ok()
-        .map(|mut store| store.entry(path, observed.text.clone()));
+        .map(|mut store| store.entry(path, source.text.clone()));
     let Some(entry) = entry else {
         return build().map(Arc::new);
     };
@@ -249,7 +248,7 @@ pub(crate) fn active() -> Option<Arc<PlanAnalysisCache>> {
 }
 
 pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
-    let cache = ACTIVE.try_with(Arc::clone).ok();
+    let cache = active();
     move || match cache {
         Some(cache) => cache.run(work),
         None => work(),
@@ -258,8 +257,7 @@ pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
 
 pub(crate) fn indexed(path: &str, text: &str) -> Result<Arc<Indexed>> {
     let mut timing = DeclarationIndexTiming::default();
-    project(path, text, |analysis| analysis.indexed(&mut timing))
-        .map(|pair| pair.0)
+    analyze(path, text, |analysis| analysis.indexed(&mut timing))
         .map_err(|error| error.context(format!("index {path}")))
 }
 
@@ -268,22 +266,22 @@ pub fn index(path: &str, text: &str) -> Result<Arc<DeclarationIndex>> {
 }
 
 pub fn overview(path: &str, source: &str) -> Result<Arc<String>> {
-    project(path, source, |analysis| analysis.overview()).map(|pair| pair.0)
+    analyze(path, source, |analysis| analysis.overview())
 }
 
 pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String> {
     let text = overview(path, source)?;
-    project(path, &text, |analysis| analysis.formatted(width))
-        .map(|pair| (*pair.0).clone())
+    analyze(path, &text, |analysis| analysis.formatted(width))
+        .map(|text| (*text).clone())
         .map_err(|error| error.context(format!("format captured declarations for {path}")))
 }
 
 pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
-    project(path, text, |analysis| analysis.contract()).map(|pair| pair.0)
+    analyze(path, text, |analysis| analysis.contract())
 }
 
 pub(crate) fn validated(path: &str, text: &str) -> Result<String> {
-    project(path, text, |analysis| analysis.declarations()).map(|pair| (*pair.0).clone())
+    analyze(path, text, |analysis| analysis.declarations()).map(|text| (*text).clone())
 }
 
 pub(crate) fn proposal(
@@ -294,7 +292,7 @@ pub(crate) fn proposal(
     let Some(cache) = active() else {
         return parse();
     };
-    let input = cache.observe(text);
+    let input = cache.cache_source(text);
     let entry = cache
         .analysis
         .lock()
@@ -305,25 +303,26 @@ pub(crate) fn proposal(
 }
 
 pub fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
-    project(path, text, |analysis| analysis.callables()).map(|pair| pair.0)
+    analyze(path, text, |analysis| analysis.callables())
 }
 
 pub(crate) fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
-    project(path, text, |analysis| analysis.comments()).map(|pair| pair.0)
+    analyze(path, text, |analysis| analysis.comments())
 }
 
-fn project<T>(
+fn analyze<T>(
     path: &str,
     text: &str,
     build: impl FnOnce(
         &DeclarationAnalysis,
     ) -> Result<(Arc<T>, bool), forge_syntax::syntax::SyntaxError>,
-) -> Result<(Arc<T>, bool)> {
+) -> Result<Arc<T>> {
     let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
     super::resolution_deadline::ResolutionDeadline::check()?;
-    result.map_err(Into::into)
+    result.map(|(value, _)| value).map_err(Into::into)
 }
-/// Resident plan entries across live session controllers.
+
+/// Cached plan entries across live sessions.
 #[derive(Default, serde::Serialize)]
 pub struct PlanCacheCounts {
     pub presentations: usize,

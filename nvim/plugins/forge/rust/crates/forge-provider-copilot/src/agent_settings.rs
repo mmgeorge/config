@@ -1,13 +1,13 @@
-//! Own the complete SDK settings replacement for one live Copilot session.
+//! Own SDK agent settings for one live Copilot thread.
 
-use crate::handle::CopilotSession;
+use crate::thread::CopilotThread;
 use crate::transport::request::typed;
 use copilot_sdk::rpc::{
     AgentInfo, AgentInfoSource, AgentListRequest, AgentModelPolicy, SubagentSettingsConfig,
     UpdateSubagentSettingsRequest,
 };
 use forge_provider_api::catalog::{AgentControls, AgentDefinition};
-use forge_provider_api::{AgentOverride, ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{AgentOverride, ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,16 +22,16 @@ pub(crate) struct AgentSettings {
     applied: Overrides,
     hidden: Vec<AgentDefinition>,
     pending: Option<Overrides>,
-    dispatch: Dispatch,
+    child_models: ChildModelEvidence,
 }
 
-/// A turn retains the evidence for its own settings revision across late events.
+/// Retain the model and effort Copilot actually ran under one settings revision.
 #[derive(Clone, Default)]
-pub(crate) struct Dispatch(Arc<Mutex<BTreeMap<String, (String, Option<String>)>>>);
+pub(crate) struct ChildModelEvidence(Arc<Mutex<BTreeMap<String, (String, Option<String>)>>>);
 
-impl Dispatch {
+impl ChildModelEvidence {
     /// Record the dispatched model and effort separately from settings readback.
-    pub(crate) fn observe(&self, name: &str, model: String, effort: Option<String>) {
+    pub(crate) fn record(&self, name: &str, model: String, effort: Option<String>) {
         if !model.is_empty() {
             self.0.lock().unwrap_or_else(|error| error.into_inner())
                 .insert(name.to_owned(), (model, effort));
@@ -51,7 +51,7 @@ impl Dispatch {
     }
 }
 
-/// Project only definitions with a stable, unique dispatch name into editable rows.
+/// Expose controls only for native agent names Copilot can select unambiguously.
 pub(crate) fn definitions(agents: Vec<AgentInfo>) -> Vec<AgentDefinition> {
     let mut counts = BTreeMap::new();
     for agent in &agents {
@@ -81,12 +81,12 @@ pub(crate) fn definitions(agents: Vec<AgentInfo>) -> Vec<AgentDefinition> {
     }).collect()
 }
 
-impl CopilotSession {
+impl CopilotThread {
     /// Include built-ins visible to this session, without loading prompts.
     pub(crate) async fn agent_list(&self) -> copilot_sdk::Result<Vec<AgentInfo>> {
         typed(
             "session.agent.list",
-            self.inner.rpc().agent().list_with_params(AgentListRequest {
+            self.sdk_session.rpc().agent().list_with_params(AgentListRequest {
                 include_built_in_agents: Some(true),
                 include_prompt: None,
             }),
@@ -95,10 +95,10 @@ impl CopilotSession {
 
     /// Read live settings or, when no live override exists, persisted user defaults.
     async fn read_agents(&self, operation: ProviderOperation) -> Result<Option<SubagentSettingsConfig>, ProviderError> {
-        typed("session.tools.getSubagentSettings", self.inner.rpc().tools().get_subagent_settings())
+        typed("session.tools.getSubagentSettings", self.sdk_session.rpc().tools().get_subagent_settings())
             .await
             .map(|reply| reply.subagents)
-            .map_err(|error| crate::error::sdk_failure(operation, ProviderFailureKind::Transport, error))
+            .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error))
     }
 
     /// Replace the session override only after matching preferences to fresh provider definitions.
@@ -108,7 +108,7 @@ impl CopilotSession {
             return Ok(());
         }
         let mut roles = definitions(self.agent_list().await.map_err(|error|
-            crate::error::sdk_failure(operation, ProviderFailureKind::Transport, error))?);
+            crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error))?);
         state.include_hidden(&mut roles);
         let mut selected = Overrides::new();
         let mut hidden = Vec::new();
@@ -136,7 +136,7 @@ impl CopilotSession {
             matches_settings(&merge(state.baseline.clone(), pending), &current)
         }) {
             // The SDK replaces the entire block. Never overwrite another client's changes.
-            return Err(failure(operation, ProviderFailureKind::ResourceConflict));
+            return Err(failure(operation, ProviderErrorKind::ResourceConflict));
         }
         if state.pending.is_none() && selected == state.applied {
             return Ok(());
@@ -151,17 +151,17 @@ impl CopilotSession {
                 state.hidden.push(role.clone());
             }
         }
-        typed("session.tools.updateSubagentSettings", self.inner.rpc().tools()
+        typed("session.tools.updateSubagentSettings", self.sdk_session.rpc().tools()
             .update_subagent_settings(UpdateSubagentSettingsRequest { subagents }))
             .await
-            .map_err(|error| crate::error::sdk_failure(operation, ProviderFailureKind::Rejected, error))?;
-        let observed = self.read_agents(operation).await?;
-        if !matches_settings(&expected, &observed) {
-            return Err(failure(operation, ProviderFailureKind::Rejected));
+            .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Rejected, error))?;
+        let actual_settings = self.read_agents(operation).await?;
+        if !matches_settings(&expected, &actual_settings) {
+            return Err(failure(operation, ProviderErrorKind::Rejected));
         }
         state.hidden = hidden;
         state.applied = selected;
-        state.dispatch = Dispatch::default();
+        state.child_models = ChildModelEvidence::default();
         state.pending = None;
         Ok(())
     }
@@ -169,8 +169,8 @@ impl CopilotSession {
 
 impl AgentSettings {
     /// Share the current revision only with turns admitted under it.
-    pub(crate) fn dispatch(&self) -> Dispatch {
-        self.dispatch.clone()
+    pub(crate) fn child_models(&self) -> ChildModelEvidence {
+        self.child_models.clone()
     }
 
     /// Copilot may omit a disabled built-in. Keep its reset action until it reappears.
@@ -189,7 +189,7 @@ impl AgentSettings {
             if self.pending.is_none() && role.controls.model {
                 role.applied = self.applied.get(&role.name)
                     .filter(|choice| choice.source == role.path
-                        && self.dispatch.confirms(&role.name, choice)).cloned();
+                        && self.child_models.confirms(&role.name, choice)).cloned();
             }
         }
     }

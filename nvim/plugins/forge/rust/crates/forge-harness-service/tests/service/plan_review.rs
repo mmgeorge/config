@@ -18,7 +18,7 @@ pub(super) async fn submit_plan(test: &mut forge_test::SessionFixture) -> Result
 async fn submit_plan_for(
     client: &mut super::Client,
     session: &str,
-    store: &forge_harness::history::SqliteStore,
+    store: &forge_harness::history::HistoryStore,
 ) -> Result<PlanRecord> {
     client
         .rpc(Some(session), SessionCommand::plan("plan-1", PLAN_REQUEST))
@@ -132,7 +132,7 @@ async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> R
 
 /// Preserve slash spellings as ordinary prompt text on direct and queued submissions.
 #[tokio::test]
-async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
+async fn raw_task_slash_text_reaches_the_provider_as_prompts() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
 
     let session = &test.session;
@@ -286,7 +286,7 @@ use forge_buffer::{
     input::DocumentInput,
     patch::BufferSnapshot,
 };
-use forge_harness::session::presentation::session::PresentationRequest;
+use forge_harness::session::timeline::ViewRequest;
 
 /// Save a real review comment against the currently displayed draft.
 pub(super) async fn save_comment(
@@ -300,7 +300,7 @@ pub(super) async fn save_comment(
         .service
         .document(
             Some(test.session.clone()),
-            PresentationRequest::PlanSaveAnnotations {
+            ViewRequest::PlanSaveAnnotations {
                 saved_source_digest: opened.saved_source_digest().to_owned(),
                 document: opened.snapshot.document,
                 annotation: vec![ReviewAnnotation {
@@ -330,7 +330,7 @@ async fn open_review(
     name: &str,
     revision: Option<u32>,
 ) -> Result<forge_harness::harness::sessions::OpenedReview> {
-    let open = PresentationRequest::PlanOpen {
+    let open = ViewRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
         plan_id: plan.id.clone(),
@@ -400,7 +400,7 @@ async fn mark_file(
         .service
         .document(
             Some(test.session.clone()),
-            PresentationRequest::PlanAction {
+            ViewRequest::PlanAction {
                 input,
                 selected_blocks: None,
             },
@@ -410,7 +410,7 @@ async fn mark_file(
         .service
         .document(
             Some(test.session.clone()),
-            PresentationRequest::PlanClose {
+            ViewRequest::PlanClose {
                 document: snapshot.document.clone(),
             },
         )

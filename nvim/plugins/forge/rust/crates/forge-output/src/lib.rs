@@ -1,4 +1,4 @@
-//! Share UTF-8 output across snapshots and roll back rejected appends.
+//! Share sealed UTF-8 chunks across tool output snapshots.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2_stream::{Digest, Sha256};
@@ -27,9 +27,8 @@ impl Drop for OutputChunk {
 
 /// Owns the writable tail of a tool stream and shares sealed chunks with older revisions.
 /// An append touches only the tail and new bytes, even while another view holds the prefix.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolOutputText {
-    identity: OnceLock<Arc<()>>,
     sealed: Option<Arc<OutputChunk>>,
     tail: String,
     text: Arc<OnceLock<String>>,
@@ -39,69 +38,7 @@ pub struct ToolOutputText {
     characters: usize,
 }
 
-impl Clone for ToolOutputText {
-    /// Share immutable chunks and caches while giving the snapshot its own rollback identity.
-    fn clone(&self) -> Self {
-        Self {
-            identity: OnceLock::new(),
-            sealed: self.sealed.clone(),
-            tail: self.tail.clone(),
-            text: self.text.clone(),
-            digest: self.digest.clone(),
-            hash: self.hash.clone(),
-            bytes: self.bytes,
-            characters: self.characters,
-        }
-    }
-}
-
-/// The pre-append frontier. Existing bytes remain in the stream until a writer rejects it.
-#[derive(Debug)]
-pub struct OutputAppendUndo {
-    identity: Arc<()>,
-    hash: Sha256,
-    bytes: usize,
-    characters: usize,
-}
-
 impl ToolOutputText {
-    /// Capture a streaming frontier without copying even the mutable tail.
-    pub fn stage_append(&self) -> OutputAppendUndo {
-        OutputAppendUndo {
-            identity: self.identity.get_or_init(Arc::default).clone(),
-            hash: self.hash.clone(),
-            bytes: self.bytes,
-            characters: self.characters,
-        }
-    }
-
-    /// Discard newly sealed chunks and recover the old writable tail after a rejected append.
-    /// Reject a checkpoint from another stream, a snapshot, or an earlier rollback.
-    pub fn restore_append(&mut self, previous: OutputAppendUndo) -> bool {
-        if !self
-            .identity
-            .get()
-            .is_some_and(|identity| Arc::ptr_eq(identity, &previous.identity))
-        {
-            return false;
-        }
-        self.identity.take();
-        while self.bytes - self.tail.len() > previous.bytes {
-            self.bytes -= self.tail.len();
-            let chunk = self.sealed.take().expect("appended output chunk");
-            self.tail.clone_from(&chunk.text);
-            self.sealed = chunk.previous.clone();
-        }
-        self.tail
-            .truncate(previous.bytes - (self.bytes - self.tail.len()));
-        self.bytes = previous.bytes;
-        self.characters = previous.characters;
-        self.hash = previous.hash;
-        self.text = Default::default();
-        self.digest = Default::default();
-        true
-    }
-
     /// Get the byte offset for the next append.
     pub fn len(&self) -> usize {
         self.bytes

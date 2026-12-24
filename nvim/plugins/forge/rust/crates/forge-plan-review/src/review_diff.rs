@@ -16,38 +16,10 @@ pub(super) struct ReviewSides {
 
 impl ReviewSides {
     pub fn new(design: &super::DeclarationDesign, path: &str, destination: &str) -> Result<Self> {
-        let parsed = design.parsed()?;
-        let before = design
-            .baseline
-            .get(path)
-            .map(|file| {
-                super::calls::present(
-                    path,
-                    &file.text,
-                    design
-                        .baseline_calls
-                        .get(path)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                )
-            })
-            .transpose()?;
-        let after = parsed
-            .proposed
-            .get(destination)
-            .map(|text| {
-                super::calls::present(
-                    destination,
-                    text,
-                    parsed
-                        .proposed_calls
-                        .get(destination)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                )
-            })
-            .transpose()?;
-        Ok(Self { before, after })
+        Ok(Self {
+            before: design.declaration(path, SourceSide::Old)?,
+            after: design.declaration(destination, SourceSide::New)?,
+        })
     }
 }
 

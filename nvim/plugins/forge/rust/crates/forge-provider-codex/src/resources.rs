@@ -3,7 +3,7 @@ use crate::transport::rpc::NativeRpc;
 use forge_provider_api::{
     ProviderError,
     catalog::McpDefinition,
-    error::{ProviderFailureKind, ProviderOperation},
+    error::{ProviderErrorKind, ProviderOperation},
     session::{McpLaunch, McpTransport, ResourceOverrides},
 };
 use forge_provider_runtime::error::failure;
@@ -163,7 +163,7 @@ impl CodexResources {
             {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             if isolated {
@@ -180,7 +180,7 @@ impl CodexResources {
             {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
         }
@@ -337,7 +337,7 @@ impl CodexResources {
                     && self.selection.skill_overrides.get(name) != Some(&false)
             })
             .and_then(|skill| skill.path)
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))
+            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))
     }
 
     /// Retain inherited entries and restore the names of any Forge-supplied launches.
@@ -446,7 +446,7 @@ fn private_role(
 }
 
 fn role_error() -> ProviderError {
-    failure(ProviderOperation::ThreadConfigure, ProviderFailureKind::Policy)
+    failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::Policy)
 }
 
 fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
@@ -478,7 +478,7 @@ fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
     if tool_timeout_sec.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
         return Err(failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ));
     }
     Ok(Server::Selected {

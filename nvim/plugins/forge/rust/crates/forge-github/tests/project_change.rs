@@ -1,6 +1,6 @@
 use forge_github::model::GithubRepositoryId;
 use forge_github::queue::{
-    RemoteCompletion, RemoteIntent, RemoteQueue, RemoteResource, RemoteScope,
+    RemoteIntent, RemoteQueue, RemoteResource, RemoteScope,
 };
 use forge_github::remote::ProjectChange;
 use serde::Serialize;
@@ -89,7 +89,7 @@ async fn project_uncertainty_clears_only_after_matching_scope_reconciliation()
         .enqueue_scoped(issue.clone(), color, RemoteIntent::Reconcile, 0)?
         .ready()
         .await?
-        .complete(RemoteCompletion::Reconciled)?;
+        .reconcile()?;
     assert!(
         queue
             .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation, 0)
@@ -100,7 +100,7 @@ async fn project_uncertainty_clears_only_after_matching_scope_reconciliation()
         .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Reconcile, 0)?
         .ready()
         .await?
-        .complete(RemoteCompletion::Reconciled)?;
+        .reconcile()?;
     queue
         .enqueue_scoped(issue, weight, RemoteIntent::Mutation, 0)?
         .ready()
@@ -147,7 +147,7 @@ async fn project_refresh_recovers_an_uncertain_write_after_the_document_closes()
         .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Reconcile, 0)?
         .ready()
         .await?
-        .complete(RemoteCompletion::Reconciled)?;
+        .reconcile()?;
     queue
         .enqueue_scoped(issue, field, RemoteIntent::Mutation, 0)?
         .ready()

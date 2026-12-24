@@ -9,8 +9,8 @@ use forge_harness::{
     harness::sessions::{HarnessHost, InitializationMode},
     markdown_math::MarkdownMath,
     protocol::RuntimeMethod,
-    session::presentation::session::PresentationRequest,
-    session::state::InitializeRequest,
+    session::timeline::ViewRequest,
+    session::InitializeRequest,
 };
 use forge_protocol::{
     message::{Request, Response},
@@ -20,7 +20,7 @@ use forge_syntax::syntax::SourceAnalysis;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 
-pub use forge_harness::harness::sessions::DocumentReply;
+pub use forge_harness::harness::sessions::SessionViewReply;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,60 +104,27 @@ impl HarnessService {
         session_id: Option<String>,
         input: forge_buffer::input::DocumentInput,
     ) -> Result<forge_diff::saved_source::SavedDiffSource> {
-        self.sessions
-            .document(session_id)
-            .await?
-            .saved_diff(input)
-            .await
+        self.sessions.saved_diff(session_id, input).await
     }
 
     /// Apply a document operation to the explicitly addressed session.
     pub async fn document(
         &self,
         session_id: Option<String>,
-        request: PresentationRequest,
-    ) -> Result<DocumentReply> {
-        let document = self.sessions.document(session_id).await?;
-        if let Some(result) = document.update_diff(&request).await? {
-            return Ok(DocumentReply::Diff(result));
-        }
-        Ok(match request {
-            PresentationRequest::Recap { model } => DocumentReply::Generated {
-                text: document.generate_recap(model).await?,
-            },
-            PresentationRequest::SessionName {
-                generation,
-                opening_exchange_id,
-            } => DocumentReply::Generated {
-                text: document
-                    .generate_session_name(*generation, opening_exchange_id)
-                    .await?,
-            },
-            PresentationRequest::TerminateTerminal { id } => {
-                document.terminate_terminal(id).await?;
-                DocumentReply::Empty {}
-            }
-            PresentationRequest::BackgroundTerminals => match document.terminals().await? {
-                Some(snapshot) => DocumentReply::Terminals(snapshot),
-                None => DocumentReply::Unavailable {
-                    supported: false,
-                    reason: "Provider does not expose background terminal inventory",
-                    terminal: [],
-                },
-            },
-            request => document.render(request).await?,
-        })
+        request: ViewRequest,
+    ) -> Result<SessionViewReply> {
+        self.sessions.view(session_id, request).await
     }
 
     /// Route an operation through the same owner admission as the transport.
-    pub async fn dispatch(
+    pub async fn handle_request(
         &self,
         session_id: Option<String>,
         method: RuntimeMethod,
         request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        // A present command, including null, requires coordinator validation.
+        // The session must validate a supplied command, including null.
         if request.params.get("_command").is_none() {
             if method == RuntimeMethod::SessionPreview {
                 let history = self.sessions.history(sink).await?;
@@ -208,7 +175,7 @@ impl HarnessService {
             }
         }
         self.sessions
-            .dispatch(session_id, method, request, sink)
+            .handle_request(session_id, method, request, sink)
             .await
     }
 }
@@ -225,7 +192,7 @@ fn session_lease_conflict_response(
     request_id: u64,
     error: &forge_harness::HarnessError,
 ) -> Option<Response> {
-    let forge_harness::HarnessError::SessionLeaseConflict(conflict) = error.kind() else {
+    let forge_harness::HarnessError::SessionLeaseConflictError(conflict) = error.kind() else {
         return None;
     };
     Some(
@@ -244,9 +211,6 @@ pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessE
     if let Some(response) = session_lease_conflict_response(request_id, error) {
         return response;
     }
-    let code = match error.kind() {
-        forge_harness::HarnessError::TranscriptProjectionFailure(_) => "invalid_state",
-        _ => forge_harness::session::state::request_failure_code(error),
-    };
+    let code = forge_harness::session::request_failure_code(error);
     Response::failure(request_id, code, error.display_message())
 }

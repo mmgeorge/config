@@ -85,7 +85,7 @@ impl AnalysisStore {
         Some(diff.clone())
     }
 
-    /// Charge live work without evicting resident results. Only a successful
+    /// Charge live work without evicting cached results. Only a successful
     /// retaining subscriber can request eviction at publication.
     pub(crate) fn live(&self, bytes: AnalysisBytes, entries: usize) -> Result<AnalysisReservation, CacheError> {
         self.cache.lock().expect("analysis store poisoned").admit(bytes, entries, false)

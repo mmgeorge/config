@@ -54,9 +54,11 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field status_cards? table
 ---@field view_transaction? boolean
 ---@field source_entry table<string, table>
+---@field source_layout? boolean
+---@field layout_owns_row_marks? boolean
 ---@field decoration_location? fun(row: integer): ForgeDraftSourceIdentity?
 ---@field source_fold table
----@field projection? table
+---@field block_view? table
 ---@field presentation_regions? {head: table[], tail: table[], prefix_count?: integer, tail_count?: integer, tail_stale?: boolean}
 ---@field expand_region? fun(identity: string, expanded: boolean): boolean?
 ---@field source_block_cache? table<string, table>
@@ -85,7 +87,7 @@ local section_label = { unstaged = "Unstaged changes", staged = "Staged changes"
 ---@field retain_removed_position boolean
 ---@field fold table
 ---@field changedtick integer
----@field publication_revision integer Advances after every committed projection, including body-only updates.
+---@field publication_revision integer Advances after every committed buffer update, including body-only updates.
 ---@field namespace integer
 ---@field marks table<string, integer[]>
 ---@field sentinel? integer
@@ -584,13 +586,13 @@ local function source_blocks(session, prepared)
 end
 
 local function filtered(session)
-  local choice = session.projection and session.projection.choice
+  local choice = session.block_view and session.block_view.choice
   return choice and (require("forge.diff_filters").active(choice)
     or choice.excluded_files and next(choice.excluded_files) ~= nil)
 end
 
 local function file_local(session)
-  return session.projection and session.status == "Applied" and not session.render_folded
+  return session.block_view and session.status == "Applied" and not session.render_folded
     and not filtered(session)
 end
 
@@ -604,7 +606,7 @@ local function publish_suffix(session, key, model, patch)
   local edit = patch.block_edit[1]
   if edit.start_block + edit.removed_blocks ~= patch.base_blocks or edit.removed_blocks > 1
     or patch.next_blocks <= patch.base_blocks or #patch.metadata_edit ~= #edit.inserted then return end
-  local source = session.projection.source
+  local source = session.block_view.source
   local first = source.sequence:position(id) + 1
   local tail = source.sequence:at(first + patch.base_blocks - 1)
   local offset = patch.base_blocks - 1
@@ -629,7 +631,7 @@ local function publish_suffix(session, key, model, patch)
     after[#after + 1] = { id = node.id, text = entry.text, metadata = entry.metadata }
   end
   if before[1].id ~= after[1].id then return end
-  require("forge.projection_region").replace(session, before, after, false, before[1].id, nil, continuing)
+  require("forge.view_region").replace(session, before, after, false, before[1].id, nil, continuing)
   model.region = nil
   for _, block in ipairs(after) do
     local entry = body.block[block.id]
@@ -647,12 +649,12 @@ end
 local function publish_file(session, key, model, expanded, fold_id, patch)
   local started = vim.uv.hrtime()
   local id = file_key(key)
-  local owner, body = session.projection, model.body
+  local owner, body = session.block_view, model.body
   if model.region and fold_id then
     local retained = model.region
     local previous = owner.choice[fold_id]
     owner.choice[fold_id] = not expanded
-    local ok, failure = pcall(require("forge.projection_region").replace, session, retained.blocks,
+    local ok, failure = pcall(require("forge.view_region").replace, session, retained.blocks,
       retained.blocks, false, id, retained.source, nil, retained.cache)
     if not ok then owner.choice[fold_id] = previous error(failure, 0) end
     session.publication_revision = session.publication_revision + 1
@@ -685,7 +687,7 @@ local function publish_file(session, key, model, expanded, fold_id, patch)
     fold_id = fold_id or id
     local previous_choice = owner.choice[fold_id]
     if expanded ~= nil then owner.choice[fold_id] = not expanded end
-    local ok, fragment, region_cache = pcall(require("forge.projection_region").replace, session, before, source.block, false, id)
+    local ok, fragment, region_cache = pcall(require("forge.view_region").replace, session, before, source.block, false, id)
     if not ok then owner.choice[fold_id] = previous_choice error(fragment, 0) end
     model.region = { source = fragment, blocks = source.block, cache = region_cache }
     for _, block in ipairs(before) do
@@ -733,8 +735,8 @@ local function adopt_prepared(session, prepared, initial)
   session.context_width = session.width
   local result
   if initial then
-    session.projection = initial.owner
-    result = buffer.apply_projected_snapshot(session, initial.visible, nil, nil, nil, initial.validated)
+    session.block_view = initial.owner
+    result = buffer.apply_buffer_snapshot(session, initial.visible, nil, nil, nil, initial.validated)
   else
     result = buffer.apply_snapshot(session, source)
   end
@@ -807,13 +809,13 @@ local function bulk_snapshot(session, snapshot, started, checkpoint)
   local formatted = elapsed(started)
   local source, entries, cache, regions = source_blocks(session, prepared)
   local buffer_started = vim.uv.hrtime()
-  local projection = require("forge.node_projection")
-  local owner = projection.new(buffer.fragment(source, true))
+  local block_view = require("forge.block_view")
+  local owner = block_view.new(buffer.fragment(source, true))
   owner.inline_removals = session.inline_removals
-  if session.projection then owner.choice = vim.tbl_extend("force", {}, session.projection.choice) end
-  local visible, mapping = projection.render(owner)
+  if session.block_view then owner.choice = vim.tbl_extend("force", {}, session.block_view.choice) end
+  local visible, mapping = block_view.render(owner)
   owner.blocks, owner.mapping = visible.block, mapping
-  local validated = buffer.prepare_projected_snapshot(session, visible)
+  local validated = buffer.prepare_buffer_snapshot(session, visible)
   local initial = { entries = entries, cache = cache, regions = regions, owner = owner,
     visible = visible, validated = validated }
   if anchors then
@@ -828,29 +830,29 @@ local function bulk_snapshot(session, snapshot, started, checkpoint)
   return prepared, initial, formatted, buffer_started
 end
 
----Validate a body before committing its file generation.
+---Validate a body before applying it to its file generation.
 ---@param session ForgeStatusReplica
----@param delivery table
+---@param body_page table
 ---@param value ForgeStatusFileRecord
 ---@param previous? ForgeStatusFileModel
 ---@return table
-function M.candidate(session, delivery, value, previous)
-  local id = delivery.file
+function M.candidate(session, body_page, value, previous)
+  local id = body_page.file
   assert(type(id) == "string" or value.id == id, "status update body file differs")
-  assert(delivery.document == session.document and delivery.generation == value.generation, "status update body generation differs")
+  assert(body_page.document == session.document and body_page.generation == value.generation, "status update body generation differs")
   local body = previous and previous.record.generation == value.generation and previous.body
-  local document = "body:" .. identity_text(id) .. ":" .. identity_text(delivery.generation)
-  if optional(delivery.snapshot) then
-    assert(delivery.snapshot.document == document, "status update body identity differs")
-    if not body or body.revision < delivery.snapshot.revision then body = buffer.fragment(delivery.snapshot) end
-  elseif optional(delivery.patch) then
-    assert(body and delivery.patch.document == document, "status update body patch has no base")
-    if body.revision < delivery.patch.next then
+  local document = "body:" .. identity_text(id) .. ":" .. identity_text(body_page.generation)
+  if optional(body_page.snapshot) then
+    assert(body_page.snapshot.document == document, "status update body identity differs")
+    if not body or body.revision < body_page.snapshot.revision then body = buffer.fragment(body_page.snapshot) end
+  elseif optional(body_page.patch) then
+    assert(body and body_page.patch.document == document, "status update body patch has no base")
+    if body.revision < body_page.patch.next then
       body = buffer.fork_fragment(body)
-      buffer.apply_fragment_patch(body, delivery.patch, buffer.prepare_fragment_patch(body, delivery.patch))
+      buffer.apply_fragment_patch(body, body_page.patch, buffer.prepare_fragment_patch(body, body_page.patch))
     end
   end
-  return { record = value, body = body, more = delivery.more == true,
+  return { record = value, body = body, more = body_page.more == true,
     count = previous and previous.record.generation == value.generation and previous.count or nil }
 end
 
@@ -861,7 +863,7 @@ end
 ---@return table?
 function M.apply_snapshot(session, snapshot, callback, candidates, origin)
   local started = vim.uv.hrtime()
-  if callback and not session.inventory and not session.projection and session.revision == nil then
+  if callback and not session.inventory and not session.block_view and session.revision == nil then
     local tick = vim.api.nvim_buf_get_changedtick(session.buffer)
     local revision = session.publication_revision
     local prepared, initial, formatted, buffer_started
@@ -874,15 +876,15 @@ function M.apply_snapshot(session, snapshot, callback, candidates, origin)
       if session.status == "Closed" then callback({ kind = "Closed" }) return end
       if session.publication_revision ~= revision then callback({ kind = "Superseded" }) return end
       if failure then callback(buffer.fail_apply(session, failure)) return end
-      local commit_started = vim.uv.hrtime()
+      local apply_started = vim.uv.hrtime()
       local ok, result = pcall(adopt, session, prepared, initial)
       if not ok then callback(buffer.fail_apply(session, result)) return end
-      local commit_us = elapsed(commit_started)
+      local apply_us = elapsed(apply_started)
       trace(session, "status.semantic.applied", { files = #snapshot.file, rows = session.row_count,
         elapsed_us = elapsed(started), formatting_us = formatted - prepared.index_us, index_us = prepared.index_us,
-        buffer_us = elapsed(buffer_started), work_us = math.floor(timing.work_ms * 1000) + commit_us,
+        buffer_us = elapsed(buffer_started), work_us = math.floor(timing.work_ms * 1000) + apply_us,
         callback_count = timing.slices + 1, longest_callback_us =
-          math.max(commit_us, math.floor(timing.maximum_ms * 1000)), commit_us = commit_us })
+          math.max(apply_us, math.floor(timing.maximum_ms * 1000)), commit_us = apply_us })
       callback(result)
     end)
     return
@@ -1031,22 +1033,22 @@ local function apply_updates(session, updates)
           for section in pairs(retired[record.path] or {}) do
             if section ~= record.section then moved = true end
           end
-          if moved and session.projection.choice[key] == false then
+          if moved and session.block_view.choice[key] == false then
             expanded[key] = true
-            session.projection.choice[key] = true
+            session.block_view.choice[key] = true
           end
         end
       end
     end
-    if session.status == "Applied" and session.projection and not filtered(session)
+    if session.status == "Applied" and session.block_view and not filtered(session)
       and (session.inventory.view.kind == "status" or (#updates == 1 and updates[1].origin
         and (updates[1].origin.action == "viewed" or updates[1].origin.action == "unviewed")))
       and session.presentation_regions and session.presentation_regions.tail_count then
       local inventory = require("forge.status_inventory")
       local candidates, main, bodies = {}, {}, {}
-      local function receive(delivery, value)
-        local id = delivery.file
-        candidates[id] = M.candidate(session, delivery, value, candidates[id] or session.file[id])
+      local function receive(body_page, value)
+        local id = body_page.file
+        candidates[id] = M.candidate(session, body_page, value, candidates[id] or session.file[id])
       end
       for _, update in ipairs(updates) do
         if update.document == session.document then main[#main + 1] = update
@@ -1057,8 +1059,8 @@ local function apply_updates(session, updates)
             owner.snapshot = delta_snapshot(owner.snapshot, update.delta)
             local records = {}
             for _, value in ipairs(owner.snapshot.file) do records[value.id] = value end
-            for _, delivery in ipairs(update.body) do
-              receive(history.delivery(session, delivery), assert(records[delivery.file], "body without comparison file"))
+            for _, body_page in ipairs(update.body) do
+              receive(history.namespace_body(session, body_page), assert(records[body_page.file], "body without comparison file"))
             end
           end
         end
@@ -1066,9 +1068,9 @@ local function apply_updates(session, updates)
       local delta, validated
       if #main == 1 and main[1].delta.next > previous_inventory.revision then
         delta = inventory.expand_moves(main[1].delta, function(id) return session.file[id] and session.file[id].record end)
-        for _, delivery in ipairs(main[1].body) do
-          assert(not bodies[delivery.file], "duplicate status body delivery")
-          bodies[delivery.file] = delivery
+        for _, body_page in ipairs(main[1].body) do
+          assert(not bodies[body_page.file], "duplicate status body response")
+          bodies[body_page.file] = body_page
         end
       else
         delta = inventory.combine(session, main, receive)
@@ -1085,7 +1087,7 @@ local function apply_updates(session, updates)
           plan.previous_children[#plan.previous_children + 1] = keys
         end
       end
-      for id, delivery in pairs(bodies) do receive(delivery, assert(plan.changed[id])) end
+      for id, body_page in pairs(bodies) do receive(body_page, assert(plan.changed[id])) end
       if #plan.bands == 0 and not next(candidates) and next(plan.removed) and not next(session.commit) and not session.render_folded then
         return M.apply_snapshot(session, plan.mini)
       end
@@ -1094,7 +1096,7 @@ local function apply_updates(session, updates)
         and not optional(delta.diff_view) then
         inventory.confirm(session, plan.confirmed)
         session.inventory = require("forge.status_inventory").snapshot(session, plan.fields)
-        session.revision, session.projection.source.revision = plan.fields.revision, plan.fields.revision
+        session.revision, session.block_view.source.revision = plan.fields.revision, plan.fields.revision
         session.publication_revision = session.publication_revision + 1
         return { kind = "Applied", revision = session.revision, edits = 0, metadata_edits = 0 }
       end
@@ -1120,11 +1122,11 @@ local function apply_updates(session, updates)
         else inventory = snapshot end
         local record = {}
         for _, value in ipairs(snapshot.file) do record[owner and history.file_key(owner, value.id) or value.id] = value end
-        for _, native_delivery in ipairs(update.body) do
-          local delivery = history.delivery(session, native_delivery)
-          local value = assert(record[delivery.file], "status update body has no file")
-          assert(delivery.generation == value.generation, "status update body generation differs")
-          file[delivery.file] = M.candidate(session, delivery, value, file[delivery.file])
+        for _, received_page in ipairs(update.body) do
+          local body_page = history.namespace_body(session, received_page)
+          local value = assert(record[body_page.file], "status update body has no file")
+          assert(body_page.generation == value.generation, "status update body generation differs")
+          file[body_page.file] = M.candidate(session, body_page, value, file[body_page.file])
         end
         adopted = adopted + 1
       end
@@ -1140,7 +1142,7 @@ local function apply_updates(session, updates)
     return result
   end)
   if not ok then
-    for key in pairs(expanded) do session.projection.choice[key] = false end
+    for key in pairs(expanded) do session.block_view.choice[key] = false end
     for owner, snapshot in pairs(previous_snapshot) do owner.snapshot = snapshot end
     if session.file == candidate_file then session.file = previous_file end
     return buffer.fail_apply(session, result)
@@ -1149,62 +1151,62 @@ local function apply_updates(session, updates)
 end
 
 ---@param session ForgeStatusReplica
----@param delivery table
+---@param body_page table
 ---@param expanded? boolean Reveal this generation in the same commit as its first body.
 ---@return table
-local function apply_body(session, delivery, expanded)
-  delivery = history.delivery(session, delivery)
-  if delivery.document ~= session.document or session.status ~= "Applied"
-    and not (session.status == "Desynchronized" and optional(delivery.snapshot)) then return { kind = "Discarded" } end
-  local model = session.file[delivery.file]
-  if not model or model.record.generation ~= delivery.generation then return { kind = "Discarded" } end
+local function apply_body(session, body_page, expanded)
+  body_page = history.namespace_body(session, body_page)
+  if body_page.document ~= session.document or session.status ~= "Applied"
+    and not (session.status == "Desynchronized" and optional(body_page.snapshot)) then return { kind = "Discarded" } end
+  local model = session.file[body_page.file]
+  if not model or model.record.generation ~= body_page.generation then return { kind = "Discarded" } end
   local ok, result = pcall(function()
     assert(vim.api.nvim_buf_get_changedtick(session.buffer) == session.changedtick, "status buffer was changed externally")
     local body = model.body
-    if optional(delivery.snapshot) then
-      assert(delivery.snapshot.document == "body:" .. identity_text(delivery.file) .. ":" .. identity_text(delivery.generation), "status body identity differs")
-      counter(delivery.snapshot.revision)
-      if session.status == "Applied" and body and body.revision >= delivery.snapshot.revision then return { kind = "Applied" } end
-      body = buffer.fragment(delivery.snapshot)
-    elseif optional(delivery.patch) then
-      local patch = delivery.patch
-      assert(patch.document == "body:" .. identity_text(delivery.file) .. ":" .. identity_text(delivery.generation), "status body identity differs")
+    if optional(body_page.snapshot) then
+      assert(body_page.snapshot.document == "body:" .. identity_text(body_page.file) .. ":" .. identity_text(body_page.generation), "status body identity differs")
+      counter(body_page.snapshot.revision)
+      if session.status == "Applied" and body and body.revision >= body_page.snapshot.revision then return { kind = "Applied" } end
+      body = buffer.fragment(body_page.snapshot)
+    elseif optional(body_page.patch) then
+      local patch = body_page.patch
+      assert(patch.document == "body:" .. identity_text(body_page.file) .. ":" .. identity_text(body_page.generation), "status body identity differs")
       assert(counter(patch.next) == counter(patch.base) + 1, "patch revision advance differs")
       if body and patch.next <= body.revision then return { kind = "Applied" } end
       if not body or patch.base ~= body.revision then
         assert(session.recover_body, "status body requires snapshot recovery")
         if not model.recovering then
           model.recovering = true
-          session.recover_body(delivery.file, delivery.generation)
+          session.recover_body(body_page.file, body_page.generation)
         end
         return { kind = "Recovering" }
       end
-      local prepared = buffer.prepare_fragment_patch(body, delivery.patch)
-      buffer.apply_fragment_patch(body, delivery.patch, prepared)
+      local prepared = buffer.prepare_fragment_patch(body, body_page.patch)
+      buffer.apply_fragment_patch(body, body_page.patch, prepared)
     else return { kind = "Applied" } end
-    model = vim.tbl_extend("force", {}, model, { body = body, more = delivery.more == true })
-    local record = optional(delivery.file_record)
+    model = vim.tbl_extend("force", {}, model, { body = body, more = body_page.more == true })
+    local record = optional(body_page.file_record)
     if record then
       assert(record.id == model.record.id and record.generation == model.record.generation
         and record.section == model.record.section and record.path == model.record.path, "body header identity differs")
       model.record = record
     end
-    model.header = file_header(model.record, body, delivery.file, model.display_path, session.width)
+    model.header = file_header(model.record, body, body_page.file, model.display_path, session.width)
     if record and model.owner then model.owner.snapshot.file[model.comparison_ordinal] = record end
     if file_local(session) then
-      local applied = publish_file(session, delivery.file, model, expanded, nil, optional(delivery.patch))
+      local applied = publish_file(session, body_page.file, model, expanded, nil, optional(body_page.patch))
       if record and model.ordinal and rawget(session.inventory, "file") then
         session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record
       end
       return applied
     end
-    session.file[delivery.file] = model
+    session.file[body_page.file] = model
     if record and model.ordinal then session.inventory.file[require("forge.status_inventory").rank(session, record.id)] = record end
     local prepared = prepare(session, session.inventory)
-    if expanded ~= nil and session.projection then
+    if expanded ~= nil and session.block_view then
       return require("forge.shared.diff_view").publish({
-        id = file_key(delivery.file), generation = delivery.generation, expanded = expanded, explicit = true,
-      }, session.projection, function() return adopt(session, prepared) end)
+        id = file_key(body_page.file), generation = body_page.generation, expanded = expanded, explicit = true,
+      }, session.block_view, function() return adopt(session, prepared) end)
     end
     return adopt(session, prepared)
   end)
@@ -1213,11 +1215,11 @@ local function apply_body(session, delivery, expanded)
     session.notice(tostring(result))
     if session.recover_body and not model.recovering then
       model.recovering = true
-      session.recover_body(delivery.file, delivery.generation)
+      session.recover_body(body_page.file, body_page.generation)
     end
     return { kind = "Desynchronized", diagnostic = tostring(result) }
   end
-  if optional(delivery.syntax_diagnostic) then session.notice(delivery.syntax_diagnostic) end
+  if optional(body_page.syntax_diagnostic) then session.notice(body_page.syntax_diagnostic) end
   return result
 end
 
@@ -1232,7 +1234,7 @@ function M.locate(session, row, column)
   local displayed = location.position.row
   local removal
   column, removal = require("forge.inline_removals").source(node.entry.metadata, displayed, column)
-  local relative = require("forge.node_projection").source_position(session, node.id,
+  local relative = require("forge.block_view").source_position(session, node.id,
     location.position).row
   local source = session.source_entry[node.id] or node.entry
   local semantic = source.location
@@ -1291,7 +1293,7 @@ function M.capture(session, view, action, selection)
     return nil, "Historical commit diffs are read-only"
   end
   assert(view.sequence < maximum, "input sequence exhausted")
-  view.sequence, view.cursor, view.effect = view.sequence + 1, cursor, {}
+  view.sequence, view.cursor, view.applied_actions = view.sequence + 1, cursor, {}
   return history.input(session, { document = session.document, revision = session.revision, view = view.id, sequence = view.sequence,
     action = action, location = location })
 end
@@ -1353,14 +1355,14 @@ end
 ---@param session ForgeStatusReplica
 function M.present_sidebar(session)
   local old = session.presentation_regions
-  if not old or not old.prefix_count or not session.projection or session.render_folded
+  if not old or not old.prefix_count or not session.block_view or session.render_folded
     or session.status ~= "Applied" or session.inventory.view.kind ~= "status" then
     return M.apply_snapshot(session, session.inventory)
   end
   local ok, failure = pcall(function()
     local started = vim.uv.hrtime()
     if old.tail_stale then
-      local sequence = session.projection.source.sequence
+      local sequence = session.block_view.source.sequence
       local first = session.root:at(session.root:count() - old.tail_count)
       old.tail = {}
       for i = sequence:position(first.id), sequence:count() - 1 do
@@ -1376,7 +1378,7 @@ function M.present_sidebar(session)
       local before, after = old[band], next_regions[band]
       if not vim.deep_equal(before, after) then
         local tail = band == "tail"
-        require("forge.projection_region").replace(session, before, after, tail)
+        require("forge.view_region").replace(session, before, after, tail)
         local count = tail and old.tail_count or old.prefix_count
         local first = tail and session.root:count() - count or 0
         local from = tail and prepared.tail_start or 1
@@ -1469,7 +1471,7 @@ function M.present_context(session, presentation)
       end
       if not changed and count == #leading then return end
       -- Annotation rows use their own physical coordinates. Recreate their
-      -- projection with the same logical prefix and tail indexes as open.
+      -- visible blocks with the same logical prefix and tail indexes as open.
       adopt(session, prepare(session, session.inventory))
     end)
     if not ok then buffer.fail_apply(session, failure) end
@@ -1487,20 +1489,20 @@ end
 
 ---@param session ForgeStatusReplica
 ---@param view ForgeInputView
----@param effect table
-function M.apply_effect(session, view, effect)
-  effect = history.effect(session, effect)
-  local location = effect.location
-  if location and effect.kind == "cursor" then
+---@param action table
+function M.apply_action(session, view, action)
+  action = history.rebase_action(session, action)
+  local location = action.location
+  if location and action.kind == "cursor" then
     if location.kind == "body" then
       local model = session.file[location.file]
       if not model or model.record.generation ~= location.generation or not model.body or model.body.revision ~= location.revision then return "Discarded" end
-      effect = vim.tbl_extend("force", effect, { block = location.block, position = location.position })
+      action = vim.tbl_extend("force", action, { block = location.block, position = location.position })
     elseif location.kind == "file" then
-      effect = vim.tbl_extend("force", effect, { block = file_key(location.id), position = { row = 0, column = 0 } })
+      action = vim.tbl_extend("force", action, { block = file_key(location.id), position = { row = 0, column = 0 } })
     else return "Discarded" end
   end
-  return require("forge.effects").apply(session, view, effect)
+  return require("forge.editor_actions").apply(session, view, action)
 end
 
 ---Open the enclosing folds and align the changed row to the invoking screen row.
@@ -1516,8 +1518,8 @@ function M.reveal_line(session, window, location, screen_row)
   local file = file_key(location.file)
   if not buffer.set_expansion(session, file, true) then return end
   if not session.sequence.node[location.block] then
-    local projection = session.projection
-    local sequence = projection.source.sequence
+    local view = session.block_view
+    local sequence = view.source.sequence
     if not sequence.node[location.block] then return end
     local _, target = sequence:position(location.block)
     target = target + location.position.row
@@ -1579,12 +1581,12 @@ function M.apply_updates(session, updates)
 end
 
 ---@param session ForgeStatusReplica
----@param delivery table
+---@param body_page table
 ---@param expanded? boolean
 ---@return table
-function M.apply_body(session, delivery, expanded)
-  return windows.transaction(session, function() return apply_body(session, delivery, expanded) end,
-    { body = delivery })
+function M.apply_body(session, body_page, expanded)
+  return windows.transaction(session, function() return apply_body(session, body_page, expanded) end,
+    { body = body_page })
 end
 
 return M

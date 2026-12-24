@@ -26,7 +26,7 @@ pub fn decode_compaction(
         metadata.success.ok_or_else(|| {
             crate::error::native_failure(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Protocol,
+                forge_provider_api::ProviderErrorKind::Protocol,
             )
         })?
     } else {
@@ -39,20 +39,20 @@ pub fn decode_compaction(
     .map_err(|_error| {
         crate::error::native_failure(
             forge_provider_api::ProviderOperation::TurnStart,
-            forge_provider_api::ProviderFailureKind::Protocol,
+            forge_provider_api::ProviderErrorKind::Protocol,
         )
     })?;
     if succeeded && result.error.is_some() {
         return Err(crate::error::native_failure(
             forge_provider_api::ProviderOperation::TurnStart,
-            forge_provider_api::ProviderFailureKind::Protocol,
+            forge_provider_api::ProviderErrorKind::Protocol,
         ));
     }
     if complete && !succeeded && result.error.is_none() {
         result.error = Some(
-            forge_provider_api::ProviderFailure::new(
+            forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::ThreadCompact,
-                forge_provider_api::ProviderFailureKind::Unknown,
+                forge_provider_api::ProviderErrorKind::Unknown,
             )
             .at_phase(
                 forge_provider_api::ProviderPhase::Observation,
@@ -62,17 +62,17 @@ pub fn decode_compaction(
     }
     if !complete {
         let mut context = CompactionContext {
-            conversation_tokens: result.conversation_tokens.take(),
+            message_tokens: result.message_tokens.take(),
             system_tokens: result.system_tokens.take(),
             tool_definitions_tokens: result.tool_definitions_tokens.take(),
             ..Default::default()
         };
         context.current_tokens = context
-            .conversation_tokens
+            .message_tokens
             .zip(context.system_tokens)
             .zip(context.tool_definitions_tokens)
-            .and_then(|((conversation, system), tools)| {
-                conversation.checked_add(system)?.checked_add(tools)
+            .and_then(|((thread, system), tools)| {
+                thread.checked_add(system)?.checked_add(tools)
             });
         result.context_tokens_before = context.current_tokens;
         result.before_context = Some(context);
@@ -94,10 +94,10 @@ pub fn decode_compaction(
             CompactionState::Failed
         },
         manual: metadata.custom_instructions.is_some(),
-        started_at_ms: (!complete).then_some(now),
-        completed_at_ms: complete.then_some(now),
+        started_at_ms: None,
+        completed_at_ms: None,
         result,
-    };
+    }.with_event_time(now);
     if let Some(previous) = previous.filter(|previous| previous.id == update.id) {
         if succeeded && update.result.summary_content.is_none() {
             update.result.summary_content = previous.result.summary_content.clone();
@@ -331,10 +331,10 @@ mod tests {
             ),
             ("failure", "Shell operation failed", None),
         ] {
-            let completion = crate::fixture::failed("call", code, Some(message), None);
+            let snapshot = crate::fixture::failed("call", code, Some(message), None);
             assert_eq!(
                 super::denial_reason(&crate::transport::wire::fields(&crate::test_peer::encode(
-                    completion
+                    snapshot
                 ))),
                 reason,
                 "{message}"

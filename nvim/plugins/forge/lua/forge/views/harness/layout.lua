@@ -388,7 +388,16 @@ end
 ---@param transcript_win integer
 ---@return boolean
 function M.at_tail(transcript_buf, transcript_win)
-  return vim.fn.line("w0", transcript_win) >= M.maximum_content_topline(transcript_buf, transcript_win)
+  local view = vim.api.nvim_win_call(transcript_win, vim.fn.winsaveview)
+  local height = vim.fn.winheight(transcript_win)
+  -- Exclude timestamps above the first line, then count only the ones still on screen.
+  local rows = vim.api.nvim_win_text_height(transcript_win, {
+    start_row = view.topline - 1,
+    start_vcol = view.skipcol,
+    end_row = vim.api.nvim_buf_line_count(transcript_buf) - 1,
+    max_height = height + 1,
+  })
+  return rows.all + view.topfill <= height
 end
 
 ---Reveal newly overflowing content while retaining blank space left by a shrinking tail.

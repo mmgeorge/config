@@ -105,7 +105,8 @@ impl CheckScope {
 /// Supplies shell source or a direct executable with resolved argument bindings.
 pub struct CheckOperation {
     /// Permit this custom command to change source before verification runs.
-    pub prepare: bool,
+    #[serde(rename = "prepare")]
+    pub edits_sources: bool,
     /// Shell source when args is absent, otherwise an executable name or path.
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,15 +118,6 @@ pub struct CheckOperation {
 }
 
 impl CheckOperation {
-    /// Derive the custom command's source contract from its configured preparation policy.
-    pub fn purpose(&self) -> super::CheckPurpose {
-        if self.prepare {
-            super::CheckPurpose::Prepare
-        } else {
-            super::CheckPurpose::Verify
-        }
-    }
-
     /// Renders the complete configured invocation for review and permission matching.
     pub fn display(&self) -> String {
         self.args.as_ref().map_or_else(
@@ -349,33 +341,31 @@ impl CheckConfig {
         Ok(())
     }
 
-    /// Orders the catalog by preparation, category priority, and explicit prerequisites.
+    /// Orders the catalog by source edits, category priority, and explicit prerequisites.
     ///
     /// Check IDs break priority ties. Missing or cyclic prerequisites are errors.
     pub fn order(&self) -> Result<Vec<usize>> {
-        self.order_preparing(
-            &self
+        self.order_edits_first(
+            self
                 .definitions
                 .iter()
                 .filter(|definition| {
                     definition
                         .runner
                         .command()
-                        .is_some_and(|operation| operation.prepare)
+                        .is_some_and(|operation| operation.edits_sources)
                 })
-                .map(|definition| definition.id.clone())
+                .map(|definition| definition.id.as_str())
                 .collect(),
         )
     }
 
-    /// Order this run's preparation commands and their prerequisites before unrelated verification.
-    ///
-    /// Include unselected catalog entries without promoting their preparation prerequisites.
-    /// Explicit dependencies precede category priority. Missing or cyclic prerequisites are errors.
-    pub fn order_preparing(&self, preparing: &BTreeSet<String>) -> Result<Vec<usize>> {
-        // Promote preparation prerequisites so unrelated verification cannot precede source edits.
-        let mut preparation: BTreeSet<_> = preparing.iter().map(String::as_str).collect();
-        let mut pending: Vec<_> = preparation.iter().copied().collect();
+    /// Place source edits and their prerequisites before independent read-only checks.
+    pub(super) fn order_edits_first<'config>(
+        &'config self,
+        mut edits: BTreeSet<&'config str>,
+    ) -> Result<Vec<usize>> {
+        let mut pending: Vec<_> = edits.iter().copied().collect();
         while let Some(id) = pending.pop() {
             let definition = self
                 .definitions
@@ -383,7 +373,7 @@ impl CheckConfig {
                 .find(|definition| definition.id == id)
                 .with_context(|| format!("missing check prerequisite: {id}"))?;
             for dependency in &definition.depends_on {
-                if preparation.insert(dependency.as_str()) {
+                if edits.insert(dependency.as_str()) {
                     pending.push(dependency.as_str());
                 }
             }
@@ -406,7 +396,7 @@ impl CheckConfig {
                 .min_by_key(|(_, definition)| {
                     let category = definition.category.priority();
                     (
-                        !preparation.contains(definition.id.as_str()),
+                        !edits.contains(definition.id.as_str()),
                         category,
                         definition.id.as_str(),
                     )
@@ -427,7 +417,7 @@ pub struct ConfigSnapshot {
     pub digest: String,
     pub config: CheckConfig,
     pub helper_digest: BTreeMap<String, String>,
-    /// Current explicit definitions as authored, independent of the supervisor's projection.
+    /// Current explicit definitions as authored, independent of the supervisor's view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit: Option<Vec<super::explicit::Definition>>,
 }
@@ -743,7 +733,7 @@ fn digest(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-/// Classify one admitted command as verification or source preparation.
+/// Classify one admitted command as verification or source edits.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckPurpose {
@@ -751,12 +741,13 @@ pub enum CheckPurpose {
     #[default]
     Verify,
     /// Permit source edits and retain the resulting inputs for later verification.
-    Prepare,
+    #[serde(rename = "prepare")]
+    Edit,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Separates command completion from interruption and execution prerequisites.
+/// Record a command's execution state.
 pub enum CheckState {
     Pending,
     Running,

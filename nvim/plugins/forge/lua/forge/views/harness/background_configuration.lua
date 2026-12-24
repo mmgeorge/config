@@ -5,7 +5,7 @@ local notifications = require("forge.infra.notifications")
 local model_options = require("forge.shared.prompt.model_options")
 
 ---@class ForgeBackgroundConfigurationOptions
----@field purpose? "commit" Use isolated generation selections instead of Background settings.
+---@field purpose? "utility" Use the models for one-shot text generation.
 ---@field models fun(provider: string, complete: fun(catalog?: ForgeBackgroundModelCatalog, failure?: string))
 ---@field host table
 ---@field current fun(): boolean
@@ -26,6 +26,7 @@ local model_options = require("forge.shared.prompt.model_options")
 ---@field pending boolean
 ---@field failure? string
 ---@field revision integer
+---@field field_prefix string
 
 --- Report whether a provider can run tool-free Background sessions.
 ---@param descriptor ForgeHarnessProviderConfig
@@ -38,8 +39,11 @@ end
 ---@param options ForgeBackgroundConfigurationOptions
 ---@return ForgeBackgroundConfiguration
 function BackgroundConfiguration.new(options)
-  return setmetatable({ options = options, pending = false, revision = 0, label = options.purpose == "commit" and "Utility" or "Background",
-    store = require(options.purpose == "commit" and "forge.integrations.commit_settings" or "forge.integrations.background_settings"),
+  local settings = require("forge.integrations.background_settings")
+  local utility = options.purpose == "utility"
+  return setmetatable({ options = options, pending = false, revision = 0, label = utility and "Utility" or "Background",
+    field_prefix = utility and "utility-" or "background-",
+    store = utility and settings.utility or settings.background,
   }, BackgroundConfiguration)
 end
 
@@ -63,7 +67,7 @@ function BackgroundConfiguration:provider()
   return self.snapshot and self.store.provider(self.snapshot)
 end
 
---- Prepare the selected provider's model fields before publishing the section.
+--- Load the selected provider's models for the settings view.
 ---@param complete fun()
 function BackgroundConfiguration:load_models(complete)
   local provider = self:provider()
@@ -119,9 +123,9 @@ function BackgroundConfiguration:fields()
   local catalog_disabled = disabled or not self.catalog and (self.failure or ("Loading " .. self.label .. " models")) or nil
   if self.catalog and #self.catalog.models == 0 then catalog_disabled = "The provider advertised no concrete models." end
   local fields = {
-    provider = { id = "background-provider", kind = "choice", label = "Provider",
+    provider = { id = self.field_prefix .. "provider", kind = "choice", label = "Provider",
       value = provider and model_options.provider_label(provider) or "Loading…", disabled_reason = disabled },
-    model = { id = "background-model", kind = "choice",
+    model = { id = self.field_prefix .. "model", kind = "choice",
       value = self.catalog and #self.catalog.models == 0 and "No concrete model"
         or model_options.label(self:model_list(), selected and selected.model),
       disabled_reason = catalog_disabled },
@@ -129,19 +133,17 @@ function BackgroundConfiguration:fields()
   local capability = self.catalog and self.catalog.capability or {}
   if selected and selected.thinking and capability.effort_selection ~= false
     and #model_options.reasoning_choices(self:descriptor()) > 0 then
-    fields.thinking = { id = "background-thinking", kind = "choice", label = "Thinking",
+    fields.thinking = { id = self.field_prefix .. "thinking", kind = "choice", label = "Thinking",
       value = selected.thinking, disabled_reason = catalog_disabled }
   end
-  if self.options.purpose == "commit" or #self:speed_values() > 1 or (capability.fast_mode or capability.ultrafast_mode)
+  local speeds = self:speed_values()
+  if self.options.purpose == "utility" or #speeds > 1 or (capability.fast_mode or capability.ultrafast_mode)
     and selected and selected.service_tier and selected.service_tier ~= "default" then
     local tier = selected and selected.service_tier or "default"
-    local value = vim.tbl_contains(self:speed_values(), tier) and tier or (tier .. " (unsupported)")
-    fields.speed = { id = "background-speed", kind = "choice", label = "Speed",
-      value = value, disabled_reason = catalog_disabled or (#self:speed_values() == 1
+    local value = vim.tbl_contains(speeds, tier) and tier or (tier .. " (unsupported)")
+    fields.speed = { id = self.field_prefix .. "speed", kind = "choice", label = "Speed",
+      value = value, disabled_reason = catalog_disabled or (#speeds == 1
         and tier == "default" and "This model only supports default speed" or nil) }
-  end
-  if self.options.purpose == "commit" then
-    for _, field in pairs(fields) do field.id = field.id:gsub("^background%-", "commit-") end
   end
   return fields
 end
@@ -196,7 +198,7 @@ function BackgroundConfiguration:save(preferences, back)
       if self.options.persisted then self.options.persisted(refresh) else refresh() end
     end)
   end
-  -- Main and both generation sections share a settings revision. Rebase this edit on
+  -- Main, Background and Utility share a settings revision. Rebase this edit on
   -- the current purpose settings before writing, preserving other fields changed elsewhere.
   self.store.request(nil, nil, function(current, failure)
     if not self.options.current() then return end
@@ -246,10 +248,7 @@ end
 function BackgroundConfiguration:change_provider(direction)
   local current = self:provider()
   local provider = model_options.cycle(model_options.providers(function(descriptor)
-    if self.options.purpose == "commit" then
-      return true
-    end
-    return supports_background(descriptor)
+    return self.options.purpose == "utility" or supports_background(descriptor)
   end, current), current, direction)
   if not provider or provider == current then return end
   local preferences = self:preferences()
@@ -277,23 +276,23 @@ end
 ---@param direction integer
 ---@return boolean handled
 function BackgroundConfiguration:change(id, direction)
-  if self.options.purpose == "commit" then id = id:gsub("^commit%-", "background-") end
-  if not id:match("^background%-") then return false end
+  if not vim.startswith(id, self.field_prefix) then return false end
+  local field = id:sub(#self.field_prefix + 1)
   if not self.snapshot or self.pending then return true end
   local model_list = self:model_list()
-  if id == "background-provider" then
+  if field == "provider" then
     self:change_provider(direction)
-  elseif id == "background-model" and model_list and #model_list > 0 then
+  elseif field == "model" and model_list and #model_list > 0 then
     local selected = self:model()
     local ids = vim.tbl_map(function(model) return model.id end, model_list)
     local model = model_options.find(model_list, model_options.cycle(ids, selected and selected.model, direction))
     self:select_model(model.id, model_options.thinking(model, model.selected_reasoning))
-  elseif id == "background-thinking" then
+  elseif field == "thinking" then
     local model = self:descriptor()
     local values = model_options.reasoning_choices(model)
     if #values == 0 then return true end
     self:select_model(model.id, model_options.cycle(values, self:model().thinking, direction))
-  elseif id == "background-speed" then
+  elseif field == "speed" then
     local values = self:speed_values()
     local preferences = self:preferences()
     local choice = preferences.models[self:provider()]
@@ -307,11 +306,11 @@ end
 ---@param id string
 ---@return boolean handled
 function BackgroundConfiguration:open(id)
-  if self.options.purpose == "commit" then id = id:gsub("^commit%-", "background-") end
-  if not id:match("^background%-") then return false end
+  if not vim.startswith(id, self.field_prefix) then return false end
+  local field = id:sub(#self.field_prefix + 1)
   if not self.snapshot or self.pending then return true end
-  if id == "background-provider" then return self:change(id, 1) end
-  if id == "background-model" then
+  if field == "provider" then return self:change(id, 1) end
+  if field == "model" then
     local model_list = self:model_list()
     if not model_list or #model_list == 0 then return true end
     local selected = self:model()
@@ -331,7 +330,7 @@ function BackgroundConfiguration:open(id)
       end })
     return true
   end
-  if id == "background-speed" then return self:change(id, 1) end
+  if field == "speed" then return self:change(id, 1) end
   local options = {}
   local model = self:descriptor()
   local selected = self:model()
@@ -340,8 +339,9 @@ function BackgroundConfiguration:open(id)
   local selected_index = 1
   for index, option in ipairs(options) do if selected and option.id == tostring(selected.thinking) then selected_index = index end end
   picker.close(false)
-  picker.open({ owner = "harness-" .. id, host = self.options.host,
-    page_list = { { id = id, title = self.label .. " thinking", option_list = options, selected_index = selected_index } },
+  picker.open({ owner = "harness-background-thinking", host = self.options.host,
+    page_list = { { id = "background-thinking", title = self.label .. " thinking", option_list = options,
+      selected_index = selected_index } },
     on_close = self.options.reopen, on_confirm = function(result)
       picker.close(false)
       self:select_model(model.id, result.option.id, true)

@@ -45,7 +45,7 @@ local function show(preview)
     local window = preview.window
     if preview.view then input.close(preview.view) end
     layout.configure_transcript_window(window)
-    preview.view = layout.open_transcript_view(preview.replica, window)
+    preview.view = layout.open_transcript_view(preview.transcript, window)
     vim.wo[window].winhighlight = "NormalFloat:Normal,FloatBorder:Normal"
     layout.attach_scroll_boundary(preview.buffer, window)
   end
@@ -53,8 +53,8 @@ local function show(preview)
   local content_height = vim.api.nvim_win_text_height(preview.window, { max_height = height + 1 }).all
   if content_height <= height then
     vim.api.nvim_win_call(preview.window, function()
-      local first = preview.replica.sequence:count() > 0 and preview.replica.sequence:at(0)
-      local fill = preview.replica.show_exchange_timestamps and first and first.entry.metadata.exchange_opened_at_ms and 1 or 0
+      local first = preview.transcript.sequence:count() > 0 and preview.transcript.sequence:at(0)
+      local fill = preview.transcript.show_exchange_timestamps and first and first.entry.metadata.exchange_opened_at_ms and 1 or 0
       vim.fn.winrestview({ lnum = 1, col = 0, curswant = 0, topline = 1, topfill = fill, skipcol = 0 })
     end)
   else
@@ -86,14 +86,14 @@ end
 ---@return table
 function SessionPreview.open(transcript_win, status_view)
   SessionPreview.close()
-  local replica = buffer.open("session-preview", { filetype = "ForgeHarness", source_projected = true,
+  local transcript = buffer.open("session-preview", { filetype = "ForgeHarness", source_layout = true,
     notice = function(diagnostic) notifications.error(diagnostic, "Session preview") end })
-  layout.configure_transcript_buffer(replica.buffer)
+  layout.configure_transcript_buffer(transcript.buffer)
   active = {
     status_view = status_view,
     transcript_win = transcript_win,
-    buffer = replica.buffer,
-    replica = replica,
+    buffer = transcript.buffer,
+    transcript = transcript,
   }
   return active
 end
@@ -107,7 +107,7 @@ local function apply_pending(preview)
   preview.applying = true
   local timing = pending.timing
   local apply_started = timing and perf.now()
-  buffer.apply_async(preview.replica, pending.snapshot, current, function(result)
+  buffer.apply_async(preview.transcript, pending.snapshot, current, function(result)
     preview.applying = false
     if active ~= preview then return end
     if preview.pending ~= pending then
@@ -121,7 +121,7 @@ local function apply_pending(preview)
     local render_started = timing and perf.now()
     preview.visible_height = pending.visible_height
     vim.b[preview.buffer].forge_transcript_guides = pending.snapshot.show_transcript_guides
-    require("forge.timestamps").set_visible(preview.replica, pending.snapshot.show_exchange_timestamps ~= false)
+    require("forge.timestamps").set_visible(preview.transcript, pending.snapshot.show_exchange_timestamps ~= false)
     if show(preview) and timing then
       local finished = perf.now()
       perf.event("harness", "session.preview.shown", { request_id = timing.request_id, session_id = timing.session_id,
@@ -174,7 +174,7 @@ function SessionPreview.close()
   active = nil
   if not preview then return end
   hide(preview)
-  buffer.close(preview.replica)
+  buffer.close(preview.transcript)
 end
 
 return SessionPreview

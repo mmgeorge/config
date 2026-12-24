@@ -24,7 +24,7 @@ pub enum CopilotError {
     #[error(transparent)]
     SessionId(#[from] forge_provider_api::provider_session_id::ProviderSessionIdError),
     #[error(transparent)]
-    Delivery(#[from] forge_provider_api::events::EventDeliveryError),
+    EventSend(#[from] forge_provider_api::events::EventSendError),
     #[error(transparent)]
     Lifecycle(#[from] forge_provider_api::lifecycle::LifecycleError),
     #[error("{0}")]

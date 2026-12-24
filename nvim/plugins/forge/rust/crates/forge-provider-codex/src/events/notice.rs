@@ -1,11 +1,11 @@
 //! Decode optional observations that carry no execution authority.
 
 use crate::transport::protocol::NativeMessage;
-use forge_provider_api::{ProviderFailureKind, ProviderNoticeSeverity};
+use forge_provider_api::{ProviderErrorKind, ProviderNoticeSeverity};
 use serde::Deserialize;
 
 pub(super) enum Notice {
-    Display(ProviderNoticeSeverity, ProviderFailureKind, String),
+    Display(ProviderNoticeSeverity, ProviderErrorKind, String),
     Rerouted { from_model: String, to_model: String },
     Status(Option<&'static str>),
     ReviewFinished(ReviewFinished),
@@ -118,8 +118,8 @@ pub(super) fn decode(message: &NativeMessage) -> Option<Notice> {
     Some(notice)
 }
 
-fn display_heading(method: &str) -> Option<(ProviderFailureKind, &'static str)> {
-    use ProviderFailureKind::{Authentication, Initialization, Policy, Runtime, Transport, Unknown};
+fn display_heading(method: &str) -> Option<(ProviderErrorKind, &'static str)> {
+    use ProviderErrorKind::{Authentication, Initialization, Policy, Runtime, Transport, Unknown};
     Some(match method {
         "warning" => (Unknown, "Codex reported a warning."),
         "configWarning" => (Initialization, "Codex reported a configuration warning."),
@@ -138,7 +138,7 @@ fn display_heading(method: &str) -> Option<(ProviderFailureKind, &'static str)> 
 
 fn display(
     method: &str,
-    category: ProviderFailureKind,
+    category: ProviderErrorKind,
     heading: &str,
     fields: DisplayFields,
 ) -> Notice {

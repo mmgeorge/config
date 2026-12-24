@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 /// Construct this adapter with the same declaration used for discovery.
 pub const REGISTRATION: ProviderDefinition = forge_provider_copilot_definition::definition(create);
 
-/// Construct the owner without starting a conversation.
+/// Construct the owner without starting a thread.
 fn create(
     launch: ProviderLaunch,
     runtime_root: PathBuf,

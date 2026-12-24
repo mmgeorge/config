@@ -84,7 +84,7 @@ pub struct ProviderFeature {
 /// Describe the adapter's verified process isolation before acquisition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderAllocation {
-    /// Allocate a native owner exclusively for the operation or conversation.
+    /// Allocate a native owner exclusively for the operation or thread.
     Dedicated,
     /// Share a native owner across compatible launches with independently collectable bindings.
     Shared,
@@ -165,7 +165,7 @@ impl<T: Clone> SharedModels<T> {
         }
     }
 
-    /// Populate an idle catalog from a conversation's initialization response.
+    /// Populate an idle catalog from a thread's initialization response.
     /// An existing discovery retains ownership even if its reply has not arrived yet.
     pub fn seed(&self, models: Vec<T>) {
         let _ = self.current.lock().unwrap().set(Ok(models));

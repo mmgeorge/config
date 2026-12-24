@@ -1,5 +1,5 @@
 use forge_provider_api::access::AccessPolicy;
-use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
 use serde::Serialize;
 
 /// Keep validated native isolation choices inside the Codex adapter.
@@ -22,7 +22,7 @@ pub struct CodexSecurity<'a> {
 
 impl<'a> CodexSecurity<'a> {
     /// Create native security settings without interpreting unknown values as a default.
-    pub fn new(access: &'a AccessPolicy) -> Result<Self, UnsupportedCapability> {
+    pub fn new(access: &'a AccessPolicy) -> Result<Self, UnsupportedCapabilityError> {
         let isolation = match access.isolation_mode.as_deref() {
             None => IsolationMode::Default,
             #[cfg(windows)]
@@ -31,7 +31,7 @@ impl<'a> CodexSecurity<'a> {
             Some("unelevated") => IsolationMode::Unelevated,
             #[cfg(windows)]
             Some("mxc") => IsolationMode::Mxc,
-            Some(_) => return Err(UnsupportedCapability(ProviderFeature::IsolationMode)),
+            Some(_) => return Err(UnsupportedCapabilityError(ProviderFeature::IsolationMode)),
         };
         Ok(Self { access, isolation })
     }

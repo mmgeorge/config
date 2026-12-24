@@ -85,7 +85,7 @@ impl PartialEq for SessionEvent {
 
 impl Eq for SessionEvent {}
 
-/// Borrow a validated session event with its durable delivery stamp.
+/// Borrow a validated session event with its publication sequence.
 #[derive(Serialize)]
 pub(crate) struct SessionPublication<'event> {
     session_id: &'event str,
@@ -112,7 +112,7 @@ pub struct RequestEvent {
     pub(crate) payload: Box<RawValue>,
 }
 
-/// Routes document updates independently of request completion and Harness sessions.
+/// Routes document updates independently of request responses and Harness sessions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentEvent {
@@ -227,7 +227,7 @@ impl Serialize for Message {
 }
 
 impl Request {
-    /// Strip routing metadata before the method owner validates its arguments.
+    /// Strip routing metadata before the method handler validates its arguments.
     pub fn take_command<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> serde_json::Result<Option<T>> {
@@ -238,7 +238,7 @@ impl Request {
             .transpose()
     }
 
-    /// Leave an explicitly supplied identity, including an invalid one, for owner validation.
+    /// Leave an explicitly supplied identity, including an invalid one, for handler validation.
     pub fn supply_operation_id(&mut self, id: &str) -> serde_json::Result<()> {
         let fields = self.params.as_object_mut().ok_or_else(|| {
             <serde_json::Error as serde::de::Error>::custom("command parameters must be an object")
@@ -260,7 +260,7 @@ impl Request {
         })
     }
 
-    /// Borrow the request while projecting a method-specific input.
+    /// Borrow the request while decoding a method-specific input.
     pub fn decode_params<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
         T::deserialize(&self.params)
     }
@@ -337,14 +337,14 @@ impl SessionEvent {
         Ok(())
     }
 
-    pub fn stamp_live_owner_epoch(&mut self, epoch: impl Serialize) -> serde_json::Result<()> {
+    pub fn stamp_live_epoch(&mut self, epoch: impl Serialize) -> serde_json::Result<()> {
         let encoded = serde_json::to_string(&epoch)?;
         self.payload = splice_object_field(&self.payload, "_live_owner_epoch", &encoded)?;
         Ok(())
     }
 
-    /// Stamp an owned delivery event with a validated object payload.
-    /// Retain the original producer content before assigning this delivery identity.
+    /// Stamp a session event with the next publication sequence.
+    /// Retain the original producer content before assigning the sequence.
     pub fn stamp_publication(&mut self, sequence: NonZeroU64) {
         let encoded = serde_json::to_string(&PublicationStamp { sequence })
             .expect("publication stamp is serializable");
@@ -375,6 +375,21 @@ impl Serialize for PublishedPayload<'_> {
 }
 
 impl ProtocolError {
+    /// Create an error without recovery metadata.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Attach typed recovery details to this error.
+    pub fn with_details(mut self, details: impl Serialize) -> serde_json::Result<Self> {
+        self.data = Some(serde_json::to_value(details)?);
+        Ok(self)
+    }
+
     /// Decode the recovery details associated with this error code.
     pub fn details<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
         self.data.as_ref().map(T::deserialize).transpose()
@@ -394,11 +409,7 @@ impl Response {
     pub fn failure(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             id,
-            outcome: Arc::new(Err(ProtocolError {
-                code: code.into(),
-                message: message.into(),
-                data: None,
-            })),
+            outcome: Arc::new(Err(ProtocolError::new(code, message))),
         }
     }
 
@@ -411,11 +422,7 @@ impl Response {
     ) -> serde_json::Result<Self> {
         Ok(Self {
             id,
-            outcome: Arc::new(Err(ProtocolError {
-                code: code.into(),
-                message: message.into(),
-                data: Some(serde_json::to_value(details)?),
-            })),
+            outcome: Arc::new(Err(ProtocolError::new(code, message).with_details(details)?)),
         })
     }
 

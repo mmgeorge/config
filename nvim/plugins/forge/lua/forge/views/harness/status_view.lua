@@ -38,7 +38,7 @@ local control_keys = require("forge.shared.keymaps").controls
 local StatusView = {}
 StatusView.__index = StatusView
 local position = require("forge.buffer_view")
-local replica = require("forge.buffer")
+local buffer_document = require("forge.buffer")
 local spinner = require("forge.render.spinner")
 local hint = require("forge.views.harness.status_hint")
 local command_line_redraw = require("forge.infra.command_line_redraw")
@@ -241,9 +241,9 @@ function StatusView:draw_animation(now)
     self.check_frame = circle
   end
   if content.clocks and #content.clocks > 0 then
-    local wall_now = replica.clock_now_ms()
+    local wall_now = buffer_document.clock_now_ms()
     for index, clock in ipairs(content.clocks) do
-      local label = replica.format_clock(clock, wall_now)
+      local label = buffer_document.format_clock(clock, wall_now)
       if label ~= self.clock_labels[index] then
         vim.api.nvim_buf_set_extmark(self.buffer, self.clock_namespace, clock.row + self.leading_rows, clock.column, {
           id = index,

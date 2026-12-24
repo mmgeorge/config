@@ -2,15 +2,15 @@ local decorations = require("forge.decorations")
 local M = {}
 
 ---Paint native source spans on source rows only. A comment can interrupt a multi-line span.
-function M.source(buffer, namespace, source, projection)
+function M.source(buffer, namespace, source, layout)
   vim.api.nvim_buf_clear_namespace(buffer, namespace, 0, -1)
-  for _, record in ipairs(projection.source_record_list) do
+  for _, record in ipairs(layout.source_record_list) do
     local row = source[record.source_index]
     local metadata = row.metadata or {}
     for _, decoration in ipairs(metadata.decoration or {}) do
-      local projected, padding = decorations.project_row(decoration, row.position.row, record.row, #row.text, row.display_indent)
-      if projected then
-        vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, projected.column, projected.options)
+      local mark, padding = decorations.build_row_mark(decoration, row.position.row, record.row, #row.text, row.display_indent)
+      if mark then
+        vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, mark.column, mark.options)
       end
       if padding then
         vim.api.nvim_buf_set_extmark(buffer, namespace, record.row, padding.column, padding.options)

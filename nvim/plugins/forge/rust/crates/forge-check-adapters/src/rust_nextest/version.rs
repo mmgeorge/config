@@ -42,7 +42,7 @@ impl NextestVersion {
 mod tests {
     use super::*;
 
-    /// Pin support to observed native output and name rejected versions in actionable errors.
+    /// Check the installed version and identify unsupported versions in errors.
     #[test]
     fn recorded_version_and_unsupported_versions() {
         let version = NextestVersion::parse(include_str!("fixtures/version.stdout")).unwrap();

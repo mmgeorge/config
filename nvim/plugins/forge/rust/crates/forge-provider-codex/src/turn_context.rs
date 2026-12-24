@@ -3,7 +3,7 @@
 //! Codex keeps the developer instructions sent at thread start or resume, and its
 //! collaboration-mode state prefers the model catalog's built-in mode text over the
 //! `developer_instructions` a `turn/start` supplies. Harness therefore sends only the context
-//! sections that changed since the conversation last accepted them, together with the input's
+//! sections that changed since the thread last accepted them, together with the input's
 //! note, as one `<forge>` block, and the adapter appends it as a developer message with
 //! `thread/inject_items` before the turn starts. Harness owns which sections are pending; this
 //! adapter owns only the native mechanics.
@@ -51,7 +51,7 @@ pub(super) const ROLLBACK_NOTE: &str = "[Forge: the user rolled the conversation
 
 /// Remember whether the native runtime accepts developer-message injection.
 #[derive(Debug, Default)]
-pub(super) enum TurnContextDelivery {
+pub(super) enum ContextInjection {
     /// The runtime accepted injection, or has not been asked yet.
     #[default]
     Supported,
@@ -59,14 +59,14 @@ pub(super) enum TurnContextDelivery {
     Unsupported,
 }
 
-impl TurnContextDelivery {
+impl ContextInjection {
     /// Append each text to `thread` as one developer message.
     ///
     /// `before_write` runs once, immediately before the native write, so the caller can record
     /// that history may now exist. Nothing is written when `texts` is empty. The result is
     /// `false` when the runtime lacks the method, in which case the caller must place the context
     /// in the user input instead. Any other failure is returned unchanged.
-    pub(super) async fn deliver(
+    pub(super) async fn inject(
         &mut self,
         rpc: &NativeRpc,
         thread: &ProviderSessionId,
@@ -106,9 +106,9 @@ impl TurnContextDelivery {
             MethodReply::LegacyUsageParameters
             | MethodReply::InvalidUsageThread
             | MethodReply::UsageUnavailable => {
-                return Err(forge_provider_api::ProviderFailure::new(
+                return Err(forge_provider_api::ProviderOperationError::new(
                     ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Protocol,
+                    forge_provider_api::ProviderErrorKind::Protocol,
                 )
                 .into());
             }

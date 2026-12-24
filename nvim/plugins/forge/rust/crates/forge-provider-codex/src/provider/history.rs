@@ -5,9 +5,9 @@ use super::input::native_input_id;
 use super::turn::collect_settled_execution;
 use crate::error::failure;
 use crate::transport::requests;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Deserialize;
 
@@ -27,7 +27,7 @@ impl CodexProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         if self
@@ -38,7 +38,7 @@ impl CodexProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         let pending = self
@@ -52,7 +52,7 @@ impl CodexProvider {
             if pending.history.lock().await.as_ref() == Some(history) {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::ResourceConflict,
+                    ProviderErrorKind::ResourceConflict,
                 ));
             }
         }
@@ -76,7 +76,7 @@ impl CodexProvider {
         session.check_input_admission(OPERATION)?;
         collect_settled_execution(&session).await?;
         if session.active.lock().await.is_some() {
-            return Err(failure(OPERATION, ProviderFailureKind::ExecutionActive));
+            return Err(failure(OPERATION, ProviderErrorKind::ExecutionActive));
         }
         let thread_id = session.history_id().as_str().to_owned();
         let rpc = session.rpc.lock().await;
@@ -99,13 +99,13 @@ impl CodexProvider {
             )
             .await?;
         let history = history.map_err(|source| {
-            failure(OPERATION, ProviderFailureKind::Protocol).with_source(source)
+            failure(OPERATION, ProviderErrorKind::Protocol).with_source(source)
         })?;
         let turns = turn_ids(history);
         let retained = match &request.after {
             Some(checkpoint) => match turns.iter().position(|id| id == checkpoint.as_str()) {
                 Some(index) => index + 1,
-                None => return Err(failure(OPERATION, ProviderFailureKind::Rejected)),
+                None => return Err(failure(OPERATION, ProviderErrorKind::Rejected)),
             },
             None => 0,
         };
@@ -138,11 +138,11 @@ impl CodexProvider {
             )
             .await?;
         let history = history.map_err(|source| {
-            failure(OPERATION, ProviderFailureKind::Protocol).with_source(source)
+            failure(OPERATION, ProviderErrorKind::Protocol).with_source(source)
         })?;
         if turn_ids(history).as_slice() != &turns[..retained] {
             return Err(ProviderError::from(
-                ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol).at_phase(
+                ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol).at_phase(
                     forge_provider_api::ProviderPhase::Observation,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
@@ -159,7 +159,7 @@ impl CodexProvider {
             .turn_context
             .lock()
             .await
-            .deliver(&rpc, &session.history_id(), &note, || {})
+            .inject(&rpc, &session.history_id(), &note, || {})
             .await;
         if let Ok(true) = delivered {}
         Ok(())
@@ -168,10 +168,10 @@ impl CodexProvider {
 
 /// Tell a resume that failed because Codex holds nothing for the thread from every other failure.
 ///
-/// Only this failure is answered by starting a new thread: Codex has no conversation to lose.
-pub(crate) fn lacks_saved_conversation(error: &ProviderError) -> bool {
+/// Only this failure is answered by starting a new thread: Codex has no saved thread to lose.
+pub(crate) fn lacks_saved_thread(error: &ProviderError) -> bool {
     matches!(error, ProviderError::Failure { failure, .. }
-        if failure.kind() == ProviderFailureKind::SessionMissing)
+        if failure.kind() == ProviderErrorKind::SessionMissing)
 }
 
 /// Only a new thread with no possibly dispatched input may replace its unpersisted native identity.

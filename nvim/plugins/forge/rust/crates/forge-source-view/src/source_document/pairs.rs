@@ -1,6 +1,6 @@
 use crate::error::{Context, Result, ensure};
 use forge_diff::source::DocumentPair;
-use forge_diff_view::saved_projection::SavedDiffProjection;
+use forge_diff_view::saved_diff::SavedDiffView;
 use forge_syntax::source::{Representation, SourceVersion};
 use std::{
     collections::BTreeSet,
@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn load(root: &Path, hide_rename_references: bool) -> Result<SavedDiffProjection> {
+pub(super) fn load(root: &Path, hide_rename_references: bool) -> Result<SavedDiffView> {
     let mut directories = vec![PathBuf::new()];
     let mut files = BTreeSet::new();
     while let Some(directory) = directories.pop() {
@@ -64,7 +64,7 @@ pub(super) fn load(root: &Path, hide_rename_references: bool) -> Result<SavedDif
         ));
     }
     ensure!(!pairs.is_empty(), "No before and after pairs under {}", root.display());
-    Ok(SavedDiffProjection::from_pairs(pairs, hide_rename_references))
+    Ok(SavedDiffView::from_pairs(pairs, hide_rename_references))
 }
 
 fn read(path: &Path) -> Result<SourceVersion> {

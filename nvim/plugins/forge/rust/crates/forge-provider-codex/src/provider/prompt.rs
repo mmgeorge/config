@@ -9,9 +9,9 @@ use super::configure::{resolve_model, validate_model_selection};
 use super::input::{
     interrupt_and_fence, joined, native_input_id, record_receipt_failure, user_text,
 };
-use super::recovery::delivery_token;
+use super::recovery::input_recovery_token;
 use super::session::{
-    ActiveExecution, AdmittingInput, CodexBinding, TurnReply, TurnReplyModel, resolve_native_model,
+    ActiveInvocation, AdmittingInput, CodexBinding, TurnReply, TurnReplyModel, resolve_native_model,
 };
 use super::turn::{
     CodexTurnDriver, NativeTurnAddress, NativeTurnId, NoticeParameters, collect_finished_execution,
@@ -23,7 +23,7 @@ use crate::transport::protocol::NativeMessage;
 use crate::transport::requests;
 use crate::transport::rpc::PendingRequest;
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::input::PromptInput;
 use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
@@ -46,24 +46,10 @@ impl CodexProvider {
         if session.stream.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
-        if request.scope.thread_id != session.owner
-            || request.receipt.id() != &request.submission_id
-            || request.receipt.attempt_id()? != request.attempt_id
-            || !request.dispatch.matches(
-                binding,
-                &request.scope,
-                &request.submission_id,
-                &request.attempt_id,
-            )
-        {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
-            ));
-        }
+        forge_provider_runtime::prompt::validate_binding(&request, binding, &session.owner)?;
         validate_model_selection(&request.configuration.model)?;
         let security = CodexSecurity::new(&request.configuration.access)?;
         if session.isolated
@@ -81,12 +67,12 @@ impl CodexProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         let _admission = tokio::select! {
             biased;
-            () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("preparation cancellation is sticky")),
+            () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
             admission = session.admission.lock() => admission,
         };
         pending.check_admission(ProviderOperation::TurnStart)?;
@@ -97,7 +83,7 @@ impl CodexProvider {
         if active.is_some() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         let admitting = Arc::new(AdmittingInput {
@@ -112,7 +98,7 @@ impl CodexProvider {
         stop_background_reader(&session).await?;
         tokio::select! {
             biased;
-            () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("preparation cancellation is sticky")),
+            () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
             result = request.turn_control.before_send(&request.scope) => result?,
         }
         session
@@ -175,7 +161,7 @@ impl CodexProvider {
         )
         .await?;
         drop(rpc);
-        // Harness tracks which standing sections the conversation already accepted, so the
+        // Harness tracks which standing sections the thread already accepted, so the
         // developer message is empty when nothing changed and the input has no instructions.
         let developer = Some(blocks.lead)
             .filter(|block| !block.is_empty())
@@ -186,7 +172,7 @@ impl CodexProvider {
         let mut turn_context = session.turn_context.lock().await;
         let injected = unless_cancelled(
             pending,
-            turn_context.deliver(&rpc, &thread_id, &developer, || {
+            turn_context.inject(&rpc, &thread_id, &developer, || {
                 // An injection persists native history, so the thread can no longer be
                 // replaced as unused even if the turn never starts.
                 session.history.lock_unpoisoned().establish();
@@ -208,7 +194,7 @@ impl CodexProvider {
         if native_agents && !model.supports_v2 {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         let params = requests::StartTurn::new(
@@ -227,7 +213,7 @@ impl CodexProvider {
             .as_ref()
             .filter(|confirmation| confirmation.model_id.as_str() == model.model)
             .cloned();
-        let token = delivery_token(
+        let token = input_recovery_token(
             &session,
             &request.submission_id,
             &request.attempt_id,
@@ -246,7 +232,7 @@ impl CodexProvider {
         }
         session.history.lock_unpoisoned().establish();
         admitting.native_may_exist.store(true, Ordering::Release);
-        let route_candidates = session.rpc.lock().await.route_candidates();
+        let early_events = session.rpc.lock().await.buffer_thread_events();
         let pending_request = match session
             .rpc
             .lock()
@@ -269,7 +255,7 @@ impl CodexProvider {
                 return Err(record_receipt_failure(request.receipt.clone(), error).await);
             }
         };
-        request.dispatch.confirm();
+        request.send.confirm();
         let request = Arc::new(request);
         let NativeAdmission {
             turn_id,
@@ -280,7 +266,7 @@ impl CodexProvider {
         } = match await_admission(&session, &request, pending_request).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                if matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderFailureKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+                if matches!(&error, ProviderError::Failure { failure, .. } if failure.kind() == ProviderErrorKind::Rejected && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
                 {
                     admitting.native_may_exist.store(false, Ordering::Release);
                     request
@@ -293,7 +279,7 @@ impl CodexProvider {
                 return Err(record_receipt_failure(request.receipt.clone(), error).await);
             }
         };
-        let accepted_token = match delivery_token(
+        let accepted_token = match input_recovery_token(
             &session,
             &request.submission_id,
             &request.attempt_id,
@@ -339,7 +325,7 @@ impl CodexProvider {
         let (turn_updates, _) = watch::channel(Some(turn_id.clone()));
         let submissions = Arc::new(Mutex::new(request.input_coverage()));
         let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
-        let active_execution = ActiveExecution {
+        let active_invocation = ActiveInvocation {
             scope: request.scope.clone(),
             native_turn_id: turn_id,
             turn_updates,
@@ -348,14 +334,13 @@ impl CodexProvider {
             task: None,
             cleanup_errors: cleanup_errors.clone(),
         };
-        *active = Some(active_execution);
+        *active = Some(active_invocation);
         let accepted_submission_id = request.submission_id.clone();
-        let dispatched = request.dispatch.clone();
         let task = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
             Arc::new(CodexTurnDriver {
                 session: session.clone(),
                 started_at_ms: native_started_at_ms,
-                route_candidates: Mutex::new(route_candidates),
+                early_events: Mutex::new(early_events),
                 native_confirmation,
                 admission_model,
                 invalid_model,
@@ -389,7 +374,6 @@ impl CodexProvider {
             ),
         );
         started.started().await?;
-        dispatched.confirm();
         Ok(InputAcceptance {
             submission_id: accepted_submission_id,
         })
@@ -436,7 +420,7 @@ impl CodexProvider {
                         // background work before publishing no-future-registration to cancel.
                         let restored = match start_background_reader(&session).await {
                             Ok(Some(start)) => start.send(()).map_err(|_| {
-                                failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                                failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                                     .with_source(crate::error::CodexError::ProtocolInvariant(
                                         "background reader start receiver was dropped",
                                     ))
@@ -448,7 +432,7 @@ impl CodexProvider {
                             let restore_error = invalidate_background_observer(
                                 &session,
                                 restore_error,
-                                forge_provider_api::ExecutionFault::CompletionUnconfirmed,
+                                forge_provider_api::ExecutionError::ResultUnconfirmed,
                             )
                             .await;
                             result = Err(combine_primary(error.clone(), restore_error));
@@ -483,9 +467,9 @@ impl CodexProvider {
     }
 }
 
-/// Await one turn-start preparation request unless the input's cancellation arrives first.
+/// Read model and skill metadata or send thread context until the input is cancelled.
 ///
-/// Before `turn/start`, preparation asks the runtime for its model list, resolves skill paths,
+/// Before `turn/start`, the adapter asks the runtime for its model list, resolves skill paths,
 /// and injects the turn's context items. A loaded runtime can take many seconds to answer, and
 /// `cancel_invocation` waits for the preparing input to finish, so an unraced request held a
 /// cancelled turn's stop until the runtime answered. No `turn/start` has been written while these
@@ -499,12 +483,12 @@ async fn unless_cancelled<Output>(
         biased;
         () = pending.cancelled() => Err(pending
             .check_admission(ProviderOperation::TurnStart)
-            .expect_err("preparation cancellation is sticky")),
+            .expect_err("input admission cancellation is sticky")),
         result = request => result,
     }
 }
 
-/// Preserve positively observed start identity and model metadata independently of receipt persistence.
+/// Preserve confirmed native start identity and model metadata independently of receipt persistence.
 struct NativeAdmission {
     turn_id: String,
     initial_messages: Vec<NativeMessage>,
@@ -529,9 +513,9 @@ async fn await_admission(
         tokio::select! {
             result = &mut response => {
                 let result = result?;
-                let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(source))?;
+                let result = result.map_err(|source| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source))?;
                 let (nested_id, nested_model) = result.turn.map(|turn| (turn.id, turn.model)).unwrap_or_default();
-                let turn_id = result.turn_id.or(nested_id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+                let turn_id = result.turn_id.or(nested_id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?;
                 let (model, invalid_model) = admitted_model([nested_model, result.model]);
                 return Ok(NativeAdmission { turn_id, initial_messages, model, invalid_model, started_at_ms: now_ms() });
             }

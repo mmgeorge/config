@@ -1,23 +1,27 @@
 pub mod context;
 pub mod timing;
-use forge_thread_identity::ScopeOwner;
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use forge_provider_api::usage::TokenUsage;
-use forge_provider_api::{TurnAddress, TurnResult, TurnUsageReport, UsageReportError};
+use forge_provider_api::{
+    ProviderChangeSet, TurnAddress, TurnResult, TurnUsageReport, UsageReportError,
+};
+
+use crate::change::{authoring_change, replay::ReportedEdits};
 
 mod answer;
 mod usage;
 #[cfg(test)]
 use usage::usage_totals;
 pub use usage::{
-    AccountingFingerprint, ThreadUsageBaseline, UsageBreakdown, UsageCompletion, UsageMeasurements,
+    AccountingFingerprint, ThreadUsageBaseline, UsageBreakdown, TurnUsageUpdate, UsageMeasurements,
     UsageMutation,
 };
 use usage::{TurnDuration, UsageSample, cumulative_increment, merge_call_report};
@@ -26,19 +30,20 @@ mod ledger;
 mod tests;
 use ledger::{AccountingChange, AccountingIndex, UsageChanges};
 
-/// Retain canonical accounting and the union of observed non-model activity intervals.
+/// Retain canonical accounting and the union of non-model activity intervals.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "StoredExchangeMetrics")]
 pub struct ExchangeMetrics {
-    /// Lower bound on active execution time observed before a runtime interruption.
-    pub observed_elapsed_ms: u64,
-    /// Identified model calls observed through canonical accounting reports.
+    /// Accumulated active time, a lower bound after a runtime interruption.
+    #[serde(rename = "observed_elapsed_ms")]
+    pub elapsed_ms: u64,
+    /// Model calls identified in accounting reports.
     pub request_count: u64,
     /// Accumulated tool, approval, and delegated wait occupancy in active execution milliseconds.
     pub blocked_duration_ms: u64,
     /// Active elapsed coordinate at which overlapping blocked activity began.
     pub blocked_started_ms: Option<u64>,
-    /// Whether all observed tool completions had a corresponding start.
+    /// Whether every finished tool had a corresponding start.
     pub timing_complete: bool,
     /// Tool-only wall time, counting concurrent calls once.
     pub tool_duration_ms: u64,
@@ -59,28 +64,25 @@ pub struct ExchangeMetrics {
     /// Direct child measurements prepared by the owner for the terminal summary.
     #[serde(skip)]
     pub agent_totals: Option<Box<crate::agent::AgentTotals>>,
-    /// Native children closed without a completion result.
+    /// Native children closed without a result.
     pub agent_closed_count: Option<u64>,
     /// Native children whose outcome could not be confirmed.
     pub agent_incomplete_count: Option<u64>,
-    /// Revision of this exchange's observed child list.
+    /// Revision of this exchange's child list.
     pub agent_revision: u64,
-    /// Whether the observed children contributed plan-authoring edits.
+    /// Whether children contributed plan-authoring edits.
     #[serde(skip)]
     pub agent_has_plan_edits: bool,
     /// Plan and interaction question counts captured before settlement.
-    /// The workflow controller contributes its own counts under the closing writer lease.
+    /// The session adds task questions while closing the exchange.
     #[serde(skip)]
     pub question_counts: Option<crate::question::QuestionCounts>,
     /// Final comparison published atomically with the closing checkpoint.
     #[serde(skip)]
     pub reported_edits: Option<std::sync::Arc<crate::change::replay::ReportedEdits>>,
-    /// Shared with the root's resident clones while child and host writes arrive.
+    /// Shared edits while child and host writes arrive.
     #[serde(skip)]
     pub live_edits: Option<LiveEdits>,
-    /// Latest revision of plan operations published to the timeline replica.
-    #[serde(skip)]
-    pub projected_plan_edit_revision: Option<usize>,
     /// Context measured by this exchange's running turns, for the live heading. A settled
     /// exchange shows its saved summary instead.
     #[serde(skip)]
@@ -103,10 +105,10 @@ pub struct ExchangeMetrics {
 }
 
 impl PartialEq for ExchangeMetrics {
-    /// Compare published fields independently of resident state.
+    /// Compare serialized fields without comparing indexes.
     fn eq(&self, other: &Self) -> bool {
         let Self {
-            observed_elapsed_ms,
+            elapsed_ms,
             request_count,
             blocked_duration_ms,
             blocked_started_ms,
@@ -125,7 +127,6 @@ impl PartialEq for ExchangeMetrics {
             question_counts: _,
             reported_edits: _,
             live_edits: _,
-            projected_plan_edit_revision: _,
             context: _,
             tool,
             blocker,
@@ -137,7 +138,7 @@ impl PartialEq for ExchangeMetrics {
             completed_timing,
             usage_baseline,
         } = self;
-        *observed_elapsed_ms == other.observed_elapsed_ms
+        *elapsed_ms == other.elapsed_ms
             && *request_count == other.request_count
             && *blocked_duration_ms == other.blocked_duration_ms
             && *blocked_started_ms == other.blocked_started_ms
@@ -156,7 +157,7 @@ impl PartialEq for ExchangeMetrics {
 
 /// Retain the activity clocks and blockers for a failed settlement.
 pub(super) struct ActivityBeforeSettlement {
-    observed_elapsed_ms: u64,
+    elapsed_ms: u64,
     blocked_duration_ms: u64,
     blocked_started_ms: Option<u64>,
     tool_duration_ms: u64,
@@ -164,31 +165,6 @@ pub(super) struct ActivityBeforeSettlement {
     user_wait_resume: bool,
     tool: BTreeSet<String>,
     blocker: BTreeSet<String>,
-}
-
-/// Retain one tool's occupancy memberships and their scalar timing coordinates.
-#[derive(Debug)]
-pub struct ToolTimingPredecessor {
-    id: String,
-    tool: bool,
-    blocker: bool,
-    observed_elapsed_ms: u64,
-    blocked_duration_ms: u64,
-    blocked_started_ms: Option<u64>,
-    tool_duration_ms: u64,
-    tool_started_ms: Option<u64>,
-    timing_complete: bool,
-}
-
-/// Retain an addressed blocker and the occupancy coordinates it can change.
-#[derive(Clone, Copy)]
-pub struct WaitBlockerState {
-    pub waiting: bool,
-    pub elapsed_ms: u64,
-    pub blocked_duration_ms: u64,
-    pub blocked_started_ms: Option<u64>,
-    pub blocker_count: usize,
-    pub user_wait_resume: bool,
 }
 
 /// The tool clock and completeness needed to draw a live duration.
@@ -214,7 +190,8 @@ impl ToolTiming {
 #[derive(Deserialize)]
 #[serde(default)]
 struct StoredExchangeMetrics {
-    observed_elapsed_ms: u64,
+    #[serde(rename = "observed_elapsed_ms")]
+    elapsed_ms: u64,
     request_count: u64,
     blocked_duration_ms: u64,
     blocked_started_ms: Option<u64>,
@@ -234,7 +211,7 @@ impl Default for StoredExchangeMetrics {
     /// Create empty persisted metrics with complete timing until native evidence says otherwise.
     fn default() -> Self {
         Self {
-            observed_elapsed_ms: 0,
+            elapsed_ms: 0,
             request_count: 0,
             blocked_duration_ms: 0,
             blocked_started_ms: None,
@@ -258,7 +235,7 @@ impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
     /// Revalidate report ownership and complementary evidence before exposing restored aggregates.
     fn try_from(stored: StoredExchangeMetrics) -> Result<Self, Self::Error> {
         let StoredExchangeMetrics {
-            observed_elapsed_ms,
+            elapsed_ms,
             request_count: _,
             blocked_duration_ms,
             blocked_started_ms,
@@ -276,7 +253,7 @@ impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
         let accounting = AccountingIndex::new(&usage_baseline);
         let accounting_fingerprint = Self::baseline_fingerprint(&usage_baseline);
         let mut metrics = Self {
-            observed_elapsed_ms,
+            elapsed_ms,
             request_count: 0,
             blocked_duration_ms,
             blocked_started_ms,
@@ -306,7 +283,7 @@ impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
         metrics.accounting.commit(change, None);
         for timing in completed_timing {
             metrics.validate_address(&timing.address)?;
-            if let Some(existing) = metrics.accounting.completion(&timing.address) {
+            if let Some(existing) = metrics.accounting.settled_turn_duration(&timing.address) {
                 if existing != timing.reported_duration_ms {
                     return Err(UsageReportError::MeasurementConflict);
                 }
@@ -314,7 +291,7 @@ impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
                 metrics
                     .accounting
                     .commit(AccountingChange::default(), Some(&timing));
-                metrics.remember_completion(timing);
+                metrics.record_turn_duration(timing);
             }
         }
         metrics.refresh_accounting();
@@ -353,48 +330,101 @@ impl UserWait {
     }
 }
 
-/// Only the latest ordered reconstruction is needed for a full reprojection.
+/// Share ordered edit results between the exchange, workers and open views.
 #[derive(Clone, Debug, Default)]
-pub struct LiveEdits(std::sync::Arc<LiveEditResults>);
+pub struct LiveEdits(Arc<Mutex<LiveEditResults>>);
 
 #[derive(Debug, Default)]
 struct LiveEditResults {
-    workspace: std::sync::Mutex<Option<std::sync::Arc<crate::change::replay::ReportedEdits>>>,
-    plan_revision: std::sync::atomic::AtomicUsize,
+    revision: usize,
+    workspace: Option<Arc<ReportedEdits>>,
+    workspace_changed: bool,
+    plan: Vec<ProviderChangeSet>,
+    plan_changed: bool,
 }
 
 impl LiveEdits {
-    pub fn publish(&self, view: std::sync::Arc<crate::change::replay::ReportedEdits>) {
-        *self.0.workspace.lock().expect("resident edit snapshot") = Some(view);
+    /// Queue the latest revision and retain the immutable plan operations it reported.
+    pub fn enqueue(&self, revision: usize, changes: &ProviderChangeSet) {
+        let has_plan_edits = changes.files().iter().any(authoring_change);
+        let mut results = self.0.lock().expect("live edits");
+        results.revision = revision;
+        if has_plan_edits {
+            results.plan.push(changes.clone());
+            results.plan_changed = true;
+        }
     }
 
-    /// Record that the addressed plan edit has committed.
-    pub fn note_plan_edit(&self, revision: usize) {
-        self.0
-            .plan_revision
-            .store(revision, std::sync::atomic::Ordering::Relaxed);
+    /// Make an ordered worker result available to transcript opens and child updates.
+    pub fn publish(&self, view: Arc<ReportedEdits>) {
+        self.0.lock().expect("live edits").set_workspace(&view);
     }
 
-    /// Get the latest committed plan edit revision, if any.
-    pub fn plan_revision(&self) -> Option<usize> {
-        let revision = self
-            .0
-            .plan_revision
-            .load(std::sync::atomic::Ordering::Relaxed);
-        (revision != 0).then_some(revision)
+    /// Consume the newest result's redraw, returning whether its plan diff changed.
+    /// An older result leaves the pending redraw for the latest revision.
+    pub fn take_change(&self, revision: usize, workspace: &Arc<ReportedEdits>) -> Option<bool> {
+        let mut results = self.0.lock().expect("live edits");
+        if results.revision != revision {
+            return None;
+        }
+        results.set_workspace(workspace);
+        let workspace_changed = std::mem::take(&mut results.workspace_changed);
+        let plan_changed = std::mem::take(&mut results.plan_changed);
+        (workspace_changed || plan_changed).then_some(plan_changed)
+    }
+
+    /// Pin the plan operations present when the transcript renders the heading.
+    pub fn plan_changes(&self) -> Option<LivePlanChanges> {
+        let count = self.0.lock().expect("live edits").plan.len();
+        (count != 0).then(|| LivePlanChanges {
+            edits: self.clone(),
+            count,
+        })
     }
 }
 
+impl LiveEditResults {
+    fn set_workspace(&mut self, view: &Arc<ReportedEdits>) {
+        if self.workspace.as_ref() != Some(view) {
+            self.workspace = Some(view.clone());
+            self.workspace_changed = true;
+        }
+    }
+}
+
+/// A fixed prefix of the reported plan operations, captured by a live diff action.
+#[derive(Clone, Debug)]
+pub struct LivePlanChanges {
+    edits: LiveEdits,
+    count: usize,
+}
+
+impl LivePlanChanges {
+    /// Copy shared handles to the pinned operations before processing the patch.
+    pub fn operations(&self) -> Vec<ProviderChangeSet> {
+        let results = self.edits.0.lock().expect("live edits");
+        results.plan[..self.count].to_vec()
+    }
+}
+
+impl PartialEq for LivePlanChanges {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && Arc::ptr_eq(&self.edits.0, &other.edits.0)
+    }
+}
+
+impl Eq for LivePlanChanges {}
+
 impl ExchangeMetrics {
     /// Use the committed comparison once the exchange has settled.
-    pub fn edit_view(&self) -> Option<std::sync::Arc<crate::change::replay::ReportedEdits>> {
+    pub fn edit_view(&self) -> Option<Arc<ReportedEdits>> {
         self.reported_edits.clone().or_else(|| {
             self.live_edits
                 .as_ref()?
                 .0
-                .workspace
                 .lock()
-                .expect("resident edit snapshot")
+                .expect("live edits")
+                .workspace
                 .clone()
         })
     }
@@ -415,46 +445,8 @@ impl ExchangeMetrics {
     }
 
     /// Identify the questions whose answers this exchange currently waits for.
-    pub fn awaited_questions(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn awaited_questions(&self) -> impl Iterator<Item = &str> {
         self.waits_for(UserWait::Answer)
-    }
-
-    /// Copy committed question waits and their elapsed coordinates into a live projection.
-    pub fn project_question_waits(&mut self, source: &Self) -> bool {
-        let changed = self.observed_elapsed_ms != source.observed_elapsed_ms
-            || self.blocked_duration_ms != source.blocked_duration_ms
-            || self.blocked_started_ms != source.blocked_started_ms
-            || self.user_wait_resume != source.user_wait_resume
-            || self.awaited_questions().ne(source.awaited_questions());
-        if !changed {
-            return false;
-        }
-
-        let previous = self
-            .awaited_questions()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        self.replace_question_waits(
-            previous.iter().map(String::as_str),
-            source.awaited_questions(),
-        );
-        self.observed_elapsed_ms = source.observed_elapsed_ms;
-        self.blocked_duration_ms = source.blocked_duration_ms;
-        self.blocked_started_ms = source.blocked_started_ms;
-        self.user_wait_resume = source.user_wait_resume;
-        true
-    }
-
-    pub fn replace_question_waits<'a, 'b>(
-        &mut self,
-        removed: impl Iterator<Item = &'a str>,
-        inserted: impl Iterator<Item = &'b str>,
-    ) {
-        for question in removed {
-            self.blocker.remove(&UserWait::Answer.blocker(question));
-        }
-        self.blocker
-            .extend(inserted.map(|question| UserWait::Answer.blocker(question)));
     }
 
     fn waits_for(&self, wait: UserWait) -> impl Iterator<Item = &str> {
@@ -469,94 +461,17 @@ impl ExchangeMetrics {
         self.blocker.contains("agent_wait")
     }
 
-    /// Capture the membership and scalar occupancy preceding one blocker edit.
-    pub fn wait_blocker_state(&self, id: &str) -> WaitBlockerState {
-        WaitBlockerState {
-            waiting: self.blocker.contains(id),
-            elapsed_ms: self.observed_elapsed_ms,
-            blocked_duration_ms: self.blocked_duration_ms,
-            blocked_started_ms: self.blocked_started_ms,
-            blocker_count: self.blocker.len(),
-            user_wait_resume: self.user_wait_resume,
-        }
-    }
-
-    /// Install a committed wait on the matching retained predecessor.
-    pub fn project_wait_blocker(
-        &mut self,
-        id: &str,
-        previous: WaitBlockerState,
-        next: WaitBlockerState,
-    ) -> bool {
-        let current = self.wait_blocker_state(id);
-        if current.waiting != previous.waiting
-            || current.blocker_count != previous.blocker_count
-            || current.blocked_duration_ms != previous.blocked_duration_ms
-            || current.blocked_started_ms != previous.blocked_started_ms
-            || current.user_wait_resume != previous.user_wait_resume
-            || current.elapsed_ms > next.elapsed_ms
-        {
-            return false;
-        }
-        self.restore_wait_blocker(id, next);
-        true
-    }
-
-    pub fn restore_wait_blocker(&mut self, id: &str, state: WaitBlockerState) {
-        if state.waiting {
-            self.blocker.insert(id.into());
-        } else {
-            self.blocker.remove(id);
-        }
-        self.observed_elapsed_ms = state.elapsed_ms;
-        self.blocked_duration_ms = state.blocked_duration_ms;
-        self.blocked_started_ms = state.blocked_started_ms;
-        self.user_wait_resume = state.user_wait_resume;
+    pub(crate) fn has_blocker(&self, id: &str) -> bool {
+        self.blocker.contains(id)
     }
 
     /// Retains the latest active elapsed coordinate without counting offline time.
-    pub fn observe_elapsed(&mut self, elapsed_ms: u64) {
-        self.observed_elapsed_ms = self.observed_elapsed_ms.max(elapsed_ms);
+    pub fn record_elapsed(&mut self, elapsed_ms: u64) {
+        self.elapsed_ms = self.elapsed_ms.max(elapsed_ms);
     }
 
     pub fn tool_blocker_id(turn_id: &str, tool_id: &str) -> String {
         format!("tool:{turn_id}:{tool_id}")
-    }
-
-    /// Capture one tool's timing before a staged write can change it.
-    pub fn tool_timing_predecessor(&self, turn: &str, item: &str) -> ToolTimingPredecessor {
-        let id = Self::tool_blocker_id(turn, item);
-        ToolTimingPredecessor {
-            tool: self.tool.contains(&id),
-            blocker: self.blocker.contains(&id),
-            id,
-            observed_elapsed_ms: self.observed_elapsed_ms,
-            blocked_duration_ms: self.blocked_duration_ms,
-            blocked_started_ms: self.blocked_started_ms,
-            tool_duration_ms: self.tool_duration_ms,
-            tool_started_ms: self.tool_started_ms,
-            timing_complete: self.timing_complete,
-        }
-    }
-
-    /// Restore only the affected tool and the prior aggregate timing.
-    pub fn restore_tool_timing(&mut self, previous: ToolTimingPredecessor) {
-        if previous.tool {
-            self.tool.insert(previous.id.clone());
-        } else {
-            self.tool.remove(&previous.id);
-        }
-        if previous.blocker {
-            self.blocker.insert(previous.id);
-        } else {
-            self.blocker.remove(&previous.id);
-        }
-        self.observed_elapsed_ms = previous.observed_elapsed_ms;
-        self.blocked_duration_ms = previous.blocked_duration_ms;
-        self.blocked_started_ms = previous.blocked_started_ms;
-        self.tool_duration_ms = previous.tool_duration_ms;
-        self.tool_started_ms = previous.tool_started_ms;
-        self.timing_complete = previous.timing_complete;
     }
 
     /// Whether this tool still contributes to the current occupancy interval.
@@ -567,14 +482,9 @@ impl ExchangeMetrics {
             .map_while(move |id| id.strip_prefix(&prefix))
     }
 
-    /// Retain the sizes of the occupancy sets for addressed durable transitions.
-    pub fn activity_counts(&self) -> (usize, usize) {
-        (self.tool.len(), self.blocker.len())
-    }
-
     /// Record one identified activity transition in the exchange's active elapsed coordinate.
     pub fn block(&mut self, id: String, running: bool, elapsed_ms: u64) {
-        self.observe_elapsed(elapsed_ms);
+        self.record_elapsed(elapsed_ms);
         if id.starts_with("tool:") {
             if running {
                 if self.tool.insert(id.clone()) && self.tool_started_ms.is_none() {
@@ -595,7 +505,7 @@ impl ExchangeMetrics {
 
     /// Cap outstanding activity at an interruption or finalization boundary.
     pub fn settle(&mut self, elapsed_ms: u64) {
-        self.observe_elapsed(elapsed_ms);
+        self.record_elapsed(elapsed_ms);
         self.close(elapsed_ms);
         self.blocker.clear();
         self.close_tools(elapsed_ms);
@@ -605,7 +515,7 @@ impl ExchangeMetrics {
 
     pub(super) fn stage_settlement(&mut self, elapsed_ms: u64) -> ActivityBeforeSettlement {
         let previous = ActivityBeforeSettlement {
-            observed_elapsed_ms: self.observed_elapsed_ms,
+            elapsed_ms: self.elapsed_ms,
             blocked_duration_ms: self.blocked_duration_ms,
             blocked_started_ms: self.blocked_started_ms,
             tool_duration_ms: self.tool_duration_ms,
@@ -619,7 +529,7 @@ impl ExchangeMetrics {
     }
 
     pub(super) fn restore_activity(&mut self, previous: ActivityBeforeSettlement) {
-        self.observed_elapsed_ms = previous.observed_elapsed_ms;
+        self.elapsed_ms = previous.elapsed_ms;
         self.blocked_duration_ms = previous.blocked_duration_ms;
         self.blocked_started_ms = previous.blocked_started_ms;
         self.tool_duration_ms = previous.tool_duration_ms;
@@ -650,7 +560,7 @@ impl ExchangeMetrics {
         );
     }
 
-    /// Get host active time outside observed tool, approval, and delegated wait intervals.
+    /// Get host active time outside tool, approval, and delegated wait intervals.
     pub fn response_ms(&self, elapsed_ms: u64) -> Option<u64> {
         if !self.timing_complete {
             return None;
@@ -679,7 +589,7 @@ pub fn close_activity_interval(start: &mut Option<u64>, duration: &mut u64, elap
 impl Default for ExchangeMetrics {
     fn default() -> Self {
         Self {
-            observed_elapsed_ms: 0,
+            elapsed_ms: 0,
             request_count: 0,
             blocked_duration_ms: 0,
             blocked_started_ms: None,
@@ -698,7 +608,6 @@ impl Default for ExchangeMetrics {
             question_counts: None,
             reported_edits: None,
             live_edits: None,
-            projected_plan_edit_revision: None,
             context: Default::default(),
             tool: BTreeSet::new(),
             blocker: BTreeSet::new(),

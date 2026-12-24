@@ -51,7 +51,7 @@ end
 ---@field comment_focus? ForgeReviewLocalComment
 ---@field walkthrough? ForgeReviewWalkthrough Authored steps whose cards follow their diff rows.
 ---@field discussion_cards? ForgeDiscussionCards
----@field discussion_projection? fun()
+---@field refresh_discussion_cards? fun()
 ---@field overview_requested? boolean
 
 ---@class ForgeReviewMessagePreview
@@ -170,7 +170,7 @@ end
 
 ---A rendered comment can have a different number of rows from its posted block.
 ---Keep every preview row tied to the block for E, without feeding it back into source capture.
-local function project_messages(state, source, display, collapsed)
+local function render_message_rows(state, source, display, collapsed)
   for index = #display, 1, -1 do display[index] = nil end
   local replaced, previews = {}, {}
   if not next(state.message_regions) and not next(collapsed) then
@@ -215,20 +215,20 @@ local function project_messages(state, source, display, collapsed)
 end
 
 ---@param state ForgeReviewCommentOwner
----@param delivery ForgeReviewCommentPresentation
+---@param review_reply ForgeReviewCommentPresentation
 ---@param recovery? table
 ---@param sync_editing? fun()
-function M.attach(state, delivery, recovery, sync_editing)
+function M.attach(state, review_reply, recovery, sync_editing)
   local replica = state.replica
-  state.comparison = delivery.comparison
+  state.comparison = review_reply.comparison
   local ai_cards = state.discussion_cards or discussion_cards.attach(state.notice)
   state.discussion_cards = ai_cards
   local source, annotation, inline_region = {}, {}, {}
   local snapshot_by_region = {}
-  for _, comment in ipairs(delivery.comment or {}) do
+  for _, comment in ipairs(review_reply.comment or {}) do
     snapshot_by_region[comment.region] = comment
     if comment.anchor and comment.anchor ~= vim.NIL and not comment.deleted then
-      for _, anchor in pairs(delivery.inline_anchor or {}) do
+      for _, anchor in pairs(review_reply.inline_anchor or {}) do
         if anchor.revision == comment.anchor.revision and anchor.path == comment.anchor.path
           and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
           inline_region[comment.region] = comment
@@ -241,8 +241,8 @@ function M.attach(state, delivery, recovery, sync_editing)
   state.message_regions = {}
   state.message_previews = {}
   local display, replaced_blocks, previews = {}, {}, {}
-  state.inline_anchor = delivery.inline_anchor or {}
-  state.draft = delivery.draft
+  state.inline_anchor = review_reply.inline_anchor or {}
+  state.draft = review_reply.draft
   local function source_rows(fragment, excluded, anchors)
     local rows, message_folds = {}, {}
     for index = 0, fragment.sequence:count() - 1 do
@@ -279,31 +279,31 @@ function M.attach(state, delivery, recovery, sync_editing)
     end
     return rows
   end
-  local projection = require("forge.node_projection")
-  local retained_source = require("forge.buffer").fragment(delivery.snapshot, true)
-  local node_owner = replica.projection or projection.new(retained_source)
+  local block_view = require("forge.block_view")
+  local retained_source = require("forge.buffer").fragment(review_reply.snapshot, true)
+  local node_owner = replica.block_view or block_view.new(retained_source)
   node_owner.source = retained_source
-  replica.projection = node_owner
+  replica.block_view = node_owner
   source = source_rows(retained_source, inline_region, state.inline_anchor)
   local previous_hidden, placements, collapsed
   local function update_visibility()
     placements = nil
     local rendered = require("forge.buffer").prepare_source_view(replica)
     local mapping = node_owner.mapping
-    local projected = {}
-    for _, block in ipairs(rendered.block) do projected[block.id] = block end
+    local visible_blocks = {}
+    for _, block in ipairs(rendered.block) do visible_blocks[block.id] = block end
     previous_hidden, collapsed = {}, {}
     for _, row in ipairs(source) do
       previous_hidden[row.id] = row.hidden
-      row.hidden = not projection.contains(node_owner, row.block, row.position.row)
+      row.hidden = not block_view.contains(node_owner, row.block, row.position.row)
       row.display_text = nil
       if not row.hidden then
         if row.message_body and retained_source.block[row.message_body]
-          and not projection.contains(node_owner, row.message_body, 0) then
+          and not block_view.contains(node_owner, row.message_body, 0) then
           collapsed[row.message_body] = true
         end
-        local offset = projection.visible_position(mapping, row.block, row.position.row)
-        local text = projected[row.block].text[offset + 1]
+        local offset = block_view.visible_position(mapping, row.block, row.position.row)
+        local text = visible_blocks[row.block].text[offset + 1]
         local canonical = retained_source.block[row.block].text[row.position.row + 1]
         if #text > #canonical and text:sub(1, #canonical) == canonical then
           row.display_text = row.text .. text:sub(#canonical + 1)
@@ -311,15 +311,15 @@ function M.attach(state, delivery, recovery, sync_editing)
       end
     end
   end
-  local function project_source()
+  local function refresh_source_view()
     update_visibility()
     if state.local_comment_view then comments.update(replica.buffer, {}) end
     previous_hidden = nil
     return true
   end
   state.local_comment_view = nil
-  replica.project_source = project_source
-  project_source()
+  replica.refresh_source_view = refresh_source_view
+  refresh_source_view()
   for region, comment in pairs(inline_region) do
     for _, row in ipairs(source) do
       local anchor = row.target and state.inline_anchor[row.target]
@@ -332,7 +332,7 @@ function M.attach(state, delivery, recovery, sync_editing)
       end
     end
   end
-  for _, card in ipairs(delivery.draft and delivery.draft.comment or {}) do
+  for _, card in ipairs(review_reply.draft and review_reply.draft.comment or {}) do
     local row = source_row_for_anchor(source, state.inline_anchor, card.anchor)
     if row then annotation[#annotation + 1] = draft_card(card, row) end
   end
@@ -363,7 +363,7 @@ function M.attach(state, delivery, recovery, sync_editing)
     end
   end
   local field_mark = {}
-  local function project_header()
+  local function render_header()
     state.project_rows = {}
     state.header = nil
     require("github.sidebar").schedule(state)
@@ -451,14 +451,14 @@ function M.attach(state, delivery, recovery, sync_editing)
       if replacing then placements = nil end
       ai_cards.reposition()
     end
-    project_header()
-    replaced_blocks, previews = project_messages(state, source, display, collapsed)
+    render_header()
+    replaced_blocks, previews = render_message_rows(state, source, display, collapsed)
   end
-  local function after_render(_, _, projection)
-    source_highlights.source(replica.buffer, source_namespace, display, projection)
+  local function after_render(_, _, layout)
+    source_highlights.source(replica.buffer, source_namespace, display, layout)
     state.message_rows = {}
     if next(state.message_regions) then
-      for _, record in ipairs(projection.source_record_list) do
+      for _, record in ipairs(layout.source_record_list) do
         local row = display[record.source_index]
         local region = state.message_regions[row.block:match("^(.+):[^:]+$")]
         if row.preview_row then
@@ -484,7 +484,7 @@ function M.attach(state, delivery, recovery, sync_editing)
     end
     if snapshot_update then
       local physical = {}
-      for _, record in ipairs(projection.source_record_list) do
+      for _, record in ipairs(layout.source_record_list) do
         local row = display[record.source_index]
         physical[row.block] = physical[row.block] or {}
         physical[row.block][row.position.row] = record.row
@@ -518,7 +518,7 @@ function M.attach(state, delivery, recovery, sync_editing)
     -- Loaded comment regions span the visible authored rows only. A placeholder
     -- must never acquire an editable anchor when a fold changes the layout.
     local previous_region
-    for _, record in ipairs(projection.source_record_list) do
+    for _, record in ipairs(layout.source_record_list) do
       local row = display[record.source_index]
       local region = row.message_fold and row.block:match("^region:(.+)$")
       if region and retained_source.region_owner[region] then
@@ -531,7 +531,7 @@ function M.attach(state, delivery, recovery, sync_editing)
       end
       previous_region = region
     end
-    for _, range in ipairs(projection.range_list) do
+    for _, range in ipairs(layout.range_list) do
       if not range.compact and not range.annotation.readonly then
         local region = range.annotation.id
         if not replica.editable.region[region] then
@@ -540,7 +540,7 @@ function M.attach(state, delivery, recovery, sync_editing)
         end
         local last = range.last_row - 1
         anchor[region] = { start = { row = range.first_row + 1, column = 0 },
-          finish = { row = last, column = #projection.line_list[last + 1] } }
+          finish = { row = last, column = #layout.line_list[last + 1] } }
       end
     end
     editable.reanchor(replica.editable, anchor)
@@ -575,7 +575,7 @@ function M.attach(state, delivery, recovery, sync_editing)
     sync_editability = replica.editable.native and sync_editing or nil,
   })
   state.local_comment_view = local_state
-  state.discussion_projection = function()
+  state.refresh_discussion_cards = function()
     local scope = discussion_scope(state)
     placements = nil
     local function key(anchor)
@@ -585,7 +585,7 @@ function M.attach(state, delivery, recovery, sync_editing)
       return vim.json.encode({ anchor.path, anchor.side, anchor.line })
     end
     local store_scope = scope and { kind = scope.kind, repository = scope.repository, host = scope.host, number = scope.number }
-    ai_cards.project(store_scope, local_state, function(anchor, source_scope)
+    ai_cards.attach(store_scope, local_state, function(anchor, source_scope)
       if not scope or not vim.deep_equal(scope, discussion_scope(state)) then return end
       if not vim.deep_equal(source_scope, scope) then return end
       if not placements then
@@ -606,9 +606,9 @@ function M.attach(state, delivery, recovery, sync_editing)
       return placements.resolve(key(anchor))
     end)
   end
-  state.discussion_projection()
-  replica.local_projection = true
-  replica.projection_owns_row_marks = true
+  state.refresh_discussion_cards()
+  replica.defer_host_patches = true
+  replica.layout_owns_row_marks = true
   source_mapping.attach(replica, local_state, function() return display end)
   state.update_comment_source = function(fragment, anchors, incoming)
     snapshot_update = incoming ~= nil
@@ -727,7 +727,7 @@ local function publish_source(state, fragment, prepared, anchors, incoming, muta
   replica.sequence, replica.block, replica.region_owner = fragment.sequence, fragment.block, fragment.region_owner
   replica.row_count = fragment.row_count
   state.update_comment_source(fragment, anchors, incoming)
-  require("forge.buffer").commit_source_patch(replica, fragment, prepared)
+  require("forge.buffer").apply_validated_source_patch(replica, fragment, prepared)
   view.restore(replica, retained)
   return { kind = "Applied", revision = replica.revision }
 end
@@ -735,7 +735,7 @@ end
 ---Apply a host patch through the renderer that owns the visible review buffer.
 function M.apply_patch(state, patch, inline_anchor)
   local replica = state.replica
-  local fragment = replica.projection.source
+  local fragment = replica.block_view.source
   if patch.next <= replica.revision then return { kind = "Applied", revision = replica.revision } end
   if patch.base ~= replica.revision or replica.editable.fault or replica.editable.native.rejecting then
     return { kind = "Deferred" }
@@ -772,15 +772,15 @@ function M.apply_patch(state, patch, inline_anchor)
 end
 
 ---Reconcile a host snapshot through the attached renderer, retaining unsaved fields.
-function M.apply_snapshot(state, delivery)
+function M.apply_snapshot(state, review_reply)
   local replica = state.replica
   local buffer = require("forge.buffer")
-  if delivery.snapshot.revision < replica.revision then return { kind = "Applied", revision = replica.revision } end
+  if review_reply.snapshot.revision < replica.revision then return { kind = "Applied", revision = replica.revision } end
   local native = replica.editable.native
   if replica.editable.fault or native and native.rejecting then return { kind = "Deferred" } end
   local ok, result = pcall(function()
-    local before = replica.projection.source
-    local next_source = buffer.fragment(delivery.snapshot, true, before)
+    local before = replica.block_view.source
+    local next_source = buffer.fragment(review_reply.snapshot, true, before)
     local prepared = { block = next_source.block, position = {}, changed = {}, retired = {} }
     for id in pairs(before.block) do
       if not next_source.block[id] then prepared.retired[id] = true end
@@ -795,9 +795,9 @@ function M.apply_snapshot(state, delivery)
       local _, row = next_source.sequence:position(id)
       prepared.position[id], prepared.changed[id] = row, true
     end
-    state.comparison = delivery.comparison
-    local applied = publish_source(state, next_source, prepared, delivery.inline_anchor or {}, delivery.comment or {})
-    if state.discussion_projection then state.discussion_projection() end
+    state.comparison = review_reply.comparison
+    local applied = publish_source(state, next_source, prepared, review_reply.inline_anchor or {}, review_reply.comment or {})
+    if state.refresh_discussion_cards then state.refresh_discussion_cards() end
     return applied
   end)
   if ok then return result end
@@ -920,12 +920,12 @@ function M.edit_published(state, comment, submit)
       end
       pending = edit.region[region].pending
       local command = { operation = "save", action = "save", comment = comment.comment }
-      local started = submit(command, function(delivery, failure)
+      local started = submit(command, function(review_reply, failure)
         -- A rejected write can still acknowledge the local revision. Allow an
         -- explicit retry of this draft, while keeping newer edits protected.
-        local snapshot = type(delivery) == "table" and delivery.snapshot
-        if failure and type(snapshot) == "table" and type(delivery.remote) == "table"
-          and delivery.remote.outcome == "rejected" and snapshot.region == region
+        local snapshot = type(review_reply) == "table" and review_reply.snapshot
+        if failure and type(snapshot) == "table" and type(review_reply.remote) == "table"
+          and review_reply.remote.outcome == "rejected" and snapshot.region == region
           and snapshot.comment == comment.comment and edit.region[region] and not edit.region[region].pending then
           comment, pending = snapshot, nil
         end
@@ -940,7 +940,7 @@ end
 --- source rows are not displayed keeps its saved text in the draft and reappears when its rows load.
 ---@param state ForgeReviewCommentOwner
 ---@param draft ForgeReviewDraft?
-function M.project_drafts(state, draft)
+function M.redraw_draft_cards(state, draft)
   state.draft = draft
   local view = state.local_comment_view
   if not view then return end
@@ -963,18 +963,18 @@ function M.detach(state)
   state.message_previews = nil
   if state.discussion_cards then
     state.discussion_cards.close()
-    state.discussion_cards, state.discussion_projection = nil, nil
+    state.discussion_cards, state.refresh_discussion_cards = nil, nil
   end
   editable.applying(state.replica.editable, true)
   comments.detach(state.replica.buffer, false)
   vim.api.nvim_buf_clear_namespace(state.replica.buffer, source_namespace, 0, -1)
   editable.applying(state.replica.editable, false)
-  for _, name in ipairs({ "locate", "physical_row", "prepare_source", "decoration_location", "fold_location", "project_source" }) do
+  for _, name in ipairs({ "locate", "physical_row", "prepare_source", "decoration_location", "fold_location", "refresh_source_view" }) do
     state.replica[name] = nil
   end
   state.local_comment_view, state.update_comment_source = nil, nil
-  state.replica.local_projection = nil
-  state.replica.projection_owns_row_marks = nil
+  state.replica.defer_host_patches = nil
+  state.replica.layout_owns_row_marks = nil
 end
 
 ---Open a local discussion on the diff or generated walkthrough under the cursor.

@@ -1,17 +1,15 @@
-//! Validate plan-question decisions before admitting them to the session owner.
+//! Validate and apply answers to plan, review and exchange questions.
 
 use forge_protocol::message::{Request, SessionEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::session::state::{ActiveElicitation, ElicitationOwner};
-
 use super::{PlanElicitation, PlanQuestionResponse};
 
 /// Select the persisted question source without exposing storage paths to callers.
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PlanQuestionOwner {
+pub enum PlanQuestionSource {
     /// The question set belongs to one exchange's persisted workflow state.
     Interaction,
     /// The question set belongs to the selected plan's planning decisions.
@@ -21,15 +19,14 @@ pub enum PlanQuestionOwner {
     PlanReview,
 }
 
-impl PlanQuestionOwner {
-    /// Get the presentation owner corresponding to this selected source.
-    pub(crate) fn elicitation_owner(self) -> ElicitationOwner {
-        match self {
-            Self::Interaction => ElicitationOwner::Interaction,
-            Self::Plan => ElicitationOwner::Plan,
-            Self::PlanReview => ElicitationOwner::PlanReview,
-        }
-    }
+/// Question and the plan or exchange it belongs to.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ActiveElicitation {
+    #[serde(rename = "owner")]
+    pub source: PlanQuestionSource,
+    pub plan_id: Option<String>,
+    pub exchange_id: Option<String>,
+    pub elicitation: PlanElicitation,
 }
 
 /// Distinguish ingress, stale authority, retry conflicts, and persistence failures.
@@ -64,6 +61,8 @@ pub(crate) enum PlanQuestionAnswerError {
     State(#[source] crate::error::HarnessError),
 }
 
+crate::error::external_sources!(PlanQuestionAnswerError);
+
 impl PlanQuestionAnswerError {
     /// Get a stable error code without interpreting diagnostic strings.
     pub(crate) fn code(&self) -> &'static str {
@@ -76,13 +75,6 @@ impl PlanQuestionAnswerError {
             Self::InvalidAnswer(_) => "question_answer_rejected",
             Self::State(_) => "question_answer_state_unavailable",
         }
-    }
-}
-
-impl From<rusqlite::Error> for PlanQuestionAnswerError {
-    /// Preserve the SQL cause while keeping the public storage failure category stable.
-    fn from(error: rusqlite::Error) -> Self {
-        Self::State(error.into())
     }
 }
 
@@ -166,45 +158,54 @@ impl PlanQuestionAnswerRequest {
         Ok(Self { request })
     }
 
-    /// Get the immutable operation identity used by answer receipts and owner logging.
+    /// Get the operation ID used to recognize a retry.
     pub(crate) fn operation_id(&self) -> &str {
         &self.request.operation_id
     }
 
-    /// Get the normalized storage source selected at ingress.
-    pub(crate) fn owner(&self) -> PlanQuestionOwner {
-        self.request.target.owner
+    /// Borrow the validated answer, preserving the submitted wording for retry comparisons.
+    pub(crate) fn answer(&self) -> &AnswerPlanQuestion {
+        &self.request
     }
 
-    /// Get the selected source identity without allowing queued work to choose a newer source.
-    pub(crate) fn source_id(&self) -> &str {
-        &self.request.target.id
+    /// Apply this response only to its original question set and revision.
+    pub(crate) fn apply_to(&self, elicitation: &mut PlanElicitation) -> Result<(), PlanQuestionAnswerError> {
+        self.check_revision(elicitation)?;
+        let question_id = self.request.question_id.as_str();
+        let order = self.request.answer_order.as_ref();
+        if order.is_some_and(|(writer, sequence)| {
+            elicitation
+                .answer_order
+                .get(question_id)
+                .is_some_and(|(previous_writer, previous)| {
+                    previous_writer == writer && previous >= sequence
+                })
+        }) {
+            return Ok(());
+        }
+        elicitation
+            .answer(question_id, self.request.response.clone())
+            .map_err(|error| PlanQuestionAnswerError::InvalidAnswer(error.into()))?;
+        if let Some(order) = order {
+            elicitation
+                .answer_order
+                .insert(question_id.into(), order.clone());
+        }
+        Ok(())
     }
 
-    /// Get the selected question set identity.
-    pub(crate) fn set_id(&self) -> &str {
-        &self.request.target.set_id
-    }
-
-    /// Get the positive question-content revision observed by the caller.
-    pub(crate) fn revision(&self) -> u32 {
-        self.request.target.revision
-    }
-
-    /// Get the selected question within its immutable set.
-    pub(crate) fn question_id(&self) -> &str {
-        &self.request.question_id
-    }
-
-    /// Get the normalized user response, including explicit skipping.
-    pub(crate) fn response(&self) -> &PlanQuestionResponse {
-        &self.request.response
+    fn check_revision(&self, elicitation: &PlanElicitation) -> Result<(), PlanQuestionAnswerError> {
+        let target = &self.request.target;
+        if elicitation.question_set.id != target.set_id || elicitation.revision != target.revision {
+            return Err(PlanQuestionAnswerError::Changed);
+        }
+        Ok(())
     }
 
     /// Check whether the answer includes explicit source selections.
-    pub(crate) fn needs_prompt_preparation(&self) -> bool {
+    pub(crate) fn has_attachments_or_skill(&self) -> bool {
         !self.request.attachments.is_empty()
-            || self.authored_text().is_some_and(|text| {
+            || self.response_text().is_some_and(|text| {
                 matches!(
                     crate::session::provider::parse_user_input(text),
                     forge_provider_api::PromptInput::Skill { .. }
@@ -212,7 +213,7 @@ impl PlanQuestionAnswerRequest {
             })
     }
 
-    fn authored_text(&self) -> Option<&str> {
+    fn response_text(&self) -> Option<&str> {
         match &self.request.response {
             PlanQuestionResponse::Other { text } => Some(text),
             PlanQuestionResponse::Selected { feedback, .. } => feedback.as_deref(),
@@ -260,24 +261,15 @@ impl PlanQuestionAnswerRequest {
         }
         Ok(())
     }
-
-    /// Get the optional writer-local answer sequence used to reject late answers.
-    pub(crate) fn answer_order(&self) -> Option<&(String, u64)> {
-        self.request.answer_order.as_ref()
-    }
-
-    pub(crate) fn receipt(&self) -> &AnswerPlanQuestion {
-        &self.request
-    }
 }
 
 /// Publish the committed answer with the same wire shape as historical receipts.
-pub(crate) struct PlanQuestionAnswerCommit {
+pub(crate) struct SavedPlanAnswer {
     answer: PlanAnswerReceipt,
     receipt: AnswerReceipt,
 }
 
-impl PlanQuestionAnswerCommit {
+impl SavedPlanAnswer {
     pub(crate) fn active_elicitation(&self) -> &ActiveElicitation {
         &self.answer.active_elicitation
     }
@@ -296,28 +288,20 @@ impl PlanQuestionAnswerCommit {
         request: &PlanQuestionAnswerRequest,
         elicitation: PlanElicitation,
     ) -> Result<Self, PlanQuestionAnswerError> {
-        if elicitation.question_set.id != request.set_id()
-            || elicitation.revision != request.revision()
-        {
-            return Err(PlanQuestionAnswerError::Changed);
-        }
-        let owner = request.owner().elicitation_owner();
+        request.check_revision(&elicitation)?;
+        let target = &request.answer().target;
+        let (plan_id, exchange_id) = match target.source {
+            PlanQuestionSource::Interaction => (None, Some(target.id.clone())),
+            PlanQuestionSource::Plan | PlanQuestionSource::PlanReview => (Some(target.id.clone()), None),
+        };
         Ok(Self {
             receipt: AnswerReceipt::Current,
             answer: PlanAnswerReceipt {
                 operation_id: request.operation_id().into(),
                 active_elicitation: ActiveElicitation {
-                    owner,
-                    plan_id: match owner {
-                        ElicitationOwner::Interaction => None,
-                        ElicitationOwner::Plan | ElicitationOwner::PlanReview => {
-                            Some(request.source_id().into())
-                        }
-                    },
-                    exchange_id: match owner {
-                        ElicitationOwner::Interaction => Some(request.source_id().into()),
-                        ElicitationOwner::Plan | ElicitationOwner::PlanReview => None,
-                    },
+                    source: target.source,
+                    plan_id,
+                    exchange_id,
                     elicitation,
                 },
             },
@@ -337,7 +321,7 @@ impl PlanQuestionAnswerCommit {
             .map_err(|_| PlanQuestionAnswerError::ReceiptMismatch)?;
         let expected = &committed.answer;
         if receipt.operation_id != expected.operation_id
-            || stored.owner != expected.active_elicitation.owner
+            || stored.source != expected.active_elicitation.source
             || stored.plan_id != expected.active_elicitation.plan_id
             || stored.exchange_id != expected.active_elicitation.exchange_id
         {
@@ -347,7 +331,7 @@ impl PlanQuestionAnswerCommit {
         Ok(committed)
     }
 
-    /// Encode the immutable notification at its wire boundary, retaining historical owner spellings.
+    /// Encode the immutable notification at its wire boundary, retaining historical source spellings.
     pub(crate) fn notification(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
         let name = forge_protocol::contract::SessionEventName::QuestionUpdated;
         match &self.receipt {
@@ -361,7 +345,7 @@ impl PlanQuestionAnswerCommit {
     }
 }
 
-impl Serialize for PlanQuestionAnswerCommit {
+impl Serialize for SavedPlanAnswer {
     /// Preserve historical response fields and defaults instead of rewriting an immutable retry result.
     fn serialize<Serializer>(
         &self,
@@ -398,7 +382,8 @@ impl forge_protocol::RpcRequest for AnswerPlanQuestion {
 /// Address the exact question set shown to the user.
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct PlanQuestionTarget {
-    pub owner: PlanQuestionOwner,
+    #[serde(rename = "owner")]
+    pub source: PlanQuestionSource,
     pub id: String,
     pub set_id: String,
     pub revision: u32,

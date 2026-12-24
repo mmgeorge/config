@@ -23,7 +23,7 @@ end
 T["reopening a PR shows Overview and preserves the review summary"] = function()
   vim.o.columns = 100
   local repository_cache = require("github.repo_cache")
-  stub(repository_cache, "enable_user_completion", function() end)
+  stub(repository_cache, "enable_user_suggestions", function() end)
   stub(repository_cache, "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
   stub(require("forge.text"), "attach", function() end)
@@ -182,7 +182,7 @@ end
 local function open_review_choices(initial, field, choices, projects)
   local cache = require("github.repo_cache")
   stub(cache, "contributors", function() return {} end)
-  stub(cache, "enable_user_completion", function() end)
+  stub(cache, "enable_user_suggestions", function() end)
   stub(cache, "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
   local github = require("forge.rpc").github
@@ -876,9 +876,9 @@ T["accepting a filtered PR base saves only that field while the description stay
 end
 
 T["saving a longer PR title preserves the cursor beyond the old title"] = function()
-  local delivery = mock_client.recording("review-semantic.json").initial
+  local review_reply = mock_client.recording("review-semantic.json").initial
   local save = require("forge.rpc").github.review_document_save
-  local state, errors, host = open_review(function() return delivery end, function(client) client:defer(save) end)
+  local state, errors, host = open_review(function() return review_reply end, function(client) client:defer(save) end)
   open_field("Title:")
   keymap.feed("A updated<Esc><CR>")
   eq(vim.api.nvim_get_current_line(), "Title:       Initial title updated")
@@ -888,16 +888,16 @@ T["saving a longer PR title preserves the cursor beyond the old title"] = functi
   local cursor = vim.api.nvim_win_get_cursor(0)
   local request = host:take(save)
   local capture = request.spec.params.capture[1]
-  delivery = vim.deepcopy(delivery)
-  local title = delivery.snapshot.block[1]
+  review_reply = vim.deepcopy(review_reply)
+  local title = review_reply.snapshot.block[1]
   eq(capture.text, "Initial title updated")
   title.text[1] = "Title:       " .. capture.text
   local region = title.metadata.editable_region[1]
   region.sequence, region.revision, region.range["end"].column = capture.sequence, 1, #title.text[1]
-  delivery.snapshot.revision = delivery.snapshot.revision + 1
-  local field = delivery.field[1]
+  review_reply.snapshot.revision = review_reply.snapshot.revision + 1
+  local field = review_reply.field[1]
   field.text, field.baseline, field.revision, field.sequence = capture.text, capture.text, 1, capture.sequence
-  request:reply({ snapshot = { field = delivery.field }, remote = { outcome = "confirmed" } })
+  request:reply({ snapshot = { field = review_reply.field }, remote = { outcome = "confirmed" } })
   wait_until(function() return not state.saving and not state.rendering and not vim.bo.modified end,
     "title save did not settle", { errors = errors })
   eq(vim.api.nvim_get_current_line(), "Title:       Initial title updated")
@@ -1016,7 +1016,7 @@ end
 
 T["a pinned origin opens fresh and cached PRs in a separate tab"] = function()
   local cache = require("github.repo_cache")
-  stub(cache, "enable_user_completion", function() end)
+  stub(cache, "enable_user_suggestions", function() end)
   stub(cache, "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
   local window, origin = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
@@ -1078,7 +1078,7 @@ local function replay_diff_controls(recording, expanded_text, commit)
       local transition = assert(fixture.transition[stage + 1], "unexpected review action")
       eq(request.spec.params.input.action, transition.action)
       stage, current = stage + 1, transition.expected
-      request:reply(transition.delivery)
+      request:reply(transition.reply)
     end)
   end)
   local replica = state.replica
@@ -1149,7 +1149,7 @@ T["a file expansion preserves text and cursor changes made while the diff loads"
     range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"Description" } } } } })
   local file = vim.tbl_extend("force", empty, { target = { { id = "file:first",
     range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } } })
-  local delivery = {
+  local review_reply = {
     snapshot = { document = document, revision = 1, block = {
       { id = "region:body", text = { "Description" }, metadata = body },
       { id = "first", text = { "first.ts" }, metadata = file },
@@ -1158,7 +1158,7 @@ T["a file expansion preserves text and cursor changes made while the diff loads"
     comment = {}, inline_anchor = {},
   }
   local operation = require("forge.rpc").github.review_document_input_apply
-  local state, errors, host = open_review(function() return delivery end, function(client)
+  local state, errors, host = open_review(function() return review_reply end, function(client)
     client:defer(operation)
   end)
   local buf = state.replica.buffer
@@ -1266,7 +1266,7 @@ local function open_agent_discussion(second)
   end
   host:respond(rpc.review_thread_list, threads)
   host:defer(rpc.review_thread_update)
-  state.discussion_projection()
+  state.refresh_discussion_cards()
   local buf = state.replica.buffer
   local row = assert(buffer.find_row(buf, "pub mod assets")) + 1
   vim.api.nvim_win_set_cursor(state.window, { row, 0 })
@@ -1366,16 +1366,16 @@ end
 
 T["submitted_cards_disappear_after_confirmation"] = function()
   local state, _, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
-  require("forge.review_comments").project_drafts(state, { revision = "r1", summary = "",
+  require("forge.review_comments").redraw_draft_cards(state, { revision = "r1", summary = "",
     comment = { { comment = 3, anchor = anchor, text = "Card body" } } })
   assert(buffer.find_row(state.replica.buffer, "Card body"))
-  require("forge.review_comments").project_drafts(state, { revision = "r2", summary = "", comment = {} })
+  require("forge.review_comments").redraw_draft_cards(state, { revision = "r2", summary = "", comment = {} })
   assert(not buffer.find_row(state.replica.buffer, "Card body"), "confirmed submission must remove draft cards")
 end
 
 T["draft_card_keeps_its_width_as_the_cursor_moves"] = function()
   local state, _, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
-  require("forge.review_comments").project_drafts(state, { revision = "r1", summary = "",
+  require("forge.review_comments").redraw_draft_cards(state, { revision = "r1", summary = "",
     comment = { { comment = 3, anchor = anchor, text = "Card body" } } })
   local before = buffer.lines(state.replica.buffer)
   local row = assert(buffer.find_row(state.replica.buffer, "Card body"))

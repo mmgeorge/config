@@ -61,8 +61,8 @@ end
 ---@param set ForgeViewCommandSet
 ---@param id string
 ---@param context table
----@return boolean dispatched
-function M.dispatch(set, id, context)
+---@return boolean invoked
+function M.invoke(set, id, context)
   local action = set.action_by_id[id]
   if not action then return false end
   if action.enabled and not action.enabled(context) then return false end

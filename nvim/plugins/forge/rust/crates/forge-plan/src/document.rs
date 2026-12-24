@@ -1035,7 +1035,7 @@ impl PlanDocument {
             version: u64,
             title: &'a str,
             request: &'a str,
-            declaration_files: crate::design::DesignFileInventory<'a>,
+            declaration_files: crate::design::DesignFiles<'a>,
             artifacts: std::collections::BTreeMap<&'static str, String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             accepted_checks: Option<AcceptedChecks<'a>>,
@@ -1045,7 +1045,7 @@ impl PlanDocument {
             version: self.version,
             title: &self.title,
             request: &self.prompt,
-            declaration_files: design.file_inventory(),
+            declaration_files: design.files(),
             artifacts: super::design_artifact::model_artifacts(&self.title, design, true)?,
             accepted_checks: execution.then_some(AcceptedChecks {
                 enabled: &design.document.checks,

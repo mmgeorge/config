@@ -1,13 +1,17 @@
 use crate::error::{Context, Result};
+use crate::blocks;
 use forge_buffer::{
-    block::BufferBlock, identity::BlockId, node::NodeLifecycle, width::WidthProfile,
+    block::BufferBlock,
+    identity::BlockId,
+    node::NodeLifecycle,
+    width::{LayoutWidth, WidthProfile},
 };
 
-use crate::{heading::heading_width, tool::ToolOutputView, transcript::TranscriptRenderer};
+use crate::{heading::heading_width, tool_output::ToolOutputView};
 
 /// Render output pages for one fold without changing its document or expansion choice.
 pub struct InlineOutput<'a> {
-    renderer: TranscriptRenderer<'a>,
+    width: LayoutWidth<'a>,
     previous: &'a BufferBlock,
     call_id: crate::identity::DisplayId,
     source: &'a ToolOutputView,
@@ -26,7 +30,7 @@ impl<'a> InlineOutput<'a> {
         limit: usize,
     ) -> Result<Self> {
         Ok(Self {
-            renderer: TranscriptRenderer::new(heading_width(width, previous))?,
+            width: heading_width(width, previous),
             previous,
             call_id,
             source,
@@ -65,7 +69,8 @@ impl<'a> InlineOutput<'a> {
             active_ms: captured.active_ms,
         };
         let ticking = !self.previous.metadata.clocks.is_empty();
-        let mut heading = self.renderer.tool_header(
+        let mut heading = blocks::tool_header(
+            self.width,
             self.previous.id.clone(),
             self.previous.metadata.target[0].id.clone(),
             output_heading(call, self.source, instant, self.expanded)
@@ -118,8 +123,7 @@ impl<'a> InlineOutput<'a> {
         let mut block = if self.collapsed_check() {
             placeholder(self.identity(chunk))
         } else {
-            self.renderer
-                .tool_body(&self.call_id, self.source, self.expanded, chunk)?
+            blocks::tool_body(self.width, &self.call_id, self.source, self.expanded, chunk)?
         };
         block.metadata.layout = self.body_layout();
         Ok(block)
@@ -130,8 +134,7 @@ impl<'a> InlineOutput<'a> {
         let mut block = if self.collapsed_check() {
             placeholder(BlockId(format!("{}:hidden", self.call_id)))
         } else {
-            self.renderer
-                .tool_hidden(&self.call_id, self.source, self.expanded)?
+            blocks::tool_hidden(self.width, &self.call_id, self.source, self.expanded)?
         };
         block.metadata.layout = self.body_layout();
         Ok(block)
@@ -169,14 +172,14 @@ pub fn refresh_call(
         .node
         .as_ref()
         .is_some_and(|node| node.expansion == Some(true));
-    let heading = output_heading(call, output, instant, expanded)
-        .with_live_clock(instant.wall_ms, ticking);
-    let mut tool = TranscriptRenderer::new(heading_width(width, previous))?
-        .refresh_tool_heading(previous, heading)?;
+    let heading =
+        output_heading(call, output, instant, expanded).with_live_clock(instant.wall_ms, ticking);
+    let mut tool =
+        blocks::refresh_tool_heading(heading_width(width, previous), previous, heading)?;
     if let Some(node) = &mut tool.metadata.node {
         node.lifecycle = lifecycle(call);
     }
-    TranscriptRenderer::resolve_marker(&mut tool)?;
+    blocks::resolve_marker(&mut tool)?;
     Ok(tool)
 }
 
@@ -195,8 +198,8 @@ pub fn output_heading<'call>(
     output: &ToolOutputView,
     instant: forge_exchange::turn::ToolInstant,
     expanded: bool,
-) -> crate::transcript::ToolHeading<'call> {
-    let mut heading = crate::transcript::ToolHeading::of(call, instant, expanded);
+) -> blocks::ToolHeading<'call> {
+    let mut heading = blocks::ToolHeading::of(call, instant, expanded);
     if let Some(state) = output.heading_state() {
         heading.state = state;
     }

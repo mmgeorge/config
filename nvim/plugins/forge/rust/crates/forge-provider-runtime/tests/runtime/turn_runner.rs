@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use forge_provider_api::turn::TurnOutcome;
 use forge_provider_api::{BindingId, InvocationScope, ProviderEvent, TurnEvent, events};
 use forge_provider_api::{
-    FailureDisposition, NativeTurnStart, ProviderError, ProviderFailure, ProviderFailureKind,
+    FailureDisposition, NativeTurnStart, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, ProviderPhase, TurnAddress, TurnResult,
 };
 use forge_provider_runtime::turn_runner::{NativeTurnDriver, RetainedTurn, interrupt_outcome};
@@ -29,7 +29,7 @@ impl Driver {
 impl NativeTurnDriver for Driver {
     /// Supply one positively observed native outcome independently of cleanup.
     async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError> {
-        start.observed(1).await?;
+        start.publish_started(1).await?;
         if let Some(error) = &self.run_error {
             return Err(error.clone());
         }
@@ -54,7 +54,7 @@ fn fixture(driver: Arc<Driver>) -> (RetainedTurn, forge_provider_api::ProviderEv
     );
     let address = TurnAddress {
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope: scope.clone(),
     };
     let (sink, stream) = events::channel(BindingId::new("binding").unwrap(), scope);
@@ -63,11 +63,11 @@ fn fixture(driver: Arc<Driver>) -> (RetainedTurn, forge_provider_api::ProviderEv
 
 /// Failed provider collection preserves the established result and never emits completion.
 #[tokio::test]
-async fn cleanup_failure_retains_native_result_and_fences_without_completion() {
+async fn cleanup_failure_retains_native_result_and_fences_without_publishing_it() {
     let driver = Arc::new(Driver::new(
         None,
         Some(
-            ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+            ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                 .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
                 .into(),
         ),
@@ -85,10 +85,10 @@ async fn cleanup_failure_retains_native_result_and_fences_without_completion() {
 /// Keep the run failure first when collection independently fails.
 #[tokio::test]
 async fn provider_error_message_survives_collection_and_fencing() {
-    let failure = ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
+    let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
         .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
     let cleanup =
-        ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime)
+        ProviderOperationError::new(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
     let driver = Arc::new(Driver::new(
         Some(ProviderError::from_failure(
@@ -122,7 +122,7 @@ async fn provider_error_message_survives_collection_and_fencing() {
 async fn observation_notice_retains_private_source_only_for_the_live_owner() {
     use std::error::Error;
 
-    let failure = forge_provider_api::ExecutionFault::InvalidRequiredEvent.with_cause(
+    let failure = forge_provider_api::ExecutionError::InvalidRequiredEvent.with_cause(
         "invalid event identity",
         std::io::Error::other("private payload"),
     );
@@ -168,14 +168,14 @@ async fn assert_fenced(
 /// interrupt failures.
 #[test]
 fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
-    let journal_refusal: ProviderError = ProviderFailure::new(
+    let journal_refusal: ProviderError = ProviderOperationError::new(
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Persistence,
+        ProviderErrorKind::Persistence,
     )
     .at_phase(ProviderPhase::Persistence, FailureDisposition::Unchanged)
     .into();
     let invalidation: ProviderError =
-        ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
             .into();
     let cancelled_before_dispatch =

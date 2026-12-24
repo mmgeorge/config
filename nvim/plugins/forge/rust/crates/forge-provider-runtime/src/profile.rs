@@ -54,14 +54,14 @@ impl ProfileError {
         self,
         operation: forge_provider_api::ProviderOperation,
     ) -> forge_provider_api::ProviderError {
-        use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind};
+        use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind};
         if let Self::IncompleteCleanup(error) = self {
             let failures = error
                 .failures
                 .into_iter()
                 .map(|(_, source)| {
                     ProviderError::from_failure(
-                        ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+                        ProviderOperationError::new(operation, ProviderErrorKind::Runtime),
                         Some(format!("remove private resource link: {}", source.kind())),
                     )
                     .with_source(source)
@@ -71,23 +71,23 @@ impl ProfileError {
         }
         let (kind, remedy) = match &self {
             Self::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                (ProviderFailureKind::Authorization, None)
+                (ProviderErrorKind::Authorization, None)
             }
-            Self::Io(_) => (ProviderFailureKind::Runtime, None),
+            Self::Io(_) => (ProviderErrorKind::Runtime, None),
             Self::IncompleteCleanup(_) => unreachable!("cleanup errors were combined above"),
-            Self::InvalidSkillName(_) => (ProviderFailureKind::Rejected, Some("Rename the skill.")),
+            Self::InvalidSkillName(_) => (ProviderErrorKind::Rejected, Some("Rename the skill.")),
             Self::DuplicateSkillName(_) => (
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
                 Some("Disable one definition."),
             ),
             Self::MissingSkillSource(_) | Self::MissingSkillDirectory(_) => (
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
                 Some("Restore the source or disable the skill."),
             ),
-            Self::InvalidDestination => (ProviderFailureKind::Rejected, None),
+            Self::InvalidDestination => (ProviderErrorKind::Rejected, None),
         };
         forge_provider_api::ProviderError::from_failure(
-            forge_provider_api::ProviderFailure::new(operation, kind),
+            forge_provider_api::ProviderOperationError::new(operation, kind),
             remedy.map(|remedy| format!("{self}. {remedy}")),
         )
         .with_source(self)

@@ -106,27 +106,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         if name.is_empty() {
             return Err("method names must be nonempty".into());
         }
-        let ownership = if name.starts_with("session.active.") {
+        let session_access = if name.starts_with("session.active.") {
             if policy.session_context != method_policy::SessionContext::Required {
-                return Err(format!("owner method requires a session ID: {name}").into());
+                return Err(format!("active session method requires a session ID: {name}").into());
             }
-            method_policy::Ownership::Required
+            method_policy::SessionAccess::Required
         } else if matches!(
             name.as_str(),
             "session.initialize" | "session.resume" | "session.new"
         ) {
-            method_policy::Ownership::Acquire
+            method_policy::SessionAccess::Acquire
         } else {
-            method_policy::Ownership::None
+            method_policy::SessionAccess::None
         };
-        if policy.ownership != ownership {
-            return Err(format!("method ownership disagrees with its namespace: {name}").into());
+        if policy.session_access != session_access {
+            return Err(format!("method session access disagrees with its namespace: {name}").into());
         }
         writeln!(
             generated,
-            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, ownership: crate::method_policy::Ownership::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
+            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, session_access: crate::method_policy::SessionAccess::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
             policy.session_context,
-            policy.ownership,
+            policy.session_access,
             policy.readiness,
             policy.admission,
             policy.recovery
@@ -194,6 +194,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn event_variant(name: &str) -> String {
+    // Keep the existing editor event name while naming the Rust variant for the send.
+    if name == "status.delivery_timing" {
+        return "StatusSendTiming".to_owned();
+    }
     name.split(['.', '_'])
         .map(|part| {
             let mut characters = part.chars();

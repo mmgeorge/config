@@ -110,10 +110,19 @@ local M = {}
 ---| {operation_id:string, target:ForgeActiveQuestionTarget, question_id:string, response?:ForgeActivePlanAnswer, answer_order?:[string, integer], attachments?:ForgeAttachmentSelection[]}
 ---@alias ForgeActiveAnswerBatch {operation_id:string, answers:{question_id:string, revision:integer, action:{kind:"answer"|"dismiss", answer?:ForgeActiveAnswer}, attachments?:ForgeAttachmentSelection[]}[]}
 ---@alias ForgeActiveContinue {operation_id?:string, target?:ForgeActiveQuestionTarget, message?:string, completed_turn?:integer}
----@alias ForgeActiveElicitation {owner:string, plan_id?:string, exchange_id?:string, elicitation:{id:string, revision:integer, questions:ForgeActiveQuestionContent[]}}
+---@alias ForgePlanQuestion {id:string, header:string, question:string, options:{label:string, description:string, recommended?:boolean}[], allow_freeform:boolean}
+---@class ForgePlanElicitation
+---@field question_set {id:string, questions:ForgePlanQuestion[]}
+---@field revision integer
+---@field answer_revision integer
+---@field answer {question_id:string, response:ForgeActivePlanAnswer}[]
+---@field current_index integer
+---@field clarification_active boolean
+
+---@alias ForgeActiveElicitation {owner:string, plan_id?:string, exchange_id?:string, elicitation:ForgePlanElicitation}
 ---@alias ForgeActiveQuestionResult ForgeQuestionSnapshot|{operation_id:string, active_elicitation:ForgeActiveElicitation}
 
----@alias ForgeActivePurpose
+---@alias ForgeActiveInputKind
 ---| {kind:"user"|"compact"|"workflow_continuation"|"question_continuation"|"task_entry"|"task_continuation"}
 ---| {kind:"check_result", exchange_id:string, run_id:string}
 ---| {kind:"child_results", exchange_id:string}
@@ -133,7 +142,7 @@ local M = {}
 ---@field reservation? string
 ---@field submission_id? string
 ---@field error? string
----@field purpose ForgeActivePurpose
+---@field purpose ForgeActiveInputKind
 
 ---@class ForgeInputSnapshot
 ---@field revision integer

@@ -16,13 +16,13 @@ The editor reports how many cells to leave for text after continuation indentati
 
 ## Atomic publication
 
-A snapshot establishes a base. A patch describes changes relative to that base. To bound retained patch history without serializing each patch to JSON, `OpenPresentation::retain_patch` estimates wire size in O(1) per edit via `estimate_patch_bytes`, summing inserted text lengths and fixed per-edit overheads before evicting older patches or falling back to a snapshot.
+A snapshot establishes a base. A patch describes changes relative to that base. The transcript bounds retained history by patch count and estimated byte size. It uses text lengths and estimated metadata sizes to make that decision before serialization. If the retained patches cannot bridge the client's revision to the current one, the transcript sends a snapshot. [Patch retention](../../rust/crates/forge-transcript/src/transcript.rs)
 
 Before applying a patch, `buffer.lua` checks the document identity, revision, local edits, base row count, and base block count in a single `preflight` pass (`keep_sequence = true`) without deep-copying block metadata or running `change_sequence` twice. Normal streaming patches write exact descending row ranges directly with `nvim_buf_set_text` and `nvim_buf_set_lines`, skipping `vim.text.diff` (which remains reserved for whole-buffer replacements such as editable-region restores). Lua commits text and metadata together on the main loop and advances the revision only after both succeed.
 
 A partial Neovim API failure can leave the text and its action targets out of sync. Lua marks the replica invalid and recovers from a complete snapshot. Replacing the host revokes the old owner's authority even if the buffer remains visible during recovery.
 
-A visible transcript allows one synchronization request in flight and combines further notifications into a trailing refresh. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay. In `SessionPresentation::sync`, the host returns `status: Option<BufferSnapshot>`, omitting the status snapshot when the client already holds the current status revision unless a full transcript snapshot is sent. `StatusView` composes its split directly from the latest status snapshot via `status_hint.lua` rather than keeping a hidden native buffer replica or scheduling timer-driven `sync` refreshes.
+A visible transcript allows one synchronization request in flight and combines further notifications into a trailing refresh. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay. The host includes the separate status snapshot when its revision has changed since the last publication or when it sends a full transcript snapshot. Lua composes the status split from the latest status snapshot and advances its clocks locally.
 
 ## Live elapsed clocks
 

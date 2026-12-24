@@ -4,10 +4,10 @@ use super::AcpConnection;
 use agent_client_protocol::v1::schema::{self as acp, PromptRequest};
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     ProviderPhase, RecoveryToken,
 };
-use forge_provider_runtime::error::{failure, reject_before_dispatch};
+use forge_provider_runtime::error::{failure, reject_before_send};
 use std::sync::Arc;
 
 /// Select the ACP v1 operation whose response provides delivery evidence.
@@ -43,7 +43,7 @@ pub(super) trait PromptObservation: Send + Sync {
     fn published(&self);
 
     /// Wait until the agent reports activity for the turn of the published prompt.
-    async fn observed(&self);
+    async fn wait_activity(&self);
 }
 
 /// Report the moment a submission is accepted, before its own reply ends the turn.
@@ -73,7 +73,7 @@ impl AcpConnection {
         kind: AcpSubmission,
         parameter: PromptRequest,
         receipt: Option<Arc<dyn InputReceipt>>,
-        dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
+        send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
         observation: Option<&dyn PromptObservation>,
         acceptance: Option<AcceptanceSignal>,
@@ -84,7 +84,7 @@ impl AcpConnection {
                 kind,
                 parameter,
                 receipt,
-                dispatch,
+                send,
                 cancellation,
                 observation,
                 &mut acceptance,
@@ -102,7 +102,7 @@ impl AcpConnection {
         kind: AcpSubmission,
         parameter: PromptRequest,
         receipt: Option<Arc<dyn InputReceipt>>,
-        dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
+        send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
         observation: Option<&dyn PromptObservation>,
         acceptance: &mut Option<AcceptanceSignal>,
@@ -127,7 +127,7 @@ impl AcpConnection {
         }
         let mut accepted_early = false;
         let response =
-            match self.publish_prompt(method, parameter, dispatch, cancellation, observation) {
+            match self.publish_prompt(method, parameter, send, cancellation, observation) {
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
                 Ok(Some(mut published)) => {
@@ -140,7 +140,7 @@ impl AcpConnection {
                             (Some(mut handoff), _) => {
                                 let _ = handoff.wait_for(|replied| *replied).await;
                             }
-                            (None, Some(observation)) => observation.observed().await,
+                            (None, Some(observation)) => observation.wait_activity().await,
                             (None, None) => std::future::pending().await,
                         }
                     };
@@ -173,7 +173,7 @@ impl AcpConnection {
                 if kind == AcpSubmission::Prompt {
                     return Err(match receipt {
                         Some(receipt) => {
-                            reject_before_dispatch(&receipt, ProviderError::Cancelled).await
+                            reject_before_send(&receipt, ProviderError::Cancelled).await
                         }
                         None => ProviderError::Cancelled,
                     });
@@ -220,7 +220,7 @@ impl AcpConnection {
                         }
                         error => ProviderError::Combined {
                             primary: Box::new(
-                                ProviderFailure::new(operation, ProviderFailureKind::Unknown)
+                                ProviderOperationError::new(operation, ProviderErrorKind::Unknown)
                                     .at_phase(
                                         ProviderPhase::Persistence,
                                         FailureDisposition::Uncertain,
@@ -275,7 +275,7 @@ fn checkpoint(
         submission: receipt.id().as_str(),
         version: 2,
     })
-    .map_err(|source| failure(operation, ProviderFailureKind::Protocol).with_source(source))?;
+    .map_err(|source| failure(operation, ProviderErrorKind::Protocol).with_source(source))?;
     RecoveryToken::new(bytes).map_err(Into::into)
 }
 

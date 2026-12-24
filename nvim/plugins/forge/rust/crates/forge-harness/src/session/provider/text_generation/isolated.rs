@@ -1,9 +1,8 @@
 //! Compose temporary text work from the ordinary provider lifecycle.
-use crate::session::provider::ScopeOwner;
 
 use crate::session::provider::operation::OperationControl;
 use forge_provider_api::{
-    self as api, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    self as api, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
 };
 use futures_util::{
     FutureExt,
@@ -64,7 +63,7 @@ impl PreparedGeneration {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Cancelled,
+                ProviderErrorKind::Cancelled,
             ));
         }
         let _ = self
@@ -88,7 +87,7 @@ impl PreparedGeneration {
         } else {
             result.await
         };
-        result.map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?
+        result.map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?
     }
 }
 
@@ -115,7 +114,7 @@ impl TextGenerationJobs {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Cancelled,
+                ProviderErrorKind::Cancelled,
             ));
         }
         let input = std::mem::take(&mut request.input);
@@ -130,7 +129,7 @@ impl TextGenerationJobs {
         provider: api::registry::ProviderLease,
         access: api::access::AccessPolicy,
         request: api::TextGenerationRequest,
-        early_delivery: bool,
+        reply_before_cleanup: bool,
     ) -> Result<PreparedGeneration, ProviderError> {
         let (send, result) = oneshot::channel();
         let (input, turn) = oneshot::channel();
@@ -142,7 +141,7 @@ impl TextGenerationJobs {
         if state.closed {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         state
@@ -159,7 +158,7 @@ impl TextGenerationJobs {
                 &mut operations,
                 turn,
                 |text| {
-                    if early_delivery && let Some(send) = send.take() {
+                    if reply_before_cleanup && let Some(send) = send.take() {
                         let _ = send.send(Ok(text.to_owned()));
                     }
                 },
@@ -182,7 +181,7 @@ impl TextGenerationJobs {
         let collection = async move {
             worker
                 .await
-                .map_err(|_| failure(ProviderOperation::Shutdown, ProviderFailureKind::Runtime))?
+                .map_err(|_| failure(ProviderOperation::Shutdown, ProviderErrorKind::Runtime))?
         }
         .boxed()
         .shared();
@@ -236,7 +235,7 @@ struct UtilityJob {
 /// Keep receipt evidence in temporary host storage independent of interactive journals.
 struct TemporaryReceipt {
     id: api::SubmissionId,
-    attempt: api::DeliveryAttemptId,
+    attempt: api::SendAttemptId,
     observations: Mutex<Vec<ReceiptObservation>>,
 }
 
@@ -247,7 +246,7 @@ impl api::submission::InputReceipt for TemporaryReceipt {
         &self.id
     }
     /// Get this send attempt independently of the logical input identity.
-    fn attempt_id(&self) -> Result<api::DeliveryAttemptId, ProviderError> {
+    fn attempt_id(&self) -> Result<api::SendAttemptId, ProviderError> {
         Ok(self.attempt.clone())
     }
     /// Retain opaque sending evidence before native dispatch.
@@ -307,7 +306,7 @@ impl api::permissions::ProviderPermissions for IsolatedCallbacks {
     async fn before_tool(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Policy,
+            ProviderErrorKind::Policy,
         ))
     }
 }
@@ -322,7 +321,7 @@ impl api::control::ProviderTools for IsolatedCallbacks {
     ) -> Result<String, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Policy,
+            ProviderErrorKind::Policy,
         ))
     }
 }
@@ -333,20 +332,9 @@ impl api::turn_control::TurnControl for IsolatedCallbacks {
     async fn before_send(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
     }
-    /// Observe native updates without granting host workflow authority.
-    async fn receive(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    /// Exclude retries, goals, and control handoffs from isolated work.
-    async fn status(
-        &self,
-        _: &api::InvocationScope,
-    ) -> Result<api::turn_control::HostTurnStatus, ProviderError> {
-        Ok(api::turn_control::HostTurnStatus {
-            replay_safe: false,
-            cancelled: false,
-            error: None,
-        })
+
+    fn is_cancelled(&self, _: &api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -362,7 +350,7 @@ async fn release_generation(
     let primary = match tokio::time::timeout(std::time::Duration::from_secs(10), release).await {
         Ok(Ok(())) => return Ok(()),
         Ok(Err(error)) => error,
-        Err(_) => failure(ProviderOperation::ThreadClose, ProviderFailureKind::Timeout),
+        Err(_) => failure(ProviderOperation::ThreadClose, ProviderErrorKind::Timeout),
     };
     shutdown_after_cleanup_failure(instance, primary).await
 }
@@ -371,7 +359,7 @@ async fn shutdown_after_cleanup_failure(
     instance: &api::registry::ProviderLease,
     primary: ProviderError,
 ) -> Result<(), ProviderError> {
-    match crate::session::provider::bridge::recovery::shutdown_instance(instance).await {
+    match crate::session::provider::bindings::recovery::shutdown_instance(instance).await {
         Ok(()) => {
             tracing::warn!(error = %primary, "collected temporary generation through provider shutdown");
             Ok(())
@@ -391,12 +379,12 @@ async fn generate(
     cancellation: api::OperationCancellation,
     operations: &mut api::provider::TemporaryGenerationOperations,
     input: oneshot::Receiver<GenerationInput>,
-    deliver: impl FnOnce(&str) + Send,
+    reply: impl FnOnce(&str) + Send,
 ) -> Result<String, ProviderError> {
     if cancellation.is_cancelled() {
         return Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Cancelled,
+            ProviderErrorKind::Cancelled,
         ));
     }
     let model = api::ModelSelection {
@@ -405,9 +393,9 @@ async fn generate(
         context_window: None,
         service_tier: request.service_tier,
     };
-    let owner =
-        crate::session::provider::ThreadOwner::root(format!("utility-{}", uuid::Uuid::new_v4()));
-    let scope = api::InvocationScope::new(owner.clone(), uuid::Uuid::new_v4().to_string());
+    let root_thread =
+        crate::session::provider::ThreadIdentity::root(format!("utility-{}", uuid::Uuid::new_v4()));
+    let scope = api::InvocationScope::new(root_thread.clone(), uuid::Uuid::new_v4().to_string());
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
     operations.open = Some(open_operation.context().id().clone());
     let provider = instance.admit(ProviderOperation::ThreadOpen, None)?;
@@ -419,7 +407,7 @@ async fn generate(
         provider.thread_open(
             open_operation.context(),
             api::SessionRequest {
-                thread_id: owner.thread_id(),
+                thread_id: root_thread.thread_id(),
                 mode: api::SessionMode::Background,
                 workspace: request.workspace,
                 history: api::SessionHistory::Temporary,
@@ -447,7 +435,7 @@ async fn generate(
 
     let binding = opened.binding.id;
     if !instance.claim(&binding) {
-        let conflict = ProviderError::Execution(api::ExecutionFault::ownership_conflict());
+        let conflict = ProviderError::Execution(api::ExecutionError::ownership_conflict());
         shutdown_after_cleanup_failure(instance, conflict.clone()).await?;
         return Err(conflict);
     }
@@ -508,7 +496,7 @@ async fn generate(
     }
     .await;
     if let Ok(text) = &result {
-        deliver(text);
+        reply(text);
     }
 
     // The retained worker collects the binding even when its spare is dropped unused.
@@ -547,13 +535,13 @@ async fn wait_for_input(
         let Some(envelope) = envelope else {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             ));
         };
         if &envelope.binding_id != binding {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         match envelope.event {
@@ -574,7 +562,7 @@ async fn wait_for_input(
             | api::ProviderEvent::Agent { .. } => {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             }
             api::ProviderEvent::Provider { .. } | api::ProviderEvent::Thread { .. } => {}
@@ -598,14 +586,14 @@ async fn invoke(
 ) -> Result<String, ProviderError> {
     let submission_id = api::SubmissionId::try_from(uuid::Uuid::new_v4().to_string())
         .expect("a UUID is a nonempty submission identity");
-    let attempt_id = api::DeliveryAttemptId::new(uuid::Uuid::new_v4().to_string())
+    let attempt_id = api::SendAttemptId::new(uuid::Uuid::new_v4().to_string())
         .expect("a UUID is a nonempty attempt identity");
     let receipt = Arc::new(TemporaryReceipt {
         id: submission_id.clone(),
         attempt: attempt_id.clone(),
         observations: Default::default(),
     });
-    let (dispatch, _) = api::submission::DispatchReporter::channel(
+    let (send, _) = api::submission::SendReporter::channel(
         binding.clone(),
         scope.clone(),
         submission_id.clone(),
@@ -613,11 +601,8 @@ async fn invoke(
     );
     let callbacks = Arc::new(IsolatedCallbacks);
     let prompt = api::PromptRequest {
-        thread_id: (scope.clone()).owner().thread_id(),
-        turn_id: (scope.clone())
-            .turn_id()
-            .expect("admitted scope has a nonempty host turn identity"),
-
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id.clone(),
         scope: scope.clone(),
         execution: api::ExecutionMode::Default,
         configuration,
@@ -630,7 +615,7 @@ async fn invoke(
         input: api::forge::TurnInput::new(api::forge::TurnKind::Background {
             input: api::PromptInput::Text(input),
         }),
-        dispatch,
+        send,
         recovered_inputs: Vec::new(),
         context: Default::default(),
         attachments: Default::default(),
@@ -646,7 +631,7 @@ async fn invoke(
     if accepted.submission_id != submission_id {
         return Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Protocol,
+            ProviderErrorKind::Protocol,
         ));
     }
     validator.validate(&text)
@@ -673,12 +658,12 @@ async fn resolve_model(
     .await?;
     let selected =
         api::ProviderModel::resolve_model(&models, requested.model.as_deref().unwrap_or("default"))
-            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+            .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
     requested
         .service_tier
         .validate_model(selected)
         .map_err(|_| {
-            forge_provider_api::capability::UnsupportedCapability(
+            forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::ServiceTier,
             )
         })?;
@@ -688,7 +673,7 @@ async fn resolve_model(
             .map_or(api::ReasoningSelection::Default, |level| {
                 api::ReasoningSelection::Level(level.to_owned())
             }),
-        api::ReasoningSelection::Lowest => api::generation::lowest_effort(selected)?.map_or(
+        api::ReasoningSelection::Lowest => selected.reasoning.first().cloned().map_or(
             api::ReasoningSelection::Default,
             api::ReasoningSelection::Level,
         ),
@@ -696,7 +681,7 @@ async fn resolve_model(
             if !selected.reasoning.contains(&level) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             api::ReasoningSelection::Level(level)
@@ -774,24 +759,17 @@ async fn collect(
     binding: &api::BindingId,
     scope: &api::InvocationScope,
     submission: &api::SubmissionId,
-    attempt: &api::DeliveryAttemptId,
+    attempt: &api::SendAttemptId,
 ) -> Result<String, ProviderError> {
     let mut thread_errors = Vec::new();
     let mut messages = HashMap::<api::ItemId, IsolatedMessage>::new();
     let mut order = Vec::new();
-    let thread_id = scope.owner().thread_id();
-    let turn_id = scope.turn_id().map_err(|_| {
-        failure(
-            ProviderOperation::TurnStart,
-            ProviderFailureKind::WrongInvocation,
-        )
-    })?;
     let mut sequence = api::EventSequence::default();
     while let Some(envelope) = events.recv().await? {
         if &envelope.binding_id != binding || envelope.sequence <= sequence {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             ));
         }
         sequence = envelope.sequence;
@@ -807,13 +785,13 @@ async fn collect(
                 | api::ProviderConnectionEvent::Warning(_) => {}
             },
             api::ProviderEvent::Thread {
-                thread_id: observed_thread,
+                thread_id: event_thread,
                 event,
             } => {
-                if observed_thread != thread_id {
+                if event_thread != scope.thread_id {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     ));
                 }
                 match event {
@@ -827,14 +805,14 @@ async fn collect(
                 }
             }
             api::ProviderEvent::Turn {
-                thread_id: observed_thread,
-                turn_id: observed_turn,
+                thread_id: event_thread,
+                turn_id: event_turn,
                 event,
             } => {
-                if observed_thread != thread_id || observed_turn != turn_id {
+                if !scope.matches_turn(&event_thread, &event_turn) {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     ));
                 }
                 match event {
@@ -845,22 +823,22 @@ async fn collect(
                         }) {
                             return Err(failure(
                                 ProviderOperation::TurnStart,
-                                ProviderFailureKind::Protocol,
+                                ProviderErrorKind::Protocol,
                             ));
                         }
                         match result.outcome() {
                             api::turn::TurnOutcome::Completed {
-                                stop_reason: api::turn::TurnCompletionReason::Normal,
+                                stop_reason: api::turn::TurnEndReason::Normal,
                             } => {}
                             api::turn::TurnOutcome::Completed {
                                 stop_reason:
-                                    api::turn::TurnCompletionReason::TokenLimit
-                                    | api::turn::TurnCompletionReason::RequestLimit
-                                    | api::turn::TurnCompletionReason::Refusal,
+                                    api::turn::TurnEndReason::TokenLimit
+                                    | api::turn::TurnEndReason::RequestLimit
+                                    | api::turn::TurnEndReason::Refusal,
                             } => {
                                 return Err(failure(
                                     ProviderOperation::TurnStart,
-                                    ProviderFailureKind::Rejected,
+                                    ProviderErrorKind::Rejected,
                                 ));
                             }
                             api::turn::TurnOutcome::Failed { .. } => {
@@ -871,7 +849,7 @@ async fn collect(
                             api::turn::TurnOutcome::Unknown => {
                                 return Err(failure(
                                     ProviderOperation::TurnStart,
-                                    ProviderFailureKind::Unknown,
+                                    ProviderErrorKind::Unknown,
                                 ));
                             }
                             api::turn::TurnOutcome::Interrupted => {
@@ -906,15 +884,15 @@ async fn collect(
                 }
             }
             api::ProviderEvent::Item {
-                thread_id: observed_thread,
-                turn_id: observed_turn,
+                thread_id: event_thread,
+                turn_id: event_turn,
                 item_id,
                 event,
             } => {
-                if observed_thread != thread_id || observed_turn != turn_id {
+                if !scope.matches_turn(&event_thread, &event_turn) {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     ));
                 }
                 match event {
@@ -922,7 +900,7 @@ async fn collect(
                         if messages.contains_key(&item_id) {
                             return Err(failure(
                                 ProviderOperation::TurnStart,
-                                ProviderFailureKind::Protocol,
+                                ProviderErrorKind::Protocol,
                             ));
                         }
                         let message = match start {
@@ -941,7 +919,7 @@ async fn collect(
                     }
                     api::ItemEvent::Message { event } => {
                         let message = messages.get_mut(&item_id).ok_or_else(|| {
-                            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                         })?;
                         if let IsolatedMessage::Agent {
                             classification,
@@ -949,39 +927,39 @@ async fn collect(
                         } = message
                         {
                             match event {
-                                api::MessageItemEvent::Classified(observed) => {
-                                    *classification = observed
+                                api::MessageItemEvent::Classified(label) => {
+                                    *classification = label
                                 }
                                 api::MessageItemEvent::Delta(delta) => text.push_str(&delta),
                             }
                         }
                     }
-                    api::ItemEvent::Completed(completion) => {
+                    api::ItemEvent::Completed(item) => {
                         let message = messages.get_mut(&item_id).ok_or_else(|| {
-                            failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                         })?;
-                        match completion {
-                            api::ItemCompletion::AgentMessage(completion) => {
+                        match item {
+                            api::FinishedItem::AgentMessage(finished) => {
                                 let IsolatedMessage::Agent { text, .. } = message else {
                                     return Err(failure(
                                         ProviderOperation::TurnStart,
-                                        ProviderFailureKind::Protocol,
+                                        ProviderErrorKind::Protocol,
                                     ));
                                 };
-                                *text = Arc::unwrap_or_clone(completion.text);
-                                if completion.outcome == api::MessageOutcome::Interrupted {
+                                *text = Arc::unwrap_or_clone(finished.text);
+                                if finished.outcome == api::MessageOutcome::Interrupted {
                                     return Err(ProviderError::Cancelled);
                                 }
                             }
-                            api::ItemCompletion::UserMessage(_)
-                            | api::ItemCompletion::Reasoning(_)
-                            | api::ItemCompletion::CommandExecution(_)
-                            | api::ItemCompletion::FileChange(_)
-                            | api::ItemCompletion::ToolCall(_) => {
+                            api::FinishedItem::UserMessage(_)
+                            | api::FinishedItem::Reasoning(_)
+                            | api::FinishedItem::CommandExecution(_)
+                            | api::FinishedItem::FileChange(_)
+                            | api::FinishedItem::ToolCall(_) => {
                                 if matches!(message, IsolatedMessage::Agent { .. }) {
                                     return Err(failure(
                                         ProviderOperation::TurnStart,
-                                        ProviderFailureKind::Protocol,
+                                        ProviderErrorKind::Protocol,
                                     ));
                                 }
                             }
@@ -993,7 +971,7 @@ async fn collect(
             api::ProviderEvent::Agent { .. } => {}
         }
     }
-    let primary = failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    let primary = failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
     Err(if thread_errors.is_empty() {
         primary
     } else {
@@ -1005,8 +983,8 @@ async fn collect(
 }
 
 /// Classify shared utility failures without exposing native protocol details.
-fn failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderFailure::new(operation, kind).into()
+fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
+    ProviderOperationError::new(operation, kind).into()
 }
 
 #[cfg(test)]
@@ -1025,9 +1003,9 @@ mod tests {
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self.reject {
                 return Err(ProviderError::from_failure(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ),
                     Some("validator rejected output".into()),
                 ));
@@ -1073,7 +1051,7 @@ mod tests {
         sink: &api::AdapterActivityWriter,
         start: &api::NativeTurnStart,
     ) -> Result<api::TurnResult, ProviderError> {
-        start.observed(0).await?;
+        start.publish_started(0).await?;
         let address = api::TurnAddress {
             scope: request.scope.clone(),
             thread_id: request.thread_id.clone(),
@@ -1086,7 +1064,7 @@ mod tests {
                 semantics: api::tool::ToolSemantics::Other,
                 arguments: api::InspectableArguments::absent(),
             })),
-            api::ItemEvent::Completed(api::ItemCompletion::ToolCall(api::ToolCompletion {
+            api::ItemEvent::Completed(api::FinishedItem::ToolCall(api::ToolSnapshot {
                 outcome: api::ToolOutcome::Succeeded,
                 descriptor: None,
                 output: Some("native output is not the answer".into()),
@@ -1132,7 +1110,7 @@ mod tests {
         }
         api::TurnResult::new(
             api::turn::TurnOutcome::Completed {
-                stop_reason: api::turn::TurnCompletionReason::Normal,
+                stop_reason: api::turn::TurnEndReason::Normal,
             },
             1,
             None,
@@ -1143,7 +1121,7 @@ mod tests {
             vec![],
             None,
         )
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
     }
 
     /// Preserve worker ownership after dropped waiters and close history after validator rejection.
@@ -1178,16 +1156,16 @@ mod tests {
             })
             .with_models(models());
             let closed = Arc::new(AtomicUsize::new(0));
-            let observed_close = closed.clone();
+            let close_flag = closed.clone();
             native.with_session_close(move |_| {
-                let closed = observed_close.clone();
+                let closed = close_flag.clone();
                 async move {
                     closed.fetch_add(1, Ordering::AcqRel);
                     if reject {
                         Err(ProviderError::from_failure(
-                            ProviderFailure::new(
+                            ProviderOperationError::new(
                                 ProviderOperation::ThreadClose,
-                                ProviderFailureKind::Runtime,
+                                ProviderErrorKind::Runtime,
                             ),
                             Some("close failed".into()),
                         ))
@@ -1225,7 +1203,7 @@ mod tests {
                 assert_eq!(error.message(), Some("validator rejected output"));
                 assert!(matches!(error, ProviderError::Failure { failure, .. }
                     if failure.operation() == ProviderOperation::TurnStart
-                        && failure.kind() == ProviderFailureKind::Rejected));
+                        && failure.kind() == ProviderErrorKind::Rejected));
             }
             async {
                 while closed.load(Ordering::Acquire) == 0 {

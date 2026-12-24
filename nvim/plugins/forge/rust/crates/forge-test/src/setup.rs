@@ -6,8 +6,8 @@ use crate::{
     provider::MockProvider,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::history::SqliteStore;
-use forge_harness::protocol::session::NewSessionRequest;
+use forge_harness::history::HistoryStore;
+use forge_harness::protocol::{input::InputId, session::NewSessionRequest};
 use forge_harness::session::Exchange;
 use std::{sync::Arc, time::Duration};
 
@@ -95,7 +95,7 @@ impl SessionSetup {
 pub struct SessionFixture {
     pub client: Client,
     pub session: String,
-    pub store: SqliteStore,
+    pub store: HistoryStore,
     pub checks: Checks,
     pub providers: MockProvider,
     pub state: TestState,
@@ -111,7 +111,7 @@ pub struct Submission {
 #[derive(Debug)]
 pub struct QueuedInput {
     session: String,
-    id: String,
+    id: InputId,
     revision: u64,
 }
 
@@ -171,16 +171,15 @@ impl SessionFixture {
     pub async fn queue(&mut self, text: &str) -> Result<QueuedInput> {
         let id = uuid::Uuid::new_v4().to_string();
         let snapshot = self.client.queue(&self.session, &id, text).await?;
-        let revision = snapshot
+        let message = snapshot
             .messages
-            .iter()
-            .find(|message| message.id == id)
-            .context("missing queued input")?
-            .revision;
+            .into_iter()
+            .find(|message| message.id.as_str() == id)
+            .context("missing queued input")?;
         Ok(QueuedInput {
             session: self.session.clone(),
-            id,
-            revision,
+            id: message.id,
+            revision: message.revision,
         })
     }
 

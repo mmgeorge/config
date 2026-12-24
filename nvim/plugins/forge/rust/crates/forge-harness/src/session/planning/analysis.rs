@@ -1,4 +1,4 @@
-//! Bind session state observations to shared syntax. Reuse graph results only for verified source views.
+//! Cache plan drafts and captured objects by file stamp or immutable object ID.
 
 use crate::error::Result;
 use crate::history::objects::{FileStamp, source_stamp};
@@ -10,15 +10,15 @@ use std::{
 };
 
 use forge_plan::analysis::PlanAnalysisCache as DeclarationCache;
-use forge_plan::analysis::{CAPACITY, Observed};
+use forge_plan::analysis::{CAPACITY, CachedSource};
 pub use forge_plan::analysis::{PlanCacheCounts, overview};
 
-/// Own workspace observations separately from reusable declaration analysis.
+/// Keep source reads separate from reusable declaration analysis.
 #[derive(Default)]
 pub(crate) struct PlanAnalysisCache {
     pub(crate) declarations: Arc<DeclarationCache>,
-    drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<Observed>)>>,
-    objects: Mutex<Entries<String, Arc<Observed>>>,
+    drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<CachedSource>)>>,
+    objects: Mutex<Entries<String, Arc<CachedSource>>>,
 }
 impl PlanAnalysisCache {
     pub(crate) fn account(&self, counts: &mut PlanCacheCounts) {
@@ -61,7 +61,7 @@ impl PlanAnalysisCache {
         }
         let text = load()?;
         if let Ok(mut entries) = self.objects.lock() {
-            entries.insert(id.into(), self.declarations.observe(&text));
+            entries.insert(id.into(), self.declarations.cache_source(&text));
         }
         Ok(text)
     }
@@ -71,11 +71,11 @@ impl PlanAnalysisCache {
             && source_stamp(path).is_ok_and(|current| current == stamp)
             && let Ok(mut entries) = self.drafts.lock()
         {
-            entries.insert(path.into(), (stamp, self.declarations.observe(text)));
+            entries.insert(path.into(), (stamp, self.declarations.cache_source(text)));
         }
     }
 
-    /// Only initial draft observation may trust a stamp. Commit reads bypass this method.
+    /// Reuse a cached draft on a matching file stamp. Writes validate the draft separately.
     pub(super) fn read_draft(&self, path: &Path) -> Result<String> {
         let Ok(before) = source_stamp(path) else {
             return Ok(std::fs::read_to_string(path)?);
@@ -98,7 +98,7 @@ impl PlanAnalysisCache {
             && source_stamp(path).is_ok_and(|after| after == before)
             && let Ok(mut entries) = self.drafts.lock()
         {
-            entries.insert(path.into(), (before, self.declarations.observe(&text)));
+            entries.insert(path.into(), (before, self.declarations.cache_source(&text)));
         }
         Ok(text)
     }

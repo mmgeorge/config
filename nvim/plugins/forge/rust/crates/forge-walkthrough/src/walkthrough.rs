@@ -1,5 +1,5 @@
 use crate::error::{Context, Result, ensure};
-use crate::inventory::SemInventory;
+use crate::change_counts::{self, ChangeCounts};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{
@@ -49,7 +49,7 @@ struct WalkthroughDocument {
     observation: forge_git::repository::RepositorySnapshot,
     artifact: Artifact,
     stale: bool,
-    inventory: Option<std::collections::BTreeMap<(String, String), usize>>,
+    inventory: Option<ChangeCounts>,
     inventory_diagnostic: Option<String>,
     views: DocumentViews,
     input: HashMap<ViewId, InputSequence>,
@@ -143,23 +143,16 @@ impl WalkthroughService {
         };
         let stale = head.as_deref() != Some(artifact.commit.as_str());
         let (inventory, inventory_diagnostic) = if inventory_enabled {
-            let inventory_admission = Arc::clone(&admission);
-            let inventory = SemInventory::collect(
+            let inventory = change_counts::collect(
                 &self.store,
-                Arc::clone(&repository),
+                &repository,
                 &observation.path,
-                Arc::new(move || Ok(inventory_admission.check()?)),
+                Arc::clone(&admission),
             )
             .await;
             admission.check()?;
             match inventory {
-                Ok(inventory) => {
-                    let mut count = std::collections::BTreeMap::new();
-                    for entry in inventory.entry {
-                        *count.entry((entry.action, entry.kind)).or_insert(0usize) += 1;
-                    }
-                    (Some(count), None)
-                }
+                Ok(counts) => (Some(counts), None),
                 Err(failure) => (None, Some(format!("{failure:#}"))),
             }
         } else {
@@ -179,10 +172,10 @@ impl WalkthroughService {
             target: HashMap::new(),
             annotation: HashMap::new(),
         };
-        let WalkthroughProjection {
+        let WalkthroughFrame {
             block: blocks,
             target: targets,
-        } = project(&document, &WidthProfile::default())?;
+        } = render(&document, &WidthProfile::default())?;
         document.buffer = BufferDocument::new(id.clone(), blocks)?;
         document.target = targets;
         let result = WalkthroughOpen {
@@ -280,7 +273,7 @@ impl WalkthroughService {
             "Walkthrough has no Git mutation targets"
         );
         let owner = self.get(&input.document)?;
-        let (repository, change, commit, stale, observed, width, step) = {
+        let (repository, change, commit, stale, paths, width, step) = {
             let mut document = owner.lock().expect("walkthrough document");
             validate_input(&document, &input)?;
             let target = input
@@ -306,10 +299,10 @@ impl WalkthroughService {
         };
         let (path, row) = change.source()?;
         let worktree_stamp = if !stale && !matches!(change.action, schema::Action::Remove) {
-            observed
+            paths
                 .iter()
-                .find(|observed| observed.change.path == path)
-                .map(|observed| &observed.worktree)
+                .find(|snapshot| snapshot.change.path == path)
+                .map(|snapshot| &snapshot.worktree)
         } else {
             None
         };
@@ -371,7 +364,7 @@ impl WalkthroughService {
             change.kind,
             change.target
         );
-        let blocks = project_annotation(&annotation, &anchor, stale, &width)?;
+        let blocks = render_annotation(&annotation, &anchor, stale, &width)?;
         let annotation_buffer = BufferDocument::new(annotation_document.clone(), blocks)?;
         let annotation_snapshot = annotation_buffer.snapshot();
         {
@@ -455,7 +448,7 @@ impl WalkthroughService {
             annotation.views.prepare_close(&view)
         };
         let patch = if annotation.views.changes_profile(&change) {
-            let mut blocks = project_annotation(
+            let mut blocks = render_annotation(
                 &annotation.content,
                 &annotation.anchor,
                 annotation.stale,
@@ -504,7 +497,7 @@ impl WalkthroughService {
             .context("unknown Walkthrough document")
     }
 }
-fn project_annotation(
+fn render_annotation(
     annotation: &schema::Annotation,
     anchor: &str,
     stale: bool,
@@ -615,7 +608,7 @@ fn frame_annotation(blocks: &mut Vec<BufferBlock>, width: &WidthProfile) -> Resu
     Ok(())
 }
 fn reflow(document: &mut WalkthroughDocument, width: WidthProfile) -> Result<Option<BufferPatch>> {
-    let WalkthroughProjection { block, target } = project(document, &width)?;
+    let WalkthroughFrame { block, target } = render(document, &width)?;
     let patch = document
         .buffer
         .edit_many(vec![forge_buffer::sequence::SequenceEdit {
@@ -625,12 +618,12 @@ fn reflow(document: &mut WalkthroughDocument, width: WidthProfile) -> Result<Opt
     document.target = target;
     Ok(patch)
 }
-struct WalkthroughProjection {
+struct WalkthroughFrame {
     block: Vec<BufferBlock>,
     target: HashMap<TargetId, (usize, usize, usize)>,
 }
 
-fn project(document: &WalkthroughDocument, width: &WidthProfile) -> Result<WalkthroughProjection> {
+fn render(document: &WalkthroughDocument, width: &WidthProfile) -> Result<WalkthroughFrame> {
     let mut block = Vec::new();
     let mut target = HashMap::new();
     push(
@@ -673,9 +666,9 @@ fn project(document: &WalkthroughDocument, width: &WidthProfile) -> Result<Walkt
                 .map(|((action, kind), count)| {
                     format!(
                         "{kind} {}{count}",
-                        match action.as_str() {
-                            "added" | "Add" => "+",
-                            "removed" | "Remove" => "-",
+                        match *action {
+                            "added" => "+",
+                            "removed" => "-",
                             _ => "~",
                         }
                     )
@@ -834,7 +827,7 @@ fn project(document: &WalkthroughDocument, width: &WidthProfile) -> Result<Walkt
         }
         append_fold(&mut block, task_header, task_body, &task_id, false);
     }
-    Ok(WalkthroughProjection { block, target })
+    Ok(WalkthroughFrame { block, target })
 }
 fn push(block: &mut Vec<BufferBlock>, id: &str, source: &str, width: &WidthProfile) -> Result<()> {
     block.push(render_block(id, source, width)?);

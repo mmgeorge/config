@@ -33,7 +33,7 @@ pub struct NodeRequest {
     pub view: ViewId,
     /// Monotonic action sequence shared by this presentation's windows.
     pub sequence: u64,
-    /// Stable content owner within the presentation.
+    /// Node ID of the requested content.
     pub node: String,
     /// Expected source incarnation.
     pub generation: u64,
@@ -54,7 +54,7 @@ pub struct NodeMap {
     /// Latest accepted explicit transition per node.
     pub intent_sequence: HashMap<String, u64>,
     /// Raw and parsed tool sources retained outside the native buffer.
-    pub tool: HashMap<super::identity::DisplayId, super::tool::ToolOutputView>,
+    pub tool: HashMap<super::identity::DisplayId, super::tool_output::ToolOutputView>,
     /// Formatted source byte windows retained for explicitly opened tools.
     pub tool_limit: HashMap<String, usize>,
     settling_choice: HashSet<String>,
@@ -206,9 +206,9 @@ impl NodeMap {
     }
 
     /// Finds the enclosing file whose shared viewport budget governs a hunk.
-    pub fn file_owner<'a>(&'a self, id: &'a str) -> &'a str {
-        if let Some(owner) = self.embedded.get(id) {
-            return owner;
+    pub fn enclosing_file<'a>(&'a self, id: &'a str) -> &'a str {
+        if let Some(node_id) = self.embedded.get(id) {
+            return node_id;
         }
         let mut current = id;
         while let Some(state) = self.state.get(current) {
@@ -238,12 +238,12 @@ impl NodeMap {
 
     /// Returns the current incarnation for stale-action validation.
     pub fn generation(&self, id: &str) -> Option<u64> {
-        let owner = self.embedded.get(id).map_or(id, String::as_str);
-        self.state.get(owner).map(|state| state.generation)
+        let node_id = self.embedded.get(id).map_or(id, String::as_str);
+        self.state.get(node_id).map(|state| state.generation)
     }
 
     /// Publishes metadata with the content that the same revision materializes.
-    pub fn project(&self, block: &mut BufferBlock) {
+    pub fn apply_choice(&self, block: &mut BufferBlock) {
         let Some(source) = block.metadata.node.as_ref() else {
             return;
         };

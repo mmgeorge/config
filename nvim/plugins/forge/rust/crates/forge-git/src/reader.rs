@@ -109,13 +109,13 @@ impl StatusReader {
             gix::status::tree_index::TrackRenames::Given(Default::default()),
             check,
         )?;
-        let candidate: Vec<_> = result
+        let untracked: Vec<_> = result
             .path
             .iter()
             .filter(|record| matches!(record.state, PathState::Untracked))
             .map(|record| record.path.clone())
             .collect();
-        if candidate.is_empty() {
+        if untracked.is_empty() {
             return Ok(result);
         }
         let index = repository.index_or_empty()?;
@@ -123,7 +123,7 @@ impl StatusReader {
         let root = repository
             .workdir()
             .context("comparison requires a worktree")?;
-        for path in candidate {
+        for path in untracked {
             check()?;
             let Some(entry) = index.entry_by_path_icase(path.raw().into(), true, &lookup) else {
                 continue;

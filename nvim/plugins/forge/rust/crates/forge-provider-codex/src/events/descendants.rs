@@ -7,15 +7,15 @@ use crate::events::decode::{NativeAddress, NativeAgentLifecycle, NativeField};
 pub(crate) struct DescendantTracker {
     active_turn_by_thread: HashMap<String, Option<String>>,
     owned_thread: HashSet<String>,
-    observed_turn: HashMap<String, ObservedTurn>,
+    child_turn: HashMap<String, ChildTurn>,
 }
 
-enum ObservedTurn {
+enum ChildTurn {
     Active(String),
     Completed(String),
 }
 
-impl ObservedTurn {
+impl ChildTurn {
     fn id(&self) -> &str {
         match self {
             Self::Active(id) | Self::Completed(id) => id,
@@ -44,17 +44,17 @@ impl DescendantTracker {
         {
             match method {
                 "turn/started" => {
-                    self.observed_turn
-                        .insert(thread.into(), ObservedTurn::Active(turn.into()));
+                    self.child_turn
+                        .insert(thread.into(), ChildTurn::Active(turn.into()));
                 }
                 "turn/completed"
                     if self
-                        .observed_turn
+                        .child_turn
                         .get(thread)
                         .is_none_or(|old| old.id() == turn) =>
                 {
-                    self.observed_turn
-                        .insert(thread.into(), ObservedTurn::Completed(turn.into()));
+                    self.child_turn
+                        .insert(thread.into(), ChildTurn::Completed(turn.into()));
                 }
                 _ => {}
             }
@@ -88,15 +88,15 @@ impl DescendantTracker {
                 continue;
             }
             if lifecycle.status.is_active() {
-                match self.observed_turn.get(&thread) {
-                    Some(ObservedTurn::Active(turn)) => {
+                match self.child_turn.get(&thread) {
+                    Some(ChildTurn::Active(turn)) => {
                         self.active_turn_by_thread
                             .insert(thread, Some(turn.clone()));
                     }
-                    Some(ObservedTurn::Completed(_)) if resumes => {
+                    Some(ChildTurn::Completed(_)) if resumes => {
                         self.active_turn_by_thread.insert(thread, None);
                     }
-                    Some(ObservedTurn::Completed(_)) => {
+                    Some(ChildTurn::Completed(_)) => {
                         self.active_turn_by_thread.remove(&thread);
                     }
                     None => {

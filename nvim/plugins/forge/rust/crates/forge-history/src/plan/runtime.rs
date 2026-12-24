@@ -1,9 +1,8 @@
 //! Read and write retained plan data within the calling history transaction.
-use super::PlanRow;
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{notice::PlanNotice, state_code::StateCode};
-use forge_exchange::timeline::TimelineOwner;
+use forge_exchange::timeline::TimelinePlacement;
 use forge_plan::{ExchangeAnchor, PlanDeviation, PlanLifecycleRecord};
 use forge_protocol::codec;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -87,12 +86,12 @@ pub fn delete(connection: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn submission_owner(
+pub fn submission_placement(
     connection: &Connection,
     session_id: &str,
     id: &str,
     revision: u32,
-) -> Result<Option<TimelineOwner>> {
+) -> Result<Option<TimelinePlacement>> {
     let row: Option<(i64, Option<String>)> = connection
         .query_row(
             "SELECT notice.exchange_id, json_extract(notice.detail_json, '$.anchor')
@@ -107,7 +106,7 @@ pub fn submission_owner(
         .optional()?;
     row.map(|(exchange_id, anchor)| {
         let anchor: Option<ExchangeAnchor> = anchor.as_deref().map(codec::from_str).transpose()?;
-        Ok(TimelineOwner::Exchange {
+        Ok(TimelinePlacement::Exchange {
             session_id: session_id.to_owned(),
             exchange_id: exchange_id.to_string(),
             node_count: anchor.map_or(0, |anchor| anchor.node_count),
@@ -187,11 +186,11 @@ pub fn unanchored_revision(
         )
         .optional()?)
 }
-pub fn terminal_owner(
+pub fn terminal_placement(
     connection: &Connection,
     session_id: &str,
     request_id: &str,
-) -> Result<Option<TimelineOwner>> {
+) -> Result<Option<TimelinePlacement>> {
     let item_id = format!("{session_id}:terminal:{request_id}");
     let exchange_id: Option<Option<i64>> = connection
         .query_row(
@@ -201,12 +200,12 @@ pub fn terminal_owner(
         )
         .optional()?;
     Ok(exchange_id.map(|exchange_id| match exchange_id {
-        Some(exchange_id) => TimelineOwner::Exchange {
+        Some(exchange_id) => TimelinePlacement::Exchange {
             session_id: session_id.to_owned(),
             exchange_id: exchange_id.to_string(),
             node_count: 0,
         },
-        None => TimelineOwner::session(session_id),
+        None => TimelinePlacement::session(session_id),
     }))
 }
 pub fn evidence_list<Record: serde::de::DeserializeOwned>(
@@ -242,16 +241,4 @@ pub fn write_evidence(
     )?;
     ensure!(changed == 1, "plan evidence has no owned execution");
     Ok(())
-}
-
-pub fn plan_runtime<Runtime: serde::de::DeserializeOwned>(
-    connection: &Connection,
-    row: &PlanRow,
-) -> Result<Runtime> {
-    let details: String = connection.query_row(
-        "SELECT runtime_json FROM plan WHERE id = ?1 AND session_id = ?2",
-        params![row.id, row.session_id],
-        |row| row.get(0),
-    )?;
-    codec::from_str(&details).context("decode committed plan review state")
 }

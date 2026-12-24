@@ -60,7 +60,7 @@ function M.unavailable_reason(state)
   return state.activity.unavailable_reason or "Session execution is unavailable; reopen the session to retry"
 end
 
----Adopt one ordered owner projection within its runtime epoch.
+---Adopt one ordered activity update within its runtime epoch.
 ---@param state table
 ---@param incoming table
 ---@param epoch string

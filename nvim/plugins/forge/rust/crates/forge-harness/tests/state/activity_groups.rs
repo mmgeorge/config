@@ -1,7 +1,7 @@
 use forge_buffer::width::WidthProfile;
 use forge_exchange::turn::test_support::ObserveEvent;
 use forge_harness::error::Result;
-use forge_harness::session::presentation::projection::{ProjectionSource, project};
+use forge_transcript::render::{EntrySource, render};
 use std::collections::HashMap;
 
 #[test]
@@ -47,12 +47,11 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         &address,
         forge_exchange::ReadEvidence::Skills(&skills),
         7,
-        |_, _| -> Result<bool> { Ok(true) },
     )?;
 
-    let mut display = forge_harness::session::presentation::identity::DisplayRegistry::default();
-    let projected = project(
-        ProjectionSource::Exchange(&exchange),
+    let mut display = forge_transcript::identity::DisplayRegistry::default();
+    let rendered = render(
+        EntrySource::standalone(&exchange),
         &WidthProfile::default(),
         7,
         false,
@@ -60,7 +59,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         &HashMap::new(),
         &mut display,
     )?;
-    let rows = projected
+    let rows = rendered
         .entry
         .block
         .iter()
@@ -83,7 +82,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         2,
         "the closed group retains both source rows: {transcript}"
     );
-    let group_heads = projected
+    let group_heads = rendered
         .entry
         .block
         .iter()
@@ -110,12 +109,12 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
             .all(|block| block.metadata.fold[0].closed)
     );
     assert_eq!(
-        projected
+        rendered
             .action
             .values()
             .filter(|action| matches!(
                 action,
-                forge_harness::session::presentation::projection::TranscriptAction::File { .. }
+                forge_transcript::action::TranscriptAction::File { .. }
             ))
             .count(),
         4

@@ -56,15 +56,15 @@ function M.attach(replica, save)
       replica.applying = true
       vim.bo[buffer].modifiable = true
       if replica.render_folded then
-        replica.render_folded({ block = require("forge.node_projection").committed_blocks(replica) })
+        replica.render_folded({ block = require("forge.block_view").rendered_blocks(replica) })
       else
         local lines = {}
         for index = 0, replica.sequence:rows() - 1 do
           local node = assert(replica.sequence:locate(index))
           local _, start = replica.sequence:position(node.id)
-          local cached = replica.projection and replica.projection.cache[node.id]
-          local projected = cached and cached.block
-          lines[#lines + 1] = projected and projected.text[index - start + 1] or ""
+          local cached = replica.block_view and replica.block_view.cache[node.id]
+          local visible_block = cached and cached.block
+          lines[#lines + 1] = visible_block and visible_block.text[index - start + 1] or ""
         end
         vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
       end
@@ -86,9 +86,9 @@ function M.attach(replica, save)
     })
     replica.source_entry[key] = value
     replica.root:update(key, value)
-    if replica.projection then
-      replica.projection.source.block[key].text = value.text
-      local cached = replica.projection.cache[key]
+    if replica.block_view then
+      replica.block_view.source.block[key].text = value.text
+      local cached = replica.block_view.cache[key]
       if cached then cached.block.text = value.text end
     end
     replica.changedtick = tick

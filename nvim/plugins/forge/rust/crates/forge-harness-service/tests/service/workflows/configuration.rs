@@ -1,6 +1,6 @@
 use super::*;
 use crate::descriptor;
-use forge_harness::protocol::CommandCompletionState;
+use forge_harness::protocol::TaskCommandStatus;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
 use forge_harness::protocol::session::ResumeSession;
@@ -69,7 +69,7 @@ async fn first_prompt_persists_and_requests_the_first_concrete_model() -> Result
     assert_eq!(requested.model.as_deref(), Some("atlas-2"));
     assert_eq!(
         requested.reasoning,
-        forge_provider_api::generation::ReasoningSelection::Level("high".into())
+        forge_provider_api::ReasoningSelection::Level("high".into())
     );
     test.shutdown().await
 }
@@ -138,7 +138,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
                     let outcome = match execution {
                         // The opening turn starts and streams output, then runs until stopped.
                         0 if replay => {
-                            start.observed(1).await?;
+                            start.publish_started(1).await?;
                             let address = forge_test::provider::address(&request.scope);
                             writer
                                 .send_wait(AdapterActivity::Item {
@@ -173,7 +173,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
                                     replay_interrupted_before_start.store(true, Ordering::Release);
                                 }
                             }
-                            start.observed(1).await?;
+                            start.publish_started(1).await?;
                             while !*cancelled.borrow() {
                                 cancelled
                                     .changed()
@@ -183,9 +183,9 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
                             forge_provider_api::turn::TurnOutcome::Interrupted
                         }
                         _ => {
-                            start.observed(1).await?;
+                            start.publish_started(1).await?;
                             forge_provider_api::turn::TurnOutcome::Completed {
-                                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                                stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                             }
                         }
                     };
@@ -249,7 +249,7 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
         move |request, _, start, mut cancelled| {
             let running = running.clone();
             async move {
-                start.observed(1).await?;
+                start.publish_started(1).await?;
                 let _ = running.send(());
                 cancelled
                     .wait_for(|stopped| *stopped)
@@ -295,7 +295,7 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     if let Some(receipt) = reply.decode_result::<forge_harness::protocol::TaskReceipt>()? {
         assert!(matches!(
             receipt.state,
-            CommandCompletionState::Failed { .. }
+            TaskCommandStatus::Failed { .. }
         ));
     }
     for id in ["second", "third"] {
@@ -321,11 +321,11 @@ async fn connected_provider() -> Result<(
     let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         |request, _, start, _| async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             Ok(forge_test::provider::native_result(
                 &request,
                 forge_provider_api::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                 },
             ))
         },
@@ -364,14 +364,14 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
     let (mut test, native, _) = connected_provider().await?;
     test.chat("Open the conversation").await?;
     use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
-    let owner = forge_thread_identity::ThreadOwner::root(&test.session);
+    let owner = forge_thread_identity::ThreadIdentity::root(&test.session);
     test.wait_idle().await?;
     let native_events = native.event_sink(&owner).await?;
     native_events
         .send_wait(forge_provider_api::AdapterActivity::Thread {
             thread_id: owner.thread_id(),
             event: forge_provider_api::ThreadEvent::TerminalsUpdated(Ok(
-                TerminalInventory::observed(vec![BackgroundTerminal {
+                TerminalInventory::complete(vec![BackgroundTerminal {
                     id: TerminalId::new("held-terminal")?,
                     command: "fixture background shell".into(),
                 }]),
@@ -389,7 +389,7 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
                 severity: forge_provider_api::ProviderNoticeSeverity::Warning,
                 scope: forge_provider_api::WarningScope::Provider,
                 kind: forge_provider_api::ProviderWarningKind::NativeNotice {
-                    category: forge_provider_api::ProviderFailureKind::Unknown,
+                    category: forge_provider_api::ProviderErrorKind::Unknown,
                 },
                 message: forge_provider_api::SanitizedMessage::new(tag).unwrap(),
             },
@@ -424,16 +424,16 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
             let loss = loss.clone();
             count.fetch_add(1, Ordering::AcqRel);
             async move {
-                start.observed(1).await?;
+                start.publish_started(1).await?;
                 loss.notified().await;
                 Err(forge_provider_api::ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionFault::CompletionUnconfirmed
+                    forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed
                         .with_cause(
-                            "fixture result delivery",
+                            "fixture turn result",
                             forge_provider_api::ProviderError::from_failure(
-                                forge_provider_api::ProviderFailure::new(
+                                forge_provider_api::ProviderOperationError::new(
                                     forge_provider_api::ProviderOperation::TurnStart,
-                                    forge_provider_api::ProviderFailureKind::Protocol,
+                                    forge_provider_api::ProviderErrorKind::Protocol,
                                 ),
                                 Some("result omitted its collection key".into()),
                             )
@@ -451,7 +451,7 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
         .wait_for_event::<ProviderUpdate>(|_, update| {
             update.text.as_deref().is_some_and(|text| {
                 text.contains("native lifecycle observation is unavailable")
-                    && text.contains("fixture result delivery")
+                    && text.contains("fixture turn result")
                     && text.contains("TurnStart")
                     && text.contains("result omitted its collection key")
                     && !text.contains("private fixture payload")
@@ -462,7 +462,7 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
         test.settled(&submission).await?.state(),
         ExchangeState::Failed
     );
-    // The exchange close commits before the owner retracts the delivery.
+    // The exchange close commits before the session withdraws the pending input.
     loop {
         let input = test
             .client
@@ -491,7 +491,7 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
 }
 
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 
@@ -514,9 +514,9 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
             async move {
                 if fail {
                     Err(ProviderError::from_failure(
-                        ProviderFailure::new(
+                        ProviderOperationError::new(
                             ProviderOperation::ModelList,
-                            ProviderFailureKind::Timeout,
+                            ProviderErrorKind::Timeout,
                         ),
                         Some("Catalog Ω\nrequest expired".into()),
                     ))
@@ -583,9 +583,9 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
     ] {
         native.with_session_configure(move |_, _| async move {
             Err(ProviderError::from_failure(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::ResourceConflict,
+                    ProviderErrorKind::ResourceConflict,
                 )
                 .at_phase(ProviderPhase::Observation, disposition),
                 Some(message.into()),

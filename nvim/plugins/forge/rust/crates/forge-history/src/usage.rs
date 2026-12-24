@@ -3,7 +3,7 @@ use crate::ensure;
 use crate::{Context, Result};
 use crate::{
     identity::{read_id, row_id},
-    turn::TurnOwner,
+    turn::TurnKey,
 };
 use forge_exchange::{
     Exchange, ExchangeMetrics, ThreadUsageBaseline, UsageBreakdown, UsageMutation,
@@ -62,13 +62,13 @@ pub struct ReportedTokenAmount {
 impl SessionTokenSpend {
     /// Add the canonical input and output measurements for one native turn.
     pub fn add(&mut self, child: bool, spend: [(Option<u128>, bool); 2]) {
-        let owner = if child {
+        let totals = if child {
             &mut self.subagents
         } else {
             &mut self.main
         };
         for (index, amount) in spend.into_iter().enumerate() {
-            owner[index].add(amount);
+            totals[index].add(amount);
             self.total[index].add(amount);
         }
     }
@@ -163,45 +163,44 @@ pub fn following_session_metrics(
 }
 pub fn save_settled_usage(
     connection: &mut Connection,
-    owner: TurnOwner<'_>,
+    turn_key: TurnKey<'_>,
     address: &TurnAddress,
     report: &TurnUsageReport,
 ) -> Result<SettledUsage> {
-    let session_id = owner.session_id;
+    let session_id = turn_key.session_id;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let finished: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
                            WHERE turn.id = ?1 AND turn.exchange_id = ?2 AND exchange.session_id = ?3
                              AND turn.started_at_ms IS NOT NULL AND turn.finished_at_ms IS NOT NULL)",
-            params![row_id(owner.turn_id)?, row_id(owner.exchange_id)?, owner.session_id],
+            params![row_id(turn_key.turn_id)?, row_id(turn_key.exchange_id)?, turn_key.session_id],
             |row| row.get(0),
         )?;
     if !finished {
         return Ok(SettledUsage::Unresolved);
     }
-    let metrics = ledger(&transaction, session_id, owner.exchange_id)?;
+    let mut metrics = ledger(&transaction, session_id, turn_key.exchange_id)?;
     let Some(mutation) = metrics.prepare_usage_report(address, report)? else {
         return Ok(SettledUsage::Duplicate);
     };
     let turn_count: i64 = transaction.query_row(
         "SELECT count(*) FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND started_at_ms IS NOT NULL",
-        [row_id(owner.exchange_id)?],
+        [row_id(turn_key.exchange_id)?],
         |row| row.get(0),
     )?;
-    let elapsed_ms = metrics.observed_elapsed_ms;
-    commit_report(&transaction, owner, &mutation, elapsed_ms)?;
-    let mut projected = metrics;
-    projected
-        .project_usage(mutation.clone())
+    let elapsed_ms = metrics.elapsed_ms;
+    commit_report(&transaction, turn_key, &mutation, elapsed_ms)?;
+    metrics
+        .apply_usage(mutation.clone())
         .context("accounting lost its report predecessor")?;
-    refresh_summary_totals(&transaction, row_id(owner.exchange_id)?, &projected)?;
+    refresh_summary_totals(&transaction, row_id(turn_key.exchange_id)?, &metrics)?;
     transaction.commit()?;
     Ok(SettledUsage::Committed {
-        exchange_id: owner.exchange_id.to_owned(),
+        exchange_id: turn_key.exchange_id.to_owned(),
         turn_count: usize::try_from(turn_count)?,
         elapsed_ms,
         mutation: Box::new(mutation),
-        following: projected.following_usage_baseline(),
+        following: metrics.following_usage_baseline(),
     })
 }
 /// Retain native cumulative counters at admission so reopen charges only new usage.
@@ -247,7 +246,7 @@ pub fn ledger(
         &forge_thread_identity::primary_agent_id(session_id),
     )?;
     let mut reports = BTreeMap::new();
-    let mut completions = BTreeMap::new();
+    let mut turn_durations = BTreeMap::new();
     let mut rows = statement.query([exchange_key])?;
     while let Some(row) = rows.next()? {
         let turn_id = TurnId::new(read_id(row, 0)?)?;
@@ -270,7 +269,7 @@ pub fn ledger(
         }
         if let Some(position) = row.get::<_, Option<u64>>(2)? {
             ensure!(
-                completions
+                turn_durations
                     .insert(position, (address, row.get(3)?))
                     .is_none(),
                 "exchange has duplicate usage completion positions"
@@ -284,29 +283,29 @@ pub fn ledger(
         );
         metrics.usage_report(&address, &report)?;
     }
-    for (expected, (position, (address, duration))) in completions.into_iter().enumerate() {
+    for (expected, (position, (address, duration))) in turn_durations.into_iter().enumerate() {
         ensure!(
             u64::try_from(expected)? == position,
             "exchange has a gap in completion positions"
         );
-        metrics.restore_usage_completion(address, duration);
+        metrics.restore_turn_duration(address, duration);
     }
-    metrics.observe_elapsed(elapsed);
+    metrics.record_elapsed(elapsed);
     Ok(metrics)
 }
 
 /// Retain accepted live usage under its original turn at a settlement boundary.
-pub fn commit_resident_usage(connection: &Connection, exchange: &Exchange) -> Result<()> {
+pub fn commit_turn_usage(connection: &Connection, exchange: &Exchange) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
-        "resident usage requires a transaction"
+        "live usage requires a transaction"
     );
     let mut reports = BTreeMap::new();
     for (position, address, report) in exchange.metrics.usage_records() {
         ensure!(
             address.scope.exchange_id.as_str() == exchange.id
                 && address.scope.thread_id.host_parts()?.0 == exchange.session_id,
-            "resident usage changed its owning exchange"
+            "live usage changed its owning exchange"
         );
         let (_, turn_reports) = reports
             .entry(row_id(address.scope.turn_id.as_str())?)
@@ -374,7 +373,7 @@ pub fn commit_child_usage(
 
 pub fn commit_report(
     connection: &Connection,
-    owner: TurnOwner<'_>,
+    turn_key: TurnKey<'_>,
     mutation: &UsageMutation,
     elapsed_ms: u64,
 ) -> Result<()> {
@@ -388,25 +387,25 @@ pub fn commit_report(
          WHERE id = ?1 AND exchange_id = ?2
            AND json_extract(usage_reports_json, ?3) IS ?5",
         params![
-            row_id(owner.turn_id)?,
-            row_id(owner.exchange_id)?,
+            row_id(turn_key.turn_id)?,
+            row_id(turn_key.exchange_id)?,
             format!("$.\"{slot}\""),
             serde_json::to_string(report)?,
             previous.map(serde_json::to_string).transpose()?
         ],
     )?;
     ensure!(changed == 1, "usage report changed its durable predecessor");
-    write_elapsed(connection, owner, elapsed_ms)?;
-    write_breakdowns(connection, owner.exchange_id, mutation.breakdowns())
+    write_elapsed(connection, turn_key, elapsed_ms)?;
+    write_breakdowns(connection, turn_key.exchange_id, mutation.breakdowns())
 }
 
-fn write_elapsed(connection: &Connection, owner: TurnOwner<'_>, elapsed_ms: u64) -> Result<()> {
+fn write_elapsed(connection: &Connection, turn_key: TurnKey<'_>, elapsed_ms: u64) -> Result<()> {
     connection.execute(
         "UPDATE exchange SET observed_elapsed_ms = ?3 WHERE id = ?1 AND session_id = ?2
          AND observed_elapsed_ms < ?3",
         params![
-            row_id(owner.exchange_id)?,
-            owner.session_id,
+            row_id(turn_key.exchange_id)?,
+            turn_key.session_id,
             i64::try_from(elapsed_ms)?
         ],
     )?;
@@ -471,11 +470,11 @@ fn complete_total((total, incomplete): (Option<u128>, bool)) -> Result<Option<i6
 }
 
 /// Read raw usage evidence for an addressed retained turn without reading other turns.
-pub fn reports(connection: &Connection, owner: TurnOwner<'_>) -> Result<Vec<TurnUsageReport>> {
+pub fn reports(connection: &Connection, turn_key: TurnKey<'_>) -> Result<Vec<TurnUsageReport>> {
     let stored: Option<String> = connection
         .query_row(
             "SELECT usage_reports_json FROM turn WHERE id = ?1 AND exchange_id = ?2",
-            params![row_id(owner.turn_id)?, row_id(owner.exchange_id)?],
+            params![row_id(turn_key.turn_id)?, row_id(turn_key.exchange_id)?],
             |row| row.get(0),
         )
         .optional()?;
@@ -503,7 +502,7 @@ fn decode_reports(stored: &str) -> Result<BTreeMap<usize, TurnUsageReport>> {
 
 /// Refresh the measured normal-turn token total after a late usage correction.
 fn refresh_model_output(connection: &Connection, exchange_id: i64) -> Result<()> {
-    let normal = serde_json::to_string(&forge_provider_api::turn::TurnCompletionReason::Normal)?;
+    let normal = serde_json::to_string(&forge_provider_api::turn::TurnEndReason::Normal)?;
     connection.execute(
         "UPDATE exchange_summary SET response_token_output_count = (
              SELECT CASE WHEN count(*) = count(output_tokens) THEN sum(output_tokens) END

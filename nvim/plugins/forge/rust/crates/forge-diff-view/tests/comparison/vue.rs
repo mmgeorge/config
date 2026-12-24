@@ -21,7 +21,7 @@ async fn conditional_mount() {
     review("vue/conditional_mount", &[Keep(7, 7), Change(8, 8, &[Strike(14, "show"), Highlight(14, "if")])]).await;
 }
 
-/// Do projected actions now appear before the caption?
+/// Do the actions in the slot appear before the caption?
 #[tokio::test]
 async fn slot_order() {
     review("vue/slot_order", &[Keep(3, 3), Keep(6, 5), Keep(5, 6)]).await;

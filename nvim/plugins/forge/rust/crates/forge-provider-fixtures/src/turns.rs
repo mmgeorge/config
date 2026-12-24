@@ -52,7 +52,7 @@ pub fn held_provider(
         EventFixtureProvider::new(descriptor, move |request, sink, start, mut cancelled| {
             let started = started.clone();
             async move {
-                start.observed(1).await?;
+                start.publish_started(1).await?;
                 let (finish, result) = oneshot::channel();
                 started
                     .send(HeldTurn {
@@ -82,11 +82,11 @@ pub fn recording_provider(
     let peer = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
         let send = send.clone();
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let result = native_result(
                 &request,
                 TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                    stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                 },
             );
             let _ = send.send(request);

@@ -320,7 +320,7 @@ end
 ---event subscription. Presentation then waits: the flags stay clear, so reopening the view
 ---presents the approval through `activate_snapshot`.
 ---@param reopen? boolean
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function Approval.present(state, reopen, view)
   local request = state.approval and state.approval[1]
   if state.approval_open or not request or not state.session or not view.owns_focus(state) then return end

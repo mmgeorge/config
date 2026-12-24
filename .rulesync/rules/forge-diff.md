@@ -9,7 +9,7 @@ globs:
   - 'nvim/plugins/forge/rust/crates/forge-plan-review/src/review_diff.rs'
   - 'nvim/plugins/forge/lua/forge/render/hunk*.lua'
   - 'nvim/plugins/forge/rust/crates/forge-plan-review/src/review_alignment.rs'
-  - 'nvim/plugins/forge/rust/crates/forge-github-documents/**/*'
+  - 'nvim/plugins/forge/rust/crates/forge-github-view/**/*'
   - 'nvim/plugins/forge/lua/forge/*diff*.lua'
   - 'nvim/plugins/forge/lua/forge/render/*diff*.lua'
   - 'nvim/plugins/forge/lua/forge/inline_removals.lua'

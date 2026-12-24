@@ -13,7 +13,7 @@ local saved_transcript = require("forge.views.harness.saved_transcript")
 local group = vim.api.nvim_create_augroup("ForgeHarnessSessionNavigation", { clear = false })
 local pending_sequence = 0
 
----@type table<integer, ForgeHarnessPresentationState>
+---@type table<integer, ForgeHarnessViewState>
 local state_by_buffer = {}
 
 local session_sync = require("forge.views.harness.session_sync")
@@ -23,8 +23,8 @@ local bind_live_commands
 local bind_pending_commands
 
 ---Compose window bindings at the Harness entry point.
----@param live fun(state: ForgeHarnessPresentationState)
----@param pending fun(state: ForgeHarnessPresentationState)
+---@param live fun(state: ForgeHarnessViewState)
+---@param pending fun(state: ForgeHarnessViewState)
 function M.setup_bindings(live, pending)
   bind_live_commands = live
   bind_pending_commands = pending
@@ -79,9 +79,9 @@ end
 
 ---@param view ForgeSavedTranscriptView
 ---@param result table
----@param on_open? fun(state: ForgeHarnessPresentationState)
----@param on_execution_settled? fun(ready: boolean, failure?: string)
-local function activate_live(view, result, on_open, on_execution_settled)
+---@param on_open? fun(state: ForgeHarnessViewState)
+---@param on_provider_opened? fun(ready: boolean, failure?: string)
+local function activate_live(view, result, on_open, on_provider_opened)
   local destination = assert(view.destination)
   local window = destination.window
   local focus = vim.api.nvim_get_current_tabpage() == destination.tab
@@ -104,7 +104,7 @@ local function activate_live(view, result, on_open, on_execution_settled)
   state.composer_buf, state.composer_win = composer, composer_window
   M.activate(result, {
     state = state, source_state = state, open_mode = "current", focus = focus, on_open = on_open,
-    on_execution_settled = on_execution_settled,
+    on_provider_opened = on_provider_opened,
   })
   if retained_elsewhere and retained.transcript_win == window then
     layout.detach(transcript, composer)
@@ -125,7 +125,7 @@ function M.retry_saved(view, options)
     destination = assert(view.destination),
     expected_id = view.session.id,
     live = function(result)
-      activate_live(view, result, options and options.on_open, view.on_execution_settled)
+      activate_live(view, result, options and options.on_open, view.on_provider_opened)
     end,
     saved = function(result, current, settle)
       saved_transcript.replace(view, result, current, function(failure)
@@ -142,7 +142,7 @@ end
 ---@param id string
 ---@param options {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string, attachment: ForgeHarnessAttachmentRequest}
 ---@param callback fun(result?: table, failure?: string)
-local function dispatch(id, options, callback)
+local function request_fork(id, options, callback)
   local params = vim.tbl_extend("force", options, { session_id = id })
   local started = perf.now()
   rpc.session.fork(id, params, function(result, failure)
@@ -172,11 +172,11 @@ end
 ---@field exchange_id? string
 ---@field turn_id? string
 ---@field workspace? string
----@field source_state? ForgeHarnessPresentationState
+---@field source_state? ForgeHarnessViewState
 ---@field source_window? integer Transcript window to return to through the jump list.
 ---@field current fun(): boolean
 ---@field refused? fun()
----@field opened? fun(state: ForgeHarnessPresentationState, result: table)
+---@field opened? fun(state: ForgeHarnessViewState, result: table)
 
 ---Reserve and attach a child from any live or saved source.
 ---@param id string
@@ -192,8 +192,8 @@ function M.fork(id, options)
   pending.state.startup_trace = startup
   startup.mark("layout.ready")
   local requested = session_open.attachment(pending.state.transcript_win)
-  startup.mark("session.fork.dispatch")
-  dispatch(id, { name = options.name ~= "" and options.name or nil, aside = options.aside,
+  startup.mark("session.fork.request")
+  request_fork(id, { name = options.name ~= "" and options.name or nil, aside = options.aside,
     exchange_id = options.exchange_id, turn_id = options.turn_id, attachment = requested }, function(result, failure)
     startup.mark("session.fork.received", { error = failure, session_id = result and result.session and result.session.id })
     local current_host = generation == client.host_get_generation()
@@ -230,7 +230,7 @@ function M.same_workspace(left, right)
   return resolved ~= nil and right ~= nil and resolved == vim.uv.fs_realpath(right)
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function valid_view(state)
   -- A hidden transcript window belongs to a session switch still being prepared, not to a tab.
   if state and not state.timeline_tab and state.transcript_win and vim.api.nvim_win_is_valid(state.transcript_win)
@@ -244,7 +244,7 @@ local function valid_view(state)
     and vim.api.nvim_buf_is_valid(state.transcript_buf)
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function activate_state(state)
   session.select_harness(state)
   if state.session and state.timeline_tab == vim.api.nvim_get_current_tabpage() then
@@ -253,13 +253,13 @@ local function activate_state(state)
 end
 
 ---@param window integer
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function restore_focus(window, state)
   if vim.api.nvim_win_is_valid(window) then vim.api.nvim_set_current_win(window) end
   if session.selected_harness() ~= state then session.select_harness(state) end
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param insert? boolean Explicitly restore Insert mode in the focused composer.
 local function focus_state(state, insert)
   if not valid_view(state) then return false end
@@ -298,7 +298,7 @@ local function place_in_background(place)
   if not placed then error(failure, 0) end
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function attach_activation(state)
   for _, buf in ipairs({ state.transcript_buf, state.composer_buf }) do
     state_by_buffer[buf] = state
@@ -315,7 +315,7 @@ end
 ---@param timeline_key string
 ---@param open_mode? "current"|"tab"
 ---@param focus? boolean
----@return ForgeHarnessPresentationState
+---@return ForgeHarnessViewState
 local function create_view(timeline_key, open_mode, focus)
   local state = session.new_harness_state()
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab =
@@ -327,7 +327,7 @@ local function create_view(timeline_key, open_mode, focus)
   return state
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param session_id string
 local function register(state, session_id)
   local previous_session_id = state.session and state.session.id
@@ -339,7 +339,7 @@ local function register(state, session_id)
 end
 
 ---Close a presentation's window-bound resources while retaining its buffers, reporting a failure.
----@param owner HarnessPresentation
+---@param owner HarnessTranscriptView
 ---@param session_stopped? boolean
 ---@return boolean
 local function close_presentation(owner, session_stopped)
@@ -352,27 +352,27 @@ local function close_presentation(owner, session_stopped)
 end
 
 ---Release window-bound presentation resources while retaining the session's buffers.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param session_stopped? boolean
 ---@return boolean
-local function release_presentation(state, session_stopped)
-  local owner = state.presentation
+local function close_transcript_view(state, session_stopped)
+  local owner = state.transcript_view
   if not owner then return true end
   if not close_presentation(owner, session_stopped) then return false end
-  if state.presentation == owner then state.presentation = nil end
+  if state.transcript_view == owner then state.transcript_view = nil end
   return true
 end
 
 ---Stop a view's event subscription and document synchronization, whose session no longer exists.
 ---Without this, the presentation retries its document reads against the missing session forever.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function detach_session(state)
   if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
-  release_presentation(state)
+  close_transcript_view(state)
 end
 
 ---Keep an existing live session's drafts while removing its panes from the tab.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param view ForgeSavedTranscriptView
 ---@return boolean installed
 ---@return string? failure
@@ -384,8 +384,8 @@ function M.install_saved(state, view)
     and vim.api.nvim_win_get_buf(window) == transcript and vim.api.nvim_win_get_buf(composer_window) == composer) then
     return false, "Harness panes changed while reading saved history"
   end
-  if not release_presentation(state) then return false end
-  require("forge.views.harness.workspace").release(state)
+  if not close_transcript_view(state) then return false end
+  require("forge.views.harness.pane_lock").release(state)
   if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
   if state.provider_usage_panel then state.provider_usage_panel.close() end
   require("forge.views.harness.recap").clear(state)
@@ -409,11 +409,11 @@ end
 
 ---Close a view whose session no longer exists, or never came to exist, together with its tab,
 ---its buffers and their mappings and autocommands, and forget the view.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param original_buffer? integer Empty editor buffer displaced by the pending view.
 local function discard_view(state, original_buffer)
   detach_session(state)
-  require("forge.views.harness.workspace").release(state)
+  require("forge.views.harness.pane_lock").release(state)
   local tab = valid_view(state) and state.timeline_tab
   if tab and original_buffer then
     if vim.api.nvim_buf_is_valid(original_buffer) then
@@ -475,17 +475,17 @@ end
 
 ---@class ForgeHarnessSessionActivation
 ---@field startup? ForgeHarnessStartupTrace
----@field state? ForgeHarnessPresentationState
+---@field state? ForgeHarnessViewState
 ---@field open_mode? "current"|"tab"
 ---@field interaction_mode? "reconcile"
 ---@field focus? boolean Preserve the selected session when completing a background request.
----@field source_state? ForgeHarnessPresentationState The view that issued the request, captured when it
----  was issued; defaults to `state`, then to the selected view at completion.
+---@field source_state? ForgeHarnessViewState The view that issued the request, captured when it
+---  was issued; defaults to `state`, then to the selected view when the result arrives.
 ---@field insert? boolean Explicitly restore Insert mode in the focused composer.
 ---@field on_settled? fun() Runs once the chosen session is on screen or the activation has ended
 ---  without it, so the picker that chose it stays over the source until the target replaces it.
----@field on_open? fun(state: ForgeHarnessPresentationState) Receives the destination after its panes are bound.
----@field on_execution_settled? fun(ready: boolean, failure?: string)
+---@field on_open? fun(state: ForgeHarnessViewState) Receives the destination after its panes are bound.
+---@field on_provider_opened? fun(ready: boolean, failure?: string)
 
 ---Abandon a session switch still being prepared: its hidden window closes and the target keeps its
 ---buffers without a view, as a session that was switched away from does.
@@ -496,8 +496,8 @@ local function abandon_switch(switch, session_stopped)
   if switch.on_settled then switch.on_settled() switch.on_settled = nil end
   local target = switch.target
   if target.transcript_win == switch.window then
-    release_presentation(target, session_stopped)
-    require("forge.views.harness.workspace").release(target)
+    close_transcript_view(target, session_stopped)
+    require("forge.views.harness.pane_lock").release(target)
     target.transcript_win, target.composer_win, target.timeline_tab = nil, nil, nil
   end
   if vim.api.nvim_win_is_valid(switch.window) then vim.api.nvim_win_close(switch.window, true) end
@@ -519,10 +519,10 @@ local function complete_switch(switch)
   -- The switch usually completes inside a host reply, which `forge.client` delivers with the
   -- replying session's view active; only the recorded selection says where the user is.
   local selected = session.selected_harness() == source and vim.api.nvim_get_current_tabpage() == tab
-  if not release_presentation(source) then abandon_switch(switch) return end
-  local workspace = require("forge.views.harness.workspace")
-  workspace.release(source)
-  workspace.release(target)
+  if not close_transcript_view(source) then abandon_switch(switch) return end
+  local pane_lock = require("forge.views.harness.pane_lock")
+  pane_lock.release(source)
+  pane_lock.release(target)
   local function place()
     vim.api.nvim_win_set_buf(composer_win, target.composer_buf)
     layout.place_transcript(window, transcript_win)
@@ -542,8 +542,8 @@ local function complete_switch(switch)
   -- A composer buffer created for the hidden build has never had a window, so the input gutter
   -- that draws its prompt marker does not know it yet; the buffer swap released the source's.
   require("forge.shared.input_gutter").apply(composer_win)
-  if target.presentation then target.presentation.bind_composer(composer_win) end
-  workspace.attach(target)
+  if target.transcript_view then target.transcript_view.bind_composer(composer_win) end
+  pane_lock.attach(target)
   winbar.refresh(target)
   if selected then
     focus_state(target, switch.insert)
@@ -561,8 +561,8 @@ end
 ---before its rendered view. The target is instead opened in a hidden window over the transcript
 ---while the panes keep showing the source, and replaces them once its transcript has rendered.
 ---@param result table
----@param source ForgeHarnessPresentationState
----@param existing? ForgeHarnessPresentationState The target's retained or displayed view, if any.
+---@param source ForgeHarnessViewState
+---@param existing? ForgeHarnessViewState The target's retained or displayed view, if any.
 ---@param options ForgeHarnessSessionActivation
 local function switch_in_place(result, source, existing, options)
   local session_id = result.session.id
@@ -571,11 +571,11 @@ local function switch_in_place(result, source, existing, options)
   local switch = { source = source, target = target, insert = options.insert, on_settled = options.on_settled }
   if valid_view(target) then
     -- The target is displayed in another tab, which closes once its panes move into this one.
-    if not release_presentation(target) then
+    if not close_transcript_view(target) then
       if switch.on_settled then switch.on_settled() end
       return
     end
-    require("forge.views.harness.workspace").release(target)
+    require("forge.views.harness.pane_lock").release(target)
     switch.previous_tab = target.timeline_tab
   end
   if not (target.transcript_buf and vim.api.nvim_buf_is_valid(target.transcript_buf)
@@ -585,8 +585,8 @@ local function switch_in_place(result, source, existing, options)
   end
   -- The source's status split hides the separator above it; the target restores its own when its
   -- status split opens, so it starts from the separator the transcript had before.
-  local separator = source.presentation and source.presentation.status_view
-    and source.presentation.status_view.separator
+  local separator = source.transcript_view and source.transcript_view.status_view
+    and source.transcript_view.status_view.separator
   switch.window = layout.open_hidden_transcript(target.transcript_buf, source.transcript_win,
     separator and { fillchars = separator.fillchars, winhighlight = separator.winhighlight } or nil)
   -- The target has no tab until it is shown, so the tab keeps the source's label meanwhile.
@@ -596,16 +596,16 @@ local function switch_in_place(result, source, existing, options)
   attach_activation(target)
   register(target, session_id)
   if options.startup then target.startup_trace = options.startup end
-  attach_live_view(target, result, { present_questions = false, on_execution_settled = options.on_execution_settled })
-  if not target.presentation then complete_switch(switch) return end
+  attach_live_view(target, result, { present_questions = false, on_provider_opened = options.on_provider_opened })
+  if not target.transcript_view then complete_switch(switch) return end
   -- A target whose transcript fails to open is still shown, with the failure its presentation
   -- reports, because the user chose it; a superseded or deleted target is abandoned instead.
-  target.presentation.when_rendered(function() complete_switch(switch) end)
+  target.transcript_view.when_rendered(function() complete_switch(switch) end)
 end
 
----@class ForgeHarnessPresentationRebuild
----@field presentation? HarnessPresentation The presentation the rebuild waits for.
----@field retired HarnessPresentation The previous host's presentation, still on screen.
+---@class ForgeHarnessTranscriptRebuild
+---@field transcript_view? HarnessTranscriptView The presentation the rebuild waits for.
+---@field retired HarnessTranscriptView The previous host's presentation, still on screen.
 ---@field transcript_buf integer The retired presentation's transcript buffer.
 ---@field transcript_win integer The visible transcript window, which the rebuilt one replaces.
 ---@field window integer The hidden window the rebuilt transcript renders in.
@@ -615,11 +615,11 @@ end
 ---screen, with its decorations, until its session comes back on a new host. A session whose
 ---owner failed comes back in the same host under a replacement owner, which `result` reports as
 ---a new runtime epoch and which holds none of the failed owner's documents.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param result table The host's snapshot of the session being activated.
 ---@return boolean
 local function stale_presentation(state, result)
-  local owner = state.presentation
+  local owner = state.transcript_view
   if owner == nil or owner.closed or owner.ready ~= true or owner.session_id ~= result.session.id then return false end
   return owner.host_generation ~= client.host_get_generation()
     or (owner.runtime_epoch ~= nil and result.runtime_epoch ~= nil and owner.runtime_epoch ~= result.runtime_epoch)
@@ -628,13 +628,13 @@ end
 ---Give a view whose presentation belongs to an earlier host a fresh transcript buffer in a
 ---hidden window over its transcript, where the new host's presentation renders. Closing the old
 ---presentation in place cleared every decoration and gutter marker a host round trip before the
----new one drew, and replacing it on the same buffer would let two replicas share one buffer, so
+---new one drew, and replacing it on the same buffer would attach two transcript documents to one buffer, so
 ---the old one stays on screen untouched until `complete_rebuild` swaps the panes.
----@param state ForgeHarnessPresentationState
----@return ForgeHarnessPresentationRebuild
+---@param state ForgeHarnessViewState
+---@return ForgeHarnessTranscriptRebuild
 local function begin_rebuild(state)
   if state.pending_switch then abandon_switch(state.pending_switch) end
-  local retired = assert(state.presentation)
+  local retired = assert(state.transcript_view)
   local rebuild = { retired = retired, transcript_buf = state.transcript_buf, transcript_win = state.transcript_win }
   -- The rebuilt buffer takes the session's buffer name when the activation registers it, so the
   -- retired one gives that name up first. The rebuilt buffer starts under a key no other buffer
@@ -647,23 +647,23 @@ local function begin_rebuild(state)
   layout.attach_scroll_boundary(transcript_buf, rebuild.window)
   -- The retired presentation no longer belongs to the view: renders build the rebuilt one, which
   -- binds the composer only once the retired status split has closed.
-  state.presentation, state.pending_rebuild = nil, rebuild
+  state.transcript_view, state.pending_rebuild = nil, rebuild
   state.transcript_buf, state.transcript_win = transcript_buf, rebuild.window
   return rebuild
 end
 
 ---Abandon a rebuild whose view closed meanwhile: the session keeps the rebuilt buffers without a view.
----@param state ForgeHarnessPresentationState
----@param rebuild ForgeHarnessPresentationRebuild
+---@param state ForgeHarnessViewState
+---@param rebuild ForgeHarnessTranscriptRebuild
 ---@param session_stopped? boolean
 local function abandon_rebuild(state, rebuild, session_stopped)
   if state.pending_rebuild == rebuild then state.pending_rebuild = nil end
   close_presentation(rebuild.retired, session_stopped)
   if state.transcript_win == rebuild.window then
-    release_presentation(state, session_stopped)
+    close_transcript_view(state, session_stopped)
     state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
   end
-  require("forge.views.harness.workspace").release(state)
+  require("forge.views.harness.pane_lock").release(state)
   if vim.api.nvim_win_is_valid(rebuild.window) then vim.api.nvim_win_close(rebuild.window, true) end
   state_by_buffer[rebuild.transcript_buf] = nil
   layout.detach_transcript(rebuild.transcript_buf)
@@ -674,14 +674,14 @@ local finish_rebuild
 
 ---Put a rebuilt transcript on screen in place of the retired one. Everything happens in this one
 ---callback, so the next redraw shows the rebuilt view and no frame shows the panes in between.
----@param state ForgeHarnessPresentationState
----@param rebuild ForgeHarnessPresentationRebuild
+---@param state ForgeHarnessViewState
+---@param rebuild ForgeHarnessTranscriptRebuild
 local function complete_rebuild(state, rebuild)
   if state.pending_rebuild ~= rebuild then return end
-  local current = state.presentation
-  if current and current ~= rebuild.presentation and not current.closed then
+  local current = state.transcript_view
+  if current and current ~= rebuild.transcript_view and not current.closed then
     -- A later render replaced the presentation the rebuild waited for; the replacement is awaited.
-    rebuild.presentation = current
+    rebuild.transcript_view = current
     current.when_rendered(function(rendered) finish_rebuild(state, rebuild, rendered) end)
     return
   end
@@ -692,8 +692,8 @@ local function complete_rebuild(state, rebuild)
     return
   end
   state.pending_rebuild = nil
-  local workspace = require("forge.views.harness.workspace")
-  workspace.release(state)
+  local pane_lock = require("forge.views.harness.pane_lock")
+  pane_lock.release(state)
   -- The retired status split closes before the rebuilt one binds the composer it sits above.
   close_presentation(rebuild.retired)
   local focused = vim.api.nvim_get_current_win() == rebuild.transcript_win
@@ -705,8 +705,8 @@ local function complete_rebuild(state, rebuild)
   state_by_buffer[rebuild.transcript_buf] = nil
   layout.detach_transcript(rebuild.transcript_buf)
   if vim.api.nvim_buf_is_valid(rebuild.transcript_buf) then vim.api.nvim_buf_delete(rebuild.transcript_buf, { force = true }) end
-  if state.presentation then state.presentation.bind_composer(composer_win) end
-  workspace.attach(state)
+  if state.transcript_view then state.transcript_view.bind_composer(composer_win) end
+  pane_lock.attach(state)
   winbar.refresh(state)
   require("forge.views.harness.tabline").refresh()
 end
@@ -714,8 +714,8 @@ end
 ---Complete `rebuild` once its presentation has rendered, or once it can no longer render. A
 ---presentation that closed may be replaced by the render that closed it, so that case waits for
 ---the render to return before looking.
----@param state ForgeHarnessPresentationState
----@param rebuild ForgeHarnessPresentationRebuild
+---@param state ForgeHarnessViewState
+---@param rebuild ForgeHarnessTranscriptRebuild
 ---@param rendered boolean
 finish_rebuild = function(state, rebuild, rendered)
   if rendered then complete_rebuild(state, rebuild) return end
@@ -725,7 +725,7 @@ end
 ---Detach the stopped owner's local view and keep its composer for the next resume.
 ---@param session_id string
 ---@param runtime_epoch? string
----@param dismiss_picker fun(state: ForgeHarnessPresentationState)
+---@param dismiss_picker fun(state: ForgeHarnessViewState)
 function M.session_stopped(session_id, runtime_epoch, dismiss_picker)
   local state = session.harness_by_id[session_id]
   if not state or (runtime_epoch and state.runtime_epoch and state.runtime_epoch ~= runtime_epoch) then return end
@@ -747,8 +747,8 @@ function M.session_stopped(session_id, runtime_epoch, dismiss_picker)
       break
     end
   end
-  if not release_presentation(state, true) then return end
-  require("forge.views.harness.workspace").release(state)
+  if not close_transcript_view(state, true) then return end
+  require("forge.views.harness.pane_lock").release(state)
   require("forge.views.harness.recap").clear(state)
   state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
   if tab and vim.api.nvim_tabpage_is_valid(tab) then
@@ -805,10 +805,10 @@ function M.activate(result, options)
   if existing and existing ~= state and (valid_view(existing)
     or (reusable_buffer and state and options.open_mode == "current" and valid_view(state))) then
     if state and options.open_mode == "current" and valid_view(state) then
-      if not release_presentation(existing) or not release_presentation(state) then return end
+      if not close_transcript_view(existing) or not close_transcript_view(state) then return end
       local previous_tab = existing.timeline_tab
-      require("forge.views.harness.workspace").release(existing)
-      require("forge.views.harness.workspace").release(state)
+      require("forge.views.harness.pane_lock").release(existing)
+      require("forge.views.harness.pane_lock").release(state)
       local function swap_buffers()
         vim.api.nvim_win_set_buf(state.transcript_win, existing.transcript_buf)
         vim.api.nvim_win_set_buf(state.composer_win, existing.composer_buf)
@@ -833,7 +833,7 @@ function M.activate(result, options)
     state = existing
   end
   if not state and existing and reusable_buffer then
-    if not release_presentation(existing) then return end
+    if not close_transcript_view(existing) then return end
     existing.transcript_buf, existing.transcript_win, existing.composer_buf, existing.composer_win, existing.timeline_tab =
       layout.open(next_session.id)
     layout.attach_auto_height(existing.composer_buf, existing.composer_win)
@@ -854,7 +854,7 @@ function M.activate(result, options)
   if options.focus ~= false then activate_state(state) end
   if options.startup then state.startup_trace = options.startup end
   attach_live_view(state, result, { present_questions = options.focus ~= false,
-    on_execution_settled = options.on_execution_settled })
+    on_provider_opened = options.on_provider_opened })
   if background_window and background_selection and vim.api.nvim_get_current_win() ~= background_window then
     restore_focus(background_window, background_selection)
   elseif options.focus ~= false then
@@ -862,9 +862,9 @@ function M.activate(result, options)
   end
   if options.on_open then options.on_open(state) end
   if rebuild then
-    rebuild.presentation = state.presentation
-    if not state.presentation then complete_rebuild(state, rebuild)
-    else state.presentation.when_rendered(function(rendered) finish_rebuild(state, rebuild, rendered) end) end
+    rebuild.transcript_view = state.transcript_view
+    if not state.transcript_view then complete_rebuild(state, rebuild)
+    else state.transcript_view.when_rendered(function(rendered) finish_rebuild(state, rebuild, rendered) end) end
   end
 
   if options.open_mode == "current"
@@ -872,15 +872,15 @@ function M.activate(result, options)
     and source_state.timeline_tab
     and vim.api.nvim_tabpage_is_valid(source_state.timeline_tab)
   then
-    if not release_presentation(source_state) then return end
-    require("forge.views.harness.workspace").release(source_state)
+    if not close_transcript_view(source_state) then return end
+    require("forge.views.harness.pane_lock").release(source_state)
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(source_state.timeline_tab))
   end
 end
 
 ---Bind a newly created session for editor input before the user opens its timeline.
 ---@param result table
----@return ForgeHarnessPresentationState
+---@return ForgeHarnessViewState
 function M.retain(result)
   local id = result.session.id
   local state = session.new_harness_state()
@@ -899,8 +899,8 @@ end
 
 ---An editable view reserved for a pending new or forked session.
 ---@class ForgeHarnessPendingSession
----@field state ForgeHarnessPresentationState
----@field source_state ForgeHarnessPresentationState The view that issued the request.
+---@field state ForgeHarnessViewState
+---@field source_state ForgeHarnessViewState The view that issued the request.
 ---@field child_name? string
 ---@field original_buffer? integer
 ---@field source_window integer
@@ -911,8 +911,8 @@ end
 ---there, and the fork opens behind them.
 ---@param result table The host's `session.fork` result.
 ---@param pending ForgeHarnessPendingSession
----@param source_state? ForgeHarnessPresentationState The live view that issued the fork, if any.
----@return ForgeHarnessPresentationState?
+---@param source_state? ForgeHarnessViewState The live view that issued the fork, if any.
+---@return ForgeHarnessViewState?
 function M.open_fork(result, pending, source_state)
   local child_session = result and result.session
   if not (child_session and child_session.id) then
@@ -1035,7 +1035,7 @@ function M.resume(session_id, options)
   local existing = session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
-  local reopen = existing and (existing.startup_failure ~= nil
+  local reopen = existing and (existing.provider_open_failure ~= nil
     or require("forge.views.harness.activity").unavailable_reason(existing) ~= nil)
   local settled = options and options.on_settled
   if settled then
@@ -1047,8 +1047,8 @@ function M.resume(session_id, options)
     if settled then settled() end
     focus_state(existing, options and options.insert)
     if not reopen then
-      startup.finish("resident.focused")
-      session_open.when_settled(existing, options and options.on_execution_settled)
+      startup.finish("existing_session.focused")
+      session_open.when_provider_opened(existing, options and options.on_provider_opened)
       if options and options.on_open then options.on_open(existing) end
       return
     end
@@ -1059,7 +1059,7 @@ function M.resume(session_id, options)
       startup.finish("saved.retry")
       if settled then settled() end
       vim.api.nvim_set_current_win(assert(saved_view.destination).window)
-      saved_view.on_execution_settled = options and options.on_execution_settled
+      saved_view.on_provider_opened = options and options.on_provider_opened
       M.retry_saved(saved_view, options)
       return
     end
@@ -1113,7 +1113,7 @@ function M.resume(session_id, options)
       saved_transcript.prepare(result, current, function(view, failure)
         settle()
         if not view then failed(assert(failure)) return end
-        view.on_execution_settled = options and options.on_execution_settled
+        view.on_provider_opened = options and options.on_provider_opened
         if settled then settled() end
         if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
           local installed, install_failure = M.install_saved(source_state, view)
@@ -1157,7 +1157,7 @@ function M.open_parent(session_id)
   })
 end
 
----@return table<string, ForgeHarnessPresentationState>, table<integer, ForgeHarnessPresentationState>
+---@return table<string, ForgeHarnessViewState>, table<integer, ForgeHarnessViewState>
 function M._registry_for_test()
   return session.harness_by_id, state_by_buffer
 end

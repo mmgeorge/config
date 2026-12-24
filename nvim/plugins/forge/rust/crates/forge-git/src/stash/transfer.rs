@@ -378,7 +378,7 @@ impl Scratch<'_> {
         match std::fs::copy(&self.repository.identity.index, &self.index) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.reset(base)?,
-            Err(error) => return Err(error).context("copy index for stash preparation"),
+            Err(error) => return Err(error).context("copy index to build the stash"),
         }
         let index = self.tree()?;
         let mut tracked = Vec::new();

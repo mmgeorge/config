@@ -24,7 +24,7 @@ pub(crate) fn control_tool_failure_text(
     filesystem_authoring: bool,
 ) -> String {
     if let Some(timeout) =
-        find_error::<crate::session::planning::resolution_deadline::ResolutionTimeout>(error)
+        find_error::<crate::session::planning::resolution_deadline::ResolutionTimeoutError>(error)
     {
         return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
     }

@@ -76,13 +76,11 @@ impl CheckRunFacts {
     pub fn settled(runs: &[Self]) -> Option<CheckGroupFacts> {
         let latest = runs.last()?;
         let mut aggregate = CheckCounts::default();
+        let mut duration_ms = 0u64;
         for run in runs {
             aggregate.merge(&run.commands);
+            duration_ms = duration_ms.saturating_add(run.duration_ms);
         }
-        let duration_ms = runs
-            .iter()
-            .map(|run| run.duration_ms)
-            .fold(0, u64::saturating_add);
         let diagnostic = if aggregate.definitions.is_empty() {
             latest.diagnostic()
         } else {
@@ -101,7 +99,7 @@ impl CheckRunFacts {
         })
     }
 
-    /// Return the first blocker in display order for the admitted commands.
+    /// Get the first blocker in display order for the admitted commands.
     pub fn diagnostic(&self) -> Option<&str> {
         self.unresolved
             .as_deref()

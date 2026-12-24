@@ -7,7 +7,7 @@ use crate::error::{connection_failure, failure};
 use crate::transport::requests;
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::catalog::{AgentDefinition, McpQuery, QueryContext, ResourceScope};
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderModel};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -83,12 +83,12 @@ fn discover_roles(
 }
 
 impl CodexProvider {
-    /// Initialize catalog discovery independently of any conversation or prompt.
+    /// Initialize catalog discovery independently of any thread or prompt.
     pub(super) async fn catalog_connection(&self) -> Result<Arc<NativeRpc>, ProviderError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::Inspect,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         let mut catalog = self.catalog.lock().await;
@@ -116,7 +116,7 @@ impl CodexProvider {
                         if closed.load(Ordering::Acquire) {
                             return Err(failure(
                                 ProviderOperation::Inspect,
-                                ProviderFailureKind::BindingClosed,
+                                ProviderErrorKind::BindingClosed,
                             ));
                         }
                         discovery.push(rpc.clone());
@@ -145,7 +145,7 @@ impl CodexProvider {
             CatalogConnection::Starting(task) => task.await.unwrap_or_else(|_| {
                 Err(failure(
                     ProviderOperation::Inspect,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 ))
             }),
         };
@@ -223,7 +223,7 @@ impl CodexProvider {
             if matches!(query, McpQuery::Details { .. }) {
                 return Err(failure(
                     ProviderOperation::McpList,
-                    ProviderFailureKind::SessionMissing,
+                    ProviderErrorKind::SessionMissing,
                 ));
             }
             let config = rpc
@@ -246,7 +246,7 @@ impl CodexProvider {
             McpQuery::Configured(_) => {
                 return Ok(session.resources.lock().await.normalize_mcp(Vec::new()));
             }
-            McpQuery::Observed(_) => {
+            McpQuery::Active(_) => {
                 let statuses = rpc.mcp_status(thread.as_str()).await;
                 return Ok(session.resources.lock().await.status_rows(&statuses));
             }
@@ -274,7 +274,7 @@ impl CodexProvider {
             if !seen.insert(next.to_owned()) {
                 return Err(failure(
                     ProviderOperation::McpList,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 ));
             }
             cursor = Some(next);
@@ -303,7 +303,7 @@ impl CodexProvider {
                 if session.is_fenced() {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::SessionMissing,
+                        ProviderErrorKind::SessionMissing,
                     ));
                 }
                 let rpc = session.rpc.lock().await.shared();

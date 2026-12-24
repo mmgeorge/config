@@ -3,15 +3,15 @@
 use super::CopilotProvider;
 use super::callbacks::NativeCallbackRouter;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, SessionHistory};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation, SessionHistory};
 use forge_provider_runtime::error::failure;
 use std::sync::atomic::Ordering;
 
 impl CopilotProvider {
     pub(super) async fn close_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let pending_preparation = self.pending_inputs.fence_binding(binding);
+        let pending_prompts = self.pending_inputs.fence_binding(binding);
         let Some(state) = self.bindings.lock().await.get(binding).cloned() else {
-            return crate::operation::wait(pending_preparation).await;
+            return crate::operation::wait(pending_prompts).await;
         };
         let _retirement = state.retirement.lock().await;
         if self
@@ -30,24 +30,17 @@ impl CopilotProvider {
             Some(shell) => Some(shell.start_close().await),
             None => None,
         };
-        let should_stop = match crate::operation::wait(state.admission.lock()).await {
-            Ok(_admission) => state
-                .active
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|active| !active.task.is_finished()),
-            Err(error) => {
-                failures.push(error);
-                state
-                    .active
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|active| !active.task.is_finished())
-            }
+        let should_stop = {
+            let _admission = match crate::operation::wait(state.admission.lock()).await {
+                Ok(admission) => Some(admission),
+                Err(error) => {
+                    failures.push(error);
+                    None
+                }
+            };
+            state.active.lock().await.as_ref().is_some_and(|active| !active.task.is_finished())
         };
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         if should_stop
             && !session.client_collected()
             && let Err(error) = state.interrupt().await
@@ -72,14 +65,14 @@ impl CopilotProvider {
             }
         }
         if !state.native_retired.load(Ordering::Acquire) {
-            match crate::operation::wait(self.sessions.retire(&state.owner)).await {
+            match crate::operation::wait(self.threads.retire(&state.owner)).await {
                 Ok(Ok(())) => {
                     state.native_retired.store(true, Ordering::Release);
                 }
                 Ok(Err(error)) => failures.push(error.into_provider().unwrap_or_else(|error| {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadClose,
-                        ProviderFailureKind::Transport,
+                        ProviderErrorKind::Transport,
                         error,
                     )
                 })),
@@ -94,24 +87,29 @@ impl CopilotProvider {
             }
             let temporary_workspace = {
                 let request = state.request.lock().await;
-                matches!(request.history, SessionHistory::Temporary).then(|| request.workspace.clone())
+                matches!(request.history, SessionHistory::Temporary)
+                    .then(|| request.workspace.clone())
             };
             if let Some(workspace) = temporary_workspace {
                 let client = session.client();
                 let deletion = state.history_cleanup.delete(
                     &client,
-                    session.inner.id(),
+                    session.sdk_session.id(),
                     &workspace,
                     Some(&self.runtime),
                 );
                 match crate::operation::wait(deletion).await {
-                    Ok(Ok(())) => self.sessions.clear_retired_temporary_slot(&state.owner).await,
+                    Ok(Ok(())) => {
+                        self.threads
+                            .clear_retired_temporary_slot(&state.owner)
+                            .await
+                    }
                     Ok(Err(error)) | Err(error) => failures.push(error),
                 }
             }
         }
-        // Native retirement precedes this wait so an in-flight preparation RPC cannot form a close cycle.
-        let preparations_collected = match crate::operation::wait(pending_preparation).await {
+        // Native retirement precedes this wait so prompt setup can finish even if a native request is blocked.
+        let prompts_collected = match crate::operation::wait(pending_prompts).await {
             Ok(()) => true,
             Err(error) => {
                 failures.push(error);
@@ -123,7 +121,7 @@ impl CopilotProvider {
         {
             failures.push(error);
         }
-        let foreground_collected = preparations_collected
+        let foreground_collected = prompts_collected
             && state.active.lock().await.is_none()
             && !state.turn.is_active()
             && state.callbacks.running_callbacks.load(Ordering::Acquire) == 0;
@@ -134,7 +132,7 @@ impl CopilotProvider {
         {
             failures.push(failure(
                 ProviderOperation::ThreadClose,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         if !failures.is_empty() {
@@ -163,17 +161,14 @@ impl CopilotProvider {
     pub(super) async fn terminate_native(&self) -> Result<(), ProviderError> {
         self.fence_instance().await;
         let mut runtimes = vec![self.runtime.clone()];
-        runtimes.extend(
-            self.bindings
-                .lock()
-                .await
-                .values()
-                .flat_map(|binding| {
-                    let temporary = binding.history_cleanup.active_runtime();
-                    let shell = binding.callbacks.shell().and_then(|shell| shell.history_runtime());
-                    temporary.into_iter().chain(shell)
-                }),
-        );
+        runtimes.extend(self.bindings.lock().await.values().flat_map(|binding| {
+            let temporary = binding.history_cleanup.active_runtime();
+            let shell = binding
+                .callbacks
+                .shell()
+                .and_then(|shell| shell.history_runtime());
+            temporary.into_iter().chain(shell)
+        }));
         let results =
             futures_util::future::join_all(runtimes.iter().map(|runtime| runtime.terminate()))
                 .await;
@@ -189,11 +184,11 @@ impl CopilotProvider {
         if let Some(binding) = binding {
             return self.close_binding(&binding).await;
         }
-        self.sessions.retire(thread).await.map_err(|error| {
+        self.threads.retire(thread).await.map_err(|error| {
             error.into_provider().unwrap_or_else(|error| {
                 crate::error::contextual_failure(
                     ProviderOperation::ThreadClose,
-                    ProviderFailureKind::Transport,
+                    ProviderErrorKind::Transport,
                     error,
                 )
             })
@@ -228,15 +223,27 @@ impl CopilotProvider {
         if transport_lost && collected {
             self.collect_bindings(&bindings, &mut failures).await;
         }
-        if let Err(error) = self.operations.collect(operation_id).await {
-            failures.push(error);
-        }
+        failures.extend(
+            [
+                self.operations.join_all_except(operation_id).await,
+                self.copilot_operations
+                    .usage_breakdown
+                    .join_all_except(operation_id)
+                    .await,
+                self.copilot_operations
+                    .todos
+                    .join_all_except(operation_id)
+                    .await,
+            ]
+            .into_iter()
+            .filter_map(Result::err),
+        );
         let collection = if collected {
-            crate::sessions::ClientShutdown::Collected
+            crate::thread_registry::ClientShutdown::Collected
         } else {
-            crate::sessions::ClientShutdown::Uncertain
+            crate::thread_registry::ClientShutdown::Uncertain
         };
-        if let Err(error) = self.sessions.clear(collection).await {
+        if let Err(error) = self.threads.clear(collection).await {
             failures.push(error);
         }
         collect_failures(failures)
@@ -255,7 +262,7 @@ impl CopilotProvider {
 
     /// Revoke every binding and provisional runtime before collecting their work.
     async fn fence_instance(&self) {
-        self.operations.identities.close_admission();
+        self.operations.close_admission();
         self.closed.store(true, Ordering::Release);
         self.runtime.close_admission();
         for state in self.bindings.lock().await.values() {

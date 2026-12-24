@@ -5,7 +5,7 @@ use crate::turn::{ToolCall, ToolInstant, ToolState};
 /// Retain occupied tool time on either clock, including overlapping background calls.
 ///
 /// Cloning the index shares immutable subtrees. Replacing one interval copies only its
-/// endpoint paths, so a retained projection cannot force the live owner to copy its history.
+/// endpoint paths, so a retained view can share the index without copying its history.
 #[derive(Clone, Debug, Default)]
 pub struct ToolDurationIndex {
     calls: usize,

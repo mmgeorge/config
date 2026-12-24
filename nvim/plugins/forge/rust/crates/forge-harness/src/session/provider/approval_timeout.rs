@@ -1,5 +1,7 @@
 use super::host_event::{ApprovalScope, PermissionApprovalRequest};
 use crate::error::Result;
+use crate::session::Exchange;
+use forge_transcript::tool_outcome::{TIMEOUT_OUTCOME, execution_display};
 
 /// Retain the expired requests separately from the instructions sent to their execution owner.
 #[derive(Default)]
@@ -16,48 +18,19 @@ impl ApprovalTimeoutFeedback {
         self.request.is_empty()
     }
 
-    /// Check that the timeout guidance belongs to this exchange's provider turns.
-    pub(crate) fn belongs_to_exchange(&self, exchange: &crate::session::Exchange) -> bool {
+    /// Check that all retained requests name provider turns in the exchange.
+    pub(crate) fn belongs_to_exchange(&self, exchange: &Exchange) -> bool {
         !self.request.is_empty()
-            && self.request.iter().all(|request| {
-                let (thread_id, turn_id) = match &request.scope {
-                    ApprovalScope::Item {
-                        thread_id, turn_id, ..
-                    }
-                    | ApprovalScope::Turn { thread_id, turn_id } => (thread_id, turn_id),
-                    ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => return false,
-                };
-                exchange.turn.iter().any(|turn| {
-                    turn.provider().thread_id == *thread_id && turn.provider().turn_id == *turn_id
-                })
-            })
+            && self.request.iter().all(|request| names_exchange_turn(&request.scope, exchange))
     }
 
-    /// Forget requests that expired during a turn which then completed normally.
+    /// Drop feedback already answered within the settled exchange's turns.
     ///
-    /// The provider received each expiry as that turn's tool rejection and answered it before
-    /// finishing, so a continuation would only make the model repeat the answer. Requests scoped
-    /// to the thread name no turn and stay for the next continuation boundary. Returns whether
-    /// any request was dropped.
-    pub(super) fn discard_settled_turns(
-        &mut self,
-        turns: &[(forge_provider_api::ThreadId, forge_provider_api::TurnId)],
-    ) -> bool {
+    /// Thread and operation scopes name no turn and stay for the next continuation.
+    /// Return whether any feedback was removed.
+    pub(super) fn discard_settled_turns(&mut self, exchange: &Exchange) -> bool {
         let retained = self.request.len();
-        self.request.retain(|request| {
-            let turn = match &request.scope {
-                ApprovalScope::Item {
-                    thread_id, turn_id, ..
-                }
-                | ApprovalScope::Turn { thread_id, turn_id } => Some((thread_id, turn_id)),
-                ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => None,
-            };
-            turn.is_none_or(|(thread_id, turn_id)| {
-                !turns.iter().any(|(settled_thread, settled_turn)| {
-                    settled_thread == thread_id && settled_turn == turn_id
-                })
-            })
-        });
+        self.request.retain(|request| !names_exchange_turn(&request.scope, exchange));
         self.request.len() != retained
     }
 
@@ -159,23 +132,14 @@ impl ApprovalTimeoutFeedback {
     }
 }
 
-/// The closing lines of every expired-approval notice, distinguishing expiry from a user rejection.
-pub(crate) const TIMEOUT_OUTCOME: &str =
-    "Automatically rejected when the timeout expired.\nNo user decision was recorded.";
-
-/// Format the tool call an expired approval gated: its tool name, arguments, and input.
-pub(crate) fn execution_display(execution: &forge_exchange::turn::ToolExecution) -> Result<String> {
-    let mut display = format!(
-        "\n  {}\n    {}",
-        execution.descriptor.name,
-        serde_json::to_string_pretty(execution.descriptor.arguments.value())?
-            .replace('\n', "\n    ")
-    );
-    if !execution.input.is_empty() {
-        display.push_str(&format!(
-            "\n    {}",
-            execution.input.as_ref().replace('\n', "\n    ")
-        ));
-    }
-    Ok(display)
+fn names_exchange_turn(scope: &ApprovalScope, exchange: &Exchange) -> bool {
+    let (thread_id, turn_id) = match scope {
+        ApprovalScope::Item { thread_id, turn_id, .. }
+        | ApprovalScope::Turn { thread_id, turn_id } => (thread_id, turn_id),
+        ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => return false,
+    };
+    exchange.turn.iter().any(|turn| {
+        let provider = turn.provider();
+        provider.thread_id == *thread_id && provider.turn_id == *turn_id
+    })
 }

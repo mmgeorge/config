@@ -41,7 +41,7 @@ pub enum PlanTestScope {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-/// Owns the reviewed intent and implementation guidance that the `plan:` artifacts project.
+/// Own the reviewed intent and implementation guidance rendered in the plan artifacts.
 pub struct DesignDocument {
     /// Submitted overview Markdown. Older revisions carry their narrative in the fields below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,7 +190,7 @@ impl DesignDocument {
         Ok(())
     }
 
-    /// Projects metadata into one shared order for review, revision diffs, and section reads.
+    /// List sections in the order shared by review, revision diffs, and section reads.
     pub fn sections(&self) -> Vec<DesignSection> {
         let mut sections = match &self.overview_markdown {
             Some(markdown) => vec![DesignSection {
@@ -231,7 +231,7 @@ impl DesignDocument {
         sections
     }
 
-    /// Project the fixed narrative fields of a revision saved before authored overview rendering.
+    /// Format narrative fields for revisions saved before authored overview rendering.
     fn legacy_overview_sections(&self) -> Vec<DesignSection> {
         vec![
             DesignSection {
@@ -357,7 +357,7 @@ pub struct DesignDecision {
     pub rationale: String,
 }
 
-/// Associates projected metadata with its canonical edit and navigation identity.
+/// Associates display metadata with its canonical edit and navigation identity.
 pub struct DesignSection {
     pub path: &'static str,
     pub title: &'static str,
@@ -396,7 +396,7 @@ mod tests {
             document: document.clone(),
             ..Default::default()
         };
-        let parsed = crate::design_artifact::parse_authored("Scope", &design, &config)?;
+        let parsed = crate::design_artifact::parse("Scope", &design, &config, None)?;
         assert_eq!(parsed.document.test_scopes, scopes);
         let mut snapshot = forge_checks::ConfigSnapshot {
             digest: "legacy-checks".into(),

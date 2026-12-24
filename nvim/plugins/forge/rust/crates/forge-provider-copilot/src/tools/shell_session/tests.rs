@@ -390,7 +390,7 @@ impl Fixture {
         );
         let shell = Arc::new(ShellSession::new(Arc::downgrade(&router), owner, sink));
         shell
-            .prepare(client.clone(), std::env::temp_dir(), "main-native-fixture")
+            .set_connection(client.clone(), std::env::temp_dir(), "main-native-fixture")
             .await
             .unwrap();
         Self {

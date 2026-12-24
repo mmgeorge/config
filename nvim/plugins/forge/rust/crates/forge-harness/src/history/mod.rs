@@ -1,118 +1,112 @@
-pub(crate) mod admission;
-
+pub(crate) mod session_cache;
+pub(crate) mod agents;
+mod artifact;
+mod check;
+mod checkpoint;
+mod compaction;
 pub(crate) mod configuration;
+mod continuation;
 mod current;
-mod observations;
-pub use forge_history::database;
-pub use observations::CompactionRecord;
-mod event_store;
-/// Child row and source checkpoint selected before any native fork.
-pub(crate) type ForkRecord = forge_history::fork::SelectedFork<
-    crate::session::tasks::Task,
-    event_store::session::SessionSettings,
->;
-pub(crate) use event_store::SettledObservedChild;
-pub(crate) use event_store::authored_prompt::PromptId;
-pub(crate) use event_store::authored_prompt::insert as authored_insert;
-pub(crate) use event_store::checkpoint::EditsSummary;
-pub use event_store::checkpoint::IndexedCheckpointDiff;
-pub(crate) use event_store::checkpoint::Role as ExchangeCheckpointRole;
-pub(crate) use event_store::fork_notice;
-pub(crate) use event_store::pending_messages;
-pub use event_store::prune_history;
-pub(crate) use event_store::question as event_questions;
-pub(crate) use event_store::{
-    DisplayView, DocumentBodyPage, DocumentPage, DocumentTextBody, DocumentTextRole, HistorySource,
-    render_resident_compaction,
-};
-pub use event_store::{IndexedFileChanges, IndexedPlanPatch};
-pub use event_store::{SavedTranscriptDetail, SavedTranscriptTarget};
-mod history_checkpoint;
-mod history_compaction;
-pub(crate) use history_compaction::{
-    ExistingCompactionOwner, RetainedCompaction,
-};
+mod exchange;
+mod exchange_close;
 #[cfg(test)]
-mod history_host_effect;
-mod history_input;
-pub(crate) mod history_message;
-pub(crate) mod history_observed;
-mod history_terminal;
-mod history_turn_start;
-#[cfg(test)]
-mod history_usage;
-pub(crate) use forge_history::usage::{ReportedTokenAmount, TokenAmount};
+mod file_changes_test;
 pub(crate) mod inspection;
-pub(crate) use forge_history::layout;
-pub(crate) mod lifecycle;
-pub(crate) use forge_history::{model_jumplist, model_pin};
-pub mod objects;
-mod ownership;
+mod interrupted_turn;
+mod messages;
+mod performance;
+mod plan;
 pub(crate) mod preferences;
-mod question;
-pub(crate) use ownership::DescendantUnsettled;
-pub(crate) type HistoryReader = forge_history::reader::PooledStore<writer::HarnessHistoryOwner>;
-pub(crate) use forge_history::exchange::lifecycle::ExchangeCloseIntent;
+mod prompt;
+mod pruning;
+pub(crate) mod question;
+pub(crate) mod question_cache;
+mod rollback;
+mod saved_timeline;
+mod session;
+pub(crate) mod session_lease;
+mod settlement;
 pub mod state;
+mod steering;
 mod task;
 mod terminal;
 pub(crate) mod thread;
+mod tool;
+mod transcript;
+mod turn;
+mod turn_inputs;
+mod turn_start;
+mod usage;
+pub(crate) mod writer;
+
+pub use checkpoint::IndexedCheckpointDiff;
+pub(crate) use checkpoint::Role as ExchangeCheckpointRole;
+use exchange::file_changes::record as record_host_file_change;
+use exchange::report::record as record_implementation_report;
+use forge_history::{activity, fork_lineage, notice};
+use forge_history::artifact::checkpoint_identity;
+pub(crate) use forge_history::compaction::RetainedCompaction;
+pub use forge_history::{database, objects};
+pub(crate) use forge_history::exchange::lifecycle::ExchangeCloseIntent;
+pub(crate) use forge_history::{layout, model_jumplist, model_pin, pending_messages};
+pub(crate) use forge_history::prompt::{PromptId, insert as insert_prompt};
+#[cfg(test)]
+use forge_history::state_code;
+pub(crate) use forge_history::usage::{ReportedTokenAmount, TokenAmount};
+pub use pruning::prune_history;
+pub(crate) use session::SessionMetadata;
+pub(crate) use settlement::{DeferredSteerRow, SettledChild, SettlementPayload};
 pub(crate) use state::exclusive_file_lock;
 pub(crate) use task::{
     ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
-    PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
+    PlanArtifactGuard, PlanSubmissionHistory, TaskFence, TaskRecords,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
-pub(crate) mod writer;
 
+/// Child row and source checkpoint selected before a native fork.
+pub(crate) type ForkRecord = forge_history::fork::SelectedFork<
+    crate::session::tasks::Task,
+    session::SessionSettings,
+>;
+pub(crate) type ReadStore = forge_history::backend::ReadStore<writer::HarnessHistoryBackend>;
+
+use self::session_lease::SessionLease;
 use crate::error::{Context, Result};
 use crate::session::Exchange;
 use crate::session::checkpoints::CheckpointRecord;
-use crate::session::{HarnessPreference, HarnessSession};
+use crate::session::{HarnessPreference, SessionInfo};
 use forge_exchange::timeline::SessionEventRecord;
 use rusqlite::{Connection, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fs;
 use std::path::Path;
-
-/// Render an error chain without repeating a cause that an outer layer already displays.
-/// Several typed wrappers both print and expose their cause, so `{:#}` alone renders it twice.
-pub fn distinct_cause_message(error: &crate::HarnessError) -> String {
-    error.diagnostic().0
-}
 
 /// Saved conversation and its picker metadata.
 #[derive(Debug, serde::Deserialize, Serialize)]
 pub struct ListedSession {
     /// Saved conversation metadata.
     #[serde(flatten)]
-    pub session: HarnessSession,
+    pub session: SessionInfo,
     /// When the latest exchange closed, or when the session was created.
     pub last_activity_at_ms: i64,
     /// Number of plan artifacts available in the session's artifact list.
     pub artifact_count: i64,
     /// Whether the session has an exchange, inherited history, or a pending prompt.
-    pub has_conversation: bool,
+    #[serde(rename = "has_conversation")]
+    pub has_content: bool,
     /// Whether the user pinned this session in the picker.
     pub pinned: bool,
     /// Whether the user archived this session in the picker.
     pub archived: bool,
 }
 
-/// Bind editor authority to the operating-system lock held by this runtime.
-struct SessionRuntimeOwner {
-    client_id: String,
-    name: std::sync::Mutex<Option<String>>,
-    _lock: fs::File,
-}
-
-/// Owns SQLite metadata and content-addressed objects for the Harness session state.
-pub struct SqliteStore {
-    owner_origin: Option<(String, forge_history::admission::ExchangeOrigin)>,
+/// Store session metadata, exchange history, and content-addressed objects.
+pub struct HistoryStore {
+    exchange_origin: Option<(String, forge_history::exchange::start::ExchangeOrigin)>,
     connection: database::HistoryConnection,
     writer: std::cell::OnceCell<writer::HistoryWriter>,
-    admission: std::sync::Arc<admission::AdmissionRegistry>,
-    session_lock: std::collections::HashMap<String, std::sync::Arc<SessionRuntimeOwner>>,
+    session_caches: std::sync::Arc<session_cache::SessionCacheRegistry>,
+    session_leases: std::collections::HashMap<String, std::sync::Arc<SessionLease>>,
     data_root: std::path::PathBuf,
     pub objects: objects::ObjectStore,
     /// Exchange evidence held in memory until settlement commits.
@@ -122,7 +116,7 @@ pub struct SqliteStore {
 /// Facts collected for an exchange before its final transaction.
 #[derive(Default)]
 struct PendingSettlement {
-    steers: Vec<event_store::DeferredSteerRow>,
+    steers: Vec<DeferredSteerRow>,
     restarted_compaction_at: Option<i64>,
     pinned_diff: Option<(String, std::collections::BTreeMap<String, String>)>,
 }
@@ -131,10 +125,10 @@ impl PendingSettlement {
     /// Borrow the staged facts independently of the store's connection.
     fn payload<'a>(
         pending: Option<&'a Self>,
-        observed_children: &'a [SettledObservedChild<'a>],
-    ) -> event_store::SettlementPayload<'a> {
-        event_store::SettlementPayload {
-            observed_children,
+        children: &'a [SettledChild],
+    ) -> SettlementPayload<'a> {
+        SettlementPayload {
+            children,
             deferred_steers: pending.map_or(&[], |pending| pending.steers.as_slice()),
             restarted_compaction_at: pending.and_then(|pending| pending.restarted_compaction_at),
             diff_revisions: pending
@@ -144,7 +138,7 @@ impl PendingSettlement {
     }
 }
 
-impl SqliteStore {
+impl HistoryStore {
     /// Keeps related observations on one committed SQLite snapshot while writers continue.
     pub(crate) fn read_snapshot<Value>(
         &self,
@@ -159,102 +153,6 @@ impl SqliteStore {
         Ok(value)
     }
 
-    /// Holds an operating-system lock for the lifetime of one session owner.
-    pub(crate) fn lock_session(&mut self, session_id: &str, client_id: &str) -> Result<()> {
-        if let Some(owner) = self.prepare_session_owner(session_id, client_id)? {
-            self.session_lock
-                .insert(session_id.to_owned(), std::sync::Arc::new(owner));
-        }
-        Ok(())
-    }
-
-    fn prepare_session_owner(
-        &self,
-        session_id: &str,
-        client_id: &str,
-    ) -> Result<Option<SessionRuntimeOwner>> {
-        if let Some(owner) = self.session_lock.get(session_id) {
-            crate::error::ensure!(
-                owner.client_id == client_id,
-                "Harness session lease ownership changed"
-            );
-            return Ok(None);
-        }
-        let lock = self.acquire_runtime_lock(session_id)?;
-        Ok(Some(SessionRuntimeOwner {
-            client_id: client_id.to_owned(),
-            name: std::sync::Mutex::new(None),
-            _lock: lock,
-        }))
-    }
-
-    fn session_owner(
-        &self,
-        session_id: &str,
-        client_id: &str,
-    ) -> Result<&std::sync::Arc<SessionRuntimeOwner>> {
-        self.session_lock
-            .get(session_id)
-            .filter(|owner| owner.client_id == client_id)
-            .context("session requires current runtime ownership")
-    }
-
-    /// Locate the process lock that one session's runtime owner holds.
-    fn runtime_lock_path(&self, session_id: &str) -> std::path::PathBuf {
-        state::version_directory(&self.data_root, crate::history::state::VERSION)
-            .join("session-owner")
-            .join(format!(
-                "{}.lock",
-                crate::session::planning::digest(session_id.as_bytes())
-            ))
-    }
-
-    /// Report whether a live runtime owner, in this process or another, holds a session.
-    ///
-    /// The probe takes the owner lock and releases it at once, so it never keeps an owner
-    /// from starting afterwards. A missing lock file means no owner ever ran under this state
-    /// version.
-    pub(crate) fn session_owner_live(&self, session_id: &str) -> Result<bool> {
-        let probe = match fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.runtime_lock_path(session_id))
-        {
-            Ok(probe) => probe,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        match probe.try_lock() {
-            Ok(()) => Ok(false),
-            Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        }
-    }
-
-    /// Acquires an independent lock handle for runtime ownership or session deletion.
-    fn acquire_runtime_lock(&self, session_id: &str) -> Result<fs::File> {
-        let path = self.runtime_lock_path(session_id);
-        if let Some(directory) = path.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        let owner = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        match owner.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(crate::session::SessionLeaseConflict {
-                    session_id: session_id.to_owned(),
-                }
-                .into());
-            }
-            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-        Ok(owner)
-    }
     /// Open writable history, migrating the supported prior revision under the exclusive state lease.
     #[expect(
         clippy::disallowed_methods,
@@ -281,9 +179,9 @@ impl SqliteStore {
         Ok(Self {
             connection,
             writer: Default::default(),
-            admission: admission::registry(&state::directory(data_root))?,
-            session_lock: Default::default(),
-            owner_origin: None,
+            session_caches: session_cache::registry(&state::directory(data_root))?,
+            session_leases: Default::default(),
+            exchange_origin: None,
             data_root: data_root.to_owned(),
             objects: crate::history::objects::open(data_root)?,
             pending_settlements: Default::default(),
@@ -310,12 +208,6 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
-    /// Save active session state only while the requesting client owns its lease.
-    pub fn save_owned_session(&mut self, session: &HarnessSession, client_id: &str) -> Result<()> {
-        self.event_session_save_owned(session, client_id)?;
-        self.publish_admission(&session.id)
-    }
-
     /// Get this root's writer, starting it on the first ordered write.
     fn writer(&self) -> Result<&writer::HistoryWriter> {
         if let Some(writer) = self.writer.get() {
@@ -329,7 +221,7 @@ impl SqliteStore {
     pub(crate) fn history_write_failure(
         &self,
         session_id: &str,
-    ) -> Option<writer::HistoryWriteFailure> {
+    ) -> Option<writer::HistoryWriteError> {
         self.writer
             .get()?
             .failure(&writer::WriteScope::Session(session_id.to_owned()))
@@ -357,28 +249,15 @@ impl SqliteStore {
         &mut self.connection
     }
 
-    /// Remove exact queue rows and append their steering to the parked exchange atomically.
-    pub(crate) fn transfer_exchange_inputs(
-        &mut self,
-        exchange: &Exchange,
-        transfer: crate::session::input::SteeringTransfer<'_>,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            exchange.is_waiting(),
-            "steering transfer lost its parked exchange"
-        );
-        self.transfer_event_exchange_inputs(exchange, transfer)
-    }
-
     /// Persist a timeline event without changing its admitted owner.
     pub fn save_session_event(&mut self, event: &SessionEventRecord) -> Result<()> {
         crate::error::ensure!(
-            event.owner.session_id() == event.session_id,
+            event.placement.session_id() == event.session_id,
             "timeline event crosses session ownership"
         );
         if let forge_exchange::timeline::SessionEventKind::Compaction { compaction } = &event.detail
         {
-            return self.save_event_session_compaction(event, compaction);
+            return self.save_session_compaction(event, compaction);
         }
         if matches!(
             event.detail,
@@ -389,7 +268,7 @@ impl SqliteStore {
             let transaction = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::event_task_timeline(&transaction, event)?;
+            Self::write_task_notice(&transaction, event)?;
             transaction.commit()?;
             return self.publish_task_notice(event.clone());
         }
@@ -401,21 +280,10 @@ impl SqliteStore {
         session_id: &str,
         id: &str,
     ) -> Result<Option<SessionEventRecord>> {
-        if let Some(event) = self.event_task_timeline_get(session_id, id)? {
+        if let Some(event) = self.read_task_notice(session_id, id)? {
             return Ok(Some(event));
         }
-        self.read_event_session_compaction_item(session_id, id)
-    }
-
-    /// Read the start time of the latest running session-level compaction.
-    pub(crate) fn latest_session_compaction_start(&self, session_id: &str) -> Result<Option<i64>> {
-        let owner = crate::session::provider::ThreadOwner::root(session_id);
-        forge_history::compaction::latest_start(
-            &self.connection,
-            session_id,
-            owner.thread_id().as_str(),
-        )
-        .map_err(Into::into)
+        self.load_session_compaction_item(session_id, id)
     }
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
@@ -429,7 +297,7 @@ impl SqliteStore {
         &mut self,
         checkpoint: &CheckpointRecord,
         exchange: &Exchange,
-        check_owner: &str,
+        check_scope_id: &str,
     ) -> Result<String> {
         crate::error::ensure!(
             checkpoint.session_id == exchange.session_id && !exchange.is_finished(),
@@ -443,26 +311,21 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let id = event_store::checkpoint::capture_initial(
+            let id = checkpoint::capture_initial(
                 &transaction,
                 &self.objects,
                 exchange,
                 checkpoint,
-                check_owner,
+                check_scope_id,
             )?;
             transaction.commit()?;
             Ok(id)
         }
     }
 
-    /// Publish admission after the checkpoint transaction has committed.
-    pub(crate) fn publish_checkpoint_exchange(&self, exchange: &Exchange) -> Result<()> {
-        self.publish_resident_exchange_membership(exchange)
-    }
-
     /// Resolve the checkpoint identity the active store will save for this capture.
     pub(crate) fn checkpoint_identity(&self, checkpoint: &CheckpointRecord) -> Result<String> {
-        event_store::checkpoint_identity(checkpoint).map_err(Into::into)
+        checkpoint_identity(checkpoint).map_err(Into::into)
     }
 
     /// Open the exchange's exact checkpoint boundary under its own session and worktree.
@@ -479,7 +342,7 @@ impl SqliteStore {
         };
         {
             self.read_snapshot(|| {
-                event_store::checkpoint::load_for_exchange(
+                checkpoint::load_for_exchange(
                     &self.connection,
                     &self.objects,
                     exchange,
@@ -491,16 +354,6 @@ impl SqliteStore {
         }
     }
 
-    /// Load globally shared prompts from newest to oldest.
-    pub fn list_prompt_history(&self) -> Result<Vec<crate::attachment::PromptDraft>> {
-        self.read_snapshot(|| self.list_event_prompts())
-    }
-
-    /// Save session metadata and publish admission after the transaction commits.
-    pub fn save_session(&mut self, session: &HarnessSession) -> Result<()> {
-        self.event_session_save(session)?;
-        self.publish_admission(&session.id)
-    }
 }
 
 #[cfg(test)]
@@ -508,18 +361,13 @@ pub(crate) mod test {
     use super::*;
 
     /// Set up connection-local witnesses without changing the committed schema.
-    pub(crate) fn execute_fixture_sql(store: &SqliteStore, sql: &str) -> rusqlite::Result<()> {
+    pub(crate) fn execute_fixture_sql(store: &HistoryStore, sql: &str) -> rusqlite::Result<()> {
         store.connection().execute_batch(sql)
     }
 
-    /// Access an existing owner connection for SQLite instrumentation in host tests.
-    pub(crate) fn fixture_connection(store: &SqliteStore) -> &rusqlite::Connection {
+    /// Access the current storage connection for SQLite instrumentation in host tests.
+    pub(crate) fn fixture_connection(store: &HistoryStore) -> &rusqlite::Connection {
         store.connection()
-    }
-
-    /// Open the indexed schema through its ordinary staged storage boundary.
-    pub(crate) fn event_history(root: &Path) -> Result<SqliteStore> {
-        SqliteStore::open(root)
     }
 
     /// Build a normalized fixture address for the requested SQLite row ID.
@@ -536,7 +384,7 @@ pub(crate) mod test {
 
     /// Select the next SQLite turn ID before testing its request or start.
     pub(crate) fn next_indexed_turn_address(
-        store: &SqliteStore,
+        store: &HistoryStore,
         exchange: &Exchange,
     ) -> Result<crate::session::provider::TurnAddress> {
         let next: i64 = store.connection.query_row(
@@ -548,25 +396,25 @@ pub(crate) mod test {
     }
 
     /// Seed a dispatched turn in a fixture whose provider runtime uses the active schema.
-    pub(crate) fn seed_event_turn_request(
-        store: &SqliteStore,
+    pub(crate) fn seed_turn_request(
+        store: &HistoryStore,
         scope: &crate::session::provider::InvocationScope,
         now: i64,
     ) -> Result<()> {
         let transaction = store.connection.unchecked_transaction()?;
-        event_store::admission::seed_turn_request(&transaction, scope, now)?;
+        turn_start::seed_turn_request(&transaction, scope, now)?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Admit and address a fixture turn using the same row allocator as native dispatch.
     pub(crate) fn allocate_fixture_turn(
-        store: &SqliteStore,
+        store: &HistoryStore,
         exchange: &Exchange,
         now_ms: i64,
     ) -> Result<crate::session::provider::TurnAddress> {
         let transaction = store.connection.unchecked_transaction()?;
-        let scope = event_store::admission::allocate_fixture_turn(&transaction, exchange, now_ms)?;
+        let scope = turn_start::allocate_fixture_turn(&transaction, exchange, now_ms)?;
         transaction.commit()?;
         Ok(crate::session::provider::test_support::address(&scope))
     }
@@ -585,14 +433,14 @@ pub(crate) mod test {
         connection: &Connection,
         event: &SessionEventRecord,
     ) -> Result<()> {
-        SqliteStore::event_task_timeline(connection, event)
+        HistoryStore::write_task_notice(connection, event)
     }
 
-    pub(crate) fn session(id: &str, workspace: &str) -> HarnessSession {
-        HarnessSession {
+    pub(crate) fn session(id: &str, workspace: &str) -> SessionInfo {
+        SessionInfo {
             aside: None,
             git_checkpoints_disabled: false,
-            purpose: crate::session::SessionPurpose::Conversation,
+            purpose: crate::session::SessionPurpose::Chat,
             id: id.into(),
             primary_agent_id: forge_thread_identity::primary_agent_id(id),
             name: id.into(),
@@ -627,11 +475,11 @@ pub(crate) mod test {
     #[test]
     fn addressed_initial_checkpoint_preserves_history_and_rolls_back_rejections() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = HistoryStore::open(root.path())?;
 
         store.save_session(&session("session", "D:/work"))?;
         let exchange = running_exchange("1");
-        store.save_event_exchange_opening(&exchange)?;
+        store.save_exchange_opening(&exchange)?;
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),
             session_id: exchange.session_id.clone(),
@@ -656,14 +504,14 @@ pub(crate) mod test {
             .save_initial_checkpoint(&checkpoint, &exchange, "check-owner")
             .expect_err("checkpoint insert must fail");
         assert!(
-            crate::history::distinct_cause_message(&error).contains("initial checkpoint rejected")
+            format!("{error:#}").contains("initial checkpoint rejected")
         );
         assert!(store.load_checkpoint(&checkpoint_id)?.is_none());
         let loaded = store
             .load_exchange(&exchange.id)?
             .context("missing exchange")?;
         assert!(loaded.checkpoint_before.is_none());
-        assert!(loaded.check_owner.is_none());
+        assert!(loaded.check_scope_id.is_none());
 
         execute_fixture_sql(&store, "DROP TRIGGER reject_initial_checkpoint;")?;
         assert_eq!(
@@ -677,7 +525,7 @@ pub(crate) mod test {
             loaded.checkpoint_before.as_deref(),
             Some(checkpoint_id.as_str())
         );
-        assert_eq!(loaded.check_owner.as_deref(), Some("check-owner"));
+        assert_eq!(loaded.check_scope_id.as_deref(), Some("check-owner"));
         assert_eq!(loaded.prompt, exchange.prompt);
         assert!(store.load_checkpoint(&checkpoint_id)?.is_some());
 
@@ -691,7 +539,7 @@ pub(crate) mod test {
             .expect_err("stale baseline must fail");
         let expected = "initial checkpoint conflicts with the committed owner or baseline";
         assert!(
-            crate::history::distinct_cause_message(&error).contains(expected),
+            format!("{error:#}").contains(expected),
             "{error}"
         );
         assert!(store.load_checkpoint(&stale_id)?.is_none());

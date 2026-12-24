@@ -4,13 +4,13 @@ use async_trait::async_trait;
 use forge_provider_api::{
     BindingId, InvocationScope, ProviderError, ProviderId,
     control::{ProviderTools, ToolCall, ToolReply},
-    error::{ProviderFailure, ProviderFailureKind, ProviderOperation},
+    error::{ProviderOperationError, ProviderErrorKind, ProviderOperation},
     permissions::{
         PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
         ProviderPermissions,
     },
-    session::HostEffectFailure,
-    turn_control::{HostTurnStatus, TurnControl},
+    session::CallbackError,
+    turn_control::TurnControl,
 };
 use futures_util::FutureExt;
 use tokio::sync::Notify;
@@ -18,43 +18,44 @@ use tokio::sync::Notify;
 use crate::session::tools::{ControlToolExecutor, ControlToolInvocation, ControlTurnContext};
 use crate::session::tools::control_endpoint::BindingControl;
 
-use super::{CompletionSlot, ProviderCompletion, ScopeOwner};
+use super::{TurnUpdates, TurnReport, ThreadScope};
 
-/// Retain host callback authority and effects for exactly one normalized invocation.
+/// Admit tool callbacks and retain their results for one provider invocation.
 pub(crate) struct HostInvocation {
     provider_closed: Arc<std::sync::atomic::AtomicBool>,
     provider_id: ProviderId,
     binding: BindingId,
     scope: InvocationScope,
-    pub(super) submission_scope: super::contract::SubmissionScope,
+    pub(super) submission_scope: super::request::SubmissionScope,
     executor: ControlToolExecutor,
     child_executor: ControlToolExecutor,
     filesystem_authoring: bool,
     permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
-    directories: Mutex<Option<super::approval::DirectoryExecution>>,
+    directories: Mutex<Option<super::approval::DirectoryPolicyGuard>>,
     tools: std::collections::HashSet<String>,
     checkpoint: Option<crate::session::checkpoints::ToolGate>,
-    completion: Arc<CompletionSlot>,
+    turn_updates: Arc<TurnUpdates>,
     binding_control: Option<Arc<BindingControl>>,
-    collection_published: std::sync::OnceLock<Result<(), HostEffectFailure>>,
-    relay: tokio::sync::Mutex<HostEventRelay>,
-    skills: Mutex<Option<crate::skill::SkillExecution>>,
-    skill_observer: Option<Arc<dyn super::events::EventObserver>>,
+    collection_published: std::sync::OnceLock<Result<(), CallbackError>>,
+    events: super::HarnessEventSink,
+    skills: Mutex<Option<super::approval::SkillPermissions>>,
+    /// Keep correlating late tool results after temporary skill permissions expire.
+    pub(super) skill_reads: Option<Mutex<crate::skill::SkillReads>>,
     state: Mutex<InvocationState>,
     changed: Notify,
-    live_host_effects: Option<super::LiveHostEffectSender>,
-    calls: Mutex<std::collections::HashMap<CallAddress, Arc<HostCall>>>,
+    tool_callbacks: Option<tokio::sync::mpsc::Sender<super::CallbackRequest>>,
+    calls: Mutex<std::collections::HashMap<CallbackKey, Arc<HostCall>>>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
-struct CallAddress {
+struct CallbackKey {
     actor: InvocationScope,
     id: forge_provider_api::control::ToolCallId,
 }
 
 /// Report a refusal without turning a cancelled tool into a failed native interrupt.
 fn refused_before_execution(name: &str, error: crate::error::HarnessError) -> ToolReply {
-    if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
+    if matches!(error.kind(), crate::error::HarnessError::TurnCancelledError(_)) {
         tracing::trace!(
             target: "forge::record",
             event_name = "adapter.tool.cancelled",
@@ -96,24 +97,21 @@ enum HostCallTransport {
 #[derive(Clone)]
 enum HostCallState {
     Running,
-    Published(HostCallPublication),
+    Published(HostCallReply),
     Complete(Result<ToolReply, ProviderError>),
 }
 
-#[derive(Clone)]
-struct HostCallPublication {
-    result: futures_util::future::Shared<
+type HostCallReply = futures_util::future::Shared<
         futures_util::future::BoxFuture<'static, Result<ToolReply, ProviderError>>,
-    >,
-}
+    >;
 
-struct RunningHostCall<'call, 'owner> {
+struct RunningHostCall<'call, 'invocation> {
     record: &'call HostCall,
-    admitted: &'call mut AdmittedEffect<'owner>,
+    admitted: &'call mut CallbackPermit<'invocation>,
 }
 
 impl Drop for RunningHostCall<'_, '_> {
-    /// Preserve ambiguity only when a dropped requester could abandon an effect.
+    /// Mark the result uncertain when a dropped caller could leave a mutation unfinished.
     fn drop(&mut self) {
         let mut state = self
             .record
@@ -121,7 +119,7 @@ impl Drop for RunningHostCall<'_, '_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*state, HostCallState::Running) {
-            let result = if self.admitted.published {
+            let result = if self.admitted.resolved {
                 Ok(cancelled_reply())
             } else {
                 Err(ProviderError::MutationUnconfirmed)
@@ -137,89 +135,10 @@ pub(crate) struct HostInvocationResources {
     pub(crate) provider_closed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) provider_id: ProviderId,
     pub(crate) permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
-    pub(crate) directories: Option<super::approval::DirectoryExecution>,
+    pub(crate) directories: Option<super::approval::DirectoryPolicyGuard>,
     pub(crate) binding_control: Option<Arc<BindingControl>>,
-    pub(crate) relay: HostEventRelay,
-    pub(crate) skills: Option<crate::skill::SkillExecution>,
-}
-
-/// Retain host event publication until the foreground barrier has drained it.
-pub(crate) struct HostEventRelay {
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    worker: Option<tokio::task::JoinHandle<Result<(), HostEffectFailure>>>,
-    result: Option<Result<(), HostEffectFailure>>,
-}
-
-impl HostEventRelay {
-    pub(crate) fn start(
-        mut events: super::events::HarnessEventStream,
-        sender: tokio::sync::mpsc::UnboundedSender<
-            Result<
-                super::events::ProviderObservation,
-                forge_provider_api::events::EventDeliveryError,
-            >,
-        >,
-    ) -> Self {
-        let (stop, mut stopping) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
-            let forward = |event: super::events::QueueItem| {
-                sender
-                    .send(Ok(super::events::ProviderObservation {
-                        event,
-                        native: None,
-                    }))
-                    .map_err(|_| HostEffectFailure::Retired)
-            };
-            loop {
-                tokio::select! {
-                    _ = &mut stopping => break,
-                    event = events.recv() => match event {
-                        Ok(Some(event)) => forward(event)?,
-                        Ok(None) => return Ok(()),
-                        Err(error) => {
-                            let _ = sender.send(Err(error));
-                            return Err(HostEffectFailure::Uncertain);
-                        }
-                    }
-                }
-            }
-            loop {
-                match events.try_recv() {
-                    Ok(event) => forward(event)?,
-                    Err(
-                        forge_provider_api::events::EventDeliveryError::Empty
-                        | forge_provider_api::events::EventDeliveryError::Closed,
-                    ) => return Ok(()),
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        return Err(HostEffectFailure::Uncertain);
-                    }
-                }
-            }
-        });
-        Self {
-            stop: Some(stop),
-            worker: Some(worker),
-            result: None,
-        }
-    }
-
-    /// Stop after producers settle, then collect every already-published event.
-    async fn finish(&mut self) -> Result<(), HostEffectFailure> {
-        if let Some(result) = self.result {
-            return result;
-        }
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let result = match self.worker.as_mut() {
-            Some(worker) => worker.await.unwrap_or(Err(HostEffectFailure::Uncertain)),
-            None => Err(HostEffectFailure::Uncertain),
-        };
-        self.worker.take();
-        self.result = Some(result);
-        result
-    }
+    pub(crate) events: super::HarnessEventSink,
+    pub(crate) skills: Option<super::approval::SkillPermissions>,
 }
 
 #[derive(Default)]
@@ -227,7 +146,7 @@ struct InvocationState {
     admission: Admission,
     native_input: NativeInputAdmission,
     pending: usize,
-    failure: Option<HostEffectFailure>,
+    failure: Option<CallbackError>,
     foreground_settled: bool,
 }
 
@@ -247,9 +166,9 @@ enum Admission {
     Cancelled,
 }
 
-struct AdmittedEffect<'owner> {
-    owner: &'owner HostInvocation,
-    published: bool,
+struct CallbackPermit<'invocation> {
+    invocation: &'invocation HostInvocation,
+    resolved: bool,
 }
 
 impl HostInvocation {
@@ -268,14 +187,14 @@ impl HostInvocation {
             permissions,
             directories,
             binding_control,
-            relay,
+            events,
             skills,
         } = resources;
-        let completion = context.provider_completion.clone();
-        let live_host_effects = context.live_host_effects.clone();
-        let skill_observer = skills
-            .as_ref()
-            .map(crate::skill::SkillExecution::event_observer);
+        let turn_updates = Arc::clone(&context.turn_updates);
+        let tool_callbacks = context.tool_callbacks.clone();
+        let skill_reads = skills.as_ref()
+            .and_then(|skills| crate::skill::SkillReads::new(&skills.access))
+            .map(Mutex::new);
         let checkpoint = context.checkpoint.clone();
         // Keep access checks and the task's revocation fence, without handing a
         // child a check lease, task controls or an endpoint for session changes.
@@ -284,9 +203,9 @@ impl HostInvocation {
             permission_policy: context.permission_policy.clone(),
             permission_required: context.permission_required,
             session_permissions: context.session_permissions.clone(),
-            task_controller: context.task_controller.clone(),
+            tasks: context.tasks.clone(),
             task_generation: context.task_generation,
-            task_authority_progress: context.task_authority_progress.clone(),
+            callback_state: context.callback_state.clone(),
             submission_cancelled: context.submission_cancelled.clone(),
             question_discussion: context.question_discussion,
             workspace_root: context.workspace_root.clone(),
@@ -309,15 +228,15 @@ impl HostInvocation {
             directories: Mutex::new(directories),
             tools: tools.iter().map(|tool| tool.name.to_owned()).collect(),
             checkpoint,
-            completion,
+            turn_updates,
             binding_control,
             collection_published: std::sync::OnceLock::new(),
-            relay: tokio::sync::Mutex::new(relay),
+            events,
             skills: Mutex::new(skills),
-            skill_observer,
+            skill_reads,
             state: Mutex::new(InvocationState::default()),
             changed: Notify::new(),
-            live_host_effects,
+            tool_callbacks,
             calls: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -339,7 +258,7 @@ impl HostInvocation {
             .expect("host invocation state is available");
         state.admission = Admission::Cancelled;
         if permission_failure.is_some() {
-            state.failure.get_or_insert(HostEffectFailure::Uncertain);
+            state.failure.get_or_insert(CallbackError::Uncertain);
         }
         let native_input = state.native_input;
         drop(state);
@@ -396,30 +315,8 @@ impl HostInvocation {
         Ok(&self.binding)
     }
 
-    /// Append host-owned skill-read observations after their normalized source event.
-    pub(crate) fn observe(
-        &self,
-        event: &forge_provider_api::ProviderEvent,
-    ) -> Result<Vec<super::events::HarnessEvent>, forge_provider_api::events::EventDeliveryError>
-    {
-        let additional = self
-            .skill_observer
-            .as_ref()
-            .map_or_else(
-                || Ok(Vec::new()),
-                |observer| observer.additional_events(&self.scope.clone().into(), event),
-            )?
-            .into_iter()
-            .map(|event| super::events::HarnessEvent::Host {
-                scope: self.scope.clone().into(),
-                event,
-            })
-            .collect::<Vec<_>>();
-        Ok(additional)
-    }
-
     /// Admit a callback only while its immutable invocation retains authority.
-    fn admit(&self, scope: &InvocationScope) -> Result<AdmittedEffect<'_>, ProviderError> {
+    fn admit(&self, scope: &InvocationScope) -> Result<CallbackPermit<'_>, ProviderError> {
         if scope != &self.scope {
             return Err(rejected());
         }
@@ -431,9 +328,9 @@ impl HostInvocation {
             .provider_closed
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(ProviderFailure::new(
+            return Err(ProviderOperationError::new(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             )
             .at_phase(
                 forge_provider_api::ProviderPhase::Admission,
@@ -445,19 +342,19 @@ impl HostInvocation {
             return Err(rejected());
         }
         state.pending = state.pending.checked_add(1).ok_or_else(rejected)?;
-        Ok(AdmittedEffect {
-            owner: self,
-            published: false,
+        Ok(CallbackPermit {
+            invocation: self,
+            resolved: false,
         })
     }
 
     /// Close callback admission and drain admitted work and publication after native execution.
-    pub(crate) async fn collect(&self) -> Result<(), HostEffectFailure> {
+    pub(crate) async fn collect(&self) -> Result<(), CallbackError> {
         {
             let mut state = self
                 .state
                 .lock()
-                .map_err(|_| HostEffectFailure::Uncertain)?;
+                .map_err(|_| CallbackError::Uncertain)?;
             if matches!(state.admission, Admission::Open) {
                 state.admission = Admission::Finishing;
             }
@@ -467,9 +364,9 @@ impl HostInvocation {
         }
         // Native-only goal evidence needs a retained batch revision even without a tool call.
         let collection_result = self.collection_published.get_or_init(|| {
-            self.completion
-                .publish(ProviderCompletion::default())
-                .map_err(|_| HostEffectFailure::Uncertain)
+            self.turn_updates
+                .record(TurnReport::default())
+                .map_err(|_| CallbackError::Uncertain)
         });
         self.executor.finish().await;
         self.child_executor.finish().await;
@@ -478,86 +375,86 @@ impl HostInvocation {
             tokio::pin!(changed);
             changed.as_mut().enable();
             {
-                let mut state = self
+                let state = self
                     .state
                     .lock()
-                    .map_err(|_| HostEffectFailure::Uncertain)?;
-                if matches!(state.admission, Admission::Open) {
-                    state.admission = Admission::Finishing;
-                }
+                    .map_err(|_| CallbackError::Uncertain)?;
                 if state.pending == 0 {
                     break;
                 }
             }
             changed.await;
         }
-        let relay_result = self.relay.lock().await.finish().await;
+        let events = self.events.close();
         self.skills
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         (*collection_result)?;
         if self.executor.mutation_failed() || self.child_executor.mutation_failed() {
-            return Err(HostEffectFailure::Uncertain);
+            return Err(CallbackError::Uncertain);
         }
         let mut state = self
             .state
             .lock()
-            .map_err(|_| HostEffectFailure::Uncertain)?;
+            .map_err(|_| CallbackError::Uncertain)?;
         if let Some(failure) = state.failure {
             return Err(failure);
         }
-        if !(matches!(state.admission, Admission::Cancelled)
-            && relay_result == Err(HostEffectFailure::Retired))
-        {
-            relay_result?;
+        match events {
+            Ok(()) => {}
+            Err(forge_provider_api::events::EventSendError::Closed) => {
+                if !matches!(state.admission, Admission::Cancelled) {
+                    return Err(CallbackError::Retired);
+                }
+            }
+            Err(_) => return Err(CallbackError::Uncertain),
         }
         state.foreground_settled = true;
         Ok(())
     }
 }
 
-impl Drop for AdmittedEffect<'_> {
-    /// Keep cancellation during host publication visible to the terminal barrier.
+impl Drop for CallbackPermit<'_> {
+    /// Mark an abandoned mutation uncertain before releasing the callback count.
     fn drop(&mut self) {
         let mut state = self
-            .owner
+            .invocation
             .state
             .lock()
             .expect("host invocation state is available");
         state.pending -= 1;
-        if !self.published {
-            state.failure = Some(HostEffectFailure::Uncertain);
+        if !self.resolved {
+            state.failure = Some(CallbackError::Uncertain);
         }
         drop(state);
-        self.owner.changed.notify_waiters();
+        self.invocation.changed.notify_waiters();
     }
 }
 
 impl HostInvocation {
-    /// Request the live logical commit while retaining the exact batch for replay after a lost waiter.
-    fn publication(
+    /// Retain the reply future so a repeated callback shares the same commit.
+    fn commit_reply(
         &self,
         call_id: forge_provider_api::control::ToolCallId,
-        batch: super::HostEffectBatch,
+        batch: super::TurnUpdate,
         mut message: ToolReply,
-    ) -> HostCallPublication {
-        let owner = self.live_host_effects.clone();
+    ) -> HostCallReply {
+        let commit = self.tool_callbacks.clone();
         let scope = self.scope.clone();
-        let result = async move {
-            let completion = &batch.completion;
-            if completion.plan_submit.is_some() || completion.goal_control.is_some() {
-                let owner = owner.ok_or_else(|| {
-                    ProviderError::from(ProviderFailure::new(
+        async move {
+            let report = batch.report();
+            if report.plan_submit.is_some() || report.goal_control.is_some() {
+                let sender = commit.ok_or_else(|| {
+                    ProviderError::from(ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Rejected,
+                        ProviderErrorKind::Rejected,
                     ))
                 })?;
-                // The owner adopts any task revision the commit produced in the commit
-                // step itself, before this reply can be observed.
-                match owner.commit(scope, call_id, batch).await? {
-                    super::LiveHostCommit::Committed => {}
-                    super::LiveHostCommit::PlanApproved(revision) => {
+                // The session adopts the new task revision before acknowledging the commit.
+                match super::CallbackRequest::send(&sender, scope, call_id, batch).await? {
+                    super::CallbackReply::Applied => {}
+                    super::CallbackReply::PlanApproved(revision) => {
                         let (_, warnings) = message.text.split_once('\n').unwrap_or(("", ""));
                         message.text = if warnings.is_empty() {
                             format!("Approved revision {revision}. End this turn.")
@@ -565,7 +462,7 @@ impl HostInvocation {
                             format!("Approved revision {revision}. End this turn.\n{warnings}")
                         };
                     }
-                    super::LiveHostCommit::PlanRejected(reason) => {
+                    super::CallbackReply::PlanRejected(reason) => {
                         return Ok(ToolReply::failed(reason));
                     }
                 }
@@ -573,16 +470,15 @@ impl HostInvocation {
             Ok(message)
         }
         .boxed()
-        .shared();
-        HostCallPublication { result }
+        .shared()
     }
 
-    /// Execute once, publish stable batch identity, and await any required live owner commit.
+    /// Run a tool once and wait for the session to record its result when required.
     async fn execute_call(
         &self,
         call_id: forge_provider_api::control::ToolCallId,
         record: &HostCall,
-        admitted: &mut AdmittedEffect<'_>,
+        admitted: &mut CallbackPermit<'_>,
         child: Option<&forge_provider_api::TurnAddress>,
     ) -> Result<ToolReply, ProviderError> {
         let mut invocation = ControlToolInvocation::from(record.call.clone());
@@ -606,35 +502,31 @@ impl HostInvocation {
         };
         let outcome = executor.execute(invocation).await;
         // A call that fails before producing its batch, such as a question wait retired by
-        // cancellation, publishes no host effect. Its absence is certain, so it must not leave
-        // the invocation's collection uncertain and fail the owner's observation.
+        // cancellation, produces no pending tool update that would block collection.
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                admitted.published = true;
+                admitted.resolved = true;
                 return Ok(refused_before_execution(&record.call.name, error));
             }
         };
-        let mut completion = ProviderCompletion::default();
-        let message = match &outcome.result {
-            Ok(result) => {
-                result.apply(&mut completion);
-                ToolReply::succeeded(result.message.clone())
-            }
+        let mut report = TurnReport::default();
+        let message = match outcome.result {
+            Ok(result) => ToolReply::succeeded(result.into_message(&mut report)),
             Err(error) => ToolReply::failed(crate::session::tools::control_tool_failure_text(
                 &record.call.name,
-                error,
-                outcome.plan_document.as_ref(),
+                &error,
+                outcome.rejected_plan.as_ref(),
                 self.filesystem_authoring,
             )),
         };
-        let batch = self.completion.publish_batch(completion)?;
-        let publication = self.publication(call_id, batch, message);
+        let batch = self.turn_updates.record_for_commit(report)?;
+        let publication = self.commit_reply(call_id, batch, message);
         *record.state.lock().map_err(|_| rejected())? =
             HostCallState::Published(publication.clone());
         record.changed.notify_waiters();
-        admitted.published = true;
-        publication.result.await
+        admitted.resolved = true;
+        publication.await
     }
 }
 
@@ -655,22 +547,22 @@ impl ProviderTools for HostInvocation {
         scope: &InvocationScope,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.dispatch_tool(scope, call, HostCallTransport::Direct, None)
+        self.call_with_trace(scope, call, HostCallTransport::Direct, None)
             .await
     }
 
-    async fn call_observed_child(
+    async fn call_child_tool(
         &self,
         parent: &InvocationScope,
         child: &forge_provider_api::TurnAddress,
         call: ToolCall,
     ) -> Result<String, ProviderError> {
-        self.call_observed_child_reply(parent, child, call)
+        self.call_child_tool_reply(parent, child, call)
             .await
             .map(|reply| reply.text)
     }
 
-    async fn call_observed_child_reply(
+    async fn call_child_tool_reply(
         &self,
         parent: &InvocationScope,
         child: &forge_provider_api::TurnAddress,
@@ -682,7 +574,7 @@ impl ProviderTools for HostInvocation {
         if !self.permissions.child_tool(&call.name) {
             return Ok(ToolReply::failed("This tool requires the main agent."));
         }
-        self.dispatch_tool(parent, call, HostCallTransport::Child, Some(child))
+        self.call_with_trace(parent, call, HostCallTransport::Child, Some(child))
             .await
     }
 
@@ -692,7 +584,7 @@ impl ProviderTools for HostInvocation {
         scope: &InvocationScope,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.dispatch_tool(scope, call, HostCallTransport::Http, None)
+        self.call_with_trace(scope, call, HostCallTransport::Http, None)
             .await
     }
 }
@@ -700,7 +592,7 @@ impl ProviderTools for HostInvocation {
 impl HostInvocation {
     /// Correlate provider callbacks with replies without logging arguments or reply text.
     #[tracing::instrument(level = "trace", skip_all, fields(
-        session_id = self.scope.owner().session_id().as_str(),
+        session_id = self.scope.thread().session_id().as_str(),
         provider = self.provider_id.as_str(),
         binding_id = self.binding.as_str(),
         exchange_id = scope.exchange_id.as_str(),
@@ -709,7 +601,7 @@ impl HostInvocation {
         item_id = call.item_id.as_ref().map(|item| item.as_str()),
         method = call.name.as_str(),
     ))]
-    async fn dispatch_tool(
+    async fn call_with_trace(
         &self,
         scope: &InvocationScope,
         call: ToolCall,
@@ -718,7 +610,7 @@ impl HostInvocation {
     ) -> Result<ToolReply, ProviderError> {
         tracing::trace!(event_name = "adapter.tool.request", direction = "incoming");
         let started = std::time::Instant::now();
-        let result = self.dispatch_call(scope, call, transport, child).await;
+        let result = self.run_call(scope, call, transport, child).await;
         tracing::trace!(
             event_name = "adapter.tool.response",
             direction = "outgoing",
@@ -730,7 +622,7 @@ impl HostInvocation {
     }
 
     /// Execute one admitted call, sharing its decision and result with duplicate deliveries.
-    async fn dispatch_call(
+    async fn run_call(
         &self,
         scope: &InvocationScope,
         call: ToolCall,
@@ -740,11 +632,11 @@ impl HostInvocation {
         if scope != &self.scope || !self.tools.contains(&call.name) {
             return Err(rejected());
         }
-        let address = CallAddress {
+        let address = CallbackKey {
             actor: child.map_or(scope, |child| &child.scope).clone(),
             id: call.id.clone(),
         };
-        // A committed reply remains deliverable after its own effect retires task authority.
+        // Replay the recorded reply even if the tool changed the active task.
         let retained = {
             let calls = self.calls.lock().map_err(|_| rejected())?;
             calls
@@ -759,7 +651,7 @@ impl HostInvocation {
         };
         match retained {
             Some(HostCallState::Complete(result)) => return result,
-            Some(HostCallState::Published(publication)) => return publication.result.await,
+            Some(HostCallState::Published(publication)) => return publication.await,
             Some(HostCallState::Running) | None => {}
         }
         let mut admitted = match self.admit(scope) {
@@ -767,8 +659,8 @@ impl HostInvocation {
             Err(ProviderError::Cancelled) => return Ok(cancelled_reply()),
             Err(error) => return Err(error),
         };
-        // Replay, permission waits, and refusals cannot leave an unpublished effect.
-        admitted.published = true;
+        // Replay, permission waits and refusals leave no pending tool updates.
+        admitted.resolved = true;
         let (record, fresh) = {
             let mut calls = self.calls.lock().map_err(|_| rejected())?;
             if let Some(record) = calls.get(&address) {
@@ -796,7 +688,7 @@ impl HostInvocation {
                 if let Some(child) = child {
                     let decision =
                         self.permissions
-                            .authorize_observed_child(
+                            .authorize_child_tool(
                                 scope,
                                 child,
                                 PermissionRequest {
@@ -832,7 +724,7 @@ impl HostInvocation {
                 }
                 // A dropped inspection cannot abandon a mutation. The owner retires questions
                 // independently of their native reply.
-                running.admitted.published = forge_tools::is_read_only(&record.call.name)
+                running.admitted.resolved = forge_tools::is_read_only(&record.call.name)
                     || record.call.name == "question_ask";
                 self.execute_call(
                     record.call.id.clone(),
@@ -855,7 +747,7 @@ impl HostInvocation {
             match state {
                 HostCallState::Running => changed.await,
                 HostCallState::Published(publication) => {
-                    let result = publication.result.await;
+                    let result = publication.await;
                     *record.state.lock().map_err(|_| rejected())? =
                         HostCallState::Complete(result.clone());
                     record.changed.notify_waiters();
@@ -909,7 +801,7 @@ impl HostInvocation {
 impl TurnControl for HostInvocation {
     async fn before_send(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
         let mut admitted = self.admit(scope)?;
-        admitted.published = true;
+        admitted.resolved = true;
         if let Some(gate) = &self.checkpoint {
             loop {
                 let changed = self.changed.notified();
@@ -926,15 +818,15 @@ impl TurnControl for HostInvocation {
                         match cause {
                             crate::session::checkpoints::CheckpointGateError::TimedOut => {
                                 ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from_failure(
-                                    ProviderFailure::new(
+                                    ProviderOperationError::new(
                                         ProviderOperation::TurnStart,
-                                        ProviderFailureKind::Timeout,
+                                        ProviderErrorKind::Timeout,
                                     ),
                                     Some("Workspace checkpoint timed out after 25 seconds. Your prompt was not sent, and Forge made no edits.".into()),
                                 ))))
                             }
                             crate::session::checkpoints::CheckpointGateError::Persistence
-                            | crate::session::checkpoints::CheckpointGateError::OwnerEnded => rejected(),
+                            | crate::session::checkpoints::CheckpointGateError::GateClosed => rejected(),
                         }
                     }),
                     _ = changed => {}
@@ -944,38 +836,20 @@ impl TurnControl for HostInvocation {
         Ok(())
     }
 
-    async fn receive(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
+    fn is_cancelled(&self, scope: &InvocationScope) -> Result<bool, ProviderError> {
         if scope != &self.scope {
             return Err(rejected());
         }
-        std::future::pending().await
-    }
-
-    async fn status(&self, scope: &InvocationScope) -> Result<HostTurnStatus, ProviderError> {
-        if scope != &self.scope {
-            return Err(rejected());
-        }
-        let preview = self.completion.preview()?;
-        let completion = preview.completion.unwrap_or_default();
         let state = self.state.lock().map_err(|_| rejected())?;
-        Ok(HostTurnStatus {
-            replay_safe: super::retry::replay_safe(&completion),
-            cancelled: matches!(state.admission, Admission::Cancelled),
-            error: completion.control_error.map(|_| {
-                ProviderError::from(ProviderFailure::new(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
-                ))
-            }),
-        })
+        Ok(matches!(state.admission, Admission::Cancelled))
     }
 }
 
 /// Reject callbacks without exposing host storage or provider implementation state.
 fn rejected() -> ProviderError {
-    ProviderError::from(ProviderFailure::new(
+    ProviderError::from(ProviderOperationError::new(
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Rejected,
+        ProviderErrorKind::Rejected,
     ))
 }
 

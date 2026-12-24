@@ -19,7 +19,7 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field width_ratio? number Override the fraction of host width, including borders.
 ---@field placement? "center"|"bottom" Override popup placement within its host.
 ---@field keymaps? table<string, ForgeKeymap> Override command keys for this picker instance.
----@field on_field_submit? fun(context: ForgePickerSelectionContext, value: string|number, complete: fun(error?: string)) Save an edited field and report completion.
+---@field on_field_submit? fun(context: ForgePickerSelectionContext, value: string|number, complete: fun(error?: string)) Save an edited field and report the result.
 ---@field resume_state? ForgePickerResumeState Detached state captured before departure.
 ---@field initial_page? integer Explicit initial page, overriding a resumed page.
 ---@field input_settle_ms? integer Discard typed keys while the keyboard has been active within this interval, for a picker that takes focus by itself.

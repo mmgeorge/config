@@ -70,7 +70,7 @@ impl TaskCommand {
     /// without changing what the user asked for, so only the task identity must still match.
     /// Every other command keeps its exact captured revision, because it was decided against
     /// that task state.
-    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
         match self {
             Self::Pause(target) | Self::Clear(target) => target.validate_identity(current),
             Self::Resume(request) => request.target().validate_identity(current),
@@ -259,7 +259,7 @@ impl TaskCommand {
     }
 
     /// Bind the prepared task kind and source guard to this immutable creation request.
-    pub(crate) fn accepts_installation(
+    pub(crate) fn starts_task(
         &self,
         kind: crate::session::tasks::TaskKind,
         source: Option<&PlanSourceGuard>,
@@ -308,7 +308,7 @@ impl TaskCommand {
         current: Option<&Task>,
         source_plan: Option<&PlanRecord>,
         previous: Option<&Command>,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         match previous {
             Some(Command::Task(command)) if command.matches_session_action(action) => {
                 return Ok(command.clone());
@@ -316,8 +316,8 @@ impl TaskCommand {
             Some(_) => return Err(Self::retry_failure(action)),
             None => {}
         }
-        let plan = || source_plan.ok_or(TaskCommandFailure::PlanMissing);
-        let task = || current.ok_or(TaskCommandFailure::MissingTask);
+        let plan = || source_plan.ok_or(TaskCommandError::PlanMissing);
+        let task = || current.ok_or(TaskCommandError::MissingTask);
         Ok(match action {
             SessionAction::NewGoal { text } => Self::StartGoal(NewGoal::new(text.clone())?),
             SessionAction::NewPlan { text } => Self::StartPlan(NewPlan::new(text.clone())?),
@@ -390,7 +390,7 @@ impl TaskCommand {
         }
     }
 
-    fn retry_failure(action: &SessionAction) -> TaskCommandFailure {
+    fn retry_failure(action: &SessionAction) -> TaskCommandError {
         // A matching objective or plan ID is already valid. Distinguish malformed input on a mismatch.
         let invalid = match action {
             SessionAction::NewGoal { text } | SessionAction::NewPlan { text } => {
@@ -408,27 +408,27 @@ impl TaskCommand {
             | SessionAction::RequestChanges { .. }
             | SessionAction::CancelPlan { .. } => None,
         };
-        invalid.unwrap_or(TaskCommandFailure::IdentityConflict)
+        invalid.unwrap_or(TaskCommandError::IdentityConflict)
     }
 
     fn capture_plan(
         plan_id: &str,
         source_plan: Option<&PlanRecord>,
-    ) -> Result<PlanSelection, TaskCommandFailure> {
+    ) -> Result<PlanSelection, TaskCommandError> {
         let id = Self::parse_plan_id(plan_id)?;
-        let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
+        let plan = source_plan.ok_or(TaskCommandError::PlanMissing)?;
         if id.as_str() != plan.id {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         PlanSelection::capture(plan)
     }
 
-    fn parse_plan_id(plan_id: &str) -> Result<PlanId, TaskCommandFailure> {
-        PlanId::new(plan_id).map_err(|_| TaskCommandFailure::InvalidPlanSelection)
+    fn parse_plan_id(plan_id: &str) -> Result<PlanId, TaskCommandError> {
+        PlanId::new(plan_id).map_err(|_| TaskCommandError::InvalidPlanSelection)
     }
 
-    fn continuation_route_required() -> TaskCommandFailure {
-        TaskCommandFailure::RejectedBecause {
+    fn continuation_route_required() -> TaskCommandError {
+        TaskCommandError::RejectedBecause {
             reason: "the continuation command requires its input route".into(),
         }
     }
@@ -443,7 +443,7 @@ pub(crate) struct NewGoal {
 
 impl NewGoal {
     /// Validate the objective once without treating its text as a protocol discriminator.
-    pub(crate) fn new(objective: String) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn new(objective: String) -> Result<Self, TaskCommandError> {
         Ok(Self {
             objective: TaskObjective::try_from(objective)?,
         })
@@ -463,7 +463,7 @@ pub(crate) struct NewPlan {
 
 impl NewPlan {
     /// Validate a planning objective before admitting task preparation.
-    pub(crate) fn new(objective: String) -> Result<Self, TaskCommandFailure> {
+    pub(crate) fn new(objective: String) -> Result<Self, TaskCommandError> {
         Ok(Self {
             objective: TaskObjective::try_from(objective)?,
         })
@@ -481,16 +481,16 @@ impl NewPlan {
 struct TaskObjective(String);
 
 impl TaskObjective {
-    fn validate(objective: &str) -> Result<(), TaskCommandFailure> {
+    fn validate(objective: &str) -> Result<(), TaskCommandError> {
         if objective.trim().is_empty() {
-            return Err(TaskCommandFailure::InvalidObjective);
+            return Err(TaskCommandError::InvalidObjective);
         }
         Ok(())
     }
 }
 
 impl TryFrom<String> for TaskObjective {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Validate both incoming requests and persisted task objectives at their boundary.
     fn try_from(objective: String) -> Result<Self, Self::Error> {
         Self::validate(&objective)?;
@@ -529,18 +529,18 @@ impl TaskSelection {
     }
 
     /// Reject absent, replaced, or revised task authority before starting effects.
-    pub(crate) fn validate(&self, current: Option<&Task>) -> Result<(), TaskCommandFailure> {
+    pub(crate) fn validate(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
         Self::validate_selected(&self.0, current)
     }
 
     pub(super) fn validate_selected(
         selected: &forge_exchange::input::SelectedTask,
         current: Option<&Task>,
-    ) -> Result<(), TaskCommandFailure> {
+    ) -> Result<(), TaskCommandError> {
         match current {
             Some(task) if task.id == selected.id && task.revision == selected.revision => Ok(()),
-            Some(_) => Err(TaskCommandFailure::Changed),
-            None => Err(TaskCommandFailure::MissingTask),
+            Some(_) => Err(TaskCommandError::Changed),
+            None => Err(TaskCommandError::MissingTask),
         }
     }
 
@@ -548,11 +548,23 @@ impl TaskSelection {
     pub(crate) fn validate_identity(
         &self,
         current: Option<&Task>,
-    ) -> Result<(), TaskCommandFailure> {
+    ) -> Result<(), TaskCommandError> {
         match current {
             Some(task) if task.id == self.0.id => Ok(()),
-            Some(_) => Err(TaskCommandFailure::Changed),
-            None => Err(TaskCommandFailure::MissingTask),
+            Some(_) => Err(TaskCommandError::Changed),
+            None => Err(TaskCommandError::MissingTask),
+        }
+    }
+
+    /// Require the captured task revision or the continued absence of a task.
+    pub(super) fn validate_prior(
+        prior: Option<&Self>,
+        current: Option<&Task>,
+    ) -> Result<(), TaskCommandError> {
+        match prior {
+            Some(prior) => prior.validate(current),
+            None if current.is_none() => Ok(()),
+            None => Err(TaskCommandError::Changed),
         }
     }
 }
@@ -641,7 +653,7 @@ pub enum TaskCommandOutcome {
 /// Keep task admission, stale targets, state failures, and initial input scheduling failures distinct.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
-pub enum TaskCommandFailure {
+pub enum TaskCommandError {
     /// Accepted artifacts require a new lineage before further planning edits.
     #[error("the selected accepted plan must be forked before attachment")]
     PlanRequiresFork,
@@ -802,7 +814,7 @@ impl From<TaskCommandCheckpoint> for StoredTaskCheckpoint {
     }
 }
 
-impl TaskCommandFailure {
+impl TaskCommandError {
     /// Classify an error from a task commit.
     ///
     /// A typed failure keeps its identity and a storage failure leaves task state uncertified.
@@ -810,7 +822,7 @@ impl TaskCommandFailure {
     /// so it rejects only this command instead of closing the session's command queue.
     pub(crate) fn from_commit_error(error: crate::error::HarnessError) -> Self {
         match error.into_kind() {
-            crate::error::HarnessError::TaskCommandFailure(failure) => *failure,
+            crate::error::HarnessError::TaskCommandError(failure) => *failure,
             error if crate::session::storage_failure(&error) => Self::StateUnavailable,
             error => Self::RejectedBecause {
                 reason: format!("{error:#}"),
@@ -820,7 +832,7 @@ impl TaskCommandFailure {
 
     /// Report the underlying cause of a rejected task operation, preserving stale plan paths.
     pub(crate) fn rejected_with_cause(error: &crate::error::HarnessError) -> Self {
-        if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind()
+        if let crate::error::HarnessError::TaskCommandError(refused) = error.kind()
             && let Self::CommandRejected { .. } = refused.as_ref()
         {
             return refused.as_ref().clone();
@@ -854,10 +866,10 @@ impl TaskCommandFailure {
             Self::InvalidObjective => "task_objective_required",
             Self::CommandRejected { stale_paths, .. } if !stale_paths.is_empty() => "plan_stale",
             Self::CommandUnavailable | Self::CommandRejected { .. } => {
-                "task_preparation_unavailable"
+                "task_entry_settings_unavailable"
             }
-            Self::CommandStopped => "task_preparation_stopped",
-            Self::CommandTimedOut => "task_preparation_timeout",
+            Self::CommandStopped => "task_entry_settings_stopped",
+            Self::CommandTimedOut => "task_entry_settings_timeout",
             Self::MissingTask => "task_missing",
             Self::Changed => "task_changed",
             Self::InvalidPolicyTask => "task_policy_unavailable",
@@ -872,7 +884,7 @@ impl TaskCommandFailure {
 /// Describe failure after task state has already committed; none of these outcomes authorizes replay.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
-pub enum TaskSynchronizationFailure {
+pub enum TaskSynchronizationError {
     /// Explicit Stop retired this task command's pending provider handoff.
     #[error("Stop retired the committed task's pending input")]
     Stopped,
@@ -882,11 +894,13 @@ pub enum TaskSynchronizationFailure {
     InputUnavailable,
     /// The provider worker ended before it confirmed the task input's dispatch, so the input is never resent.
     #[error("the provider did not confirm it received the task input")]
-    DispatchLost,
+    #[serde(rename = "dispatch_lost")]
+    SendUnconfirmed,
     /// The turn carrying the task input failed before its handoff began, so the provider never
     /// received the input; `cause` is that turn's failure.
     #[error("the task's turn failed before its input was sent: {cause}")]
-    DispatchRefused { cause: String },
+    #[serde(rename = "dispatch_refused")]
+    InputSendRefused { cause: String },
     /// Host restart ended observation after the task checkpoint committed.
     #[error("synchronization was interrupted by a host restart")]
     Interrupted,

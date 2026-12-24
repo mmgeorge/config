@@ -6,7 +6,7 @@ use agent_client_protocol::v1::schema::ContentBlock;
 use async_trait::async_trait;
 use forge_provider_antigravity::{AcpProvider, AcpStreams};
 use forge_provider_api::ProviderError;
-use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
+use forge_provider_api::session::{SteeringSource, SteeringRequest};
 use forge_provider_api::submission::InputReceipt;
 use std::sync::Arc;
 use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
@@ -40,7 +40,7 @@ async fn opened_session_supplies_workspace_models() {
 }
 
 #[tokio::test]
-async fn wire_invalid_accounting_does_not_erase_prompt_completion() {
+async fn wire_invalid_accounting_does_not_erase_prompt_result() {
     use forge_provider_api::{provider::Provider, turn::TurnOutcome};
 
     let (fixture, provider, mut opened) = provider_fixture("invalid_accounting", "").await;
@@ -107,7 +107,7 @@ async fn wire_live_fork_releases_only_the_child() {
 
 #[tokio::test]
 async fn wire_live_fork_requires_negotiated_support() {
-    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
+    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
     use forge_provider_api::provider::Provider;
 
     let (fixture, provider, opened) = provider_fixture("held", "").await;
@@ -117,7 +117,7 @@ async fn wire_live_fork_requires_negotiated_support() {
         .unwrap_err();
     assert!(matches!(
         error,
-        ProviderError::Unsupported(UnsupportedCapability(ProviderFeature::LiveFork))
+        ProviderError::Unsupported(UnsupportedCapabilityError(ProviderFeature::LiveFork))
     ));
     assert!(
         fixture
@@ -198,7 +198,7 @@ async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
 }
 
 #[tokio::test]
-async fn wire_subagent_metadata_reaches_the_observed_child() {
+async fn wire_subagent_metadata_reaches_the_child() {
     use forge_provider_api::{AgentEvent, AgentLifecycleEvent, ProviderEvent, TurnEvent};
 
     let (_fixture, _provider, mut opened) = start_observation_prompt("children").await;
@@ -316,19 +316,8 @@ impl forge_provider_api::turn_control::TurnControl for InstructionTurnHost {
         Ok(())
     }
 
-    async fn receive(&self, _: &forge_provider_api::InvocationScope) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    async fn status(
-        &self,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::turn_control::HostTurnStatus, ProviderError> {
-        Ok(forge_provider_api::turn_control::HostTurnStatus {
-            replay_safe: false,
-            cancelled: false,
-            error: None,
-        })
+    fn is_cancelled(&self, _: &forge_provider_api::InvocationScope) -> Result<bool, ProviderError> {
+        Ok(false)
     }
 }
 
@@ -401,7 +390,7 @@ fn fixture_prompt_with_receipt(
     let host = Arc::new(InstructionTurnHost);
     let scope = forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), prompt);
     let attempt_id = receipt.attempt_id().unwrap();
-    let (dispatch, _confirmation) = forge_provider_api::submission::DispatchReporter::channel(
+    let (send, _confirmation) = forge_provider_api::submission::SendReporter::channel(
         opened.binding.id.clone(),
         scope.clone(),
         receipt.id.clone(),
@@ -409,9 +398,9 @@ fn fixture_prompt_with_receipt(
     );
     forge_provider_api::PromptRequest {
         thread_id: scope.thread_id.clone(),
-        turn_id: scope.turn_id().unwrap(),
+        turn_id: scope.turn_id.clone(),
         scope,
-        dispatch,
+        send,
         execution: forge_provider_api::ExecutionMode::Default,
         configuration: forge_provider_api::session::InvocationConfiguration {
             agent_overrides: Default::default(),
@@ -446,12 +435,12 @@ fn fixture_prompt_with_receipt(
 fn steering_request(
     scope: forge_provider_api::InvocationScope,
     text: &str,
-    delivery: SteeringDelivery,
+    source: SteeringSource,
 ) -> SteeringRequest {
     SteeringRequest {
         scope,
-        delivery,
-        dispatch: None,
+        source,
+        send: None,
         input: forge_provider_api::forge::TurnInput::user(
             forge_provider_api::input::PromptInput::Text(text.into()),
         ),
@@ -713,7 +702,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
         steering_request(
             scope,
             "steer",
-            SteeringDelivery::Tracked {
+            SteeringSource::Tracked {
                 receipt: steer_receipt.clone(),
             },
         ),
@@ -763,7 +752,7 @@ async fn only_accepted_steers_echo_on_their_original_turn() {
 
 async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
     use forge_provider_api::provider::Provider;
-    use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ProviderEvent, TurnEvent};
+    use forge_provider_api::{FinishedItem, ItemEvent, ItemStart, ProviderEvent, TurnEvent};
 
     let (_fixture, provider, mut opened) = provider_fixture(mode, "").await;
     let binding = opened.binding.id.clone();
@@ -782,7 +771,7 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
             steering_request(
                 scope,
                 "steered draft",
-                SteeringDelivery::Tracked {
+                SteeringSource::Tracked {
                     receipt: receipt.clone(),
                 },
             ),
@@ -793,7 +782,7 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
     prompt.await.unwrap();
 
     let mut starts = Vec::new();
-    let mut completions = Vec::new();
+    let mut finished_items = Vec::new();
     let mut responses = Vec::new();
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
@@ -810,14 +799,14 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
             }
             ProviderEvent::Item {
                 item_id,
-                event: ItemEvent::Completed(ItemCompletion::UserMessage(_)),
+                event: ItemEvent::Completed(FinishedItem::UserMessage(_)),
                 ..
             } => {
-                completions.push(item_id);
+                finished_items.push(item_id);
             }
             ProviderEvent::Item {
                 turn_id: actual_turn,
-                event: ItemEvent::Completed(ItemCompletion::AgentMessage(message)),
+                event: ItemEvent::Completed(FinishedItem::AgentMessage(message)),
                 ..
             } => {
                 assert_eq!(actual_turn, turn_id);
@@ -831,7 +820,7 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
         }
     }
     assert_eq!(starts.len(), expected_echoes, "correlated steering echoes");
-    assert_eq!(starts, completions);
+    assert_eq!(starts, finished_items);
     assert_eq!(responses, ["Original answer"]);
     provider
         .thread_close(operation_context(), &binding)
@@ -871,7 +860,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
     let mut image = steering_request(
         scope.clone(),
         "see the image",
-        SteeringDelivery::Tracked {
+        SteeringSource::Tracked {
             receipt: receipt.clone(),
         },
     );
@@ -901,7 +890,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
         .turn_steer(
             operation_context(),
             &binding,
-            steering_request(scope, "finish", SteeringDelivery::Context),
+            steering_request(scope, "finish", SteeringSource::Context),
         )
         .await
         .unwrap();
@@ -909,7 +898,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
     assert_eq!(
         turn_outcome(&mut opened).await,
         forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
         },
     );
     assert_eq!(prompt_count(&fixture), 2,);
@@ -1181,7 +1170,7 @@ fn assert_antigravity_login(
     assert_eq!(failure.operation(), operation);
     assert_eq!(
         failure.kind(),
-        forge_provider_api::ProviderFailureKind::Authentication
+        forge_provider_api::ProviderErrorKind::Authentication
     );
     assert_eq!(rendered.matches("agy acp --login").count(), 1);
     assert_eq!(
@@ -1197,11 +1186,11 @@ fn assert_antigravity_login(
 /// Preserve remote explanations and keep one native prompt even for an unknown code.
 #[tokio::test]
 async fn provider_error_message_acp_prompt() {
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation, provider::Provider};
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation, provider::Provider};
 
     for (mode, kind) in [
-        ("remote_error", ProviderFailureKind::Protocol),
-        ("unknown_error", ProviderFailureKind::Unknown),
+        ("remote_error", ProviderErrorKind::Protocol),
+        ("unknown_error", ProviderErrorKind::Unknown),
     ] {
         let (fixture, provider, opened) = provider_fixture(mode, "").await;
         let error = provider
@@ -1230,7 +1219,7 @@ async fn provider_error_message_acp_prompt() {
 async fn provider_error_message_acp_configuration() {
     use forge_provider_api::provider::Provider;
     use forge_provider_api::{
-        FailureDisposition, ProviderFailureKind, ProviderOperation, ProviderPhase,
+        FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderPhase,
     };
 
     let (fixture, provider, opened) = provider_fixture("model_rejected", "").await;
@@ -1242,7 +1231,7 @@ async fn provider_error_message_acp_configuration() {
         .expect_err("fixture rejects the model");
     let failure = error.primary_failure().unwrap();
     assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
-    assert_eq!(failure.kind(), ProviderFailureKind::Protocol);
+    assert_eq!(failure.kind(), ProviderErrorKind::Protocol);
     assert_eq!(failure.phase(), ProviderPhase::TransportSetup);
     assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
     assert_eq!(error.message(), Some("No quota for other"));
@@ -1324,7 +1313,7 @@ async fn rejected_native_close_releases_collected_history() {
     );
     assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
         if failure.operation() == forge_provider_api::ProviderOperation::ThreadClose
-            && failure.kind() == forge_provider_api::ProviderFailureKind::Protocol));
+            && failure.kind() == forge_provider_api::ProviderErrorKind::Protocol));
     let replacement = provider
         .thread_open(
             operation_context(),
@@ -1386,7 +1375,7 @@ fn obstruct_profile_link(fixture: &WireFixture) -> std::path::PathBuf {
 #[tokio::test]
 async fn close_after_forced_termination_only_retries_the_retained_profile() {
     use forge_provider_api::provider::Provider;
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
 
     let (fixture, provider, opened) = provider_fixture("ok", "").await;
     let binding = &opened.binding.id;
@@ -1402,7 +1391,7 @@ async fn close_after_forced_termination_only_retries_the_retained_profile() {
     assert!(
         matches!(&retained, ProviderError::Failure { failure, .. }
             if failure.operation() == ProviderOperation::ThreadClose
-                && failure.kind() == ProviderFailureKind::Runtime),
+                && failure.kind() == ProviderErrorKind::Runtime),
         "the close must report only the profile it could not remove: {retained:?}",
     );
 
@@ -1433,7 +1422,7 @@ async fn unanswered_native_close_reaches_force_collection_within_host_shutdown()
         .await;
     assert!(matches!(result, Err(ProviderError::Failure { failure, .. })
         if failure.operation() == forge_provider_api::ProviderOperation::ThreadClose
-            && failure.kind() == forge_provider_api::ProviderFailureKind::Timeout));
+            && failure.kind() == forge_provider_api::ProviderErrorKind::Timeout));
     assert!(started_at.elapsed() < std::time::Duration::from_secs(2));
     let replacement = provider
         .thread_open(
@@ -1468,7 +1457,7 @@ async fn concurrent_resumes_admit_only_one_history_owner() {
         _ => panic!("one exact durable history must admit only one writable owner"),
     };
     assert!(
-        matches!(rejected, ProviderError::Failure { failure, .. } if failure.operation() == forge_provider_api::ProviderOperation::ThreadOpen && failure.kind() == forge_provider_api::ProviderFailureKind::HistoryConflict)
+        matches!(rejected, ProviderError::Failure { failure, .. } if failure.operation() == forge_provider_api::ProviderOperation::ThreadOpen && failure.kind() == forge_provider_api::ProviderErrorKind::HistoryConflict)
     );
     assert_eq!(
         fixture

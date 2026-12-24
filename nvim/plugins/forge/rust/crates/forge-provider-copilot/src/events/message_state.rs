@@ -179,7 +179,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interruption_preserves_text_and_checks_late_completions()
+    fn interruption_preserves_text_and_checks_late_end_events()
     -> Result<(), CopilotMessageStateError> {
         let mut store = CopilotMessageStore::default();
         let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;

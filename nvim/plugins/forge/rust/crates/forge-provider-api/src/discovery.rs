@@ -1,4 +1,4 @@
-//! Read-only source locations for discovery before a provider has opened a conversation.
+//! Read-only source locations for discovery before a provider has opened a thread.
 use crate::catalog::ResourceScope;
 use std::path::{Path, PathBuf};
 

@@ -19,7 +19,7 @@ local function escape(text)
   return (text:gsub("%%", "%%%%"))
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param tab integer
 ---@return boolean
 local function displays_in(state, tab)
@@ -31,7 +31,7 @@ local function displays_in(state, tab)
     and vim.api.nvim_win_get_buf(window) == state.transcript_buf
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param tab integer
 ---@return boolean
 local function shows_transcript_in(state, tab)
@@ -51,7 +51,7 @@ end
 --- prepared in, while its former tab keeps showing its transcript until the switch closes that
 --- tab; that tab is still named after the view's session rather than its buffer.
 ---@param tab integer
----@return ForgeHarnessPresentationState?
+---@return ForgeHarnessViewState?
 local function displayed_state(tab)
   if displays_in(session.harness, tab) then return session.harness end
   for _, state in pairs(session.harness_by_id) do

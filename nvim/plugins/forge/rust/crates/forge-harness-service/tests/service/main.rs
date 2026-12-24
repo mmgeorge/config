@@ -1,23 +1,24 @@
 #![recursion_limit = "256"]
 
+mod approvals;
 mod cancellation;
 mod checks;
 mod composer;
-mod coordination;
+mod fixtures;
 mod history;
 mod input;
 mod lifecycle;
 mod mcp_settings;
-mod owners;
+mod permissions;
 mod persistence;
 mod plan_review;
-mod projection;
 mod routing;
 mod runtime;
 mod session_contracts;
 mod settings;
 mod startup;
 mod tasks;
+mod transcript;
 mod workflows;
 
 use forge_test::client::Client;

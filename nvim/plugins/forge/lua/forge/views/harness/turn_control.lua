@@ -33,7 +33,7 @@ function M.cancel_exchange(state, reserved)
     if state.checks_running and (not foreground_id or not activity.turn_running(state)) then
       check_run_id = state.active_check_run
     elseif state.activity then
-      local view = state.presentation and state.presentation.status_view
+      local view = state.transcript_view and state.transcript_view.status_view
       local inventory = view and view.context and view.context.background_terminals
       terminals_visible = inventory and inventory.supported and #(inventory.terminal or {}) > 0 or nil
       if not foreground_id and (terminals_visible or not activity.busy(state)) then foreground_id = vim.NIL end
@@ -55,7 +55,7 @@ function M.cancel_exchange(state, reserved)
     if result and type(result.restored_drafts) == "table" and type(result.restored_draft_ids) == "table" then
       restore_positions(result.restored_drafts, result.restored_draft_ids)
     end
-    -- The reply holds the queue as the Stop committed it. Apply it before the Stop reads as
+    -- The Stop reply includes the updated queue. Apply it before the Stop reads as
     -- settled, because the matching `input_changed` event can arrive after this reply.
     if state.input and result and type(result.input) == "table" and type(result.input.revision) == "number" then
       input_state.receive(state, { revision = result.input.revision, snapshot = result.input })
@@ -85,9 +85,9 @@ function M.cancel_exchange(state, reserved)
 end
 
 ---@class ForgeReservedStop
----@field input table Input projection whose queue control names the stop.
+---@field input table Input state that holds the Stop reservation.
 ---@field operation_id string Identity the stop request will carry.
----@field previous? string Queue control the projection named before the reservation.
+---@field previous? string Queue control that preceded the Stop reservation.
 
 ---Name a stop at the moment its key is pressed, for a stop whose request runs a step later.
 ---

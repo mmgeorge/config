@@ -266,7 +266,7 @@ local function insert_keys(buffer, state, map)
       return first and column <= anchor.start.column and "" or key
     end)
   end
-  require("forge.shared.accepted_completion").attach(buffer, function()
+  require("forge.shared.accepted_suggestion").attach(buffer, function()
     local anchor, first, _, column = edges(state)
     return anchor and (not first or column > anchor.start.column)
   end)

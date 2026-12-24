@@ -280,7 +280,7 @@ fn rows(analysis: &RawDiff) -> Vec<DiffRow<'_>> {
     rows
 }
 
-fn owner(outline: &SourceOutline, row: Option<usize>) -> Option<usize> {
+fn innermost_scope(outline: &SourceOutline, row: Option<usize>) -> Option<usize> {
     let row = row?;
     outline
         .scope
@@ -326,13 +326,18 @@ fn objects(
     let mut result: Vec<_> = (0..=new.scope.len())
         .map(|_| ObjectRows::default())
         .collect();
-    let owners: Vec<_> = rows
+    let row_scopes: Vec<_> = rows
         .iter()
-        .map(|row| (owner(old, row.old), owner(new, row.new)))
+        .map(|row| {
+            (
+                innermost_scope(old, row.old),
+                innermost_scope(new, row.new),
+            )
+        })
         .collect();
     let mut candidates = vec![None; old.scope.len()];
     let mut ambiguous = vec![false; old.scope.len()];
-    for (row, (old_scope, new_scope)) in rows.iter().zip(&owners) {
+    for (row, (old_scope, new_scope)) in rows.iter().zip(&row_scopes) {
         let (Some(old_scope), Some(new_scope), Some(old_line), Some(new_line)) =
             (*old_scope, *new_scope, row.old, row.new)
         else {
@@ -381,7 +386,7 @@ fn objects(
             *remaining.entry(&scope.identity).or_default() += 1;
         }
     }
-    let old_owner: Vec<_> = old
+    let old_scope_groups: Vec<_> = old
         .scope
         .iter()
         .enumerate()
@@ -408,14 +413,14 @@ fn objects(
         .enumerate()
         .map(|(index, scope)| {
             scope.is_callable
-                && old_owner[index] > new.scope.len()
+                && old_scope_groups[index] > new.scope.len()
                 && !new
                     .scope
                     .iter()
                     .enumerate()
                     .any(|(candidate, declaration)| {
                         declaration.identity == scope.identity
-                            && !old_owner.contains(&(candidate + 1))
+                            && !old_scope_groups.contains(&(candidate + 1))
                     })
                 && rows.iter().any(|row| {
                     row.marker == '-' && row.old.is_some_and(|line| scope.signature.contains(&line))
@@ -428,27 +433,27 @@ fn objects(
         .enumerate()
         .map(|(index, scope)| {
             scope.is_callable
-                && !old_owner.contains(&(index + 1))
+                && !old_scope_groups.contains(&(index + 1))
                 && !old
                     .scope
                     .iter()
                     .enumerate()
                     .any(|(candidate, declaration)| {
                         declaration.identity == scope.identity
-                            && old_owner[candidate] > new.scope.len()
+                            && old_scope_groups[candidate] > new.scope.len()
                     })
                 && rows.iter().any(|row| {
                     row.marker == '+' && row.new.is_some_and(|line| scope.signature.contains(&line))
                 })
         })
         .collect();
-    for (index, (row, (old_scope, new_scope))) in rows.iter().zip(owners).enumerate() {
+    for (index, (row, (old_scope, new_scope))) in rows.iter().zip(row_scopes).enumerate() {
         if imported(old, row.old) || imported(new, row.new) {
             continue;
         }
         let group = new_scope
             .map(|scope| scope + 1)
-            .or_else(|| old_scope.map(|scope| old_owner[scope]))
+            .or_else(|| old_scope.map(|scope| old_scope_groups[scope]))
             .unwrap_or(0);
         let object = &mut result[group];
         object.rows.push(index);
@@ -485,7 +490,7 @@ fn objects(
                     .old
                     .is_some_and(|line| declaration.extent.contains(&line))
                 {
-                    result[old_owner[scope]].changed = true;
+                    result[old_scope_groups[scope]].changed = true;
                 }
             }
         }

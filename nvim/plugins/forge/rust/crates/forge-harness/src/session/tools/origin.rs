@@ -6,41 +6,66 @@
 //! names the aside, never as the user's own words, so another model's text cannot borrow the
 //! origin user's authority.
 
-use super::{ControlToolInvocation, ControlToolResult, ToolResult};
-use crate::session::state::session_message::{
-    SessionMessage, SessionMessageDelivery, SessionMessageRouter,
-};
-use crate::session::{AsideOrigin, HarnessSession};
+use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use crate::error::Context;
+use crate::session::{AsideOrigin, SessionInfo};
 pub(super) use forge_tools::origin::{NAME, is_tool};
 use serde::Deserialize;
+use std::sync::{Arc, OnceLock, Weak};
+
+/// Locate an aside's origin without keeping the workspace alive.
+pub(crate) type OriginSessions = OnceLock<Weak<dyn OriginInput>>;
+
+#[async_trait::async_trait]
+pub(crate) trait OriginInput: Send + Sync {
+    /// Admit the aside's input to a live origin session.
+    async fn send_to_origin(
+        &self,
+        target_session_id: &str,
+        input_id: &str,
+        content: forge_provider_api::forge::SessionMessage,
+        mode: OriginMessageMode,
+    ) -> crate::error::Result<()>;
+}
+
+/// Select when the origin receives an aside's input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OriginMessageMode {
+    /// Wait behind the target's running turn and queued input.
+    #[default]
+    Queue,
+    /// Enter the target's running turn as steering, or start a turn when it is idle.
+    Steer,
+}
+
 #[derive(serde::Serialize)]
-struct DeliveryReceipt<'a> {
+struct SendReceipt<'a> {
     delivered: bool,
     origin_session_id: &'a str,
     input_id: String,
 }
-use std::sync::Arc;
 
 /// Names an aside session's origin and carries its messages there.
 pub(crate) struct AsideToolScope {
     origin: AsideOrigin,
     aside_session_id: String,
     aside_session_name: String,
-    router: Arc<SessionMessageRouter>,
+    sessions: Arc<OriginSessions>,
 }
 
 impl AsideToolScope {
     /// Build the scope for an aside session, or `None` for every other session.
     pub(crate) fn open(
-        session: &HarnessSession,
-        router: &Arc<SessionMessageRouter>,
+        session: &SessionInfo,
+        sessions: &Arc<OriginSessions>,
     ) -> Option<Arc<Self>> {
         let origin = session.aside.clone()?;
         Some(Arc::new(Self {
             origin,
             aside_session_id: session.id.clone(),
             aside_session_name: session.name.clone(),
-            router: Arc::clone(router),
+            sessions: Arc::clone(sessions),
         }))
     }
 
@@ -67,13 +92,13 @@ impl AsideToolScope {
 #[serde(deny_unknown_fields)]
 struct OriginMessage {
     message: String,
-    #[serde(default)]
-    delivery: SessionMessageDelivery,
+    #[serde(default, rename = "delivery")]
+    mode: OriginMessageMode,
 }
 
 /// Queue the message in the origin session's input.
 pub(in crate::session::tools) async fn execute(
-    runtime: &mut super::runtime::ControlToolRuntime,
+    runtime: &mut ControlToolRuntime,
     invocation: ControlToolInvocation,
 ) -> ToolResult<ControlToolResult> {
     let Some(scope) = runtime.context.aside.clone() else {
@@ -85,16 +110,17 @@ pub(in crate::session::tools) async fn execute(
     let message = input.message.trim();
     crate::session::tools::error::ensure!(!message.is_empty(), "message must not be empty");
     let input_id = uuid::Uuid::new_v4().to_string();
-    scope
-        .router
-        .deliver(SessionMessage {
-            target_session_id: scope.origin.session_id.clone(),
-            input_id: input_id.clone(),
-            content: scope.message(message),
-            delivery: input.delivery,
-        })
-        .await?;
-    ControlToolResult::structured(DeliveryReceipt {
+    let origin = scope.sessions.get()
+        .context("this Harness host cannot deliver messages between sessions")?
+        .upgrade()
+        .context("Harness is shutting down")?;
+    origin.send_to_origin(
+        &scope.origin.session_id,
+        &input_id,
+        scope.message(message),
+        input.mode,
+    ).await?;
+    ControlToolResult::structured(SendReceipt {
         delivered: true,
         origin_session_id: &scope.origin.session_id,
         input_id,

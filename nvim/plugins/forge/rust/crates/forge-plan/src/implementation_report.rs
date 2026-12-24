@@ -3,6 +3,9 @@ use forge_syntax::syntax::{DeclarationContract, DeclarationOverview};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Separate report review identities from plan records and their annotations.
+pub const REVIEW_PREFIX: &str = "execution-report-";
+
 use super::DeclarationDesign;
 
 /// Compact, durable identity for report content stored outside session snapshots.
@@ -170,7 +173,7 @@ impl ExecutionReview {
         )
     }
 
-    /// Describe the checks captured at completion.
+    /// Describe the checks recorded for the implementation.
     pub fn verification(&self) -> String {
         if self.checks.is_empty() {
             return "No automated checks recorded for this task.".to_owned();

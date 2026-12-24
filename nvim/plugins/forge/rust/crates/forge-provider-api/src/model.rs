@@ -99,16 +99,19 @@ pub struct ProviderCapability {
     pub native_steer: bool,
     pub native_turn_rollback: bool,
     #[serde(default)]
-    /// Discards settled conversation history after a recorded turn checkpoint.
-    pub native_conversation_rewind: bool,
+    /// Discards settled thread history after a recorded turn checkpoint.
+    #[serde(rename = "native_conversation_rewind")]
+    pub native_thread_rewind: bool,
     #[serde(default)]
-    /// Rewinds only to a recorded turn checkpoint, so a conversation rollback cannot discard the
-    /// provider's whole conversation.
-    pub conversation_rewind_requires_checkpoint: bool,
+    /// Rewinds only to a recorded turn checkpoint, so a thread rollback cannot discard the
+    /// provider's whole thread.
+    #[serde(rename = "conversation_rewind_requires_checkpoint")]
+    pub thread_rewind_requires_checkpoint: bool,
     #[serde(default)]
-    /// Rewinds only to a checkpoint recorded after the conversation's newest compaction, because
+    /// Rewinds only to a checkpoint recorded after the thread's newest compaction, because
     /// the compaction replaced the native history before it and no earlier entry can be resumed.
-    pub conversation_rewind_stops_at_compaction: bool,
+    #[serde(rename = "conversation_rewind_stops_at_compaction")]
+    pub thread_rewind_stops_at_compaction: bool,
     pub model_selection: bool,
     pub effort_selection: bool,
     pub fast_mode: bool,
@@ -238,7 +241,7 @@ pub struct ProviderIntegration {
     #[serde(skip)]
     pub compact_tool_definitions: bool,
     pub background_generation: bool,
-    /// Generate text in fresh history separate from the main conversation.
+    /// Generate text in fresh history separate from the main thread.
     pub isolated_generation: bool,
     pub terminal_termination: bool,
     pub native_agent_suppression: bool,
@@ -367,5 +370,6 @@ pub struct ResolvedModel {
     /// Identify the actual native model, independently of requested defaults.
     pub model_id: ModelId,
     /// Preserve when native evidence confirmed this model.
-    pub observed_at_ms: i64,
+    #[serde(rename = "observed_at_ms")]
+    pub confirmed_at_ms: i64,
 }

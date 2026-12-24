@@ -20,7 +20,7 @@ pub(crate) const RECONCILE_QUESTIONS: &str = "Reconcile the pending questions be
 const PENDING_PLAN: &str =
     "Stay in the Harness Plan task, and do not continue or submit the plan during this turn.";
 
-const PENDING_CONVERSATION: &str = "Do not continue the original request during this turn.";
+const PENDING_CHAT: &str = "Do not continue the original request during this turn.";
 
 const PENDING_ANSWERS: &str = "Only Harness records explicit user answers. Never choose an option on the user's behalf or treat a recommendation as consent. Tentative language such as \"I'm leaning toward\" is not an answer. This discussion does not resume work; Harness owns the continuation after required decisions resolve.";
 
@@ -58,7 +58,7 @@ const PERMISSION_TIMEOUT: &str =
 
 const HISTORY_REPAIRED: &str = "Recovery notice: an interrupted native tool-call suffix was removed from provider history. Its actions may already have completed or partially changed the workspace. Inspect the workspace before repeating writes; do not replay the interrupted request automatically.";
 
-const GOAL_COMPLETION_REFUSED: &str = "Harness refused the goal_complete request from the previous turn, so the goal is still active. Resolve the reason below before calling goal_complete again:";
+const GOAL_FINISH_REFUSED: &str = "Harness refused the goal_complete request from the previous turn, so the goal is still active. Resolve the reason below before calling goal_complete again:";
 
 const TURN_RESTARTED: &str = "Harness stopped this turn before it finished and runs it again with the same input, which follows. Earlier tool results and file changes from the stopped attempt remain in effect.";
 
@@ -98,7 +98,7 @@ pub(crate) fn for_kind(kind: &TurnKind) -> Option<String> {
             "{PENDING_QUESTIONS} {} {PENDING_ANSWERS}",
             match scope {
                 PendingScope::Plan => PENDING_PLAN,
-                PendingScope::Conversation => PENDING_CONVERSATION,
+                PendingScope::Chat => PENDING_CHAT,
             }
         ),
         TurnKind::StatusDiff { action, .. } => match action {
@@ -213,9 +213,9 @@ pub(crate) fn for_notice(notice: &Notice) -> String {
         ),
         Notice::PlanAbandoned { title } => PLAN_ABANDONED.replace("{title}", title),
         Notice::TurnRestarted { reason } => format!("{TURN_RESTARTED} {reason}"),
-        Notice::GoalCompletionRefused { reason } => {
+        Notice::GoalFinishRefused { reason } => {
             format!(
-                "{GOAL_COMPLETION_REFUSED}
+                "{GOAL_FINISH_REFUSED}
 {reason}"
             )
         }

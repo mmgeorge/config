@@ -68,7 +68,7 @@ function M.gap(buf, action, resolve, send)
     queues[key] = nil
     if not next(queues) then pending[buf] = nil end
   end
-  local function dispatch(command, current, control, publish)
+  local function expand(command, current, control, publish)
     local up = control.up and (command == "toggle" or not control.down)
     local request = { id = control.id, remaining = control.remaining, direction = up and "up" or "down" }
     local finished = false
@@ -83,11 +83,11 @@ function M.gap(buf, action, resolve, send)
         local remaining = gap_at(updated, relative)
         if not updated or not remaining or updated.id ~= current.id or remaining.id ~= request.id
           or remaining.remaining >= request.remaining then return clear() end
-        dispatch(press.action, updated, remaining, press.send)
+        expand(press.action, updated, remaining, press.send)
       end)
     end)
   end
-  dispatch(action, block, gap, send)
+  expand(action, block, gap, send)
   return true
 end
 
@@ -148,20 +148,20 @@ end
 ---@field expanded boolean
 ---@field explicit boolean
 
----@class ForgeDiffController
+---@class ForgeDiffRequests
 ---@field pending table<string, ForgeDiffIntent>
 ---@field visible table<integer, ForgeDiffDemand[]>
 ---@field demand table<string, ForgeDiffDemand>
 ---@field closed boolean
 ---@field port? ForgeDiffPort
-local Controller = {}
-Controller.__index = Controller
+local DiffRequests = {}
+DiffRequests.__index = DiffRequests
 
 ---Create one owner per document, shared across its windows.
 ---@param port? ForgeDiffPort
----@return ForgeDiffController
+---@return ForgeDiffRequests
 function M.attach(port)
-  return setmetatable({ pending = {}, visible = {}, demand = {}, closed = false, port = port }, Controller)
+  return setmetatable({ pending = {}, visible = {}, demand = {}, closed = false, port = port }, DiffRequests)
 end
 
 ---Admit one acquisition per incarnation. Repeated toggles change only its intent.
@@ -169,7 +169,7 @@ end
 ---@param generation string|integer
 ---@param command "toggle"|"open"|"close"|"load"
 ---@return ForgeDiffIntent? request Only the first caller starts acquisition.
-function Controller:request(id, generation, command)
+function DiffRequests:request(id, generation, command)
   if self.closed then return end
   local current = self.pending[id]
   if current and current.generation == generation then
@@ -188,7 +188,7 @@ end
 ---Retire only the request that completed. A superseded callback owns no fold.
 ---@param request ForgeDiffIntent
 ---@return boolean
-function Controller:finish(request)
+function DiffRequests:finish(request)
   if self.pending[request.id] ~= request then return false end
   self.pending[request.id] = nil
   return true
@@ -197,7 +197,7 @@ end
 ---Capture an absolute command against the current host revision. Only its own
 ---receipt can retire a choice, even when another window sends an opposite choice.
 ---@param command ForgeDiffCommand
-function Controller:dispatch(command)
+function DiffRequests:send(command)
   if self.closed then return end
   local port = assert(self.port)
   local sequence = port.next_sequence()
@@ -228,16 +228,16 @@ end
 
 ---@param node ForgeDiffNode
 ---@param visible_open boolean
-function Controller:toggle(node, visible_open)
+function DiffRequests:toggle(node, visible_open)
   local current = self.pending[node.id]
   if current and current.generation == node.generation then visible_open = current.expanded end
-  self:dispatch({ kind = "set_open", node = node, open = not visible_open })
+  self:send({ kind = "set_open", node = node, open = not visible_open })
 end
 
 ---Replace a window's observations and coalesce equal extents across all windows.
 ---@param window integer
 ---@param demand ForgeDiffDemand[]
-function Controller:viewport(window, demand)
+function DiffRequests:viewport(window, demand)
   if self.closed then return end
   if #demand == 0 then self.visible[window] = nil else self.visible[window] = demand end
   for _, command in ipairs(demand) do
@@ -245,13 +245,13 @@ function Controller:viewport(window, demand)
     local intent = self.pending[command.node.id]
     if not (intent and intent.generation == command.node.generation and not intent.expanded)
       and (not prior or prior.node.generation ~= command.node.generation or prior.loaded_rows < command.loaded_rows) then
-      self:dispatch(command)
+      self:send(command)
     end
   end
 end
 
 ---@param node ForgeDiffNode
-function Controller:retire(node)
+function DiffRequests:retire(node)
   local intent, demand = self.pending[node.id], self.demand[node.id]
   if intent and intent.generation == node.generation then self.pending[node.id] = nil end
   if demand and demand.node.generation == node.generation then self.demand[node.id] = nil end
@@ -264,23 +264,23 @@ function Controller:retire(node)
   end
 end
 
-function Controller:close()
+function DiffRequests:close()
   if self.closed then return end
   self.closed = true
   self.pending, self.demand, self.visible = {}, {}, {}
   if self.port then self.port.detach() end
 end
 
----Stage the latest intent before projecting the body so both appear in one commit.
+---Apply the requested fold with the new body in a single buffer update.
 ---@param request ForgeDiffIntent
----@param projection {choice:table<string, boolean>}
+---@param block_view {choice:table<string, boolean>}
 ---@param publish fun():table
 ---@return table
-function M.publish(request, projection, publish)
-  local previous = projection.choice[request.id]
-  projection.choice[request.id] = not request.expanded
+function M.publish(request, block_view, publish)
+  local previous = block_view.choice[request.id]
+  block_view.choice[request.id] = not request.expanded
   local ok, result = pcall(publish)
-  if not ok or result.kind ~= "Applied" then projection.choice[request.id] = previous end
+  if not ok or result.kind ~= "Applied" then block_view.choice[request.id] = previous end
   if not ok then error(result, 0) end
   return result
 end

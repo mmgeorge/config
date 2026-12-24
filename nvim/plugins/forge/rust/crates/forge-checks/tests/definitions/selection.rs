@@ -2,7 +2,8 @@ use super::configuration::script_checks;
 use forge_checks::error::Result;
 use forge_checks::invocation::{resolve, validate};
 use forge_checks::{
-    CheckCategory, CheckInput, CheckInputSource, CheckInputType, CheckNames, CheckOperation,
+    CheckCategory, CheckInput, CheckInputSource, CheckInputType, CheckOperation,
+    CheckSelection, RunRequest, RunRequestWire, SelectedChecks,
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -24,7 +25,7 @@ fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Res
             "{enabled}".into(),
             "prefix-{values}".into(),
         ]),
-        prepare: false,
+        edits_sources: false,
         inputs: Some(BTreeMap::from([
             (
                 "values".into(),
@@ -63,115 +64,57 @@ fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Res
     Ok(())
 }
 
-/// Automatic inclusions cannot expand the set of checks allowed to modify source.
+/// Saved fix requests must name the checks allowed to edit files.
 #[test]
-fn preparation_rejects_implicit_targets() {
-    use forge_checks::RunRequestWire;
+fn fixes_require_explicit_checks() {
     for (all, ids, include) in [
         (true, vec![], vec![]),
         (false, vec![], vec!["format".into()]),
         (false, vec!["format".into()], vec!["lint".into()]),
     ] {
-        let request = RunRequestWire {
-            apply: true,
-            all,
-            ids,
-            include,
-            ..Default::default()
-        };
+        let request = RunRequestWire { apply: true, all, ids, include, ..Default::default() };
         assert!(RunRequest::try_from(request).is_err());
     }
-}
-
-use forge_checks::{CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
-
-fn run(check: &str) -> CheckRunRequest {
-    CheckRunRequest {
-        check: CheckNames::One(check.into()),
-        apply: false,
-        all: false,
-        inputs: None,
-        tests: None,
-        paths: None,
-    }
-}
-
-/// Preparation applies only to the explicitly selected checks.
-#[test]
-fn apply_does_not_select_every_check() {
-    let request = RunRequest::try_from(CheckRunRequest {
-        check: CheckNames::Many(vec!["format".into(), "lint".into()]),
+    let request = RunRequest::try_from(RunRequestWire {
         apply: true,
-        all: true,
-        inputs: None,
-        tests: None,
-        paths: None,
-    })
-    .unwrap();
-    assert!(!request.is_all());
-    assert_eq!(request.purpose, forge_checks::CheckPurpose::Prepare);
-    assert_eq!(request.selections.len(), 2);
-    assert!(
-        request
-            .selections
-            .values()
-            .all(|selection| *selection == CheckSelection::All)
-    );
+        ids: vec!["format".into()],
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(request.purpose, forge_checks::CheckPurpose::Edit);
+    assert_eq!(request.ids, ["format"]);
 }
 
-/// Validate the entire selected set before any adapter receives incompatible selectors.
+/// Reject incompatible selectors before returning any resolved selections.
 #[test]
 fn paths_are_normalized_and_category_checked_for_every_selected_check() {
     let config = script_checks([
         ("compiler", CheckCategory::TypeCheck),
         ("unit", CheckCategory::Test),
     ]);
-    let request = RunRequest::try_from(CheckRunRequest {
-        paths: Some(vec![
-            "src/b.rs".into(),
-            "src/a.rs".into(),
-            "src/a.rs".into(),
-        ]),
-        ..run("compiler")
-    })
-    .unwrap();
-    let selected = request
-        .selections(&config, &forge_checks::ChangeInventory::Untracked)
-        .unwrap();
-    assert_eq!(
-        selected["compiler"],
-        CheckSelection::Paths {
-            paths: forge_checks::adapter::PathSelection {
-                paths: vec!["src/a.rs".into(), "src/b.rs".into()]
-            }
-        }
-    );
-    for incompatible in [
-        CheckRunRequest {
-            check: CheckNames::Many(vec!["compiler".into(), "unit".into()]),
-            paths: Some(vec!["src/a.rs".into()]),
-            ..run("compiler")
-        },
-        CheckRunRequest {
-            tests: Some(Default::default()),
-            ..run("compiler")
-        },
-    ] {
-        let request = RunRequest::try_from(incompatible).unwrap();
-        assert!(
-            request
-                .selections(&config, &forge_checks::ChangeInventory::Untracked)
-                .is_err()
-        );
-    }
-    assert!(
-        RunRequest::try_from(CheckRunRequest {
-            all: true,
-            paths: Some(vec![]),
-            ..run("compiler")
-        })
-        .is_err()
-    );
+    let paths = |files| CheckSelection::Paths {
+        paths: forge_checks::adapter::PathSelection { paths: files },
+    };
+    let limits = |selections: BTreeMap<String, CheckSelection>| {
+        RunRequest::try_from(RunRequestWire {
+            ids: selections.keys().cloned().collect(),
+            selections,
+            ..Default::default()
+        }).unwrap()
+    };
+    let request = limits([("compiler".into(), paths(vec![
+        "src/b.rs".into(),
+        "src/a.rs".into(),
+        "src/a.rs".into(),
+    ]))].into());
+    let selected = request.selections(&config, None).unwrap();
+    assert_eq!(selected["compiler"], paths(vec!["src/a.rs".into(), "src/b.rs".into()]));
+    assert!(limits([
+        ("compiler".into(), paths(vec!["src/a.rs".into()])),
+        ("unit".into(), paths(vec!["src/a.rs".into()])),
+    ].into()).selections(&config, None).is_err());
+    assert!(limits([
+        ("compiler".into(), CheckSelection::Tests { tests: Default::default() }),
+    ].into()).selections(&config, None).is_err());
 }
 
 /// Preserve opaque IDs while deriving implicit affected-path selections without widening emptiness.
@@ -191,19 +134,19 @@ fn adapter_ids_and_implicit_affected_paths_keep_distinct_empty_semantics() {
     });
     assert_eq!(
         request
-            .selections(&config, &forge_checks::ChangeInventory::Known(Vec::new()))
+            .selections(&config, Some(&[]))
             .unwrap()["unit"],
         selection
     );
     let request = RunRequest::default();
     let empty = request
-        .selections(&config, &forge_checks::ChangeInventory::Known(Vec::new()))
+        .selections(&config, Some(&[]))
         .unwrap();
-    assert!(empty["unit"].default_empty());
+    assert!(empty["unit"].no_changed_paths());
     let selected = request
         .selections(
             &config,
-            &forge_checks::ChangeInventory::Known(vec!["tests/unit.lua".into()]),
+            Some(&["tests/unit.lua".into()]),
         )
         .unwrap();
     assert_eq!(
@@ -215,33 +158,19 @@ fn adapter_ids_and_implicit_affected_paths_keep_distinct_empty_semantics() {
             }
         }
     );
-    assert!(!selected["unit"].default_empty());
+    assert!(!selected["unit"].no_changed_paths());
 }
 
 #[test]
-fn empty_explicit_test_arrays_mean_all_and_conflicts_are_rejected() {
-    let request = CheckRunRequest {
-        tests: Some(Default::default()),
-        ..run("unit")
+fn empty_saved_test_selection_means_all_tests() {
+    let selection = CheckSelection::Tests { tests: Default::default() };
+    let request = RunRequestWire {
+        ids: vec!["unit".into()],
+        selections: [("unit".into(), selection.clone())].into(),
+        ..Default::default()
     };
-    let resolved = RunRequest::try_from(request.clone()).unwrap();
-    let CheckSelection::Tests { tests } = &resolved.selections["unit"] else {
-        panic!("missing explicit test selection")
-    };
-    assert!(tests.is_all());
-    assert!(!resolved.selections["unit"].empty());
-    assert!(
-        RunRequest::try_from(CheckRunRequest {
-            all: true,
-            ..request.clone()
-        })
-        .is_err()
-    );
-    assert!(
-        RunRequest::try_from(CheckRunRequest {
-            inputs: Some(BTreeMap::new()),
-            ..request
-        })
-        .is_err()
-    );
+    let config = script_checks([("unit", CheckCategory::Test)]);
+    let resolved = RunRequest::try_from(request.clone()).unwrap().selections(&config, None).unwrap();
+    assert_eq!(resolved["unit"], selection);
+    assert!(RunRequest::try_from(RunRequestWire { all: true, ..request }).is_err());
 }

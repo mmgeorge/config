@@ -3,7 +3,7 @@
 use super::transport::ProcessIo;
 use async_trait::async_trait;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::resource_cleanup::{NativeResource, ResourceCleanup};
@@ -25,18 +25,18 @@ pub(crate) fn runtime_requirement(
     )
 }
 
-/// Select how a process opens its conversation history.
+/// Select how a process opens its thread history.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum SessionStart {
-    /// Create a new persisted conversation under an adapter-minted id.
+pub(crate) enum ThreadLaunch {
+    /// Create a new persisted thread under an adapter-minted id.
     Fresh { session_id: String },
-    /// Resume a persisted conversation, optionally truncated after one transcript entry.
+    /// Resume a persisted thread, optionally truncated after one transcript entry.
     Resume {
         session_id: String,
         resume_at: Option<String>,
         drops_turn: Option<String>,
     },
-    /// Copy a persisted conversation into a new id, optionally truncated after one entry.
+    /// Copy a persisted thread into a new id, optionally truncated after one entry.
     Fork {
         source_id: String,
         target_id: String,
@@ -148,7 +148,7 @@ struct Permissions {
 /// Every launch-time choice of one CLI process.
 #[derive(Clone)]
 pub(crate) struct LaunchSpec {
-    pub start: SessionStart,
+    pub start: ThreadLaunch,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub planning: bool,
@@ -191,7 +191,7 @@ impl LaunchSpec {
         let delegation = self.resources.native_agents
             && !matches!(
                 self.start,
-                SessionStart::Ephemeral | SessionStart::AgentCatalog
+                ThreadLaunch::Ephemeral | ThreadLaunch::AgentCatalog
             );
         let disallowed = DISALLOWED_TOOLS
             .iter()
@@ -235,10 +235,10 @@ impl LaunchSpec {
             arguments.push(format!("--effort={effort}"));
         }
         match &self.start {
-            SessionStart::Fresh { session_id } => {
+            ThreadLaunch::Fresh { session_id } => {
                 arguments.push(format!("--session-id={session_id}"));
             }
-            SessionStart::Resume {
+            ThreadLaunch::Resume {
                 session_id,
                 resume_at,
                 drops_turn,
@@ -251,7 +251,7 @@ impl LaunchSpec {
                     arguments.push(format!("--resume-drops-turn={prompt}"));
                 }
             }
-            SessionStart::Fork {
+            ThreadLaunch::Fork {
                 source_id,
                 target_id,
                 resume_at,
@@ -263,9 +263,9 @@ impl LaunchSpec {
                     arguments.push(format!("--resume-session-at={entry}"));
                 }
             }
-            SessionStart::Ephemeral | SessionStart::AgentCatalog => {
+            ThreadLaunch::Ephemeral | ThreadLaunch::AgentCatalog => {
                 // Safe mode hides custom agent definitions. Keep it on for all background work.
-                if matches!(self.start, SessionStart::Ephemeral) {
+                if matches!(self.start, ThreadLaunch::Ephemeral) {
                     arguments.push("--setting-sources=project,local".to_owned());
                     arguments.push("--safe-mode".to_owned());
                 }
@@ -370,7 +370,7 @@ impl ClaudeLauncher for ProcessLauncher {
         use tokio::io::AsyncReadExt;
         let (program, fixed) = self
             .program()
-            .ok_or_else(|| version_failure(ProviderFailureKind::Runtime))?;
+            .ok_or_else(|| version_failure(ProviderErrorKind::Runtime))?;
         context.check_admission(ProviderOperation::Inspect)?;
         let mut command = forge_process::process::command(program, fixed);
         command.arg("--version");
@@ -382,20 +382,20 @@ impl ClaudeLauncher for ProcessLauncher {
         let mut process = probe.process.lock().await;
         cleanup.retain_native(probe.clone());
         if !cleanup.is_admitting() {
-            return Err(version_failure(ProviderFailureKind::BindingClosed));
+            return Err(version_failure(ProviderErrorKind::BindingClosed));
         }
         let child = forge_process::process::spawn_owned(command)
-            .map_err(|error| version_failure(ProviderFailureKind::Runtime).with_source(error))?;
+            .map_err(|error| version_failure(ProviderErrorKind::Runtime).with_source(error))?;
         let child = process.insert(child);
         let mut stdout = child
             .stdout()
             .take()
-            .ok_or_else(|| version_failure(ProviderFailureKind::Runtime))?;
+            .ok_or_else(|| version_failure(ProviderErrorKind::Runtime))?;
         let finished = async {
             let mut output = Vec::new();
             let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))
                 .map_err(|error| {
-                    version_failure(ProviderFailureKind::Runtime).with_source(error)
+                    version_failure(ProviderErrorKind::Runtime).with_source(error)
                 })?;
             Ok::<_, ProviderError>((status, output))
         };
@@ -407,14 +407,14 @@ impl ClaudeLauncher for ProcessLauncher {
                 ProviderPhase::Observation,
                 FailureDisposition::Unchanged,
             )),
-            _ = probe.closing.cancelled() => return Err(version_failure(ProviderFailureKind::BindingClosed)),
+            _ = probe.closing.cancelled() => return Err(version_failure(ProviderErrorKind::BindingClosed)),
         };
         process.take();
         probe
             .collected
             .store(true, std::sync::atomic::Ordering::Release);
         if !status.success() {
-            return Err(version_failure(ProviderFailureKind::Runtime));
+            return Err(version_failure(ProviderErrorKind::Runtime));
         }
         parse_version(&output)
     }
@@ -422,7 +422,7 @@ impl ClaudeLauncher for ProcessLauncher {
     fn launch(&self, invocation: ClaudeCommand<'_>) -> Result<ProcessIo, ProviderError> {
         let (program, fixed) = self
             .program()
-            .ok_or_else(|| launch_failure(ProviderFailureKind::Runtime))?;
+            .ok_or_else(|| launch_failure(ProviderErrorKind::Runtime))?;
         let mut arguments = fixed.to_vec();
         arguments.extend(invocation.arguments);
         let mut command = forge_process::process::command(program, &arguments);
@@ -446,15 +446,15 @@ impl ClaudeLauncher for ProcessLauncher {
             Some(owner) => owner.spawn(command),
             None => forge_process::process::spawn_owned(command),
         }
-        .map_err(|error| launch_failure(ProviderFailureKind::Runtime).with_source(error))?;
+        .map_err(|error| launch_failure(ProviderErrorKind::Runtime).with_source(error))?;
         let stdin = process
             .stdin()
             .take()
-            .ok_or_else(|| launch_failure(ProviderFailureKind::Runtime))?;
+            .ok_or_else(|| launch_failure(ProviderErrorKind::Runtime))?;
         let stdout = process
             .stdout()
             .take()
-            .ok_or_else(|| launch_failure(ProviderFailureKind::Runtime))?;
+            .ok_or_else(|| launch_failure(ProviderErrorKind::Runtime))?;
         Ok(ProcessIo {
             stdout: Box::new(stdout),
             stdin: Box::new(stdin),
@@ -479,9 +479,9 @@ impl NativeResource for VersionProbe {
         if let Some(child) = process.as_mut() {
             tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
                 .await
-                .map_err(|error| version_failure(ProviderFailureKind::Timeout).with_source(error))?
+                .map_err(|error| version_failure(ProviderErrorKind::Timeout).with_source(error))?
                 .map_err(|error| {
-                    version_failure(ProviderFailureKind::Runtime).with_source(error)
+                    version_failure(ProviderErrorKind::Runtime).with_source(error)
                 })?;
             process.take();
         }
@@ -495,7 +495,7 @@ impl NativeResource for VersionProbe {
         let mut process = self.process.lock().await;
         if let Some(child) = process.as_mut() {
             Box::into_pin(child.kill()).await.map_err(|error| {
-                version_failure(ProviderFailureKind::Runtime).with_source(error)
+                version_failure(ProviderErrorKind::Runtime).with_source(error)
             })?;
             process.take();
         }
@@ -511,19 +511,19 @@ impl NativeResource for VersionProbe {
 
 /// Parse `claude --version` output such as `2.1.317 (Claude Code)`.
 pub(crate) fn parse_version(output: &[u8]) -> Result<String, ProviderError> {
-    let malformed = || version_failure(ProviderFailureKind::Protocol);
+    let malformed = || version_failure(ProviderErrorKind::Protocol);
     let output = std::str::from_utf8(output).map_err(|error| malformed().with_source(error))?;
     let version = output.split_whitespace().next().ok_or_else(malformed)?;
     semver::Version::parse(version).map_err(|error| malformed().with_source(error))?;
     Ok(version.to_owned())
 }
 
-fn version_failure(kind: ProviderFailureKind) -> ProviderError {
-    ProviderFailure::new(ProviderOperation::Inspect, kind).into()
+fn version_failure(kind: ProviderErrorKind) -> ProviderError {
+    ProviderOperationError::new(ProviderOperation::Inspect, kind).into()
 }
 
-fn launch_failure(kind: ProviderFailureKind) -> ProviderError {
-    ProviderFailure::new(ProviderOperation::ThreadOpen, kind)
+fn launch_failure(kind: ProviderErrorKind) -> ProviderError {
+    ProviderOperationError::new(ProviderOperation::ThreadOpen, kind)
         .at_phase(ProviderPhase::TransportSetup, FailureDisposition::Unchanged)
         .into()
 }

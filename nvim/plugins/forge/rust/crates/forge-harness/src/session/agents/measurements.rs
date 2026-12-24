@@ -10,7 +10,7 @@ use std::{
 #[derive(Debug, Default)]
 pub(super) struct Measurements(Mutex<Cursor>);
 
-/// Display facts for one child across all its observed turns.
+/// Display facts for one child across its turns.
 pub(super) struct ChildMeasurements {
     pub totals: AgentTotals,
     pub line_counts: Option<(u64, u64)>,
@@ -97,7 +97,7 @@ impl Measurements {
         }))
     }
 
-    /// Invalidate only the turn the observation owner is about to mutate.
+    /// Invalidate measurements for the changed turn.
     pub(super) fn mark(&mut self, position: usize) {
         self.0
             .get_mut()
@@ -125,7 +125,7 @@ impl Measurements {
         let dirty = std::mem::take(&mut cursor.dirty);
         for (position, changed) in dirty {
             let previous = cursor.index.contribution.get(position);
-            let observed = match (changed, previous) {
+            let measured = match (changed, previous) {
                 (Change::Metrics, Some(previous)) => {
                     Contribution::measure(&exchanges[position], Some(previous))
                 }
@@ -135,11 +135,11 @@ impl Measurements {
                 .index
                 .contribution
                 .get(position)
-                .is_some_and(|previous| previous.as_ref() == &observed)
+                .is_some_and(|previous| previous.as_ref() == &measured)
             {
                 continue;
             }
-            Arc::make_mut(&mut cursor.index).replace(position, observed);
+            Arc::make_mut(&mut cursor.index).replace(position, measured);
         }
         let index = &cursor.index;
         ChildMeasurements {

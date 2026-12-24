@@ -4,7 +4,7 @@ use crate::error::now_ms;
 use async_trait::async_trait;
 use forge_provider_api::{
     CompletedTurn, FailureDisposition, NativeTurnStart, ProviderError, ProviderEventSink,
-    ProviderFailure, ProviderFailureKind, ProviderOperation, ProviderPhase, TurnAddress,
+    ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase, TurnAddress,
     TurnResult,
 };
 use futures_util::FutureExt;
@@ -134,9 +134,9 @@ impl RetainedTurn {
     pub async fn started(&self) -> Result<(), ProviderError> {
         tokio::select! {
             biased;
-            () = self.start.wait_observed() => Ok(()),
+            () = self.start.wait_started() => Ok(()),
             result = self.worker.join() => {
-                if self.start.is_observed() { Ok(()) } else { result.map(|_| ()) }
+                if self.start.is_started() { Ok(()) } else { result.map(|_| ()) }
             },
         }
     }
@@ -207,7 +207,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         ProviderError::Failure { failure, .. } => {
             failure.disposition() == FailureDisposition::Invalidated
         }
-        ProviderError::Delivery(_)
+        ProviderError::EventSend(_)
         | ProviderError::Contract(_)
         | ProviderError::Execution(_)
         | ProviderError::Cleanup(_) => true,
@@ -231,7 +231,7 @@ fn invalidates_binding(error: &ProviderError) -> bool {
 }
 
 /// Preserve an existing typed failure and normalize nonfailure operation errors at this boundary.
-fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFailure {
+fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderOperationError {
     match error.primary_cause() {
         ProviderError::Failure { failure, .. } => *failure,
         ProviderError::Combined { .. }
@@ -241,11 +241,11 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
             unreachable!("primary cause unwraps preparation and combined errors")
         }
         ProviderError::Execution(fault) => {
-            ProviderFailure::new(ProviderOperation::TurnStart, fault.provider_kind())
+            ProviderOperationError::new(ProviderOperation::TurnStart, fault.provider_kind())
                 .at_phase(phase, FailureDisposition::Invalidated)
         }
-        ProviderError::Delivery(_) | ProviderError::Contract(_) | ProviderError::Cleanup(_) => {
-            ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+        ProviderError::EventSend(_) | ProviderError::Contract(_) | ProviderError::Cleanup(_) => {
+            ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                 .at_phase(phase, FailureDisposition::Invalidated)
         }
         ProviderError::RuntimeVersion(_)
@@ -256,7 +256,7 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
         | ProviderError::Cancelled
         | ProviderError::Interrupted
         | ProviderError::Retryable(_) => {
-            ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+            ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                 .at_phase(phase, FailureDisposition::Invalidated)
         }
     }
@@ -264,7 +264,7 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderFa
 
 /// Normalize panics without exposing native panic text through the provider boundary.
 fn runtime_failure(phase: ProviderPhase) -> ProviderError {
-    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+    ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
         .at_phase(phase, FailureDisposition::Invalidated)
         .into()
 }

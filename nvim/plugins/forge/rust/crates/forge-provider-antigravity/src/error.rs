@@ -1,6 +1,6 @@
 use super::{AcpConnectionError, AcpRemoteFailure};
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 
 /// Preserve explicit ACP messages without exposing process output or structured response data.
 pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> ProviderError {
@@ -27,7 +27,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
     {
         let normalized = |disposition| {
             ProviderError::from(
-                ProviderFailure::new(operation, ProviderFailureKind::Runtime)
+                ProviderOperationError::new(operation, ProviderErrorKind::Runtime)
                     .at_phase(forge_provider_api::ProviderPhase::Collection, disposition),
             )
         };
@@ -38,7 +38,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             normalized(forge_provider_api::FailureDisposition::Closed).with_source(source)
         });
         let driver_error = driver.map(|source| {
-            ProviderError::failure(operation, ProviderFailureKind::Protocol).with_source(*source)
+            ProviderError::failure(operation, ProviderErrorKind::Protocol).with_source(*source)
         });
         let stderr_error = stderr.map(|source| {
             normalized(forge_provider_api::FailureDisposition::Closed).with_source(source)
@@ -64,7 +64,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             return provider.clone();
         }
         return ProviderError::from_failure(
-            ProviderFailure::new(operation, ProviderFailureKind::Unknown).at_phase(
+            ProviderOperationError::new(operation, ProviderErrorKind::Unknown).at_phase(
                 forge_provider_api::ProviderPhase::Observation,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
@@ -76,7 +76,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
     let mut message = None;
     let (kind, phase, disposition) = match &error {
         AcpConnectionError::Protocol { .. } => (
-            ProviderFailureKind::Protocol,
+            ProviderErrorKind::Protocol,
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
@@ -95,19 +95,19 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             };
             let kind = match failure {
                 Some(AcpRemoteFailure::AuthenticationRequired) => {
-                    ProviderFailureKind::Authentication
+                    ProviderErrorKind::Authentication
                 }
                 Some(AcpRemoteFailure::Rejected)
                     if operation == ProviderOperation::ThreadConfigure =>
                 {
-                    ProviderFailureKind::Protocol
+                    ProviderErrorKind::Protocol
                 }
                 Some(AcpRemoteFailure::RequestCancelled | AcpRemoteFailure::Rejected) => {
-                    ProviderFailureKind::Rejected
+                    ProviderErrorKind::Rejected
                 }
-                Some(AcpRemoteFailure::ResourceNotFound) => ProviderFailureKind::SessionMissing,
-                Some(AcpRemoteFailure::Protocol) => ProviderFailureKind::Protocol,
-                None => ProviderFailureKind::Unknown,
+                Some(AcpRemoteFailure::ResourceNotFound) => ProviderErrorKind::SessionMissing,
+                Some(AcpRemoteFailure::Protocol) => ProviderErrorKind::Protocol,
+                None => ProviderErrorKind::Unknown,
             };
             (
                 kind,
@@ -117,19 +117,19 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         }
         AcpConnectionError::Callback(_) => unreachable!("callback errors were classified above"),
         AcpConnectionError::Configuration(_) => (
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
             forge_provider_api::ProviderPhase::Admission,
             forge_provider_api::FailureDisposition::Unchanged,
         ),
         AcpConnectionError::Process { .. } | AcpConnectionError::Startup { .. } => (
-            ProviderFailureKind::Runtime,
+            ProviderErrorKind::Runtime,
             forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
         ),
         AcpConnectionError::StartupExit { reason } => {
             message = Some(reason.to_string());
             (
-                ProviderFailureKind::Runtime,
+                ProviderErrorKind::Runtime,
                 forge_provider_api::ProviderPhase::TransportSetup,
                 forge_provider_api::FailureDisposition::Unchanged,
             )
@@ -140,7 +140,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         }
     };
     ProviderError::from_failure(
-        ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+        ProviderOperationError::new(operation, kind).at_phase(phase, disposition),
         message,
     )
     .with_source(error)
@@ -191,7 +191,7 @@ mod startup_diagnostic_tests {
         assert_eq!(error.message(), Some("Working directory does not exist"));
         assert_eq!(
             error.primary_failure().unwrap().kind(),
-            ProviderFailureKind::Rejected
+            ProviderErrorKind::Rejected
         );
         let source = std::error::Error::source(&error).expect("ACP source is retained");
         assert!(source.downcast_ref::<AcpConnectionError>().is_some());
@@ -255,7 +255,7 @@ mod startup_diagnostic_tests {
     #[test]
     fn callback_error_retains_provider_classification() {
         let callback =
-            ProviderError::failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+            ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
                 .with_source(std::io::Error::other("private callback detail"));
         let error = acp(
             AcpConnectionError::Callback(Box::new(callback)),
@@ -263,7 +263,7 @@ mod startup_diagnostic_tests {
         );
         assert_eq!(
             error.primary_failure().unwrap().kind(),
-            ProviderFailureKind::Rejected
+            ProviderErrorKind::Rejected
         );
         assert!(!error.to_string().contains("private callback detail"));
     }
@@ -274,14 +274,14 @@ mod startup_diagnostic_tests {
         for (failure, kind, text, expected) in [
             (
                 None,
-                ProviderFailureKind::Unknown,
+                ProviderErrorKind::Unknown,
                 "  unknown Ω\n42 ",
                 Some("  unknown Ω\n42 "),
             ),
-            (None, ProviderFailureKind::Unknown, " \t", None),
+            (None, ProviderErrorKind::Unknown, " \t", None),
             (
                 Some(AcpRemoteFailure::AuthenticationRequired),
-                ProviderFailureKind::Authentication,
+                ProviderErrorKind::Authentication,
                 "expired",
                 Some("expired\nAntigravity is not signed in. Run `agy acp --login` and retry."),
             ),
@@ -306,7 +306,7 @@ mod startup_diagnostic_tests {
             assert_eq!(
                 error.primary_failure(),
                 Some(
-                    &ProviderFailure::new(ProviderOperation::TurnStart, kind).at_phase(
+                    &ProviderOperationError::new(ProviderOperation::TurnStart, kind).at_phase(
                         forge_provider_api::ProviderPhase::Observation,
                         forge_provider_api::FailureDisposition::Uncertain,
                     )

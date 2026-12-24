@@ -33,7 +33,7 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// Read the method-specific projection asserted by the peer.
+    /// Read the request fields the peer asserts for this method.
     pub(crate) fn params<'a, T: serde::Deserialize<'a>>(&'a self) -> T {
         T::deserialize(&self.params)
             .unwrap_or_else(|error| panic!("invalid {} parameters: {error}", self.method))

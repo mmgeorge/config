@@ -1,7 +1,7 @@
-use super::SessionControl;
+use super::SessionHandle;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result, ensure};
-use crate::history::HistoryReader;
+use crate::history::ReadStore;
 use crate::session::provider::{Provider, ProviderSessionSettings, mcp};
 use crate::session::{ContextRead, ContextUsage};
 use forge_protocol::message::{Request, Response};
@@ -33,7 +33,7 @@ pub(super) enum ContextRequest {
 pub(super) struct ContextCatalogTarget {
     /// Provider binding that owns the catalog.
     pub(super) binding: BindingId,
-    /// Session controller's existing MCP resource revision.
+    /// Session handle's existing MCP resource revision.
     resource_revision: u64,
 }
 
@@ -46,7 +46,7 @@ pub(super) struct ContextSnapshot {
     catalog: Option<ContextCatalogTarget>,
     /// Provider snapshot when current structured accounting is available.
     breakdown: Option<ContextBreakdown>,
-    /// Last window measurement from the live owner when a breakdown is unavailable.
+    /// Last context window measurement from the live session.
     last_usage: Option<ContextUsage>,
     /// UTC time at which the host collected the report.
     inspected_at_ms: i64,
@@ -110,15 +110,15 @@ pub(super) struct ContextMcpServer {
 
 /// Dispatch the read and send its typed response outside prompt admission.
 pub(super) async fn respond(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: Request,
     message_sink: &MessageSender,
 ) -> crate::error::Result<()> {
     let response = match request.decode_params()? {
-        ContextRequest::Snapshot => Response::success(request.id, inspect(controller).await?)?,
+        ContextRequest::Snapshot => Response::success(request.id, inspect(handle).await?)?,
         ContextRequest::McpServer { target, name } => Response::success(
             request.id,
-            inspect_mcp_server(controller, target, name).await?,
+            inspect_mcp_server(handle, target, name).await?,
         )?,
     };
     message_sink.send_response(response).await?;
@@ -126,14 +126,14 @@ pub(super) async fn respond(
 }
 
 /// Read the current binding's accounting and retained transcript evidence.
-pub(super) async fn inspect(controller: &SessionControl) -> crate::error::Result<ContextSnapshot> {
-    let provider = controller.provider_handle();
-    let request = controller.provider.catalog.read().await.clone();
-    let last_usage = controller.observer.context_usage()?;
+pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<ContextSnapshot> {
+    let provider = handle.provider_handle();
+    let request = handle.services.provider.catalog.read().await.clone();
+    let last_usage = handle.services.observer.context_usage()?;
     let session_id = request.harness_session_id.clone();
-    let root = controller.data_root.clone();
+    let root = handle.services.observer.data_root.clone();
     let reads = tokio::task::spawn_blocking(move || {
-        let store = HistoryReader::current(&root)?;
+        let store = ReadStore::current(&root)?;
         store.read_snapshot(|| store.context_reads(&session_id))
     })
     .await??;
@@ -150,11 +150,11 @@ pub(super) async fn inspect(controller: &SessionControl) -> crate::error::Result
     };
 
     // Sample the applied selection before issuing any native reads.
-    let revision = controller.provider.revision.load(Ordering::Acquire);
+    let revision = handle.services.provider.revision.load(Ordering::Acquire);
     let binding = match provider.context_target(&request).await {
         Ok(Some(target)) => target,
         Ok(None) => {
-            if let Some(error) = controller
+            if let Some(error) = handle
                 .provider_startup_error
                 .lock()
                 .expect("provider startup state poisoned")
@@ -182,7 +182,7 @@ pub(super) async fn inspect(controller: &SessionControl) -> crate::error::Result
         },
         collect_resources(&provider, &catalog.binding),
     );
-    if let Err(error) = verify_current_target(controller, &provider, &request, &catalog).await {
+    if let Err(error) = verify_current_target(handle, &provider, &request, &catalog).await {
         snapshot.notices.push(error.to_string());
         return Ok(snapshot);
     }
@@ -199,13 +199,13 @@ pub(super) async fn inspect(controller: &SessionControl) -> crate::error::Result
 
 /// Inspect one server's catalog against the binding that supplied the panel.
 pub(super) async fn inspect_mcp_server(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     catalog: ContextCatalogTarget,
     name: String,
 ) -> crate::error::Result<ContextMcpServer> {
-    let provider = controller.provider_handle();
-    let request = controller.provider.catalog.read().await.clone();
-    verify_current_target(controller, &provider, &request, &catalog).await?;
+    let provider = handle.provider_handle();
+    let request = handle.services.provider.catalog.read().await.clone();
+    verify_current_target(handle, &provider, &request, &catalog).await?;
     let binding = provider
         .context_target(&request)
         .await?
@@ -223,9 +223,9 @@ pub(super) async fn inspect_mcp_server(
         .into_iter()
         .find(|server| server.name == name && server.enabled)
         .context("MCP server is not selected for the sampled binding")?;
-    verify_current_target(controller, &provider, &request, &catalog).await?;
+    verify_current_target(handle, &provider, &request, &catalog).await?;
     let result = mcp::snapshot(&provider, query, Some(vec![selected]), Some(name.clone())).await;
-    verify_current_target(controller, &provider, &request, &catalog).await?;
+    verify_current_target(handle, &provider, &request, &catalog).await?;
     let server = result?
         .into_iter()
         .next()
@@ -239,15 +239,15 @@ pub(super) async fn inspect_mcp_server(
 }
 
 async fn verify_current_target(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     provider: &Arc<Provider>,
     request: &ProviderSessionSettings,
     catalog: &ContextCatalogTarget,
 ) -> Result<()> {
     ensure!(
         provider.query_context(request).await? == QueryContext::Binding(catalog.binding.clone())
-            && Arc::ptr_eq(provider, &controller.provider_handle())
-            && catalog.resource_revision == controller.provider.revision.load(Ordering::Acquire),
+            && Arc::ptr_eq(provider, &handle.provider_handle())
+            && catalog.resource_revision == handle.services.provider.revision.load(Ordering::Acquire),
         "Provider or MCP selection changed while inspecting context"
     );
     Ok(())
@@ -300,7 +300,7 @@ async fn collect_resources(
     match servers {
         Ok(configured) => {
             let integration = &descriptor.capability.integration;
-            let observed = if integration.mcp_runtime_status {
+            let servers = if integration.mcp_runtime_status {
                 match mcp::snapshot(provider, query, Some(configured.clone()), None).await {
                     Ok(servers) => servers,
                     Err(error) => {
@@ -312,7 +312,7 @@ async fn collect_resources(
                 configured
             };
             resources.extend(
-                observed
+                servers
                     .into_iter()
                     .filter(|server| server.enabled)
                     .map(|server| {

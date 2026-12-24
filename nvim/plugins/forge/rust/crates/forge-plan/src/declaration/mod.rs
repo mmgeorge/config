@@ -5,7 +5,7 @@ pub mod comment_lint;
 pub mod conformance;
 pub mod documentation;
 pub mod exposure;
-mod sources;
+mod rust_packages;
 mod typescript;
 
 use crate::DeclarationDesign;
@@ -379,7 +379,7 @@ impl DeclarationResolver {
         for path in paths {
             resolver.load_file(&resolver.workspace.join(path), "", &[])?;
         }
-        sources::project(&mut resolver)?;
+        rust_packages::load_packages(&mut resolver)?;
         resolver.discard_snapshot_originals();
         if let Some(slot) = slot {
             let saved = Arc::new(resolver.clone());

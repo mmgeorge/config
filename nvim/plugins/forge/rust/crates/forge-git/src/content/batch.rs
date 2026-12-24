@@ -1,11 +1,11 @@
 use super::*;
 
-/// Share conversion preparation across complete reads and verify before publishing results.
+/// Reuse Git's conversion setup across file reads and verify it before returning results.
 pub(crate) struct ContentBatch {
     local: gix::Repository,
     repository: RepositoryIdentity,
     session: Option<conversion::ConversionSession>,
-    pub(crate) preparation_us: u128,
+    pub(crate) conversion_setup_us: u128,
     pub(crate) source_reads: usize,
 }
 
@@ -15,13 +15,13 @@ impl ContentBatch {
             local: local.clone(),
             repository: repository.clone(),
             session: None,
-            preparation_us: 0,
+            conversion_setup_us: 0,
             source_reads: 0,
         }
     }
 
     /// Share the attribute stack across eligibility checks and canonical reads.
-    fn prepare_conversion(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    fn initialize_conversion(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         if self.session.is_none() {
             let started = Instant::now();
             self.session = Some(conversion::ConversionSession::new(
@@ -29,7 +29,7 @@ impl ContentBatch {
                 &self.repository,
                 check,
             )?);
-            self.preparation_us += started.elapsed().as_micros();
+            self.conversion_setup_us += started.elapsed().as_micros();
         }
         Ok(())
     }
@@ -40,8 +40,8 @@ impl ContentBatch {
         path: &RepositoryPath,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
-        self.prepare_conversion(check)?;
-        self.session.as_mut().expect("prepared conversion").is_lfs(
+        self.initialize_conversion(check)?;
+        self.session.as_mut().expect("initialized conversion").is_lfs(
             &self.local,
             &self.repository,
             path,
@@ -65,7 +65,7 @@ impl ContentBatch {
             ),
             ContentSource::Worktree { path, conversion } => {
                 if conversion == WorktreeConversion::GitCanonical {
-                    self.prepare_conversion(check)?;
+                    self.initialize_conversion(check)?;
                 }
                 let result = read_worktree(
                     &mut self.local,

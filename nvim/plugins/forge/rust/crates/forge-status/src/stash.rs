@@ -9,7 +9,7 @@ use forge_git::{
     repository::RepositoryState,
     revision::comparison::{ComparisonRequest, observe_stash},
     stash::{self, StashDestination, StashEntry, StashSide, StashTarget, StashWrite},
-    writer::{GitWriteAction, TargetCompletion},
+    writer::{GitWriteAction, WriteTargetState},
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,14 +156,14 @@ impl StatusService {
             .writer
             .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
         if let Some((head, observation)) = expected {
-            intent.validate_observed_sources(&head, observation)?;
+            intent.validate_source_snapshots(&head, observation)?;
         }
         let outcome = self.writer.execute(intent).await?;
         let diagnostic = outcome
             .target
             .iter()
             .find_map(|target| {
-                (target.completion != TargetCompletion::Completed).then(|| {
+                (target.state != WriteTargetState::Completed).then(|| {
                     target
                         .diagnostic
                         .clone()
@@ -178,8 +178,8 @@ impl StatusService {
     }
 
     async fn stash_repository(&self, document: &DocumentId) -> Result<Arc<RepositoryState>> {
-        let owner = self.get(document)?;
-        let document = owner.lock().await;
+        let document_handle = self.get(document)?;
+        let document = document_handle.lock().await;
         document._admission.check()?;
         ensure!(
             document.comparison.is_none() && document.local_path.is_none(),

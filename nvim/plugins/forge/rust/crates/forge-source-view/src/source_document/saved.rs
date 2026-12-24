@@ -1,15 +1,14 @@
-use super::{BodyState, SourceDelivery, SourceDocument, SourceDocumentService, SourceOpen};
+use super::{BodyState, SourceDocument, SourceDocumentService, SourceDocumentUpdate, SourceOpen};
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::BufferBlock,
     document::BufferDocument,
     identity::{DocumentId, TargetId},
     input::DocumentInput,
-    patch::BufferPatch,
 };
 use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource};
 use forge_diff_view::{
-    saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
+    saved_diff::{SavedDiffView, SavedDiffTarget, SavedPatchPresentation},
     view::{DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewState},
 };
 use forge_syntax::{
@@ -27,7 +26,7 @@ use std::{
 mod pairs;
 
 pub(super) struct SavedDocument {
-    model: SavedDiffProjection,
+    model: SavedDiffView,
     target: BTreeMap<TargetId, SavedDiffTarget>,
     operation: Arc<tokio::sync::Mutex<()>>,
 }
@@ -61,7 +60,7 @@ enum SavedInput {
 
 struct PreparedSaved {
     file: Option<String>,
-    model: SavedDiffProjection,
+    model: SavedDiffView,
     target: BTreeMap<TargetId, SavedDiffTarget>,
     blocks: Vec<BufferBlock>,
 }
@@ -128,7 +127,7 @@ impl SourceDocumentService {
                             )?;
                             Ok((
                                 original,
-                                SavedDiffProjection::new(source, SavedPatchPresentation::Raw),
+                                SavedDiffView::new(source, SavedPatchPresentation::Raw),
                             ))
                         }
                         SavedInput::Directory(directory, hide_references) => {
@@ -256,7 +255,7 @@ impl SourceDocumentService {
         &self,
         owner: Arc<tokio::sync::Mutex<SourceDocument>>,
         input: DocumentInput,
-    ) -> Result<SourceDelivery> {
+    ) -> Result<SourceDocumentUpdate> {
         let (request, change, operation) = {
             let mut document = owner.lock().await;
             document._admission.check()?;
@@ -294,7 +293,7 @@ impl SourceDocumentService {
             let saved = document
                 .saved
                 .as_ref()
-                .context("saved source projection disappeared")?;
+                .context("saved source view disappeared")?;
             let operation = saved.operation.clone();
             let target = block
                 .metadata
@@ -388,7 +387,7 @@ impl SourceDocumentService {
                             .as_ref()
                             .is_none_or(|view| view.requested() != request)
                     }) {
-                        return Ok(saved_delivery(&document, None));
+                        return Ok(document.editor_update(None));
                     }
                     if request.is_none() {
                         ensure!(
@@ -400,7 +399,7 @@ impl SourceDocumentService {
                         document
                             .saved
                             .as_ref()
-                            .context("saved source projection disappeared")?
+                            .context("saved source view disappeared")?
                             .model
                             .clone(),
                         document.buffer.revision(),
@@ -415,15 +414,15 @@ impl SourceDocumentService {
                         .as_ref()
                         .is_none_or(|view| view.requested() != request)
                 }) {
-                    return Ok(saved_delivery(&document, None));
+                    return Ok(document.editor_update(None));
                 }
                 ensure!(
                     document.buffer.revision() == base,
-                    "saved source changed during projection preparation"
+                    "saved source changed while preparing the saved view"
                 );
                 ensure!(
                     document.saved.is_some(),
-                    "saved source projection disappeared"
+                    "saved source view disappeared"
                 );
                 let range = if prepared.file.is_some() {
                     let first = prepared.blocks.first().context("missing saved heading")?;
@@ -448,7 +447,7 @@ impl SourceDocumentService {
                         .expect("validated saved controls");
                     assert!(view.commit(request), "validated saved diff request");
                 }
-                let saved = document.saved.as_mut().expect("validated saved projection");
+                let saved = document.saved.as_mut().expect("validated saved view");
                 saved.model = prepared.model;
                 if let Some(file) = prepared.file {
                     saved.target.retain(|_, target| target.file != file);
@@ -462,7 +461,7 @@ impl SourceDocumentService {
                 } else {
                     BodyState::Ready
                 };
-                Ok(saved_delivery(&document, patch))
+                Ok(document.editor_update(patch))
             }
             .await;
             if result.is_err()
@@ -481,17 +480,8 @@ impl SourceDocumentService {
     }
 }
 
-fn saved_delivery(document: &SourceDocument, patch: Option<BufferPatch>) -> SourceDelivery {
-    SourceDelivery {
-        diff_view: document.diff_view.as_ref().map(|view| view.committed()),
-        patch,
-        state: document.state.clone(),
-        more: document.state == BodyState::Partial,
-    }
-}
-
 async fn prepare_saved(
-    mut model: SavedDiffProjection,
+    mut model: SavedDiffView,
     change: SavedChange,
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
@@ -525,7 +515,7 @@ async fn prepare_saved(
     };
     saved_worker(syntax.pool(), 512 * 1024, move || {
         if let Some(analysis) = prepared_source {
-            model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
+            model.install(analysis)?;
         }
         let limits = forge_diff_view::view::page_limits();
         match change {
@@ -562,7 +552,7 @@ async fn saved_worker<Value: Send + 'static>(
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(bytes, None))
         .map_err(|failure| {
-            crate::error::rejected!("saved source projection admission failed: {failure:?}")
+            crate::error::rejected!("saved source view admission failed: {failure:?}")
         })?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -571,7 +561,7 @@ async fn saved_worker<Value: Send + 'static>(
     });
     let result = receiver
         .await
-        .context("saved source projection worker ended");
+        .context("saved source view worker ended");
     ticket.completed().await;
     result?
 }

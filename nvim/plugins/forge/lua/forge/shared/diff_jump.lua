@@ -29,10 +29,10 @@ function M.open_diff_line(session, workspace)
   local cursor = vim.api.nvim_win_get_cursor(window)
   local location = require("forge.buffer").display_location(session, cursor[1] - 1, cursor[2])
   if not location then return false end
-  local source = session.projection and session.projection.source or session
+  local source = session.block_view and session.block_view.source or session
   local entry = source.block[location.block]
   if not entry or not entry.metadata.source_lines then return false end
-  local position = require("forge.node_projection").source_position(session, location.block, location.position)
+  local position = require("forge.block_view").source_position(session, location.block, location.position)
   local target
   for _, line in ipairs(entry.metadata.source_lines) do
     if line.row == position.row then target = line break end

@@ -3,7 +3,7 @@ use forge_provider_api::{
     InvocationScope, MessageClassification, ProviderError, ProviderEvent, TestMessageContent,
     TurnAddress,
 };
-use forge_thread_identity::ScopeOwner;
+use forge_thread_identity::ThreadScope;
 use std::sync::Arc;
 
 /// Consume one deterministic fixture gate without adding native error semantics.
@@ -13,7 +13,7 @@ pub async fn wait_gate(gate: &tokio::sync::Semaphore) -> Result<(), ProviderErro
         .map_err(|_| {
             ProviderError::failure(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Rejected,
+                forge_provider_api::ProviderErrorKind::Rejected,
             )
         })?
         .forget();
@@ -24,10 +24,8 @@ pub async fn wait_gate(gate: &tokio::sync::Semaphore) -> Result<(), ProviderErro
 pub fn address(scope: &InvocationScope) -> TurnAddress {
     TurnAddress {
         scope: scope.clone(),
-        thread_id: scope.owner().thread_id(),
-        turn_id: scope
-            .turn_id()
-            .expect("fixture invocation identity is nonempty"),
+        thread_id: scope.thread_id().clone(),
+        turn_id: scope.turn_id.clone(),
     }
 }
 
@@ -43,8 +41,8 @@ pub fn message(
     }
     let text = Arc::new(text);
     use forge_provider_api::message::{
-        AgentMessageRole, AgentMessageStart, ItemCompletion, ItemEvent, ItemStart,
-        MessageCompletion, MessageOutcome, ReasoningStart,
+        AgentMessageRole, AgentMessageStart, FinishedItem, ItemEvent, ItemStart,
+        MessageSnapshot, MessageOutcome, ReasoningStart,
     };
     let item_id =
         forge_provider_api::ItemId::new(id.into()).expect("fixture item identity is nonempty");
@@ -66,13 +64,13 @@ pub fn message(
             classification: MessageClassification::Unclassified,
         }),
     };
-    let completion = MessageCompletion {
+    let snapshot = MessageSnapshot {
         text,
         outcome: MessageOutcome::Completed,
     };
-    let completion = match &start {
-        ItemStart::Reasoning(_) => ItemCompletion::Reasoning(completion),
-        ItemStart::AgentMessage(_) => ItemCompletion::AgentMessage(completion),
+    let snapshot = match &start {
+        ItemStart::Reasoning(_) => FinishedItem::Reasoning(snapshot),
+        ItemStart::AgentMessage(_) => FinishedItem::AgentMessage(snapshot),
         ItemStart::UserMessage(_)
         | ItemStart::CommandExecution(_)
         | ItemStart::FileChange(_)
@@ -80,7 +78,7 @@ pub fn message(
             unreachable!("message fixture constructs assistant prose or reasoning only")
         }
     };
-    [ItemEvent::Started(start), ItemEvent::Completed(completion)]
+    [ItemEvent::Started(start), ItemEvent::Completed(snapshot)]
         .into_iter()
         .map(|event| ProviderEvent::Item {
             thread_id: turn.thread_id.clone(),
@@ -144,7 +142,7 @@ pub fn activity(
                 TurnEvent::TodosChanged => TurnMetadataEvent::TodosChanged,
                 TurnEvent::Started(_) | TurnEvent::Completed(_) => {
                     return Err(ProviderError::Execution(
-                        forge_provider_api::ExecutionFault::InvalidRequiredEvent,
+                        forge_provider_api::ExecutionError::InvalidRequiredEvent,
                     ));
                 }
             };
@@ -162,7 +160,7 @@ pub fn activity(
                 ProviderConnectionEvent::CapabilitiesChanged(_)
                 | ProviderConnectionEvent::Unavailable(_),
         } => Err(ProviderError::Execution(
-            forge_provider_api::ExecutionFault::InvalidRequiredEvent,
+            forge_provider_api::ExecutionError::InvalidRequiredEvent,
         )),
     }
 }
@@ -173,7 +171,7 @@ pub struct FailedRestart {
     pub started: tokio::sync::oneshot::Receiver<()>,
     /// Release the failed terminal only after the test has queued its follow-ups.
     pub finish: tokio::sync::oneshot::Sender<()>,
-    /// Inputs delivered after the editor reopens the conversation.
+    /// Inputs delivered after the editor reopens the thread.
     pub resumed: tokio::sync::mpsc::UnboundedReceiver<String>,
     /// Adapter shared by the original and resumed session.
     pub provider: std::sync::Arc<super::EventFixtureProvider>,
@@ -181,7 +179,7 @@ pub struct FailedRestart {
 
 /// Install a session that cannot recover automatically after a protocol failure.
 pub fn failed_restart() -> FailedRestart {
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation, turn::TurnOutcome};
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation, turn::TurnOutcome};
     let catalog = super::catalog();
     let descriptor = catalog
         .descriptor(&catalog.nonselectable_id().unwrap())
@@ -194,7 +192,7 @@ pub fn failed_restart() -> FailedRestart {
         let turn = turn.lock().unwrap().take();
         let delivered = delivered.clone();
         async move {
-            start.observed(1).await?;
+            start.publish_started(1).await?;
             let Some((entered, gate)) = turn else {
                 if let Some(forge_provider_api::PromptInput::Text(text)) =
                     request.input.user_input()
@@ -212,7 +210,7 @@ pub fn failed_restart() -> FailedRestart {
                 return Ok(native_result(
                     &request,
                     TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                        stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                     },
                 ));
             };
@@ -233,7 +231,7 @@ pub fn failed_restart() -> FailedRestart {
             } else {
                 Err(ProviderError::failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
+                    ProviderErrorKind::Initialization,
                 ))
             }
         }

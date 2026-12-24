@@ -13,24 +13,24 @@ use crate::{
     repository::{RepositoryRead, RepositoryState},
     resolve_argument,
     snapshot::{
-        ChangeKind, ContentClassification, LineStats, ObjectState, ObservedPath, PathRecord,
+        ChangeKind, ContentClassification, LineStats, ObjectState, PathSnapshot, PathRecord,
         PathState, Relocation, WorktreeStamp, read_index_stamp,
     },
     stash::{StashSide, StashSource, StashTarget},
     store::RepositoryStore,
 };
 
-/// Stops pull request preparation when the selected commits cannot merge cleanly.
+/// Reject selected pull request commits that cannot merge cleanly.
 #[derive(Debug)]
-pub struct MergeConflict;
+pub struct MergeConflictError;
 
-impl std::fmt::Display for MergeConflict {
+impl std::fmt::Display for MergeConflictError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Merge conflicts. Resolve them before creating the PR.")
     }
 }
 
-impl std::error::Error for MergeConflict {}
+impl std::error::Error for MergeConflictError {}
 
 #[derive(Clone, Debug)]
 pub struct ComparisonRequest {
@@ -48,7 +48,7 @@ pub struct ComparisonObservation {
     /// Full symbolic ref, or commit ID for a detached worktree.
     pub checkout: Option<String>,
     pub worktree: bool,
-    pub path: Vec<ObservedPath>,
+    pub path: Vec<PathSnapshot>,
 }
 
 /// Identify the branch being reviewed independently of its moving tip.
@@ -129,10 +129,10 @@ pub async fn observe_stash(
                 );
                 let mut path = parse(&output.stdout)?
                     .into_iter()
-                    .map(|change| ObservedPath {
+                    .map(|change| PathSnapshot {
                         change,
                         analysis: Default::default(),
-                        worktree: WorktreeStamp::Unobserved,
+                        worktree: WorktreeStamp::Unchecked,
                         origin: None,
                         worktree_count: None,
                     })
@@ -146,8 +146,8 @@ pub async fn observe_stash(
                     false,
                     &mut check,
                 )?;
-                for observed in &mut path {
-                    for prepared in observed.analysis.iter_mut().flatten() {
+                for path_snapshot in &mut path {
+                    for prepared in path_snapshot.analysis.iter_mut().flatten() {
                         prepared.generation = Some(generation);
                     }
                 }
@@ -329,8 +329,8 @@ pub async fn observe(
                         continue;
                     }
                     stamp
-                } else { WorktreeStamp::Unobserved };
-                path.push(ObservedPath {
+                } else { WorktreeStamp::Unchecked };
+                path.push(PathSnapshot {
                     analysis: Default::default(),
                     change,
                     worktree: stamp,
@@ -351,8 +351,8 @@ pub async fn observe(
                     &mut check,
                 )?;
             }
-            for observed in &mut path {
-                for prepared in observed.analysis.iter_mut().flatten() {
+            for path_snapshot in &mut path {
+                for prepared in path_snapshot.analysis.iter_mut().flatten() {
                     prepared.generation = Some(generation);
                 }
             }
@@ -398,7 +398,7 @@ pub async fn pull_request_title(
                     .detach();
                 let root = local
                     .workdir()
-                    .context("PR preparation requires a worktree")?;
+                    .context("validating a pull request comparison requires a worktree")?;
                 let mut check = || cancellation.check();
                 ensure_mergeable(root, base.id, head.id, &mut check)?;
                 ensure!(
@@ -484,7 +484,7 @@ fn ensure_mergeable(
     )?;
     match output.status.code() {
         Some(0) => Ok(()),
-        Some(1) => Err(MergeConflict.into()),
+        Some(1) => Err(MergeConflictError.into()),
         _ => crate::error::bail!(
             "merge conflict check failed: {}",
             String::from_utf8_lossy(&output.stderr)

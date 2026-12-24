@@ -10,7 +10,7 @@ use std::{path::PathBuf, sync::Arc};
 pub const REGISTRATION: ProviderDefinition =
     forge_provider_antigravity_definition::definition(create);
 
-/// Construct the owner without starting a conversation.
+/// Construct the provider without opening a thread.
 fn create(
     launch: ProviderLaunch,
     runtime_root: PathBuf,

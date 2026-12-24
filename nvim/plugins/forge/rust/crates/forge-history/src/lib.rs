@@ -1,10 +1,9 @@
 //! Versioned Harness history, state leases and persistent preferences.
 
 pub mod activity;
-pub mod admission;
-pub mod admitted_input;
 pub mod artifact;
-pub mod authored_prompt;
+pub mod backend;
+pub mod prompt;
 pub mod check;
 pub mod checkpoint;
 pub mod compaction;
@@ -28,12 +27,11 @@ pub mod model_jumplist;
 pub mod model_pin;
 pub mod notice;
 pub mod objects;
-pub mod owner;
 pub mod pending_messages;
 pub mod performance;
 pub mod plan;
 pub mod preferences;
-pub mod projection;
+pub mod timeline;
 pub mod question;
 pub mod reader;
 pub mod retention;
@@ -53,10 +51,18 @@ pub mod writer;
 
 pub use error::{Context, Result, StorageError};
 
+/// Recognize database and writer failures even when a higher-level error wraps the cause.
+pub fn is_storage_error(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause.is::<rusqlite::Error>()
+        || cause.is::<StorageError>()
+        || cause.is::<database::DatabaseError>()
+        || cause.is::<writer::HistoryWriteError>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::state::RetiredJournals;
-    use super::{database::HistoryConnection, owner::HistoryOwner, writer::WriterRegistry};
+    use super::{database::HistoryConnection, backend::HistoryBackend, writer::WriterRegistry};
     use crate::Result;
     use rusqlite::Connection;
     use std::{path::Path, sync::LazyLock};
@@ -65,15 +71,13 @@ mod tests {
         preflight: || Ok(Vec::new()),
         remove: |_| unreachable!(),
     };
+    pub(super) struct FixtureBackend;
 
-    #[derive(Clone, Default)]
-    pub(super) struct FixtureOwner;
-
-    impl HistoryOwner for FixtureOwner {
+    impl HistoryBackend for FixtureBackend {
         type Store = HistoryConnection;
 
         fn registry() -> &'static WriterRegistry<Self> {
-            static WRITERS: LazyLock<WriterRegistry<FixtureOwner>> =
+            static WRITERS: LazyLock<WriterRegistry<FixtureBackend>> =
                 LazyLock::new(Default::default);
             &WRITERS
         }

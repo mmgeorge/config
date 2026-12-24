@@ -4,7 +4,7 @@ use super::{ApiRequest, ApiResponse, GithubClient, remote_result, request_not_se
 use crate::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
-use crate::remote::{RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteError, RemoteFailureKind};
 
 const STATE_QUERY: &str = "query($owner:String!, $name:String!, $number:Int!, $includeText:Boolean!) { repository(owner:$owner, name:$name) { pullRequest(number:$number) { id number state isDraft title @include(if:$includeText) body @include(if:$includeText) } } }";
 
@@ -47,9 +47,9 @@ impl GithubClient {
         &self,
         target: PullRequestTarget,
         include_text: bool,
-    ) -> Result<PullRequestState, RemoteFailure> {
+    ) -> Result<PullRequestState, RemoteError> {
         if let Err(failure) = target.validate() {
-            return Err(RemoteFailure {
+            return Err(RemoteError {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
                 source: Some(std::sync::Arc::new(failure)),
@@ -81,7 +81,7 @@ impl GithubClient {
         mutation: PullRequestMutation,
     ) -> PullRequestMutationOutcome {
         if let Err(failure) = target.validate() {
-            return PullRequestMutationOutcome::Rejected(RemoteFailure {
+            return PullRequestMutationOutcome::Rejected(RemoteError {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
                 source: Some(std::sync::Arc::new(failure)),
@@ -90,7 +90,7 @@ impl GithubClient {
         if let PullRequestMutation::Edit(edit) = &mutation
             && let Err(failure) = edit.validate()
         {
-            return PullRequestMutationOutcome::Rejected(RemoteFailure {
+            return PullRequestMutationOutcome::Rejected(RemoteError {
                 kind: RemoteFailureKind::InvalidResponse,
                 message: failure.to_string(),
                 source: Some(std::sync::Arc::new(failure)),
@@ -135,7 +135,7 @@ impl GithubClient {
             .await;
         let rejected = result.as_ref().err().is_some_and(request_not_sent);
         match remote_result(result) {
-            Ok(observed) => PullRequestMutationOutcome::Confirmed(observed),
+            Ok(state) => PullRequestMutationOutcome::Confirmed(state),
             Err(failure) if rejected => PullRequestMutationOutcome::Rejected(failure),
             Err(failure) => PullRequestMutationOutcome::Uncertain(failure),
         }
@@ -147,9 +147,9 @@ fn decode_state(
     target: &PullRequestTarget,
     mutation: bool,
     include_text: bool,
-) -> Result<PullRequestState, RemoteFailure> {
+) -> Result<PullRequestState, RemoteError> {
     let response: StateResponse = response.into_json()?;
-    let observed = response
+    let state = response
         .data
         .and_then(|data| {
             if mutation {
@@ -159,22 +159,22 @@ fn decode_state(
             }
         })
         .and_then(|container| container.pull_request)
-        .ok_or_else(|| RemoteFailure {
+        .ok_or_else(|| RemoteError {
             source: None,
             kind: RemoteFailureKind::InvalidResponse,
             message: "GitHub returned no pull request state".into(),
         })?;
-    observed.validate(target).map_err(|failure| RemoteFailure {
+    state.validate(target).map_err(|failure| RemoteError {
         kind: RemoteFailureKind::InvalidResponse,
         message: failure.to_string(),
         source: Some(std::sync::Arc::new(failure)),
     })?;
-    if include_text && (observed.title.is_none() || observed.body.is_none()) {
-        return Err(RemoteFailure {
+    if include_text && (state.title.is_none() || state.body.is_none()) {
+        return Err(RemoteError {
             source: None,
             kind: RemoteFailureKind::InvalidResponse,
             message: "GitHub omitted requested PR text".into(),
         });
     }
-    Ok(observed)
+    Ok(state)
 }

@@ -274,7 +274,7 @@ T["issue_index"] = function()
     repo = repo, number = 42, title = "Shared detail", body = "Owned body", kind = "issue",
   } }
   detail_callback(detail_record, nil)
-  assert(detail_result and detail_result.ok and detail_result.cache_updated, "detail waiter failure prevented other completion")
+  assert(detail_result and detail_result.ok and detail_result.cache_updated, "detail waiter failure blocked the result")
   eq(issue_index.cached_detail(repo, 42).item.body, "Owned body", { fail_reason = "host detail was not cached" })
   detail_callback(nil, "late failure")
   assert(detail_result.ok, "late callback replaced successful detail")
@@ -298,26 +298,26 @@ T["issue_index"] = function()
 
   local reloaded
   issue_index.reload_snapshot(repo, function(result) reloaded = result end)
-  wait_until(function() return reloaded ~= nil end, "completion preload did not finish", 2000)
+  wait_until(function() return reloaded ~= nil end, "issue snapshot preload did not finish", 2000)
   assert(reloaded.ok, reloaded.message)
   local buf = buffer.scratch({ "Fix #ind" }, { listed = true })
   vim.api.nvim_set_current_buf(buf)
   vim.b[buf].github_repo = repo
-  vim.b[buf].github_user_completion = true
+  vim.b[buf].github_user_suggestions = true
   vim.api.nvim_win_set_cursor(0, { 1, 8 })
 
-  local completion_source = require("github.issue_source").new({})
-  local completion_result
-  completion_source:get_completions({}, function(result)
-    completion_result = result
+  local suggestion_source = require("github.issue_source").new({})
+  local suggestion_result
+  suggestion_source:get_completions({}, function(result)
+    suggestion_result = result
   end)
-  wait_until(function() return completion_result ~= nil end, "completion callback did not run", 1000)
-  eq(#completion_result.items, 1, { fail_reason = "completion should return one item" })
-  local item = completion_result.items[1]
-  eq(item.label, "#42 Index all open issues", { fail_reason = "completion label mismatch" })
-  eq(item.textEdit.newText, "#42", { fail_reason = "completion edit text mismatch" })
-  eq(item.textEdit.range.start.character, 4, { fail_reason = "completion edit start mismatch" })
-  eq(item.textEdit.range["end"].character, 7, { fail_reason = "completion edit end mismatch" })
+  wait_until(function() return suggestion_result ~= nil end, "suggestion callback did not run", 1000)
+  eq(#suggestion_result.items, 1, { fail_reason = "suggestion should return one item" })
+  local item = suggestion_result.items[1]
+  eq(item.label, "#42 Index all open issues", { fail_reason = "suggestion label mismatch" })
+  eq(item.textEdit.newText, "#42", { fail_reason = "suggestion edit text mismatch" })
+  eq(item.textEdit.range.start.character, 4, { fail_reason = "suggestion edit start mismatch" })
+  eq(item.textEdit.range["end"].character, 7, { fail_reason = "suggestion edit end mismatch" })
 end
 
 T["repo_cache"] = function()
@@ -398,15 +398,15 @@ T["repo_cache"] = function()
   ---@param buf integer
   ---@param text string
   ---@return table<string, boolean>
-  local function completion_labels(buf, text)
+  local function suggestion_labels(buf, text)
     vim.api.nvim_set_current_buf(buf)
     vim.bo[buf].modifiable = true
     buffer.set(buf, { text })
     vim.api.nvim_win_set_cursor(0, { 1, #text })
     local source = require("forge.views.pr.reviewer_source").new({})
-    assert(source:enabled(), "completion source did not enable for " .. text)
+    assert(source:enabled(), "suggestion source did not enable for " .. text)
     local result
-    source:get_completions({}, function(completions) result = completions end)
+    source:get_completions({}, function(suggestions) result = suggestions end)
     local labels = {}
     for _, item in ipairs(result.items or {}) do
       labels[item.label] = true
@@ -417,7 +417,7 @@ T["repo_cache"] = function()
   ---@param buf integer
   ---@param text string
   ---@return table result
-  local function issue_completion_result(buf, text)
+  local function issue_suggestions(buf, text)
     vim.api.nvim_set_current_buf(buf)
     vim.bo[buf].modifiable = true
     buffer.set(buf, { text })
@@ -425,10 +425,10 @@ T["repo_cache"] = function()
     vim.o.virtualedit = "onemore"
     vim.api.nvim_win_set_cursor(0, { 1, #text })
     local source = require("github.issue_source").new({})
-    assert(source:enabled(), "issue completion source did not enable for " .. text)
+    assert(source:enabled(), "issue suggestion source did not enable for " .. text)
     local result
-    source:get_completions({}, function(completions) result = completions end)
-    wait_until(function() return result ~= nil end, "issue completions did not return", 1000)
+    source:get_completions({}, function(suggestions) result = suggestions end)
+    wait_until(function() return result ~= nil end, "issue suggestions did not return", 1000)
     vim.o.virtualedit = old_virtualedit
     return result
   end
@@ -538,42 +538,42 @@ T["repo_cache"] = function()
     local disabled_buf = buffer.scratch({ "Comment @a" })
     vim.api.nvim_set_current_buf(disabled_buf)
     vim.api.nvim_win_set_cursor(0, { 1, #"Comment @a" })
-    assert(not require("forge.views.pr.reviewer_source").new({}):enabled(), "completion source enabled without buffer whitelist")
+    assert(not require("forge.views.pr.reviewer_source").new({}):enabled(), "suggestion source enabled without buffer whitelist")
     buffer.set(disabled_buf, { "Comment #issue title" })
     vim.api.nvim_win_set_cursor(0, { 1, #"Comment #issue title" })
-    assert(not require("github.issue_source").new({}):enabled(), "issue completion source enabled without buffer whitelist")
+    assert(not require("github.issue_source").new({}):enabled(), "issue suggestion source enabled without buffer whitelist")
 
     local enabled_buf = buffer.scratch()
-    cache.enable_user_completion(enabled_buf, normalized_repo)
-    local labels = completion_labels(enabled_buf, "Comment @a")
-    assert(labels["@alice-dev"], "completion did not include cached contributor @alice-dev")
-    assert(labels["@bobtown"], "completion did not include cached contributor @bobtown")
-    assert(labels["@mgeorge-esri"], "completion did not include cached collaborator @mgeorge-esri")
+    cache.enable_user_suggestions(enabled_buf, normalized_repo)
+    local labels = suggestion_labels(enabled_buf, "Comment @a")
+    assert(labels["@alice-dev"], "suggestion did not include cached contributor @alice-dev")
+    assert(labels["@bobtown"], "suggestion did not include cached contributor @bobtown")
+    assert(labels["@mgeorge-esri"], "suggestion did not include cached collaborator @mgeorge-esri")
 
-    local one_char_issue_result = issue_completion_result(enabled_buf, "Comment #t")
-    assert(#one_char_issue_result.items == 4, "one-character issue completion did not search local snapshot: " .. vim.inspect(one_char_issue_result.items))
-    assert(one_char_issue_result.items[1].label == "#42 The name of issue assigned", "local issue completion did not rank first match: " .. vim.inspect(one_char_issue_result.items))
+    local one_char_issue_result = issue_suggestions(enabled_buf, "Comment #t")
+    assert(#one_char_issue_result.items == 4, "one-character issue suggestion did not search local snapshot: " .. vim.inspect(one_char_issue_result.items))
+    assert(one_char_issue_result.items[1].label == "#42 The name of issue assigned", "local issue suggestion did not rank first match: " .. vim.inspect(one_char_issue_result.items))
 
     issue_search_calls = {}
-    local issue_result = issue_completion_result(enabled_buf, "Comment #the name of issue")
-    assert(#issue_result.items == 2, "issue completion did not filter local snapshot: " .. vim.inspect(issue_result.items))
+    local issue_result = issue_suggestions(enabled_buf, "Comment #the name of issue")
+    assert(#issue_result.items == 2, "issue suggestion did not filter local snapshot: " .. vim.inspect(issue_result.items))
     assert(issue_result.items[1].label == "#42 The name of issue assigned", "first local issue result was wrong: " .. vim.inspect(issue_result.items))
     assert(issue_result.items[2].label == "#50 The name of issue duplicate", "second local issue result was wrong: " .. vim.inspect(issue_result.items))
-    assert(issue_result.items[1].textEdit.newText == "#42", "issue completion must insert only the issue id")
-    assert(issue_result.items[1].textEdit.range.start.character == #"Comment ", "issue completion range did not start at #")
-    assert(issue_result.items[1].textEdit.range["end"].character == #"Comment #the name of issue", "issue completion range did not end at cursor")
-    assert(#issue_search_calls == 0, "issue completion should not call gh search: " .. vim.inspect(issue_search_calls))
+    assert(issue_result.items[1].textEdit.newText == "#42", "issue suggestion must insert only the issue id")
+    assert(issue_result.items[1].textEdit.range.start.character == #"Comment ", "issue suggestion range did not start at #")
+    assert(issue_result.items[1].textEdit.range["end"].character == #"Comment #the name of issue", "issue suggestion range did not end at cursor")
+    assert(#issue_search_calls == 0, "issue suggestion should not call gh search: " .. vim.inspect(issue_search_calls))
 
     local no_repo_buf = buffer.scratch()
     cache.delete_cwd(vim.fn.getcwd())
-    cache.enable_user_completion(no_repo_buf)
+    cache.enable_user_suggestions(no_repo_buf)
     local first_missing_repo_notification = #notifications + 1
-    local no_repo_result = issue_completion_result(no_repo_buf, "Comment #missing")
-    assert(#no_repo_result.items == 0, "missing repo issue completion should return no items")
+    local no_repo_result = issue_suggestions(no_repo_buf, "Comment #missing")
+    assert(#no_repo_result.items == 0, "missing repo issue suggestion should return no items")
     wait_until(function() return saw_notification_containing("no repo context", first_missing_repo_notification) end,
-      "missing repo issue completion did not notify")
+      "missing repo issue suggestion did not notify")
 
-    local empty_result = issue_completion_result(enabled_buf, "Comment #1")
+    local empty_result = issue_suggestions(enabled_buf, "Comment #1")
     assert(#empty_result.items == 0, "empty issue search should return no items")
 
     local review_path = cache.review_path(normalized_repo, 2)

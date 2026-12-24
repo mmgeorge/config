@@ -70,7 +70,7 @@ local function mcp_error(definition)
   return label
 end
 
----Offer explicit future defaults without changing the observed live selection.
+---Offer explicit future defaults without changing the current session selection.
 local function resource_actions(options, kind, toggle, details, on_saved)
   if not options.future_defaults then return { toggle, details } end
   local action_list = { details }

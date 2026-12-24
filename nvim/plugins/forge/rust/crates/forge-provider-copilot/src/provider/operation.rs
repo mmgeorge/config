@@ -2,6 +2,7 @@
 
 use super::{CopilotProvider, InterruptedResource};
 use forge_provider_api::{CancelRequest, OperationContext, ProviderError, ProviderOperation};
+use std::sync::Arc;
 
 impl CopilotProvider {
     /// Retain typed native work independently of observation deadlines and dropped awaiters.
@@ -19,19 +20,18 @@ impl CopilotProvider {
         O: Clone + Send + 'static,
         F: std::future::Future<Output = Result<O, ProviderError>> + Send + 'static,
     {
-        let admission = crate::operation::Admission::new(context.clone(), operation);
-        let boundary = admission.clone();
+        let native = Arc::new(crate::operation::NativeOperation::new(context.clone(), operation));
+        let interrupted = native.clone();
         let provider = self.clone();
         let (finished, mut completed) = tokio::sync::watch::channel(false);
-        let work_boundary = admission.clone();
         let work = async move {
-            let result = admission.scope(work).await;
-            let result = if work_boundary.dispatched()
+            let result = native.clone().scope(work).await;
+            let result = if native.mutation_started()
                 && matches!(
                     operation,
                     ProviderOperation::TurnStart | ProviderOperation::TurnSteer
                 ) {
-                result.map_err(|cause| crate::error::after_input_dispatch(cause, operation))
+                result.map_err(|cause| crate::error::after_input_send(cause, operation))
             } else {
                 result
             };
@@ -40,12 +40,12 @@ impl CopilotProvider {
         };
         store
             .observe(context, operation, payload, work, move |reason| {
-                let dispatched = boundary.dispatched();
-                if dispatched {
-                    boundary.revoke();
+                let mutation_started = interrupted.mutation_started();
+                if mutation_started {
+                    interrupted.revoke();
                 }
                 let read_only = matches!(resource, InterruptedResource::Observe);
-                let phase = if dispatched {
+                let phase = if mutation_started {
                     match operation {
                         ProviderOperation::ThreadClose | ProviderOperation::Shutdown => {
                             forge_provider_api::ProviderPhase::Close
@@ -78,16 +78,16 @@ impl CopilotProvider {
                     forge_provider_api::ProviderPhase::Admission
                 };
                 let disposition =
-                    if dispatched && matches!(resource, InterruptedResource::Binding(_)) {
+                    if mutation_started && matches!(resource, InterruptedResource::Binding(_)) {
                         forge_provider_api::FailureDisposition::Invalidated
-                    } else if dispatched {
+                    } else if mutation_started {
                         forge_provider_api::FailureDisposition::Uncertain
                     } else {
                         forge_provider_api::FailureDisposition::Unchanged
                     };
                 let observation = reason.failure(operation, phase, disposition);
                 forge_provider_api::retained_operation::Interruption::new(observation, async move {
-                    if !dispatched {
+                    if !mutation_started {
                         return Ok(());
                     }
                     if matches!(resource, InterruptedResource::Binding(_)) {
@@ -107,7 +107,7 @@ impl CopilotProvider {
             .await
     }
 
-    /// Revoke only the resource whose native mutation crossed its dispatch boundary.
+    /// Clean up the binding or invocation changed by the interrupted operation.
     pub(super) async fn cleanup_interrupted(
         &self,
         resource: InterruptedResource,

@@ -171,7 +171,7 @@ pub(crate) struct ResumeRequest {
 /// A committed command can still report that its interrupted invocation failed to resume.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum CommandCompletionState {
+pub enum TaskCommandStatus {
     Completed,
     Failed { error: String, error_code: String },
 }
@@ -180,7 +180,7 @@ pub enum CommandCompletionState {
 pub struct TaskReceipt {
     pub id: String,
     #[serde(flatten)]
-    pub state: CommandCompletionState,
+    pub state: TaskCommandStatus,
 }
 
 impl forge_protocol::RpcRequest for SessionCommand {

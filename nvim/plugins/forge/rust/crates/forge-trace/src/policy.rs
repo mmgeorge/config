@@ -90,7 +90,7 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "reducer_settled"
             | "native_open"
             | "native_completion_observed"
-            | "native_result_parked"
+            | "native_result_waiting"
             | "collection_requested"
             | "pending_observations"
             | "observation_publication_in_flight"

@@ -16,8 +16,8 @@
 //!
 //! Opening reserves the history against concurrent writers and calls
 //! `thread/start` or `thread/resume`. Codex can assign a thread ID before it
-//! saves a conversation. If Stop wins that race, a later resume can report
-//! that no saved conversation exists. Only that specific resume failure lets
+//! saves its history. If Stop wins that race, a later resume can report
+//! that the thread has no saved history. Only that specific resume failure lets
 //! the adapter start fresh. Other failures propagate to Harness.
 //!
 //! Update model defaults and native sandbox policy on the live thread. A loaded
@@ -40,7 +40,7 @@
 //! For tracked input, `provider/input.rs` encodes both submission and attempt
 //! IDs in the client message ID so an echo identifies the exact attempt.
 //!
-//! Dispatch confirms the request was sent. Admission in `provider/prompt.rs`
+//! The adapter confirms handoff after writing the native request. Admission in `provider/prompt.rs`
 //! can learn the native turn ID from either the reply or a matching
 //! `turn/started` notification. It preserves early notifications for the turn
 //! reader, so Stop can target a known turn even if the reply is still pending.
@@ -52,8 +52,7 @@
 //! Stop targets the original invocation. `provider/interrupt.rs` sends
 //! `turn/interrupt` for the root and known active descendant turns. Codex can
 //! acknowledge a start before the turn becomes interruptible. If it reports
-//! no active turn, later root notifications drive retries until delivery or
-//! completion. Independent background terminals have their own IDs and
+//! no active turn, later root notifications drive retries until Codex accepts the interrupt or the turn ends. Independent background terminals have their own IDs and
 //! termination requests in `provider/terminal.rs`.
 //!
 //! # Capabilities and limitations
@@ -65,7 +64,7 @@
 //!   `thread/compact/start` as a native turn, but `provider/compact.rs` assigns
 //!   its observations to the compaction operation. The adapter advertises
 //!   lifecycle events without a summary, metrics or background compaction.
-//! - Conversation rewind keeps the checkpoint turn. `provider/history.rs`
+//! - Thread rewind keeps the checkpoint turn. `provider/history.rs`
 //!   calls `thread/revert` before its successor. An injected developer message
 //!   preceding the discarded turn can survive that cut, so the adapter tries
 //!   to append a note voiding the discarded instructions. Failure to add the

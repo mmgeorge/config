@@ -86,7 +86,7 @@ local editing_special_key = { [vim.keycode("<Del>")] = true, [vim.keycode("<Inse
 ---Report whether a key typed in a picker's list resolves to something the picker allows: one of
 ---the list buffer's own mappings, the command line, or a special key such as a mouse click. A
 ---built-in Normal-mode command, or a global mapping such as `Y` mapped to `P`, would edit the
----unmodifiable list and raise E21, so the picker takes it without effect.
+---unmodifiable list and raise E21, so the picker consumes the keypress.
 ---@param typed string Raw key sequence after mapping resolution.
 ---@return boolean
 local function picker_accepts(typed)
@@ -634,7 +634,7 @@ local function submit_input(instance)
   end
   local editor = prompt.get(instance.input_buf)
   if not editor then submit(input.text(instance.input_buf)) return end
-  if vim.api.nvim_get_current_buf() == editor.buffer and prompt.dispatch_command(editor) then return end
+  if vim.api.nvim_get_current_buf() == editor.buffer and prompt.run_command(editor) then return end
   -- The last answer closes the picker. Queued keys after submit belong to the composer.
   if page.question_input then prompt.submit_current(editor, submit) return end
   prompt.submit(editor, submit)

@@ -5,7 +5,7 @@ use crate::error::Result;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
-use forge_github_documents::service::ReviewService;
+use forge_github_view::service::ReviewService;
 use forge_harness::markdown_math::MarkdownMath;
 use forge_harness_service::HarnessService;
 
@@ -24,7 +24,7 @@ pub struct Services {
     pub(crate) status: forge_status::StatusService,
     pub(crate) sources: forge_source_view::source_document::SourceDocumentService,
     pub(crate) walkthrough: forge_walkthrough::walkthrough::WalkthroughService,
-    pub(crate) issues: forge_github_documents::issues::issue_service::IssueDocumentService,
+    pub(crate) issues: forge_github_view::issues::editor::IssueDocumentService,
     pub repositories: Arc<RepositoryStore>,
     pub diff: Arc<DiffEngine>,
     pub harness: HarnessService,
@@ -108,7 +108,7 @@ impl Services {
         );
         let walkthrough =
             forge_walkthrough::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
-        let issues = forge_github_documents::issues::issue_service::IssueDocumentService::new(
+        let issues = forge_github_view::issues::editor::IssueDocumentService::new(
             github.clone(),
             forge_buffer::edit::EditBudget::default(),
             pool,
@@ -175,7 +175,7 @@ impl Services {
                         outcome.settlement_diagnostic.is_none()
                             && (outcome.settled.is_some() || outcome.affected.is_empty())
                             && outcome.target.iter().all(|t| {
-                                t.completion == forge_git::writer::TargetCompletion::Completed
+                                t.state == forge_git::writer::WriteTargetState::Completed
                             })
                     });
                     let exit_code = settled.as_ref().ok().and_then(|outcome| {
@@ -261,9 +261,7 @@ impl Services {
             || storage.unfinished_jobs != 0
             || storage.failed_jobs != 0
             || review.unfinished_jobs != 0
-            || review.failed_jobs > review.failures.len()
             || issues.unfinished_jobs != 0
-            || issues.failed_jobs > issues.failures.len()
         {
             failures.push(crate::HostError::Rejected(format!(
                 "Forge shutdown left Harness work unfinished: repository reads {:?}, mutations {:?}, analyses {:?}, issue storage {:?}, review jobs {:?}, issue jobs {:?}",
@@ -271,8 +269,8 @@ impl Services {
                 unfinished_mutations,
                 unfinished_analysis,
                 storage,
-                (review.unfinished_jobs, review.failed_jobs),
-                (issues.unfinished_jobs, issues.failed_jobs)
+                (review.unfinished_jobs, review.failures.len()),
+                (issues.unfinished_jobs, issues.failures.len())
             )));
         }
         for (service, errors) in [("review", review.failures), ("issue", issues.failures)] {

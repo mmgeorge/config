@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// One native execution. The adapter retains it through collection, even when
 /// the parent receives a handle before the child finishes.
-pub struct ObservedAgent {
+pub struct AgentPublisher {
     id: AgentId,
     description: Arc<AgentDescription>,
     address: TurnAddress,
@@ -18,7 +18,7 @@ pub struct ObservedAgent {
     publisher: TurnPublisher,
 }
 
-impl ObservedAgent {
+impl AgentPublisher {
     /// Publish the parent link before the first child turn or item.
     pub async fn start(
         sink: &ProviderEventSink,
@@ -28,7 +28,7 @@ impl ObservedAgent {
         started_at_ms: i64,
     ) -> Result<Self, ProviderError> {
         let conflict =
-            || ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
+            || ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
         let thread_id = parent.thread_id.child(&id).map_err(|_| conflict())?;
         if thread_id == parent.thread_id {
             return Err(conflict());
@@ -49,14 +49,14 @@ impl ObservedAgent {
         }
         description.thread_id = Some(thread_id);
         let description = Arc::new(description);
-        let publisher = sink.observed_turn_publisher(address.clone())?;
-        let writer = sink.activity_writer().register_observed_turn(address.clone())?;
+        let publisher = sink.child_turn_publisher(address.clone())?;
+        let writer = sink.activity_writer().register_child_turn(address.clone())?;
         let agent = Self { id, description, address, writer, publisher };
         agent.lifecycle(AgentLifecycleEvent::Started {
             agent: agent.description.clone(),
             state: AgentActiveState::Running,
         }).await?;
-        agent.publisher.start_handle().observed(started_at_ms).await?;
+        agent.publisher.start_handle().publish_started(started_at_ms).await?;
         Ok(agent)
     }
 

@@ -1,6 +1,6 @@
 local M = {}
 
----Script queued submissions and retain their receipts for duplicate delivery.
+---Script queued submissions and retain their receipts for repeated requests.
 ---@param state table
 ---@param client ScriptedClient
 function M.new(state, client)
@@ -25,7 +25,7 @@ function M.new(state, client)
         local params = request.spec.params
         assert(params.action.kind == "submit", "expected an input submission")
         local message = vim.deepcopy(params.action.message)
-        message.revision, message.delivery = 1, "queued"
+        message.revision, message["delivery"] = 1, "queued"
         host.messages[#host.messages + 1] = message
         host.revision = host.revision + 1
         local receipt = { operation_id = params.id, revision = host.revision, upsert = { message }, removed = {}, suspended = false }
@@ -39,7 +39,7 @@ function M.new(state, client)
   ---@param id string
   function host.retract(id)
     local unsent = table.remove(host.messages, assert(position(id)))
-    unsent.id, unsent.revision, unsent.delivery, unsent.intent = "retracted:" .. id, 1, "failed", "queue"
+    unsent.id, unsent.revision, unsent["delivery"], unsent.intent = "retracted:" .. id, 1, "failed", "queue"
     unsent.error = "Interrupted before the model replied. Retry to send it again."
     host.messages[#host.messages + 1] = unsent
     host.revision = host.revision + 1

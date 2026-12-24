@@ -19,7 +19,7 @@ local function inbox()
     if kind == "state" or kind == "data" then return directory end
     return original(kind)
   end)
-  stub(require("github.repo_cache"), "completion_repo", function() return "owner/repo" end)
+  stub(require("github.repo_cache"), "active_repo", function() return "owner/repo" end)
   local picker = require("forge.views.picker")
   MiniTest.finally(function() pcall(picker.close, false) end)
   local host, github = mock_client.new(), require("forge.rpc").github

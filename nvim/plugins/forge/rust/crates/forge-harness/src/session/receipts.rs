@@ -1,4 +1,4 @@
-//! Session command ownership, idempotent receipts, and execution capabilities.
+//! Remember in-flight request IDs and replay the original response on retry.
 
 use std::{
     collections::HashMap,
@@ -8,139 +8,6 @@ use std::{
 use crate::error::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
-
-/// Proves that a caller owns this session's provider execution slot.
-#[derive(Debug)]
-pub struct ExecutionPermit {
-    _permit: OwnedSemaphorePermit,
-}
-
-/// Describe whether execution admission is available to new owners.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecutionFence {
-    /// Owners may acquire the execution slot.
-    Open,
-    /// Native collection has not proven quiescence; admission resumes when collection completes.
-    CollectionPending,
-    /// An unrecoverable failure permanently closed admission for this session.
-    Fatal,
-}
-
-/// Report that execution admission was permanently closed.
-#[derive(Debug, thiserror::Error)]
-#[error("execution admission is permanently closed")]
-pub(crate) struct ExecutionClosed;
-
-/// Grant the single execution slot, withholding it while collection is pending or after fatal failure.
-pub(crate) struct ExecutionAdmission {
-    permits: Arc<Semaphore>,
-    fence: tokio::sync::watch::Sender<ExecutionFence>,
-}
-
-impl ExecutionAdmission {
-    pub(crate) fn new() -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(1)),
-            fence: tokio::sync::watch::channel(ExecutionFence::Open).0,
-        }
-    }
-
-    /// Wait for the slot, suspending while collection is pending and failing once fatally closed.
-    pub(crate) async fn acquire(&self) -> Result<ExecutionPermit, ExecutionClosed> {
-        let mut fence = self.fence.subscribe();
-        loop {
-            let current = *fence.borrow_and_update();
-            match current {
-                ExecutionFence::Fatal => return Err(ExecutionClosed),
-                ExecutionFence::Open => {
-                    let permit = tokio::select! {
-                        biased;
-                        changed = fence.changed() => {
-                            changed.map_err(|_| ExecutionClosed)?;
-                            continue;
-                        }
-                        permit = self.permits.clone().acquire_owned() => {
-                            permit.map_err(|_| ExecutionClosed)?
-                        }
-                    };
-                    // Linearize the grant against fence mutation after the asynchronous wait.
-                    let current = self.fence.borrow();
-                    match *current {
-                        ExecutionFence::Open => return Ok(ExecutionPermit { _permit: permit }),
-                        ExecutionFence::Fatal => return Err(ExecutionClosed),
-                        ExecutionFence::CollectionPending => continue,
-                    }
-                }
-                ExecutionFence::CollectionPending => {}
-            }
-            if fence.changed().await.is_err() {
-                return Err(ExecutionClosed);
-            }
-        }
-    }
-
-    pub(crate) async fn acquire_owned(self: Arc<Self>) -> Result<ExecutionPermit, ExecutionClosed> {
-        self.acquire().await
-    }
-
-    pub(crate) fn try_acquire(&self) -> Result<ExecutionPermit, TryAcquireError> {
-        let fence = self.fence.borrow();
-        if *fence != ExecutionFence::Open {
-            return Err(TryAcquireError::Closed);
-        }
-        self.permits
-            .clone()
-            .try_acquire_owned()
-            .map(|permit| ExecutionPermit { _permit: permit })
-    }
-
-    pub(crate) fn try_acquire_owned(self: Arc<Self>) -> Result<ExecutionPermit, TryAcquireError> {
-        self.try_acquire()
-    }
-
-    /// Get execution availability after applying the collection and fatal-admission fences.
-    pub(crate) fn available_permits(&self) -> usize {
-        if *self.fence.borrow() == ExecutionFence::Open {
-            self.permits.available_permits()
-        } else {
-            0
-        }
-    }
-
-    /// Get whether an unrecoverable failure permanently closed this session's execution admission.
-    pub(crate) fn is_closed(&self) -> bool {
-        *self.fence.borrow() == ExecutionFence::Fatal
-    }
-
-    /// Withhold admission until native collection completes; a fatal closure is never downgraded.
-    pub(crate) fn fence_collection_pending(&self) {
-        self.fence.send_if_modified(|fence| {
-            let changed = *fence == ExecutionFence::Open;
-            if changed {
-                *fence = ExecutionFence::CollectionPending;
-            }
-            changed
-        });
-    }
-
-    /// Resume admission after collection proved quiescence, unless a fatal failure closed it.
-    pub(crate) fn lift_collection_pending(&self) {
-        self.fence.send_if_modified(|fence| {
-            let changed = *fence == ExecutionFence::CollectionPending;
-            if changed {
-                *fence = ExecutionFence::Open;
-            }
-            changed
-        });
-    }
-
-    /// Permanently close admission after an unrecoverable failure.
-    pub(crate) fn close(&self) {
-        self.fence.send_replace(ExecutionFence::Fatal);
-        self.permits.close();
-    }
-}
 
 /// Identifies one immutable client intent within a host lifetime.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,7 +46,7 @@ pub(crate) enum CommandAdmission {
 
 pub(crate) struct CommandLease {
     pub(crate) attempt: uuid::Uuid,
-    owner: Arc<RequestReceipts>,
+    receipts: Arc<RequestReceipts>,
     id: String,
 }
 
@@ -231,7 +98,7 @@ impl RequestReceipts {
         );
         Ok(CommandAdmission::Execute(CommandLease {
             attempt,
-            owner: self.clone(),
+            receipts: self.clone(),
             id: identity.id.clone(),
         }))
     }
@@ -279,7 +146,7 @@ impl RequestReceipts {
 
 impl Drop for CommandLease {
     fn drop(&mut self) {
-        if let Ok(mut record) = self.owner.record.lock()
+        if let Ok(mut record) = self.receipts.record.lock()
             && let Some(entry) = record.get_mut(&self.id)
             && entry.attempt == self.attempt
         {
@@ -293,7 +160,7 @@ mod tests {
     use super::*;
     #[derive(Serialize, Deserialize)]
     struct Conflict<'a> {
-        owner: &'a str,
+        holder: &'a str,
     }
 
     #[derive(Deserialize)]
@@ -329,7 +196,7 @@ mod tests {
         ));
 
         let failure =
-            Response::failure_with_details(2, "conflict", "lease held", Conflict { owner: "a" })?;
+            Response::failure_with_details(2, "conflict", "lease held", Conflict { holder: "a" })?;
         receipts.complete(&identity.id, retry.attempt, &failure)?;
         receipts.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
 
@@ -351,7 +218,7 @@ mod tests {
                 error
                     .details::<Conflict>()?
                     .context("missing lease holder")?
-                    .owner,
+                    .holder,
                 "a"
             );
         }

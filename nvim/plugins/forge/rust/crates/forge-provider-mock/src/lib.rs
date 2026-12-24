@@ -8,13 +8,13 @@
 //! # Session state
 //!
 //! `provider.rs` owns the binding map and delegates operations to `provider/`.
-//! An owner identifies a thread across opens. A binding addresses one live
-//! session, and a turn has its own invocation scope. Looking up a missing
+//! A thread ID persists across opens. A binding identifies one live
+//! connection, and a turn has its own invocation scope. Looking up a missing
 //! binding never creates a replacement.
 //!
 //! Checkpoints live in memory on the provider's test control. Fork copies the
 //! source history through the requested checkpoint, and rewind truncates the
-//! owner's history. Closing a binding leaves that history available to a
+//! thread's history. Closing a binding leaves that history available to a
 //! subsequent open on the same provider. Separately, live instances using the
 //! same runtime root share submitted input records so a test can inspect input
 //! delivered to managed children. The registry holds weak references to those
@@ -24,7 +24,7 @@
 //!
 //! `provider/prompt.rs` installs cancellation and settlement channels before
 //! handing the turn to the shared runtime runner. `provider/script.rs` consumes
-//! the owner's queued script. A script can delay acceptance until completion,
+//! the thread's queued script. A script can delay acceptance until completion,
 //! emit messages and tool calls, or choose a terminal outcome. Without a script,
 //! the default response echoes the prompt and any steering received before the
 //! response began. Planning and check setup can also invoke host tools.

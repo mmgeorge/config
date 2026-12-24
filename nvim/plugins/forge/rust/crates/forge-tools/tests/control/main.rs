@@ -27,18 +27,19 @@ fn validation_collects_all_argument_violations_in_path_order() {
     #[derive(Serialize)]
     struct Message<'a> {
         message: &'a str,
-        delivery: &'a str,
+        #[serde(rename = "delivery")]
+        mode: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         recipient: Option<&'a str>,
     }
     let valid = tool_call(forge_tools::origin::NAME, Message {
         message: "Inspect",
-        delivery: "queue",
+        mode: "queue",
         recipient: None,
     });
     let invalid = tool_call(forge_tools::origin::NAME, Message {
         message: "Inspect",
-        delivery: "immediate",
+        mode: "immediate",
         recipient: Some("other"),
     });
     ToolRequest::from(valid).validate().unwrap();
@@ -64,7 +65,7 @@ fn decoding_reports_the_invalid_array_index() {
 }
 
 #[test]
-fn plan_completion_accepts_no_arguments() {
+fn finish_plan_accepts_no_arguments() {
     use forge_tools::plan::{COMPLETE, Complete};
 
     ToolRequest::from(tool_call(COMPLETE, Complete {}))

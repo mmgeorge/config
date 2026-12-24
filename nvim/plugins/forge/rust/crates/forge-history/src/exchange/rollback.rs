@@ -43,7 +43,7 @@ impl std::fmt::Display for DescendantObligation {
     parent_exchange_id.as_deref().unwrap_or("the requested scope"),
     state.map_or_else(|| "unknown".to_owned(), |state| format!("{state:?}"))
 )]
-pub struct DescendantUnsettled {
+pub struct UnsettledChildError {
     pub parent_exchange_id: Option<String>,
     pub agent_id: String,
     pub exchange_id: String,
@@ -78,7 +78,7 @@ pub fn require_saved_descendants(
         )
         .optional()?;
     if let Some((parent_id, agent_id, exchange_id, state, has_open_turn)) = pending {
-        return Err(DescendantUnsettled {
+        return Err(UnsettledChildError {
             parent_exchange_id: Some(parent_id),
             agent_id,
             exchange_id,
@@ -105,7 +105,7 @@ pub struct RollbackExchange {
     frontier: String,
 }
 
-pub fn indexed_checkpoint_owner(
+pub fn checkpoint_exchange_id(
     connection: &Connection,
     session: &str,
     selected: &str,
@@ -165,13 +165,13 @@ pub fn indexed_rollback_scope(
     while let Some(row) = rows.next()? {
         let id = read_id(row, 0)?;
         let root = usize::try_from(row.get::<_, i64>(1)?)?;
-        let owner: Option<String> = row.get(2)?;
+        let child_session: Option<String> = row.get(2)?;
         let state = row
             .get::<_, Option<StateCode<ExchangeState>>>(3)?
             .map(|code| code.0);
-        let obligation = match (&owner, state, row.get::<_, bool>(7)?) {
+        let obligation = match (&child_session, state, row.get::<_, bool>(7)?) {
             (None, _, _) => Some(DescendantObligation::Missing),
-            (Some(owner), _, _) if roots[root] == id && owner != session_id => {
+            (Some(child_session), _, _) if roots[root] == id && child_session != session_id => {
                 Some(DescendantObligation::OwnerMismatch)
             }
             (_, Some(state), _) if ExchangeOutcome::try_from(state).is_err() => {
@@ -181,10 +181,10 @@ pub fn indexed_rollback_scope(
             _ => None,
         };
         if let Some(obligation) = obligation {
-            return Err(DescendantUnsettled {
+            return Err(UnsettledChildError {
                 parent_exchange_id: (roots[root] != id).then(|| roots[root].clone()),
                 agent_id: forge_thread_identity::primary_agent_id(
-                    owner.as_deref().unwrap_or(session_id),
+                    child_session.as_deref().unwrap_or(session_id),
                 ),
                 exchange_id: id,
                 state,
@@ -192,9 +192,9 @@ pub fn indexed_rollback_scope(
             }
             .into());
         }
-        let owner = owner.context("rollback exchange has no owner")?;
+        let child_session = child_session.context("rollback exchange has no owner")?;
         scope.push(RollbackExchange {
-            session_id: owner,
+            session_id: child_session,
             id,
             root,
             created_at_ms: row.get(4)?,

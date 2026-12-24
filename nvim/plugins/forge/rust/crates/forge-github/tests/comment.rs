@@ -7,7 +7,7 @@ use std::{
 
 use forge_github::error::Result;
 use forge_github::{
-    comment::*, model::GithubRepositoryId, pull_request::PullRequestTarget, remote::RemoteFailure,
+    comment::*, model::GithubRepositoryId, pull_request::PullRequestTarget, remote::RemoteError,
     service::GithubService,
 };
 
@@ -27,7 +27,7 @@ impl GithubCommentRemote for Remote {
     fn read_comment(
         &self,
         _: CommentTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteFailure>> + Send + '_>>
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteError>> + Send + '_>>
     {
         Box::pin(async {
             Ok(self
@@ -140,13 +140,13 @@ async fn invalid_request_foreign_observation_and_readonly_owner_never_write() {
 }
 
 #[tokio::test]
-async fn matching_body_skips_write_and_invalid_confirmation_blocks_until_observed() {
+async fn matching_body_skips_write_and_invalid_confirmation_blocks_until_reconciled() {
     let service = GithubService::default();
     let remote = remote(
         vec![
             Some(state("new")),
             Some(state("old")),
-            Some(state("observed")),
+            Some(state("remote body")),
         ],
         vec![CommentMutationOutcome::Confirmed(Some(state("wrong")))],
     );
@@ -171,6 +171,6 @@ async fn matching_body_skips_write_and_invalid_confirmation_blocks_until_observe
             .is_err()
     );
     assert!(
-        matches!(service.comment(remote, target(), CommentOperation::Reconcile).await.unwrap(), CommentResult::Reconciled { state: Some(state) } if state.body == "observed")
+        matches!(service.comment(remote, target(), CommentOperation::Reconcile).await.unwrap(), CommentResult::Reconciled { state: Some(state) } if state.body == "remote body")
     );
 }

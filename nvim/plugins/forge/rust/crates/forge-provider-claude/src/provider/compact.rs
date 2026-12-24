@@ -5,7 +5,7 @@ use super::interrupt::withdraw_unanswered_request;
 use crate::transport::wire::stdin::UserInput;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailure, ProviderFailureKind,
+    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
@@ -31,7 +31,7 @@ impl ClaudeProvider {
                 payload,
                 async move {
                     provider
-                        .compact_session(worker_context, &binding, request)
+                        .run_compaction(worker_context, &binding, request)
                         .await
                 },
                 move |interruption| {
@@ -47,7 +47,7 @@ impl ClaudeProvider {
     }
 
     /// Require positive native compaction completion within the requested operation.
-    async fn compact_session(
+    async fn run_compaction(
         &self,
         context: OperationContext,
         binding: &BindingId,
@@ -55,84 +55,76 @@ impl ClaudeProvider {
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
         context.check_admission(ProviderOperation::ThreadCompact)?;
         request.validate_context(&context)?;
-        let session = self.binding(binding, ProviderOperation::ThreadCompact)?;
-        session
-            .state
+        let bound = self.binding(binding, ProviderOperation::ThreadCompact)?;
+        bound
+            .events
             .ensure_admission(ProviderOperation::ThreadCompact)?;
-        session
+        bound
             .require_idle(ProviderOperation::ThreadCompact)
             .await?;
-        let _operation = session.operation.lock().await;
-        session.sink.check()?;
+        let _operation = bound.operation.lock().await;
+        bound.sink.check()?;
         context.check_admission(ProviderOperation::ThreadCompact)?;
-        session
-            .state
+        bound
+            .events
             .ensure_admission(ProviderOperation::ThreadCompact)?;
-        session
+        bound
             .require_idle(ProviderOperation::ThreadCompact)
             .await?;
-        if request.scope.thread_id() != &session.owner {
+        if request.scope.thread_id() != &bound.binding.thread_id {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
-        withdraw_unanswered_request(&session, ProviderOperation::ThreadCompact).await?;
-        let sink = session.sink.bind_scope(request.scope.clone())?;
+        withdraw_unanswered_request(&bound, ProviderOperation::ThreadCompact).await?;
+        let sink = bound.sink.bind_scope(request.scope.clone())?;
         let command_id = uuid::Uuid::new_v4().to_string();
-        let ended = session
-            .state
-            .begin_compaction(sink, &session.owner, context.id().as_str())
+        let ended = bound
+            .events
+            .begin_compaction(sink, &bound.binding.thread_id, context.id().as_str())
             .await?;
-        let written = session
-            .conversation
+        let written = bound
+            .thread
             .write(&UserInput::command(command_id, "/compact"))
             .await;
-        let ended = match written {
-            Ok(()) => match ended.await {
-                Ok(ended) => Some(ended),
-                Err(error) => {
-                    session.state.finish_compaction().await;
-                    let cause = failure(
-                        ProviderOperation::ThreadCompact,
-                        ProviderFailureKind::Protocol,
-                    )
-                    .with_source(error);
-                    session.invalidate(cause.clone()).await;
-                    return Err(cause);
-                }
-            },
+        if let Err(error) = written {
+            bound.events.finish_compaction().await;
+            return Err(error.for_operation(ProviderOperation::ThreadCompact));
+        }
+        let ended = ended.await;
+        bound.events.finish_compaction().await;
+        let compaction = match ended {
+            Ok(compaction) => compaction,
             Err(error) => {
-                session.state.finish_compaction().await;
-                return Err(error.for_operation(ProviderOperation::ThreadCompact));
+                let cause = failure(ProviderOperation::ThreadCompact, ProviderErrorKind::Protocol)
+                    .with_source(error);
+                bound.invalidate(cause.clone()).await;
+                return Err(cause);
             }
         };
-        session.state.finish_compaction().await;
         // The compaction appended entries after the last known one, which a fork must copy.
-        session.fork_point.lock_unpoisoned().take();
-        let compaction = ended
-            .and_then(|ended| ended.compaction)
-            .filter(|compaction| {
-                matches!(
-                    compaction.state,
-                    forge_provider_api::CompactionState::Completed
-                        | forge_provider_api::CompactionState::Failed
-                )
-            });
+        bound.fork_point.lock_unpoisoned().take();
+        let compaction = compaction.filter(|compaction| {
+            matches!(
+                compaction.state,
+                forge_provider_api::CompactionState::Completed | forge_provider_api::CompactionState::Failed
+            )
+        });
         let Some(compaction) = compaction else {
             let cause = ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::ThreadCompact,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
             );
-            session.invalidate(cause.clone()).await;
+            bound.invalidate(cause.clone()).await;
             return Err(cause);
         };
         Ok(forge_provider_api::CompactionResult {
             compaction,
-            watermark: session.sink.watermark(),
+            watermark: bound.sink.watermark(),
         })
     }
 }

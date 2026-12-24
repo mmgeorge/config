@@ -1,4 +1,4 @@
-use super::{AcpHandler, AcpKind, session::AcpSessionState};
+use super::{AcpHandler, AcpKind, callbacks::AcpCallbacks};
 use crate::events::{Block, Body, Location, Reported, Tool};
 use crate::events::ClientReply;
 use async_trait::async_trait;
@@ -184,7 +184,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct FixturePermissions {
-    observed: Mutex<Vec<PermissionRequest>>,
+    requests: Mutex<Vec<PermissionRequest>>,
     rejection: Mutex<Option<String>>,
 }
 
@@ -195,7 +195,7 @@ impl ProviderPermissions for FixturePermissions {
         _: &InvocationScope,
         request: PermissionRequest,
     ) -> PermissionResponse {
-        self.observed.lock().unwrap().push(request);
+        self.requests.lock().unwrap().push(request);
         if let Some(reason) = self.rejection.lock().unwrap().take() {
             return PermissionResponse::Deny {
                 reason: Some(reason),
@@ -212,11 +212,11 @@ impl ProviderPermissions for FixturePermissions {
 async fn activate(
     kind: AcpKind,
 ) -> (
-    Arc<AcpSessionState>,
+    Arc<AcpCallbacks>,
     Arc<FixturePermissions>,
     events::ProviderEventStream,
 ) {
-    let state = Arc::new(AcpSessionState::new_native(kind, String::new()));
+    let state = Arc::new(AcpCallbacks::new_native(kind, String::new()));
     let permission = Arc::new(FixturePermissions::default());
     let scope = InvocationScope::new(
         forge_provider_api::testing::root_thread("fixture"),
@@ -239,11 +239,11 @@ fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::Pr
 }
 
 /// Deliver one update on the active fixture session.
-async fn session_update(state: &AcpSessionState, update: impl Serialize) {
+async fn session_update(state: &AcpCallbacks, update: impl Serialize) {
     send_child_update(state, "root", update).await;
 }
 
-async fn message_chunk(state: &AcpSessionState, id: Option<&str>, text: &str) {
+async fn message_chunk(state: &AcpCallbacks, id: Option<&str>, text: &str) {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Chunk<'a> {
@@ -260,9 +260,9 @@ async fn message_chunk(state: &AcpSessionState, id: Option<&str>, text: &str) {
     session_update(state, update).await;
 }
 
-fn normal_completion() -> forge_provider_api::turn::TurnOutcome {
+fn normal_outcome() -> forge_provider_api::turn::TurnOutcome {
     forge_provider_api::turn::TurnOutcome::Completed {
-        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
     }
 }
 
@@ -270,7 +270,7 @@ fn normal_completion() -> forge_provider_api::turn::TurnOutcome {
 #[tokio::test]
 async fn pending_tool_keeps_its_identity_through_execution() {
     use forge_provider_api::{
-        ItemCompletion, ItemEvent, ItemStart, ProviderEvent, TextUpdate, ToolItemEvent,
+        FinishedItem, ItemEvent, ItemStart, ProviderEvent, TextUpdate, ToolItemEvent,
         tool::ToolSemantics,
     };
 
@@ -329,7 +329,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
     )
     .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
-        ProviderEvent::Item { item_id, event: ItemEvent::Completed(ItemCompletion::ToolCall(_)), .. }
+        ProviderEvent::Item { item_id, event: ItemEvent::Completed(FinishedItem::ToolCall(_)), .. }
         if item_id == item)));
 }
 
@@ -437,7 +437,7 @@ async fn tool_terminal_replay_does_not_publish_output_twice() {
     assert!(!drain(&mut stream).is_empty());
     session_update(&state, &completed).await;
     assert!(drain(&mut stream).is_empty());
-    state.finish(normal_completion()).await.unwrap();
+    state.finish(normal_outcome()).await.unwrap();
     let scope = InvocationScope::new(
         forge_provider_api::testing::root_thread("fixture"),
         "next-exchange",
@@ -472,7 +472,7 @@ async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcom
         FixtureEvent::ToolCallUpdate(status("edit-1", "completed")),
     )
     .await;
-    state.finish(normal_completion()).await.unwrap();
+    state.finish(normal_outcome()).await.unwrap();
 
     let events = drain(&mut stream);
     assert!(!events.iter().any(|event| matches!(
@@ -484,7 +484,7 @@ async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcom
     )));
 
     assert!(events.iter().any(|event| matches!(event,
-        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(forge_provider_api::MessageCompletion { text, .. })), .. }
+        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::FinishedItem::AgentMessage(forge_provider_api::MessageSnapshot { text, .. })), .. }
             if text.as_str() == "wire answer")));
     assert!(events.iter().any(|event| matches!(event,
         forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Tool { event: forge_provider_api::ToolItemEvent::Changes(changes) }, .. }
@@ -519,13 +519,13 @@ fn message_classifications(
                 }
             }
             forge_provider_api::ItemEvent::Completed(
-                forge_provider_api::ItemCompletion::AgentMessage(completion),
+                forge_provider_api::FinishedItem::AgentMessage(snapshot),
             ) => {
                 if let Some((_, text, _)) = message_list
                     .iter_mut()
                     .find(|(message_id, ..)| message_id == item_id)
                 {
-                    text.clone_from(&completion.text);
+                    text.clone_from(&snapshot.text);
                 }
             }
             _ => {}
@@ -562,7 +562,7 @@ async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
         FixtureEvent::ToolCallUpdate(status("abandoned", "failed")),
     )
     .await;
-    state.finish(normal_completion()).await.unwrap();
+    state.finish(normal_outcome()).await.unwrap();
 
     assert_eq!(
         message_classifications(&drain(&mut stream)),
@@ -597,7 +597,7 @@ async fn interrupted_turn_classifies_its_last_prose_as_the_response() {
         ]
     );
     assert!(events.iter().any(|event| matches!(event,
-        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(forge_provider_api::MessageCompletion { text, outcome })), .. }
+        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::FinishedItem::AgentMessage(forge_provider_api::MessageSnapshot { text, outcome })), .. }
             if text.as_str() == "partial answer" && *outcome == forge_provider_api::MessageOutcome::Interrupted)));
 }
 
@@ -613,7 +613,7 @@ async fn native_message_ids_split_adjacent_prose_into_separate_messages() {
     ] {
         message_chunk(&state, native_message_id, text).await;
     }
-    state.finish(normal_completion()).await.unwrap();
+    state.finish(normal_outcome()).await.unwrap();
 
     assert_eq!(
         message_classifications(&drain(&mut stream)),
@@ -720,7 +720,7 @@ fn assert_reply_sequence(
                 item_id,
                 event:
                     forge_provider_api::ItemEvent::Completed(
-                        forge_provider_api::ItemCompletion::AgentMessage(message),
+                        forge_provider_api::FinishedItem::AgentMessage(message),
                     ),
                 ..
             } => Some((index, item_id, message)),
@@ -734,7 +734,7 @@ fn assert_reply_sequence(
             .collect::<Vec<_>>(),
         expected,
     );
-    for &(index, completed_id, completion) in completed.iter().skip(1) {
+    for &(index, completed_id, snapshot) in completed.iter().skip(1) {
         let start = events[..index]
             .iter()
             .find_map(|event| match event {
@@ -749,7 +749,7 @@ fn assert_reply_sequence(
                 _ => None,
             })
             .expect("recovered reply starts before it completes");
-        assert_eq!(start.text, completion.text);
+        assert_eq!(start.text, snapshot.text);
     }
 }
 
@@ -779,7 +779,7 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
             wire_tail: "\n\nsecond",
             trailing_thought: false,
         }
-        .check(normal_completion(), &expected)
+        .check(normal_outcome(), &expected)
         .await;
     }
 }
@@ -855,17 +855,17 @@ async fn native_permission_callback_receives_a_normalized_target_and_once_choice
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
-    let observed = permission.observed.lock().unwrap();
-    assert_eq!(observed.len(), 1);
+    let received_requests = permission.requests.lock().unwrap();
+    assert_eq!(received_requests.len(), 1);
     assert!(
-        matches!(observed[0].target_list.as_slice(), [forge_provider_api::permissions::PermissionTarget::Write { path }] if path == "src/main.rs")
+        matches!(received_requests[0].target_list.as_slice(), [forge_provider_api::permissions::PermissionTarget::Write { path }] if path == "src/main.rs")
     );
 }
 
 /// A failed command after reject_once was never executed. Keep its host reason.
 #[tokio::test]
 async fn antigravity_denial_keeps_the_host_reason() {
-    use forge_provider_api::{ItemCompletion, ItemEvent, ProviderEvent, ToolOutcome};
+    use forge_provider_api::{FinishedItem, ItemEvent, ProviderEvent, ToolOutcome};
 
     let (state, permissions, mut stream) = activate(AcpKind::Antigravity).await;
     *permissions.rejection.lock().unwrap() = Some("Harness refused the command".into());
@@ -891,7 +891,7 @@ async fn antigravity_denial_keeps_the_host_reason() {
     .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Item {
-            event: ItemEvent::Completed(ItemCompletion::CommandExecution(tool)), ..
+            event: ItemEvent::Completed(FinishedItem::CommandExecution(tool)), ..
         } if matches!(&tool.outcome, ToolOutcome::Denied { reason }
             if reason.as_str() == "Harness refused the command")
     )));
@@ -914,10 +914,10 @@ async fn native_mcp_permission_resolves_the_launched_server() {
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
-    let observed = permission.observed.lock().unwrap();
-    assert_eq!(observed.len(), 1);
+    let received_requests = permission.requests.lock().unwrap();
+    assert_eq!(received_requests.len(), 1);
     assert_eq!(
-        observed[0].target_list,
+        received_requests[0].target_list,
         vec![forge_provider_api::permissions::PermissionTarget::Mcp {
             target: "project_tools/read_item".into(),
         }]
@@ -947,7 +947,7 @@ async fn native_host_mcp_uses_http_permission_boundary() {
             .unwrap();
         assert_eq!(selected(response).as_deref(), Some("allow"));
     }
-    assert!(permission.observed.lock().unwrap().is_empty());
+    assert!(permission.requests.lock().unwrap().is_empty());
 }
 
 /// Reject native options before the host can record a durable decision.
@@ -985,7 +985,7 @@ async fn native_permission_rejects_unusable_once_options_before_policy() {
             .unwrap();
         assert_eq!(selected(response), None);
     }
-    assert!(permission.observed.lock().unwrap().is_empty());
+    assert!(permission.requests.lock().unwrap().is_empty());
 }
 
 /// Pass the command and shell from encoded native arguments to policy.
@@ -1009,7 +1009,7 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
     assert_eq!(
-        permission.observed.lock().unwrap()[0].target_list,
+        permission.requests.lock().unwrap()[0].target_list,
         vec![forge_provider_api::permissions::PermissionTarget::Command {
             command: "Get-Date".into(),
             shell: Some(forge_shell::shell::CommandShell::PowerShell),
@@ -1020,7 +1020,7 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
 /// Keep child messages and tools on the announced turn without sharing root authority.
 #[tokio::test]
 async fn native_child_records_only_linked_activity() {
-    use forge_provider_api::{AgentEvent, AgentLifecycleEvent, AgentOutcome, ItemCompletion, ItemEvent, ProviderEvent};
+    use forge_provider_api::{AgentEvent, AgentLifecycleEvent, AgentOutcome, FinishedItem, ItemEvent, ProviderEvent};
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     let directory = tempfile::tempdir().unwrap();
     state.enable_child_observation(directory.path());
@@ -1034,22 +1034,24 @@ async fn native_child_records_only_linked_activity() {
     let address = state.address("orchard").await.unwrap();
     assert_ne!(address.thread_id, state.address("root").await.unwrap().thread_id);
     assert_eq!(selected(child_fixture_permission(&state, "orchard").await), None);
-    assert!(permission.observed.lock().unwrap().is_empty());
+    assert!(permission.requests.lock().unwrap().is_empty());
     send_child_update(&state, "orchard", FixtureEvent::ToolCall(read_tool())).await;
     send_child_update(&state, "orchard", FixtureEvent::ToolCallUpdate(status("fixture-read", "completed"))).await;
     send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "ripe".into() }).await;
     session_update(&state, FixtureEvent::SubagentStateUpdate { subagent_session_id: "orchard", state: "completed" }).await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
-        thread_id, event: ItemEvent::Completed(ItemCompletion::ToolCall(_)), ..
+        thread_id, event: ItemEvent::Completed(FinishedItem::ToolCall(_)), ..
     } if *thread_id == address.thread_id)));
     assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
-        thread_id, event: ItemEvent::Completed(ItemCompletion::AgentMessage(reply)), ..
+        thread_id, event: ItemEvent::Completed(FinishedItem::AgentMessage(reply)), ..
     } if *thread_id == address.thread_id && reply.text.as_str() == "ripe")));
     assert!(matches!(events.last(), Some(ProviderEvent::Agent { event: AgentEvent::Lifecycle {
         event: AgentLifecycleEvent::Finished { outcome: AgentOutcome::Completed, .. }
     }, .. })));
-    assert!(!state.take_completion().await.evidence.tool_called);
+    assert!(events.iter().all(|event| !matches!(event,
+        ProviderEvent::Item { thread_id, .. } if *thread_id != address.thread_id
+    )));
     session_update(&state, spawn()).await;
     send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "late".into() }).await;
     assert!(drain(&mut stream).is_empty());
@@ -1128,7 +1130,7 @@ async fn native_child_work_preserves_root_authority() {
     );
     assert!(!state.execution_started().await);
     assert!(drain(&mut stream).is_empty());
-    assert!(permission.observed.lock().unwrap().is_empty());
+    assert!(permission.requests.lock().unwrap().is_empty());
 
     send_child_update(
         &state,
@@ -1162,17 +1164,17 @@ async fn native_child_work_preserves_root_authority() {
     );
     assert!(!state.execution_started().await);
     assert!(drain(&mut stream).is_empty());
-    assert!(permission.observed.lock().unwrap().is_empty());
+    assert!(permission.requests.lock().unwrap().is_empty());
 
     assert_eq!(
         selected(child_fixture_permission(&state, "root").await).as_deref(),
         Some("allow")
     );
-    assert_eq!(permission.observed.lock().unwrap().len(), 1);
+    assert_eq!(permission.requests.lock().unwrap().len(), 1);
 }
 
 /// Deliver a session update with the native envelope's original session identity.
-async fn send_child_update(state: &AcpSessionState, session: &str, update: impl Serialize) {
+async fn send_child_update(state: &AcpCallbacks, session: &str, update: impl Serialize) {
     state
         .notification(
             "session/update",
@@ -1188,7 +1190,7 @@ async fn send_child_update(state: &AcpSessionState, session: &str, update: impl 
 
 /// Request a read with valid ACP options so session ownership determines whether it reaches policy.
 async fn child_fixture_permission(
-    state: &AcpSessionState,
+    state: &AcpCallbacks,
     session: &str,
 ) -> ClientReply {
     state

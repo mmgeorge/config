@@ -5,7 +5,7 @@ use forge_provider_api::usage::{
 };
 use forge_provider_runtime::error::now_ms;
 use copilot_sdk::rpc::{
-    AccountGetQuotaResult, AuthInfoType, SessionQuotaPlanTier, SessionQuotaProjection,
+    AccountGetQuotaResult, AuthInfoType, SessionQuotaPlanTier, SessionQuotaProjection as QuotaSnapshot,
 };
 use copilot_sdk::session::Session;
 use copilot_sdk::session_events::{
@@ -84,7 +84,7 @@ pub(super) async fn token_credits(
     client: &copilot_sdk::Client,
     session_id: &str,
 ) -> Result<Option<[f64; 2]>, ProviderError> {
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
     use copilot_sdk::rpc::EventsReadResult;
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -97,7 +97,7 @@ pub(super) async fn token_credits(
     }
 
     let failure =
-        || super::error::native_failure(ProviderOperation::UsageRead, ProviderFailureKind::Runtime);
+        || super::error::native_failure(ProviderOperation::UsageRead, ProviderErrorKind::Runtime);
     let mut cursor = None;
     let mut seen = std::collections::HashSet::new();
     let mut total = [0.0; 2];
@@ -211,32 +211,32 @@ pub(super) async fn read(session: &Session) -> Result<Option<ProviderUsage>, Pro
             metrics.get_metrics(),
         )),
     );
-    let (projection, usage) = quota?;
+    let (quota, usage) = quota?;
     let metrics = metrics.ok().and_then(Result::ok);
     Ok(attach_session_usage(
         usage,
-        projection.as_ref(),
+        quota.as_ref(),
         metrics.as_ref(),
     ))
 }
 
 async fn read_quota(
     session: &Session,
-) -> Result<(Option<SessionQuotaProjection>, Option<ProviderUsage>), ProviderError> {
-    let quota = session.rpc().quota();
-    let projection = super::operation::wait(crate::transport::request::typed(
+) -> Result<(Option<QuotaSnapshot>, Option<ProviderUsage>), ProviderError> {
+    let quota_client = session.rpc().quota();
+    let quota = super::operation::wait(crate::transport::request::typed(
         "session.quota.refresh",
-        quota.refresh(),
+        quota_client.refresh(),
     ))
     .await;
-    let projection = projection?.ok();
-    let mut usage = decode_copilot_usage(projection.as_ref(), None);
+    let quota = quota?.ok();
+    let mut usage = decode_copilot_usage(quota.as_ref(), None);
     if usage.as_ref().is_none_or(|usage| usage.groups.is_empty()) {
         super::operation::check()?;
         let fallback = super::operation::wait(account_quota(session)).await?;
-        usage = decode_copilot_usage(projection.as_ref(), fallback.as_ref());
+        usage = decode_copilot_usage(quota.as_ref(), fallback.as_ref());
     }
-    Ok((projection, usage))
+    Ok((quota, usage))
 }
 
 async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
@@ -298,11 +298,11 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
 }
 
 fn decode_copilot_usage(
-    projection: Option<&SessionQuotaProjection>,
+    quota: Option<&QuotaSnapshot>,
     fallback: Option<&AccountGetQuotaResult>,
 ) -> Option<ProviderUsage> {
     let mut windows = BTreeMap::new();
-    let plan = projection.and_then(|quota| {
+    let plan = quota.and_then(|quota| {
         let mut provider_ids = quota
             .provider_quotas
             .iter()
@@ -383,12 +383,12 @@ fn decode_copilot_usage(
         plan_name(&quota.plan_tier).map(str::to_owned)
     });
     let mut source = UsageSource::Queried;
-    let mut observed_at = Some(now_ms() / 1000);
+    let mut reported_at = Some(now_ms() / 1000);
     if windows.is_empty()
         && let Some(fallback) = fallback.filter(|fallback| !fallback.quota_snapshots.is_empty())
     {
         source = UsageSource::Cached;
-        observed_at = None;
+        reported_at = None;
         for (id, snapshot) in &fallback.quota_snapshots {
             let budget = ProviderQuotaBudgetMetadata {
                 consumed: snapshot.used_requests as f64,
@@ -403,7 +403,7 @@ fn decode_copilot_usage(
                 unlimited: snapshot.is_unlimited_entitlement || snapshot.entitlement_requests == -1,
                 usage_allowed_when_exhausted: snapshot.usage_allowed_with_exhausted_quota,
             };
-            let unit = snapshot_unit(id, projection.is_some_and(|quota| quota.is_tbb_user));
+            let unit = snapshot_unit(id, quota.is_some_and(|quota| quota.is_tbb_user));
             let mut window = budget_window(id, unit, &budget, None);
             if let Some(balance) = &mut window.balance {
                 balance.used = u64::try_from(snapshot.used_requests)
@@ -442,7 +442,7 @@ fn decode_copilot_usage(
             windows: windows
                 .into_values()
                 .map(|mut window| {
-                    window.observed_at = observed_at;
+                    window.reported_at = reported_at;
                     window
                 })
                 .collect(),
@@ -452,7 +452,7 @@ fn decode_copilot_usage(
         plan,
         session_usage: Vec::new(),
         source,
-        observed_at,
+        reported_at,
         groups,
         earned_resets: None,
     })
@@ -460,7 +460,7 @@ fn decode_copilot_usage(
 
 fn attach_session_usage(
     usage: Option<ProviderUsage>,
-    projection: Option<&SessionQuotaProjection>,
+    quota: Option<&QuotaSnapshot>,
     metrics: Option<&UsageGetMetricsResult>,
 ) -> Option<ProviderUsage> {
     let amount = metrics.and_then(|metrics| {
@@ -468,11 +468,11 @@ fn attach_session_usage(
             Some(AiCreditsStatus::Complete) => {
                 (metrics.total_nano_aiu? / 1e9, SessionUsageUnit::AiCredits)
             }
-            None if projection.is_some_and(|quota| quota.is_tbb_user) => (
+            None if quota.is_some_and(|quota| quota.is_tbb_user) => (
                 metrics.total_nano_aiu.filter(|amount| *amount > 0.0)? / 1e9,
                 SessionUsageUnit::AiCredits,
             ),
-            _ if projection
+            _ if quota
                 .is_some_and(|quota| !quota.is_tbb_user && quota.premium_requests_billable) =>
             {
                 (
@@ -486,7 +486,7 @@ fn attach_session_usage(
             amount: decimal(amount)?,
             unit,
             estimated: false,
-            observed_at: Some(now_ms() / 1000),
+            reported_at: Some(now_ms() / 1000),
         })
     });
     let Some(amount) = amount else {
@@ -546,7 +546,7 @@ fn budget_window(
         },
         resets_at,
         reset_estimated: resets_at.is_some() && budget.reset_estimated == Some(true),
-        observed_at: None,
+        reported_at: None,
         additional_usage: Some(AdditionalUsage {
             allowed: Some(budget.overage_allowed_when_exhausted),
             in_use: None,
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn usage_preserves_copilot_entitlement_units_and_reset_provenance() {
-        let quota = SessionQuotaProjection {
+        let quota = QuotaSnapshot {
             plan_tier: SessionQuotaPlanTier::Pro,
             is_tbb_user: true,
             provider_quotas: Some(vec![ProviderQuotaState {
@@ -652,7 +652,7 @@ mod tests {
                     },
                 ),
             ]),
-            ..SessionQuotaProjection::default()
+            ..QuotaSnapshot::default()
         };
         let usage = decode_copilot_usage(Some(&quota), None).unwrap();
         assert_eq!(usage.plan.as_deref(), Some("Copilot Pro"));
@@ -695,7 +695,7 @@ mod tests {
         };
         let usage = decode_copilot_usage(None, Some(&cached)).unwrap();
         assert_eq!(usage.source, UsageSource::Cached);
-        assert_eq!(usage.observed_at, None);
+        assert_eq!(usage.reported_at, None);
         let monthly = &usage.groups[0].windows[0];
         assert_eq!(monthly.resets_at, None);
         assert_eq!(monthly.balance.as_ref().unwrap().used.as_deref(), Some("0"));
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn usage_keeps_copilot_session_cost_separate_from_allowance() {
-        let quota = SessionQuotaProjection {
+        let quota = QuotaSnapshot {
             is_tbb_user: true,
             snapshots: HashMap::from([(
                 "premium_interactions".to_owned(),
@@ -713,7 +713,7 @@ mod tests {
                     ..SessionQuotaSnapshot::default()
                 },
             )]),
-            ..SessionQuotaProjection::default()
+            ..QuotaSnapshot::default()
         };
         let usage = decode_copilot_usage(Some(&quota), None);
         let mut metrics = UsageGetMetricsResult {
@@ -744,9 +744,9 @@ mod tests {
             usage
         );
 
-        let legacy = SessionQuotaProjection {
+        let legacy = QuotaSnapshot {
             premium_requests_billable: true,
-            ..SessionQuotaProjection::default()
+            ..QuotaSnapshot::default()
         };
         let reading = attach_session_usage(None, Some(&legacy), Some(&metrics)).unwrap();
         assert_eq!(reading.session_usage[0].amount, "1.5");

@@ -185,7 +185,8 @@ pub(crate) enum OutboundControl {
         cancel_queued: Option<bool>,
     },
     /// Remove the target user message and the suffix that follows it.
-    RewindConversation {
+    #[serde(rename = "rewind_conversation")]
+    RewindThread {
         target_message_uuid: String,
         last_seen_user_message_uuid: String,
     },
@@ -219,7 +220,7 @@ impl OutboundControl {
         match self {
             Self::Initialize(_) => "initialize",
             Self::Interrupt { .. } => "interrupt",
-            Self::RewindConversation { .. } => "rewind_conversation",
+            Self::RewindThread { .. } => "rewind_conversation",
             Self::SetPermissionMode { .. } => "set_permission_mode",
             Self::SetModel { .. } => "set_model",
             Self::RenameSession { .. } => "rename_session",
@@ -250,14 +251,14 @@ pub(crate) struct McpStatusResponse {
 pub(crate) struct McpServerObservation {
     pub name: String,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub config: Option<ObservedTransport>,
+    pub config: Option<ReportedTransport>,
     pub status: McpConnectionStatus,
     pub error: Option<forge_provider_runtime::error::McpError>,
     pub tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ObservedTransport {
+pub(crate) struct ReportedTransport {
     #[serde(rename = "type")]
     pub kind: Option<String>,
 }
@@ -511,7 +512,7 @@ pub(crate) enum HookEvent {
     },
 }
 
-/// Reject launches outside the foreground conversation's collection boundary.
+/// Reject launches outside the foreground thread's collection boundary.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct AgentInput {
     #[serde(default)]

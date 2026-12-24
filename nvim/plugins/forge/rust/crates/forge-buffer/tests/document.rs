@@ -5,7 +5,7 @@ use forge_buffer::block::{
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, TargetId};
 use forge_buffer::patch::{apply_reference, apply_snapshot_reference};
-use forge_buffer::region::{EmbeddedRegion, project_children};
+use forge_buffer::region::{EmbeddedRegion, apply_child_folds};
 use forge_buffer::sequence::SequenceEdit;
 use forge_buffer::text::BufferText;
 
@@ -77,7 +77,7 @@ fn embedded_diff_gaps_follow_their_gutters() -> Result<(), forge_buffer::Contrac
         collapse_children: false,
         expand_children: false,
     });
-    project_children(&mut embedded, |_| None)?;
+    apply_child_folds(&mut embedded, |_| None)?;
     embedded.validate()?;
     assert_eq!(embedded.metadata.gaps[0].id, "pair:both");
     assert_eq!(embedded.metadata.gaps[0].row, 2);
@@ -208,7 +208,7 @@ fn document_patches_match_reference_across_insert_delete_move_and_metadata() {
 }
 
 #[test]
-fn local_edits_publish_only_affected_blocks_and_preserve_replica_coordinates() {
+fn local_edits_publish_only_affected_blocks_and_keep_row_positions() {
     let mut document = BufferDocument::new(
         DocumentId("large".into()),
         (0..20_000)

@@ -2,6 +2,7 @@
 
 use forge_plan::*;
 pub mod design_review;
+pub mod feedback;
 pub mod implementation_report;
 mod reference_context;
 mod reference_index;
@@ -14,7 +15,7 @@ pub mod review_document;
 mod review_file_layout;
 pub mod review_files;
 mod review_input;
-mod review_projection;
+mod review_blocks;
 pub mod review_source;
 mod review_symbols;
 pub mod revision;
@@ -30,23 +31,18 @@ pub use workspace_definition::{DefinitionLocation, WorkspaceDefinition};
 #[cfg(test)]
 mod fixture;
 
-/// Project the default review of a validated authoring fixture at a specific width.
+/// Render the default review of a validated authoring fixture at a specific width.
 #[cfg(feature = "test-fixtures")]
-pub fn project_fixture(
+pub fn render_fixture(
     document: &PlanDocument,
     width: &forge_buffer::width::WidthProfile,
 ) -> crate::error::Result<(
     Vec<forge_buffer::block::BufferBlock>,
     std::collections::HashMap<forge_buffer::identity::TargetId, PlanNavigationAnchor>,
 )> {
-    design_review::project(
+    design_review::render_blocks(
         document,
         width,
-        design_review::ReviewAnnotationView {
-            annotation: &[],
-            revision: &Default::default(),
-            focused: None,
-        },
         &Default::default(),
         None,
         design_review::ReviewSelection {

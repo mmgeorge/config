@@ -1,32 +1,34 @@
+use super::{authorize, plan_version_message, require_editable_plan};
 use crate::session::planning::WorkspaceDesign;
 use crate::session::planning::resolution_deadline::{LIMIT, ResolutionDeadline};
 use crate::session::planning::{PlanState, render_plan, validate_workspace_references};
-use crate::session::tools::error::ToolContext;
-use crate::session::tools::runtime::ControlEffect;
-pub(super) use forge_tools::plan::SUBMIT as NAME;
+use crate::session::provider::PlanSubmitRequest;
+use crate::session::tools::error::{self, ToolContext};
+use crate::session::tools::invocation::decode_arguments;
+use crate::session::tools::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 use forge_tools::plan::Submit;
 
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
-    runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
-    invocation: crate::session::tools::ControlToolInvocation,
-) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
-    let submission = crate::session::tools::invocation::decode_arguments(&invocation)?;
+    runtime: &mut ControlToolRuntime,
+    invocation: ControlToolInvocation,
+) -> ToolResult<ControlToolResult> {
+    let submission = decode_arguments(&invocation)?;
     let deadline = ResolutionDeadline::new(LIMIT);
     submit(runtime, submission, deadline).await
 }
 
 async fn submit(
-    runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
+    runtime: &mut ControlToolRuntime,
     submission: Submit,
     deadline: ResolutionDeadline,
-) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
-    runtime.require_editable_plan()?;
+) -> ToolResult<ControlToolResult> {
+    require_editable_plan(&runtime.context)?;
     if let Some(authoring) = runtime.context.plan_authoring.clone() {
         let capture = authoring.clone();
         let (original, mut document) = deadline.process(move || capture.snapshot()).await?;
-        runtime.plan_document = Some(document.clone());
-        crate::session::tools::error::ensure!(
+        runtime.context.plan_document = Some(document.clone());
+        error::ensure!(
             document.plan_id == submission.plan_id,
             "submitted plan id does not match the active plan"
         );
@@ -67,7 +69,7 @@ async fn submit(
             let response = execution
                 .send(
                     scope,
-                    crate::session::planning::execution::ExecutionOperation::Submit {
+                    crate::session::plan_execution::ExecutionOperation::Submit {
                         baseline: Box::new(original),
                         document: Box::new(document),
                         reason: reason.to_owned(),
@@ -86,10 +88,7 @@ async fn submit(
             } else {
                 format!("Submitted revision {} for review. End this turn.", revision)
             };
-            return Ok(crate::session::tools::ControlToolResult {
-                effect: None,
-                message,
-            });
+            return Ok(ControlToolResult::text(message));
         }
         let validation = deadline
             .wait(
@@ -110,7 +109,7 @@ async fn submit(
                 let crate::HarnessError::PlanError(plan) = error.kind() else {
                     return Err(error.into());
                 };
-                let forge_plan::PlanError::CapturedSourceChanged(stale) = plan.kind() else {
+                let forge_plan::PlanError::SourceChangedError(stale) = plan.kind() else {
                     return Err(error.into());
                 };
                 return refresh_baselines(
@@ -127,18 +126,17 @@ async fn submit(
         document.design = Some(validated.into_design());
         document.validate_for_submission()?;
         let snapshot = authoring.snapshot_save(&document)?;
-        let effect = submission_effect(submission, original.version, Some(snapshot), deadline)?;
-        runtime.plan_document = Some(document);
+        let request = submission_request(submission, original.version, Some(snapshot), deadline)?;
+        runtime.context.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
-        return Ok(crate::session::tools::ControlToolResult {
-            effect: Some(effect),
-            message: format!(
+        return Ok(ControlToolResult::plan_submission(
+            format!(
                 "Submitted revision {} for review. End this turn.{}",
                 runtime
                     .context
-                    .task_controller
+                    .tasks
                     .as_ref()
-                    .and_then(|controller| controller.current().ok().flatten())
+                    .and_then(|tasks| tasks.current().ok().flatten())
                     .and_then(|task| match &task.workflow {
                         crate::session::tasks::WorkflowSnapshot::Plan { plan } =>
                             Some(plan.artifact.model_revision + 1),
@@ -151,13 +149,15 @@ async fn submit(
                     format!("\n{}", warnings.join("\n"))
                 }
             ),
-        });
+            request,
+        ));
     }
     crate::session::tools::error::ensure!(
         runtime.context.execution.is_none(),
         "Implement has no authorized amendment directory"
     );
     let document = runtime
+        .context
         .plan_document
         .as_ref()
         .context("plan submit has no active canonical document")?;
@@ -190,20 +190,18 @@ async fn submit(
         let mut submitted = document.clone();
         submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
-        let effect = submission_effect(submission, document.version, None, deadline)?;
-        runtime.plan_document = Some(submitted);
+        let request = submission_request(submission, document.version, None, deadline)?;
+        runtime.context.plan_document = Some(submitted);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
-        let mut message = runtime.plan_version_message("Declaration design submitted for review");
+        let mut message =
+            plan_version_message(&runtime.context, "Declaration design submitted for review");
         if !warnings.is_empty() {
             message.push_str(&format!(
                 "\nSubmission warnings do not block review:\n{}",
                 warnings.join("\n")
             ));
         }
-        return Ok(crate::session::tools::ControlToolResult {
-            effect: Some(effect),
-            message,
-        });
+        return Ok(ControlToolResult::plan_submission(message, request));
     }
     document.validate_for_submission()?;
     let workspace_root = runtime
@@ -213,40 +211,37 @@ async fn submit(
         .context("plan submission has no workspace root")?;
     validate_workspace_references(document, workspace_root)?;
     render_plan(document)?;
-    let effect = submission_effect(submission, document.version, None, deadline)?;
-    runtime.plan_document = Some(document.clone());
+    let request = submission_request(submission, document.version, None, deadline)?;
     runtime.context.plan_state = Some(PlanState::AwaitingReview);
-    Ok(crate::session::tools::ControlToolResult {
-        effect: Some(effect),
-        message: runtime.plan_version_message("Plan passed canonical submission validation"),
-    })
+    Ok(ControlToolResult::plan_submission(
+        plan_version_message(&runtime.context, "Plan passed canonical submission validation"),
+        request,
+    ))
 }
 
-fn submission_effect(
+fn submission_request(
     submission: Submit,
     expected_version: u64,
     authoring_snapshot: Option<String>,
     deadline: ResolutionDeadline,
-) -> crate::session::tools::ToolResult<ControlEffect> {
-    Ok(ControlEffect::PlanSubmission(
-        crate::session::provider::PlanSubmitRequest {
-            plan_id: submission.plan_id,
-            reason: submission.reason,
-            expected_version,
-            authoring_snapshot,
-            resolution_remaining: Some(deadline.remaining()?),
-        },
-    ))
+) -> ToolResult<PlanSubmitRequest> {
+    Ok(PlanSubmitRequest {
+        plan_id: submission.plan_id,
+        reason: submission.reason,
+        expected_version,
+        authoring_snapshot,
+        resolution_remaining: Some(deadline.remaining()?),
+    })
 }
 
 /// Refresh stale baselines and return differences to the planner before publishing a revision.
 async fn refresh_baselines(
-    runtime: &crate::session::tools::runtime::ControlToolRuntime,
+    runtime: &ControlToolRuntime,
     authoring: crate::session::planning::PlanAuthoringScope,
     document: crate::session::planning::PlanDocument,
     paths: Vec<String>,
     deadline: ResolutionDeadline,
-) -> crate::session::tools::ToolResult<crate::session::tools::ControlToolResult> {
+) -> ToolResult<ControlToolResult> {
     let targets = paths
         .iter()
         .map(|path| {
@@ -256,7 +251,7 @@ async fn refresh_baselines(
         })
         .collect::<crate::error::Result<Vec<_>>>()?;
     let remaining = deadline.remaining()?;
-    super::capture::authorize(
+    authorize(
         runtime,
         None,
         targets,
@@ -278,8 +273,8 @@ async fn refresh_baselines(
         "The workspace changed again during submission and the captured sources now match. Call plan_submit again.".into()
     } else {
         let publish = || deadline.scope(|| authoring.baseline_refresh(&document, &changes));
-        if let Some(authority) = runtime.context.task_authority() {
-            authority.commit(publish)?;
+        if let Some(callback_permit) = runtime.context.callback_permit() {
+            callback_permit.while_current(publish)?;
         } else {
             publish()?;
         }
@@ -288,10 +283,7 @@ async fn refresh_baselines(
             changes.report
         )
     };
-    Ok(crate::session::tools::ControlToolResult {
-        effect: None,
-        message,
-    })
+    Ok(ControlToolResult::text(message))
 }
 
 /// Print one line per file and warning message, so a file with many unchecked dependency

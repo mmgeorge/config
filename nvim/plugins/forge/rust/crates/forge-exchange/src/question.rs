@@ -16,10 +16,10 @@ pub enum QuestionRequirement {
     Required,
 }
 
-/// Select whether an answer resumes a waiting tool or enters the input journal.
+/// Choose whether an answer resumes a waiting tool or joins the input queue.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum QuestionDelivery {
+pub enum AnswerRoute {
     #[default]
     Message,
     ToolResult,
@@ -75,7 +75,7 @@ pub enum QuestionResolution {
     },
 }
 
-/// Preserve an attributed discussion item and its delivery identity.
+/// Preserve a discussion item and its reply link.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionMessage {
     pub id: String,
@@ -93,8 +93,8 @@ pub struct QuestionRecord {
     pub phase: Option<crate::task::TaskPhase>,
     pub requirement: QuestionRequirement,
     /// Answer destination chosen when the question was created.
-    #[serde(default)]
-    pub delivery: QuestionDelivery,
+    #[serde(default, rename = "delivery")]
+    pub answer_route: AnswerRoute,
     pub content: QuestionContent,
     pub previous: Vec<QuestionContent>,
     pub resolution: QuestionResolution,
@@ -164,7 +164,7 @@ impl QuestionSnapshot {
         self.questions.iter().any(|question| {
             question.exchange_id == exchange_id
                 && question.requirement == QuestionRequirement::Required
-                && question.delivery == QuestionDelivery::Message
+                && question.answer_route == AnswerRoute::Message
         })
     }
 
@@ -176,7 +176,7 @@ impl QuestionSnapshot {
     }
 }
 
-/// Format the exact authored answer for delivery and historical display.
+/// Format the exact authored answer for provider input and historical display.
 pub fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
     match answer {
         QuestionAnswer::Selected {

@@ -86,8 +86,8 @@ pub(crate) fn source_destination(
     let Some(file) = worktree else {
         return staged.map_or(End, |file| changed_destination(file, line));
     };
-    let Some(analysis) = file.projection.analysis() else {
-        return match file.projection.state() {
+    let Some(analysis) = file.source_state.analysis() else {
+        return match file.source_state.state() {
             BodyState::Deferred | BodyState::Loading => Demand(file.id),
             _ => End,
         };
@@ -110,7 +110,7 @@ pub(crate) fn source_destination(
 fn changed_destination(file: &FileTarget, line: usize) -> SourceDestination {
     use SourceDestination::{Demand, End, Row};
 
-    if let Some(analysis) = file.projection.analysis()
+    if let Some(analysis) = file.source_state.analysis()
         && !analysis
             .hunks()
             .iter()
@@ -133,7 +133,7 @@ fn changed_destination(file: &FileTarget, line: usize) -> SourceDestination {
             target: None,
         });
     }
-    match file.projection.state() {
+    match file.source_state.state() {
         BodyState::Deferred | BodyState::Loading | BodyState::Partial => Demand(file.id),
         BodyState::Ready | BodyState::Unavailable(_) | BodyState::Failed(_) => End,
     }
@@ -179,7 +179,7 @@ pub(crate) fn destination(
         let file = &document.file[target];
         let same = origin_file.as_ref() == Some(target);
         let incomplete = matches!(
-            file.projection.state(),
+            file.source_state.state(),
             BodyState::Deferred | BodyState::Loading | BodyState::Partial
         );
         let origin_body = if same {

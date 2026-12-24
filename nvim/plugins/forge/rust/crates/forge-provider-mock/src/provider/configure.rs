@@ -29,14 +29,13 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::ThreadConfigure);
                     Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => {
-                                cleanup.close_binding(&cleanup_binding).await
-                            }
+                        if needs_cleanup {
+                            cleanup.close_binding(&cleanup_binding).await
+                        } else {
+                            Ok(())
                         }
                     })
                 },
@@ -58,7 +57,7 @@ impl MockProvider {
         if session.active.lock().await.is_some() {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
         validate_model_selection(&configuration.model)?;
@@ -68,10 +67,10 @@ impl MockProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
-        operation.dispatch(ProviderOperation::ThreadConfigure)?;
+        operation.start(ProviderOperation::ThreadConfigure)?;
         *session.model.lock().await = configuration.model.clone();
         *session.access.lock().await = configuration.access.clone();
         *session.approval.lock().await = configuration.approval;
@@ -93,7 +92,7 @@ pub(super) fn validate_model_selection(
     model
         .service_tier
         .validate(&descriptor.capability)
-        .map_err(|_| capability::UnsupportedCapability(capability::ProviderFeature::ServiceTier))?;
+        .map_err(|_| capability::UnsupportedCapabilityError(capability::ProviderFeature::ServiceTier))?;
     if model
         .model
         .as_deref()
@@ -101,7 +100,7 @@ pub(super) fn validate_model_selection(
     {
         return Err(failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ));
     }
     if model
@@ -109,15 +108,15 @@ pub(super) fn validate_model_selection(
         .as_deref()
         .is_some_and(|window| window != "default")
     {
-        return Err(capability::UnsupportedCapability(
+        return Err(capability::UnsupportedCapabilityError(
             capability::ProviderFeature::ContextWindowSelection,
         )
         .into());
     }
-    if let generation::ReasoningSelection::Level(level) = &model.reasoning
+    if let ReasoningSelection::Level(level) = &model.reasoning
         && !["low", "medium", "high"].contains(&level.as_str())
     {
-        return Err(capability::UnsupportedCapability(
+        return Err(capability::UnsupportedCapabilityError(
             capability::ProviderFeature::EffortSelection,
         )
         .into());

@@ -2,7 +2,6 @@
 targets: ["claudecode", "copilotcli", "antigravity-cli"]
 globs:
   - 'nvim/plugins/forge/rust/crates/forge-harness*/**/*'
-  - 'nvim/plugins/forge/rust/crates/forge-timeline/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-history/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-transcript/**/*'
   - 'nvim/plugins/forge/rust/crates/forge-exchange/**/*'

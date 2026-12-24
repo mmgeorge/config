@@ -1,16 +1,19 @@
-use forge_harness::session::updates::{
-    SessionEventKind, SessionEventRecord, TimelineEntry, TimelineOwner,
-    stream::{TimelineOperation, TimelineStream},
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    width::WidthProfile,
 };
+use forge_harness::error::{Context, Result};
+use forge_harness::session::phase::{SessionPhase, WorkflowActivity};
+use forge_harness::session::timeline::{SessionTimeline, StatusState};
 
 /// Keep same-run progress through handoff without lending it to another run.
 #[test]
 fn check_tree_survives_handoff_until_successor_starts() {
     use forge_harness::session::checks::{CheckActivity, CheckCommandActivity, CheckState};
     let status = |run: &str, first: CheckState, second: CheckState| {
-        forge_harness::session::updates::StatusState {
+        forge_harness::session::timeline::StatusState {
             id: "session:status".into(),
-            status: forge_harness::session::state_machine::SessionPhase::Idle,
+            status: forge_harness::session::phase::SessionPhase::Idle,
             status_thoughts: false,
             agents: Vec::new(),
             checks: Some(
@@ -39,7 +42,7 @@ fn check_tree_survives_handoff_until_successor_starts() {
             ),
         }
     };
-    let mut stream = TimelineStream::new("session".into());
+    let mut stream = SessionTimeline::new("session".into());
     stream
         .initialize_with_status(
             Vec::new(),
@@ -52,7 +55,7 @@ fn check_tree_survives_handoff_until_successor_starts() {
         .unwrap();
     assert!(
         stream
-            .reconcile_with_status(
+            .reconcile(
                 Vec::new(),
                 Some(status("first-run", CheckState::Passed, CheckState::Pending)),
             )
@@ -60,7 +63,7 @@ fn check_tree_survives_handoff_until_successor_starts() {
             .is_empty()
     );
     let patch = stream
-        .reconcile_with_status(
+        .reconcile(
             Vec::new(),
             Some(status("first-run", CheckState::Passed, CheckState::Running)),
         )
@@ -68,79 +71,122 @@ fn check_tree_survives_handoff_until_successor_starts() {
     assert!(!patch.is_empty());
     let second = status("second-run", CheckState::Pending, CheckState::Pending);
     let patch = stream
-        .reconcile_with_status(Vec::new(), Some(second.clone()))
+        .reconcile(Vec::new(), Some(second))
         .unwrap();
     assert!(!patch.is_empty());
-    assert!(stream.entry_list().is_empty());
-    let expected = second.checks;
-    let patch_reconciled = stream.reconcile(Vec::new()).unwrap();
-    assert!(patch_reconciled.is_empty());
-    let _ = expected;
+    assert!(stream.entries().is_empty());
+    assert!(stream.reconcile(Vec::new(), None).unwrap().is_empty());
 }
 
 #[test]
-fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements() {
-    let entry = |id: &str, name: &str| TimelineEntry::SessionEvent {
-        id: id.into(),
-        created_at_ms: 0,
-        event: SessionEventRecord {
-            id: id.into(),
-            session_id: "session".into(),
-            owner: TimelineOwner::session("session"),
-            created_at_ms: 0,
-            detail: SessionEventKind::Renamed { name: name.into() },
-        },
-    };
-    let original = vec![
-        entry("first", "original"),
-        entry("removed", "removed"),
-        entry("last", "last"),
-        entry("other", "other"),
+fn running_checks_publish_editor_clocks_without_scheduling_a_redraw() -> Result<()> {
+    use forge_harness::session::checks::{CheckActivity, CheckCommandActivity, CheckState};
+
+    let commands = [
+        ("Type check", CheckState::Passed, 0, Some(400)),
+        ("ESLint", CheckState::Running, 500, None),
     ];
-    let mut replica = original.clone();
-    let mut stream = TimelineStream::new("session".into());
-    stream.initialize(original).unwrap();
-    let next = vec![
-        entry("other", "other"),
-        entry("last", "last"),
-        entry("first", "changed"),
-        entry("new", "new"),
-    ];
-    let patch = stream.reconcile(next.clone()).unwrap();
-    let published = |id: &str| {
-        stream
-            .entry_list()
-            .iter()
-            .find(|entry| entry.id() == id)
-            .unwrap()
-            .clone()
+    let mut timeline = SessionTimeline::new("session".into());
+    timeline.initialize_with_status(
+        Vec::new(),
+        Some(StatusState {
+            id: "session:status".into(),
+            status: SessionPhase::Idle,
+            status_thoughts: false,
+            agents: Vec::new(),
+            checks: Some(
+                CheckActivity {
+                    run_id: "run".into(),
+                    duration_ms: 400,
+                    started_at_ms: Some(500),
+                    completed_count: 1,
+                    total_count: 2,
+                    command_list: commands
+                        .into_iter()
+                        .map(|(title, state, started_at_ms, completed_at_ms)| CheckCommandActivity {
+                            file: None,
+                            title: title.into(),
+                            filter: None,
+                            selection: None,
+                            started_at_ms: Some(started_at_ms),
+                            completed_at_ms,
+                            state,
+                            output_line: None,
+                            progress: None,
+                        })
+                        .collect(),
+                }
+                .into(),
+            ),
+        }),
+    )?;
+    let document = DocumentId("check-labels".into());
+    let opened = timeline.open(
+        document.clone(),
+        ViewId("check-view".into()),
+        WidthProfile::default(),
+    )?;
+    let status = opened.status.block.first().context("missing check status")?;
+    let rows = status.text.wire_rows();
+    assert_eq!(rows[0], "Working · 1/2 checks finished");
+    let command_row = rows
+        .iter()
+        .position(|row| row.trim() == "└ ⠋ ESLint")
+        .context("missing running check")?;
+    let [summary, command] = status.metadata.clocks.as_slice() else {
+        panic!("expected clocks for the check summary and the running command");
     };
-    for operation in patch.operation {
-        match operation {
-            TimelineOperation::Remove { index, .. } => {
-                replica.remove(index);
-            }
-            TimelineOperation::Insert { index, entry } => {
-                replica.insert(index, published(&entry.id))
-            }
-            TimelineOperation::Replace { index, entry } => replica[index] = published(&entry.id),
-            _ => panic!("reconciliation emitted a streaming operation"),
-        }
-    }
-    let renames = |entries: &[TimelineEntry]| {
-        entries
-            .iter()
-            .map(|entry| {
-                let TimelineEntry::SessionEvent { id, event, .. } = entry else {
-                    panic!("reconciliation changed the event kind")
-                };
-                let SessionEventKind::Renamed { name } = &event.detail else {
-                    panic!("reconciliation replaced a rename with another action")
-                };
-                (id.clone(), name.clone())
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(renames(&replica), renames(&next));
-    assert!(stream.reconcile(next).unwrap().is_empty());
+    assert_eq!(summary.row, 0);
+    assert_eq!(summary.column, "Working".len());
+    assert_eq!(summary.started_at_ms, Some(500));
+    assert_eq!(summary.base_elapsed_ms, 400);
+    assert_eq!(command.row, command_row);
+    assert_eq!(command.started_at_ms, Some(500));
+    assert_eq!(opened.activity_due_in_ms, None);
+
+    let synced = timeline.sync(&document, opened.transcript.revision)?;
+    assert!(synced.status.is_none());
+    assert!(synced.patch.is_empty());
+    assert_eq!(synced.activity_due_in_ms, None);
+    Ok(())
+}
+
+#[test]
+fn sync_sends_changed_status_once_after_rejecting_a_future_revision() -> Result<()> {
+    let mut timeline = SessionTimeline::new("session".into());
+    timeline.initialize_with_status(
+        Vec::new(),
+        Some(StatusState {
+            id: "session:status".into(),
+            status: SessionPhase::Working {
+                started_at_ms: Some(1_000),
+                duration_ms: 0,
+                activity: WorkflowActivity::Working,
+                reasoning_summary: None,
+                running_tool: None,
+                execution: None,
+            },
+            status_thoughts: false,
+            agents: Vec::new(),
+            checks: None,
+        }),
+    )?;
+    let document = DocumentId("status-sync".into());
+    let opened = timeline.open(
+        document.clone(),
+        ViewId("status-view".into()),
+        WidthProfile::default(),
+    )?;
+    let revision = opened.transcript.revision;
+    assert!(timeline.sync(&document, revision)?.status.is_none());
+
+    timeline.update_live(None, SessionPhase::Idle, false)?;
+    assert!(timeline.sync(&document, revision.next()?).is_err());
+    let status = timeline
+        .sync(&document, revision)?
+        .status
+        .context("invalid sync discarded the changed status")?;
+    assert!(status.revision > opened.status.revision);
+    assert!(timeline.sync(&document, revision)?.status.is_none());
+    Ok(())
 }

@@ -1,6 +1,6 @@
 local M = {}
 
-M.completions = {
+M.suggestions = {
   { label = "/checks", detail = "Manage project checks, scopes, and run history" },
   { label = "/checks edit on", detail = "Enable check editing without sending a prompt" },
   { label = "/checks edit off", detail = "Disable check editing without sending a prompt" },
@@ -79,7 +79,7 @@ M.completions = {
 
 local fixed = {}
 local known = {}
-for _, item in ipairs(M.completions) do
+for _, item in ipairs(M.suggestions) do
   fixed[item.label] = true
   known[item.label:match("^%S+")] = true
 end
@@ -200,7 +200,7 @@ function M.parse(text)
     return invalid("Ask a question after /btw")
   elseif name == "/btw" or name == "/debug" or name == "/fork" or name == "/new" or name == "/rename" or name == "/r"
     or name == "/model" or name == "/effort" and not argument:find("%s") then
-    -- The dispatcher resolves provider-dependent values after parsing.
+    -- Resolve provider-dependent values when running the command.
   elseif not fixed[words] then
     local syntax = ({
       ["/checks"] = "Use /checks edit on or /checks edit off, then request check changes in chat.",

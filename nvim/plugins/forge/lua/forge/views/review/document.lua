@@ -5,14 +5,14 @@ local buffer = require("forge.buffer")
 local editable = require("forge.editable")
 local input = require("forge.input")
 local diff_view = require("forge.shared.diff_view")
-local effects = require("forge.effects")
+local editor_actions = require("forge.editor_actions")
 local log = require("forge.startup_log")
 local field_editor = require("github.field_editor")
 local description_markdown = require("forge.description_markdown")
 local document_window = require("github.document_window")
 local finish_close
-local dispatch_save
-local dispatch_lifecycle
+local send_save
+local send_review_action
 local load_actor
 local save_draft_from_composer
 ---@class ForgeReviewSave
@@ -25,7 +25,7 @@ local CACHE_LIMIT = 8
 -- Times a session is asked to correct a walkthrough the host rejected before the failure is reported.
 local WALKTHROUGH_REPAIR_LIMIT = 2
 
---- Take the host's committed draft as the only saved draft projection.
+--- Use the host's committed draft.
 --- A retained submission freezes draft edits and exposes `gB` recovery at once.
 ---@param state table
 ---@param draft ForgeReviewDraft?
@@ -36,7 +36,7 @@ local function adopt_draft(state, draft)
   if submission and submission.phase ~= "running" then
     state.submission_recovery = submission.operation_id
   end
-  require("forge.review_comments").project_drafts(state, draft)
+  require("forge.review_comments").redraw_draft_cards(state, draft)
 end
 
 ---@param state table
@@ -56,10 +56,10 @@ end
 local function request(state, operation, params, callback)
   local method = rpc.method_name(operation)
   local client = require("forge.client")
-  local dispatch_generation = client.host_get_generation()
+  local sending_generation = client.host_get_generation()
   -- An open on a cold client has no host until transport admission.
   if operation == rpc.github.review_document_open and not client.host_is_accepting() then
-    dispatch_generation = nil
+    sending_generation = nil
   end
   local started = vim.uv.hrtime()
   log.write("pr.request", { load_id = state.load_id, document = state.document, method = method })
@@ -67,7 +67,7 @@ local function request(state, operation, params, callback)
   local function receive(result, failure)
     if delivered then return end
     delivered = true
-    local generation = dispatch_generation or client.host_get_generation()
+    local generation = sending_generation or client.host_get_generation()
     local received = vim.uv.hrtime()
     local function deliver()
       log.write("pr.response", { load_id = state.load_id, document = state.document, method = method,
@@ -76,7 +76,7 @@ local function request(state, operation, params, callback)
       if generation ~= client.host_get_generation() then
         if state.generation and state.generation ~= generation then return end
         state.host_lost = true
-        callback(nil, "Review host changed before response delivery. Local drafts remain in this buffer.")
+        callback(nil, "Review host changed before review_reply. Local drafts remain in this buffer.")
         return
       end
       local current = state.active and (state.shown or not state.is_current or state.is_current())
@@ -128,12 +128,12 @@ local function watch_diff_redraw(state)
     { path = pending.path, commit = pending.commit, load_id = state.load_id })
 end
 
-local function defer_projection(state)
+local function request_snapshot(state)
   state.snapshot_required = true
   state.refresh_pending = true
 end
 
---- Apply a host delivery's patches through the renderer that owns the visible buffer.
+--- Apply a host response's patches through the renderer that owns the visible buffer.
 ---@param state table
 ---@param patch table[]
 ---@param inline_anchor? table<string, ForgeReviewCommentAnchor>
@@ -150,7 +150,7 @@ local function apply_patches(state, patch, inline_anchor)
       failed(state, applied.reason or applied.kind)
       return false
     end
-    if applied.kind == "Deferred" then defer_projection(state) end
+    if applied.kind == "Deferred" then request_snapshot(state) end
   end
   return true
 end
@@ -172,7 +172,7 @@ end
 --- Draw the walkthrough's cards and title bar status after either changed.
 ---@param state table
 local function draw_walkthrough(state)
-  if state.local_comment_view then state.replica.project_source() end
+  if state.local_comment_view then state.replica.refresh_source_view() end
   if state.commands then state.commands.refresh() end
 end
 
@@ -261,16 +261,16 @@ local function settled(state)
   if publication_unavailable(state) then return end
   local pending = state.pending_operation
   if pending then
-    if pending.kind == "save" then dispatch_save(state)
+    if pending.kind == "save" then send_save(state)
     elseif pending.kind == "comment" then M.comment(state)
-    elseif pending.kind == "lifecycle" then dispatch_lifecycle(state) end
+    elseif pending.kind == "lifecycle" then send_review_action(state) end
     return
   end
   if not state.replica or state.rendering or state.resizing or state.action_running
     or not state.local_comment_view and editable.suspend_generated_text(state.replica.editable) then return end
-  if state.effect_pending and state.replica.status == "Applied" then
-    effects.apply(state.replica, state.view, state.effect_pending)
-    state.effect_pending = nil
+  if state.pending_editor_action and state.replica.status == "Applied" then
+    editor_actions.apply(state.replica, state.view, state.pending_editor_action)
+    state.pending_editor_action = nil
   end
   if state.closing then finish_close(state)
   elseif state.refresh_pending then M.refresh(state)
@@ -380,8 +380,8 @@ function M.sync_dirty(state)
   vim.bo[replica.buffer].modified = dirty
 end
 
-local function attach_comments(state, delivery, recovery)
-  require("forge.review_comments").attach(state, delivery, recovery, function()
+local function attach_comments(state, review_reply, recovery)
+  require("forge.review_comments").attach(state, review_reply, recovery, function()
     M.sync_editing(state)
     M.sync_dirty(state)
   end)
@@ -394,12 +394,12 @@ local function edit_published_comment(state, comment)
   end)
 end
 
----Attach projected rows before resolving the physical description range.
+---Lay out the display rows before resolving the physical description range.
 ---@param state table
----@param delivery ForgeGithubReviewMaterialization
-function M.present(state, delivery)
-  if delivery.comment and not state.local_comment_view then
-    attach_comments(state, delivery)
+---@param review_reply ForgeGithubReviewMaterialization
+function M.present(state, review_reply)
+  if review_reply.comment and not state.local_comment_view then
+    attach_comments(state, review_reply)
   end
   M.sync_markdown(state)
 end
@@ -434,10 +434,10 @@ function M.refresh(state, callback)
   local save_generation = state.save_generation
   local overview = state.overview_requested
   local width = require("forge.width").capture(vim.api.nvim_win_is_valid(state.window) and state.window or vim.api.nvim_get_current_win())
-  request(state, rpc.github.review_document_render, { document = state.document, width = width, overview = overview or nil }, function(delivery, failure)
+  request(state, rpc.github.review_document_render, { document = state.document, width = width, overview = overview or nil }, function(review_reply, failure)
     local apply_started = vim.uv.hrtime()
     state.rendering = false
-    if failure or type(delivery) ~= "table" then
+    if failure or type(review_reply) ~= "table" then
       if not state.refresh_pending then
         failed(state, failure or "Missing native review presentation")
         finish_refresh(state, false)
@@ -445,19 +445,19 @@ function M.refresh(state, callback)
       settled(state)
       return
     end
-    if delivery.field and save_generation == state.save_generation then state.fields = delivery.field end
-    local walkthrough_changed = adopt_walkthrough(state, delivery.walkthrough)
+    if review_reply.field and save_generation == state.save_generation then state.fields = review_reply.field end
+    local walkthrough_changed = adopt_walkthrough(state, review_reply.walkthrough)
     local attached = state.local_comment_view ~= nil
-    state.replica.source_projected = delivery.comment ~= nil or attached
+    state.replica.source_layout = review_reply.comment ~= nil or attached
     local applied
     if attached then
-      applied = require("forge.review_comments").apply_snapshot(state, delivery)
+      applied = require("forge.review_comments").apply_snapshot(state, review_reply)
       if applied.kind == "Applied" then state.snapshot_required = nil end
     elseif state.replica.revision == nil or state.snapshot_required then
-      applied = buffer.apply_snapshot(state.replica, delivery.snapshot)
+      applied = buffer.apply_snapshot(state.replica, review_reply.snapshot)
       if applied.kind == "Applied" then state.snapshot_required = nil end
-    elseif delivery.patch and delivery.patch ~= vim.NIL then applied = buffer.apply_patch(state.replica, delivery.patch)
-    elseif delivery.snapshot and delivery.snapshot.revision == state.replica.revision then
+    elseif review_reply.patch and review_reply.patch ~= vim.NIL then applied = buffer.apply_patch(state.replica, review_reply.patch)
+    elseif review_reply.snapshot and review_reply.snapshot.revision == state.replica.revision then
       applied = { kind = "Applied" }
     else
       failed(state, "Native review presentation has a missing revision")
@@ -475,17 +475,17 @@ function M.refresh(state, callback)
         finish_refresh(state, false)
         return
       end
-      defer_projection(state)
+      request_snapshot(state)
     end
-    if applied.kind == "Applied" and delivery.snapshot.revision == state.replica.revision then
+    if applied.kind == "Applied" and review_reply.snapshot.revision == state.replica.revision then
       if overview then state.overview_requested = nil end
-      local displayed = type(delivery.draft) == "table" and "batched" or "overview"
+      local displayed = type(review_reply.draft) == "table" and "batched" or "overview"
       if state.mode ~= displayed then
         state.mode = displayed
         if state.bind_commands then state.bind_commands() end
       end
     end
-    if applied.kind == "Applied" and delivery.diff_view then state.diff_view = delivery.diff_view if state.commands then state.commands.refresh() end end
+    if applied.kind == "Applied" and review_reply.diff_view then state.diff_view = review_reply.diff_view if state.commands then state.commands.refresh() end end
     if not state.shown and applied.kind == "Applied" then
       if not state.is_current() then
         finish_refresh(state, false)
@@ -494,7 +494,7 @@ function M.refresh(state, callback)
       end
       mount_editor(state)
     end
-    if applied.kind == "Applied" then M.present(state, delivery) end
+    if applied.kind == "Applied" then M.present(state, review_reply) end
     -- A snapshot the buffer already holds applies without a render, so a walkthrough that
     -- arrived with it would otherwise stay undrawn.
     if walkthrough_changed then draw_walkthrough(state) end
@@ -535,19 +535,19 @@ function M.resize(state)
   end
   state.resize_pending, state.resizing = false, view
   local width = require("forge.width").capture(view.window)
-  request(state, rpc.github.review_document_view_set, { document = state.document, view = view.id, width = width }, function(delivery, failure)
+  request(state, rpc.github.review_document_view_set, { document = state.document, view = view.id, width = width }, function(review_reply, failure)
     if state.resizing ~= view then return end
     state.resizing = false
     if failure then failed(state, failure) settled(state) return end
-    if type(delivery) == "table" and state.local_comment_view and delivery.snapshot then
-      local applied = require("forge.review_comments").apply_snapshot(state, delivery)
+    if type(review_reply) == "table" and state.local_comment_view and review_reply.snapshot then
+      local applied = require("forge.review_comments").apply_snapshot(state, review_reply)
       if applied.kind == "Applied" then state.snapshot_required = nil
-      elseif applied.kind == "Deferred" then defer_projection(state)
+      elseif applied.kind == "Deferred" then request_snapshot(state)
       else failed(state, applied.reason or applied.kind) end
-    elseif type(delivery) == "table" and delivery.patch and delivery.patch ~= vim.NIL then
-      local applied = buffer.apply_patch(state.replica, delivery.patch)
+    elseif type(review_reply) == "table" and review_reply.patch and review_reply.patch ~= vim.NIL then
+      local applied = buffer.apply_patch(state.replica, review_reply.patch)
       if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then failed(state, applied.reason or applied.kind) return end
-      if applied.kind == "Deferred" then defer_projection(state) end
+      if applied.kind == "Deferred" then request_snapshot(state) end
     end
     view.ready = true
     if state.view ~= view then settled(state) return end
@@ -557,10 +557,10 @@ function M.resize(state)
   end)
 end
 
----@param effect any
+---@param action any
 ---@return boolean
-local function is_compose_effect(effect)
-  return type(effect) == "table" and (effect.kind == "compose_comment" or effect.kind == "compose_reply")
+local function is_compose_action(action)
+  return type(action) == "table" and (action.kind == "compose_comment" or action.kind == "compose_reply")
 end
 
 --- Open the composer requested by an Overview action once Review has drawn. Overview never creates a draft.
@@ -581,12 +581,13 @@ local function open_pending_compose(state)
   end
 end
 
---- Carry out a compose effect from an input action. Overview enters Review first and opens the composer after the render.
+--- Open the composer requested by the host. Overview enters Review first and opens the composer after the render.
 ---@param state table
----@param delivery table
-local function open_compose_effect(state, delivery)
-  if delivery.effect.kind == "compose_reply" then
-    if type(delivery.comment) == "table" then M.focus_comment(state, delivery.comment, true) end
+---@param action ForgeGithubReviewEditorAction
+---@param comment ForgeGithubReviewCommentSnapshot?
+local function open_requested_composer(state, action, comment)
+  if action.kind == "compose_reply" then
+    if type(comment) == "table" then M.focus_comment(state, comment, true) end
     M.reply_comment(state)
   elseif state.mode == "batched" then
     M.add_comment(state)
@@ -626,25 +627,25 @@ end
 ---Keep a cold heading closed until the host supplies its first page.
 local function toggle_file(state, id, opening)
   local replica = state.replica
-  local projection = replica.projection
-  local record = projection and projection.source.fold.record[id]
+  local view = replica.block_view
+  local record = view and view.source.fold.record[id]
   local prefix = record and record.owner:match("^(section:Files:.*):title$")
   if not prefix then return false end
-  local sequence = projection.source.sequence
+  local sequence = view.source.sequence
   local index = sequence:position(record.owner)
   if index + 1 >= sequence:count() or sequence:at(index + 1).id ~= prefix .. ":deferred" then
     return false
   end
   if not opening then return false end
-  local controller = state.diff_controller
-  if controller.pending[id] then
-    controller:request(id, state.document, "toggle")
+  local diff_requests = state.diff_requests
+  if diff_requests.pending[id] then
+    diff_requests:request(id, state.document, "toggle")
     return true
   end
   if state.action_running or state.activation_pending or not state.view_ready or state.rendering
     or state.resizing or state.refresh_pending then return true end
-  local intent = controller:request(id, state.document, "toggle")
-  if intent and not M.activate(state, "expand", intent) then controller:finish(intent) end
+  local intent = diff_requests:request(id, state.document, "toggle")
+  if intent and not M.activate(state, "expand", intent) then diff_requests:finish(intent) end
   return true
 end
 
@@ -674,39 +675,41 @@ function M.activate(state, action, intent, location, gap_done)
     and not captured.action:match("^toggle_") and not captured.action:match("^source_") then return false end
   state.action_running = true
   local action_started = vim.uv.hrtime()
-  request(state, rpc.github.review_document_input_apply, { input = captured, directory = state.directory }, function(delivery, action_failure)
+  request(state, rpc.github.review_document_input_apply, { input = captured, directory = state.directory }, function(review_reply, action_failure)
     state.action_running = false
-    if intent and not state.diff_controller:finish(intent) then return end
-    if action_failure or type(delivery) ~= "table" or type(delivery.patch) ~= "table" then
-      if action_failure == "review input revision is stale" then defer_projection(state) end
+    if intent and not state.diff_requests:finish(intent) then return end
+    if action_failure or type(review_reply) ~= "table" or type(review_reply.patch) ~= "table" then
+      if action_failure == "review input revision is stale" then request_snapshot(state) end
       if gap_done then gap_done(false) end
-      failed(state, action_failure or "Missing native review action delivery") settled(state) return
+      failed(state, action_failure or "Missing native review action response") settled(state) return
     end
-    if intent and #delivery.patch > 0 then
-      local result = diff_view.publish(intent, state.replica.projection, function()
-        if not apply_patches(state, delivery.patch, delivery.inline_anchor) then return { kind = "Failed" } end
+    if intent and #review_reply.patch > 0 then
+      local result = diff_view.publish(intent, state.replica.block_view, function()
+        if not apply_patches(state, review_reply.patch, review_reply.inline_anchor) then return { kind = "Failed" } end
         return { kind = state.snapshot_required and "Deferred" or "Applied" }
       end)
       if result.kind == "Failed" then return end
-    elseif not apply_patches(state, delivery.patch, delivery.inline_anchor) then
+    elseif not apply_patches(state, review_reply.patch, review_reply.inline_anchor) then
       if gap_done then gap_done(false) end
       return
     end
-    if gap_done then gap_done(#delivery.patch > 0 and not state.snapshot_required) end
-    if #delivery.patch > 0 and type(delivery.timing) == "table" then
-      state.diff_redraw = { started = action_started, revision = delivery.patch[#delivery.patch].next,
-        path = delivery.timing.path, commit = delivery.timing.commit }
+    if gap_done then gap_done(#review_reply.patch > 0 and not state.snapshot_required) end
+    if #review_reply.patch > 0 and type(review_reply.timing) == "table" then
+      state.diff_redraw = { started = action_started, revision = review_reply.patch[#review_reply.patch].next,
+        path = review_reply.timing.path, commit = review_reply.timing.commit }
       watch_diff_redraw(state)
     end
-    if delivery.diff_view and not state.refresh_pending then
-      state.diff_view = delivery.diff_view
+    if review_reply.diff_view and not state.refresh_pending then
+      state.diff_view = review_reply.diff_view
       if state.commands then state.commands.refresh() end
     end
-    if delivery.effect and delivery.effect ~= vim.NIL and not is_compose_effect(delivery.effect) then
-      state.effect_pending = delivery.effect
+    local editor_action = review_reply["effect"]
+    local compose = is_compose_action(editor_action)
+    if editor_action and editor_action ~= vim.NIL and not compose then
+      state.pending_editor_action = editor_action
     end
-    if captured.action == "edit_message" and type(delivery.comment) == "table" then
-      local comment = delivery.comment
+    if captured.action == "edit_message" and type(review_reply.comment) == "table" then
+      local comment = review_reply.comment
       local prefix = captured.block:match("^(.+):[^:]+$")
       state.comment_by_region[comment.region] = comment
       state.message_regions[prefix] = comment.region
@@ -722,29 +725,32 @@ function M.activate(state, action, intent, location, gap_done)
         state.refresh_waiter = state.refresh_waiter or {}
         table.insert(state.refresh_waiter, compose)
       else compose(true) end
-    elseif delivery.comment and delivery.comment ~= vim.NIL then M.focus_comment(state, delivery.comment, true) end
-    if delivery.diagnostic and delivery.diagnostic ~= vim.NIL then failed(state, delivery.diagnostic) end
-    if delivery.refresh == true then M.read_section(state, "overview") end
+    elseif review_reply.comment and review_reply.comment ~= vim.NIL then M.focus_comment(state, review_reply.comment, true) end
+    if review_reply.diagnostic and review_reply.diagnostic ~= vim.NIL then failed(state, review_reply.diagnostic) end
+    if review_reply.refresh == true then M.read_section(state, "overview") end
     local regroup = false
-    if state.mode == "batched" and delivery.diff_view and state.replica.projection then
-      for id in pairs(state.replica.projection.source.fold.record) do
+    if state.mode == "batched" and review_reply.diff_view and state.replica.block_view then
+      for id in pairs(state.replica.block_view.source.fold.record) do
         if id:match(":review%-viewed$") then regroup = true break end
       end
     end
-    if regroup or state.mode == "batched" and #delivery.patch == 0
+    if regroup or state.mode == "batched" and #review_reply.patch == 0
       and (intent or captured.action:match("^source_") or location or captured.action == "expand") then
       M.refresh(state)
-    elseif #delivery.patch > 0 then
+    elseif #review_reply.patch > 0 then
       observe_pages(state)
     end
     M.sync_editing(state)
     M.sync_dirty(state)
     M.sync_markdown(state)
     settled(state)
-    if is_compose_effect(delivery.effect) then open_compose_effect(state, delivery) end
-    if type(delivery.choice) == "table" and #delivery.choice > 0 then
+    if compose then
+      ---@cast editor_action ForgeGithubReviewEditorAction
+      open_requested_composer(state, editor_action, review_reply.comment)
+    end
+    if type(review_reply.choice) == "table" and #review_reply.choice > 0 then
       require("forge.infra.choice_popup").open({
-        title = "PR #" .. tostring(state.number or "") .. " state", options = delivery.choice,
+        title = "PR #" .. tostring(state.number or "") .. " state", options = review_reply.choice,
         on_choice = function(action)
           if action and state.active then M.activate(state, action) end
         end,
@@ -793,21 +799,21 @@ function M.generate_walkthrough(state)
   local function store(head, text)
     progress("Checking")
     request(state, rpc.github.review_document_walkthrough_set,
-      { document = state.document, directory = state.directory, head = head, text = text }, function(delivery, failure)
+      { document = state.document, directory = state.directory, head = head, text = text }, function(review_reply, failure)
       if state.walkthrough_run ~= run then return end
-      if failure or type(delivery) ~= "table" then
-        finish(failure or "Missing native walkthrough delivery")
+      if failure or type(review_reply) ~= "table" then
+        finish(failure or "Missing native walkthrough response")
         return
       end
       -- The host read every file the answer names, and those rows stay loaded either way.
-      local applied = apply_patches(state, delivery.patch or {}, delivery.inline_anchor)
-      local diagnostic = delivery.diagnostic or {}
+      local applied = apply_patches(state, review_reply.patch or {}, review_reply.inline_anchor)
+      local diagnostic = review_reply.diagnostic or {}
       local rejection = #diagnostic > 0 and "- " .. table.concat(diagnostic, "\n- ") or nil
       if not applied then
         finish()
       elseif not rejection then
         state.walkthrough_step = nil
-        adopt_walkthrough(state, delivery.walkthrough)
+        adopt_walkthrough(state, review_reply.walkthrough)
         finish()
         draw_walkthrough(state)
       elseif run.repair == WALKTHROUGH_REPAIR_LIMIT then
@@ -860,8 +866,8 @@ local function focus_walkthrough(state, index)
   if not source_line then return false end
   for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(state.window))) do
     if row.source_line == source_line then
-      if require("forge.node_projection").reveal(state.replica.projection, row.block, row.position.row) then
-        state.replica.project_source()
+      if require("forge.block_view").reveal(state.replica.block_view, row.block, row.position.row) then
+        state.replica.refresh_source_view()
       end
       break
     end
@@ -896,15 +902,15 @@ function M.step_walkthrough(state, forward)
   end
   state.action_running = true
   request(state, rpc.github.review_document_walkthrough_reveal,
-    { document = state.document, directory = state.directory, step = index - 1 }, function(delivery, failure)
+    { document = state.document, directory = state.directory, step = index - 1 }, function(review_reply, failure)
     state.action_running = false
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native walkthrough delivery")
+    if failure or type(review_reply) ~= "table" then
+      failed(state, failure or "Missing native walkthrough response")
       settled(state)
       return
     end
-    if not apply_patches(state, delivery.patch or {}, delivery.inline_anchor) then settled(state) return end
-    local changed = adopt_walkthrough(state, delivery.walkthrough)
+    if not apply_patches(state, review_reply.patch or {}, review_reply.inline_anchor) then settled(state) return end
+    local changed = adopt_walkthrough(state, review_reply.walkthrough)
     local step = state.walkthrough and state.walkthrough.step[index]
     if step then state.walkthrough_step = index end
     if changed then draw_walkthrough(state) elseif state.commands then state.commands.refresh() end
@@ -969,7 +975,7 @@ local function publish_capture(state, operation, params, receive)
 end
 
 ---@param state table
-dispatch_save = function(state)
+send_save = function(state)
   if publication_unavailable(state) or not state.pending_operation
     or state.pending_operation.kind ~= "save" or not state.replica then return end
   if state.repository and not state.actor then load_actor(state) return end
@@ -1104,7 +1110,7 @@ local function save_field(state, region)
   local capture = editable.capture_draft(state.replica.editable, { [region] = true })
   if #capture == 0 then return end
   queue_operation(state, { kind = "save", region = region, capture = capture, text = { [region] = capture[1].text } })
-  dispatch_save(state)
+  send_save(state)
 end
 
 --- Save PR fields in Overview. The review composer saves its own draft.
@@ -1146,7 +1152,7 @@ function M.save(state, confirmed)
   end
   M.sync_dirty(state)
   if state.save_uncertain or state.save_recovering then M.reconcile_save(state)
-  else dispatch_save(state) end
+  else send_save(state) end
 end
 
 local lifecycle_desired = { draft = "DRAFT", open = "OPEN", closed = "CLOSED" }
@@ -1154,7 +1160,7 @@ local lifecycle_desired = { draft = "DRAFT", open = "OPEN", closed = "CLOSED" }
 local function lifecycle_result(state, result, failure, callback)
   state.lifecycle_running = false
   if failure or type(result) ~= "table" then
-    failed(state, failure or "Missing native lifecycle delivery")
+    failed(state, failure or "Missing native lifecycle response")
     notify_operation(state, callback, nil, failure or state.failure)
     settled(state)
     return
@@ -1165,7 +1171,7 @@ local function lifecycle_result(state, result, failure, callback)
   settled(state)
 end
 
-dispatch_lifecycle = function(state)
+send_review_action = function(state)
   if publication_unavailable(state) or not state.pending_operation
     or state.pending_operation.kind ~= "lifecycle" then return false end
   local pending = state.pending_operation
@@ -1182,7 +1188,7 @@ function M.transition(state, desired, callback)
   if desired ~= "DRAFT" and desired ~= "OPEN" and desired ~= "CLOSED" then return false end
   queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_transition, callback = callback,
     params = { document = state.document, desired = desired } })
-  dispatch_lifecycle(state)
+  send_review_action(state)
   return true
 end
 
@@ -1190,15 +1196,7 @@ function M.reconcile_lifecycle(state, callback)
   if not state.active then return false end
   queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_lifecycle_reconcile, callback = callback,
     params = { document = state.document } })
-  dispatch_lifecycle(state)
-  return true
-end
-
-function M.resolve_lifecycle(state, operation_id, resolution, callback)
-  if not state.active or type(operation_id) ~= "string" or type(resolution) ~= "table" then return false end
-  queue_operation(state, { kind = "lifecycle", operation = rpc.github.review_document_lifecycle_resolve, callback = callback,
-    params = { document = state.document, operation_id = operation_id, resolution = vim.deepcopy(resolution) } })
-  dispatch_lifecycle(state)
+  send_review_action(state)
   return true
 end
 
@@ -1233,87 +1231,77 @@ function M.begin_batched(state, callback)
     return true
   end
   state.batched_running = true
-  request(state, rpc.github.review_document_batch_begin, { document = state.document }, function(delivery, failure)
+  request(state, rpc.github.review_document_batch_begin, { document = state.document }, function(review_reply, failure)
     state.batched_running = false
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native batched-review delivery")
+    if failure or type(review_reply) ~= "table" then
+      failed(state, failure or "Missing native batched-review response")
       if callback then callback(nil, failure or state.failure) end
       if state.overview_requested then M.refresh(state) end
       return
     end
-    state.viewed_file = delivery.viewed_file or {}
-    adopt_draft(state, delivery.draft)
+    state.viewed_file = review_reply.viewed_file or {}
+    adopt_draft(state, review_reply.draft)
     local compose = open_pending_compose(state)
     M.refresh(state, function(applied)
       if applied and state.mode == "batched" then
         if compose then compose() end
-        if callback then callback(delivery) end
+        if callback then callback(review_reply) end
       elseif callback then callback(nil, state.failure or "Review has not been displayed") end
     end)
   end)
   return true
 end
 
-local function submit_viewed(state, params, viewed, callback)
+function M.set_viewed_active(state, viewed, visual)
   if not state.active or not state.document or state.batched_running or type(viewed) ~= "boolean" then return false end
+  local blocks = require("forge.change_selection").review(state.replica, state.window, visual)
+  if #blocks == 0 then return false end
   state.batched_running = true
-  params.document, params.viewed = state.document, viewed
-  request(state, rpc.github.review_document_file_viewed_set, params, function(delivery, failure)
+  local params = { document = state.document, viewed = viewed, selected_blocks = blocks,
+    revision = state.replica.revision, visual = visual == true }
+  request(state, rpc.github.review_document_file_viewed_set, params, function(review_reply, failure)
     state.batched_running = false
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native viewed-state delivery")
-      if callback then callback(nil, failure or state.failure) end
+    if failure or type(review_reply) ~= "table" then
+      failed(state, failure or "Missing native viewed-state response")
       if state.overview_requested then M.refresh(state) end
       return
     end
-    state.viewed_file = delivery.viewed_file or {}
+    state.viewed_file = review_reply.viewed_file or {}
     M.refresh(state)
-    if callback then callback(delivery) end
   end)
   return true
 end
 
-function M.set_viewed(state, path, viewed, callback)
-  if type(path) ~= "string" then return false end
-  return submit_viewed(state, { path = path }, viewed, callback)
-end
-
-function M.set_viewed_active(state, viewed, visual)
-  local blocks = require("forge.change_selection").review(state.replica, state.window, visual)
-  if #blocks == 0 then return false end
-  return submit_viewed(state, { selected_blocks = blocks, revision = state.replica.revision, visual = visual == true }, viewed)
-end
-
---- Send one local draft operation with the last observed draft revision and adopt the committed result.
+--- Send one local draft operation with the latest draft revision and adopt the committed result.
 --- Draft operations run one at a time and never wait for a GitHub write. A conflict adopts the stored
 --- draft and reports failure so the composer or summary keeps its text. A frozen draft reports the retained submission.
 ---@param state table
 ---@param operation ForgeGithubReviewDraftOperation
----@param callback? fun(delivery: ForgeGithubReviewDraftApplyDelivery?, failure: string?)
----@param revision? string Revision observed when opening a longer-lived editor.
+---@param callback? fun(response: ForgeGithubReviewDraftApplyReply?, failure: string?)
+---@param revision? string Revision captured when opening a longer-lived editor.
 ---@return boolean started
 function M.apply_draft(state, operation, callback, revision)
   if not state.active or not state.document or not state.draft or state.draft_running then return false end
   state.draft_running = true
   local params = { document = state.document, revision = revision or state.draft.revision, draft = operation }
-  request(state, rpc.github.review_document_batch_draft_apply, params, function(delivery, failure)
+  request(state, rpc.github.review_document_batch_draft_apply, params, function(review_reply, failure)
     state.draft_running = false
-    if failure or type(delivery) ~= "table" or type(delivery.draft) ~= "table" then
-      failure = failure or "Missing native draft delivery"
+    if failure or type(review_reply) ~= "table" or type(review_reply.draft) ~= "table" then
+      failure = failure or "Missing native draft response"
       failed(state, failure)
       notify_operation(state, callback, nil, failure)
       settled(state)
       return
     end
-    adopt_draft(state, delivery.draft)
+    adopt_draft(state, review_reply.draft)
     local message
-    if delivery.outcome == "conflict" then
+    if review_reply.outcome == "conflict" then
       message = "The draft changed elsewhere. The stored draft is shown and your text is kept."
-    elseif delivery.outcome == "frozen" then
+    elseif review_reply.outcome == "frozen" then
       message = "The draft is frozen while its review submission is unresolved."
     end
     if message then failed(state, message) end
-    notify_operation(state, callback, delivery, message)
+    notify_operation(state, callback, review_reply, message)
     if not state.submission_running then M.refresh(state) end
     settled(state)
   end)
@@ -1360,9 +1348,9 @@ function M.open_final_comment(state)
     end
     local tick = vim.api.nvim_buf_get_changedtick(buf)
     local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-    if not M.apply_draft(state, { operation = "summary", text = markdown.authored(baseline, text) }, function(delivery, failure)
-      if delivery then revision = delivery.draft.revision end
-      if delivery and not failure then baseline = delivery.draft.summary end
+    if not M.apply_draft(state, { operation = "summary", text = markdown.authored(baseline, text) }, function(review_reply, failure)
+      if review_reply then revision = review_reply.draft.revision end
+      if review_reply and not failure then baseline = review_reply.draft.summary end
       if not failure and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_changedtick(buf) == tick then
         vim.bo[buf].modified = false
       end
@@ -1380,7 +1368,7 @@ end
 
 --- Remove the draft card under the cursor from the local draft.
 ---@param state table
----@param callback? fun(delivery: table?, failure: string?)
+---@param callback? fun(response: table?, failure: string?)
 ---@return boolean started
 function M.delete_draft(state, callback)
   local draft = require("forge.review_comments").selected_draft(state)
@@ -1404,29 +1392,29 @@ save_draft_from_composer = function(state)
   end
 end
 
---- Apply a submission delivery: adopt its committed draft, then report the outcome.
+--- Apply a submission response: adopt its committed draft, then report the outcome.
 --- A confirmed outcome clears the submitted cards. A rejected outcome keeps the intact draft. An unknown or
 --- failed-settlement outcome keeps the draft frozen with `gB` available.
 ---@param state table
----@return fun(delivery: table?, failure: string?)
+---@return fun(response: table?, failure: string?)
 local function finish_submission(state)
-  return function(delivery, failure)
+  return function(review_reply, failure)
     state.submission_running = false
-    if type(delivery) == "table" and type(delivery.draft) == "table" then adopt_draft(state, delivery.draft) end
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native review submission delivery")
-    elseif delivery.outcome == "outcome_unknown" then
-      state.submission_recovery = delivery.operation_id
+    if type(review_reply) == "table" and type(review_reply.draft) == "table" then adopt_draft(state, review_reply.draft) end
+    if failure or type(review_reply) ~= "table" then
+      failed(state, failure or "Missing native review submission response")
+    elseif review_reply.outcome == "outcome_unknown" then
+      state.submission_recovery = review_reply.operation_id
       failed(state, "Review outcome is unknown and requires recovery")
-    elseif delivery.outcome == "rejected" then
-      failed(state, "Review submission was rejected" .. (delivery.message and (": " .. delivery.message) or ""))
-    elseif delivery.outcome == "settlement_failed" then
-      state.submission_recovery = delivery.operation_id
+    elseif review_reply.outcome == "rejected" then
+      failed(state, "Review submission was rejected" .. (review_reply.message and (": " .. review_reply.message) or ""))
+    elseif review_reply.outcome == "settlement_failed" then
+      state.submission_recovery = review_reply.operation_id
       failed(state, "Review was submitted, but its local draft could not be cleared. Recover it with gB.")
-    elseif delivery.outcome == "conflict" then
+    elseif review_reply.outcome == "conflict" then
       failed(state, "The draft changed before submission. Review it and submit again.")
-    elseif delivery.outcome == "blocked" then
-      local block = delivery.block or {}
+    elseif review_reply.outcome == "blocked" then
+      local block = review_reply.block or {}
       if block.reason == "stale_anchor" then
         failed(state, "Some draft comments name an older commit. Refresh them before submitting.")
       elseif block.reason == "fresh_observation_required" then
@@ -1445,7 +1433,7 @@ end
 ---@param draft ForgeGithubReviewDraftState
 ---@param comparison ForgeGithubReviewComparisonIdentity?
 ---@param verdict ForgeGithubReviewVerdict
-local function dispatch_submission(state, document, draft, comparison, verdict)
+local function submit_review(state, document, draft, comparison, verdict)
   state.submission_running = true
   local texts = { draft.summary }
   for _, card in ipairs(draft.comment or {}) do table.insert(texts, card.text) end
@@ -1468,8 +1456,8 @@ local function dispatch_submission(state, document, draft, comparison, verdict)
         return
       end
       local edit = { operation = "upsert", comment = draft.comment[index].comment, text = prepared[index + 1] }
-      if not M.apply_draft(state, edit, function(delivery, problem)
-        if problem or not delivery then finish(nil, problem) else advance(index + 1, delivery.draft.revision) end
+      if not M.apply_draft(state, edit, function(review_reply, problem)
+        if problem or not review_reply then finish(nil, problem) else advance(index + 1, review_reply.draft.revision) end
       end) then finish(nil, "The review draft is busy. Try submitting again.") end
     end
     advance(1, draft.revision)
@@ -1511,7 +1499,7 @@ function M.submit_batched(state, verdict)
       or state.submission_running or state.host_lost or state.rebinding or not vim.deep_equal(state.comparison, comparison) then
       return failed(state, "The review changed while confirming. Check the draft before submitting.")
     end
-    dispatch_submission(state, document, draft, comparison, verdict)
+    submit_review(state, document, draft, comparison, verdict)
   end, nil, { title = "Submit GitHub review", yes_label = "Send to GitHub", no_label = "Keep draft" })
   return true
 end
@@ -1523,18 +1511,18 @@ function M.recover_batched_submission(state, resolution, callback)
   state.submission_running = true
   request(state, rpc.github.review_document_batch_recover, {
     document = state.document, operation_id = operation_id, resolution = vim.deepcopy(resolution),
-  }, function(delivery, failure)
+  }, function(review_reply, failure)
     state.submission_running = false
-    if failure or type(delivery) ~= "table" or type(delivery.submission) ~= "table" then
-      failure = failure or "Missing native review recovery delivery"
+    if failure or type(review_reply) ~= "table" or type(review_reply.submission) ~= "table" then
+      failure = failure or "Missing native review recovery response"
       failed(state, failure)
     else
       state.submission_recovery = nil
-      adopt_draft(state, delivery.submission.draft)
-      if delivery.fresh_required then failed(state, "Review outcome was closed as unknown. Refresh before submitting again.") end
+      adopt_draft(state, review_reply.submission.draft)
+      if review_reply.fresh_required then failed(state, "Review outcome was closed as unknown. Refresh before submitting again.") end
       M.refresh(state)
     end
-    notify_operation(state, callback, delivery, failure)
+    notify_operation(state, callback, review_reply, failure)
     settled(state)
   end)
   return true
@@ -1545,7 +1533,7 @@ local function pick_mutation_recovery(state, comment)
   local popup = require("forge.infra.popup_window")
   local resource = comment and "comment" or "review"
   local buffer, window = popup.open({ title = "Resolve " .. resource .. " outcome", relative = "editor", width = 42, height = 5, filetype = "ForgeReviewRecovery" })
-  local choices = { "l  Link confirmed " .. resource .. " ID", "r  Mark not dispatched", "c  Close outcome as unknown", "q  Cancel" }
+  local choices = { "l  Link confirmed " .. resource .. " ID", "r  Mark as unsent", "c  Close outcome as unknown", "q  Cancel" }
   if comment then table.insert(choices, 1, "o  Observe remote state") end
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, choices)
   vim.bo[buffer].modifiable = false
@@ -1565,7 +1553,7 @@ local function pick_mutation_recovery(state, comment)
     end)
   end, { buffer = buffer, nowait = true, desc = "Link by remote ID" })
   if comment then vim.keymap.set("n", control_keys.observe, function() finish(nil, true) end, { buffer = buffer, nowait = true, desc = "Observe comment" }) end
-  vim.keymap.set("n", control_keys.retry_review, function() finish({ resolution = "not_dispatched" }) end, { buffer = buffer, nowait = true, desc = "Mark as not dispatched" })
+  vim.keymap.set("n", control_keys.retry_review, function() finish({ resolution = "not_dispatched" }) end, { buffer = buffer, nowait = true, desc = "Mark as unsent" })
   vim.keymap.set("n", control_keys.resolve, function() finish({ resolution = "close_unknown" }) end, { buffer = buffer, nowait = true, desc = "Close unresolved" })
   for _, key in ipairs(control_keys.dismiss) do
     vim.keymap.set("n", key, function() finish(nil) end, { buffer = buffer, nowait = true, desc = "Cancel" })
@@ -1619,14 +1607,14 @@ function M.save_comment(state, action, callback)
   if comment.viewer_did_author == false then return false end
   if action ~= "save" and action ~= "delete" then return false end
   local command = { operation = "save", comment = comment.comment, action = action }
-  return M.comment(state, command, function(delivery, failure)
-    if not failure and delivery and delivery.snapshot and delivery.snapshot ~= vim.NIL then
+  return M.comment(state, command, function(review_reply, failure)
+    if not failure and review_reply and review_reply.snapshot and review_reply.snapshot ~= vim.NIL then
       if action == "delete" then
         state.comment_by_region[comment.region] = nil
         if state.comment_focus and state.comment_focus.region == comment.region then state.comment_focus = nil end
-      else M.focus_comment(state, delivery.snapshot) end
+      else M.focus_comment(state, review_reply.snapshot) end
     end
-    if callback then callback(delivery, failure) end
+    if callback then callback(review_reply, failure) end
   end)
 end
 
@@ -1725,32 +1713,32 @@ function M.comment(state, command, callback, submitted)
     if entry then field.base = entry.revision end
   end
   publish_capture(state, rpc.github.review_document_comment, { document = state.document, command = pending.command, capture = capture },
-    function(delivery, failure)
+    function(review_reply, failure)
     state.comment_running = false
-    if not failure and type(delivery) ~= "table" then failure = "Missing native comment delivery" end
-    if not failure and recovering and (type(delivery.snapshot) ~= "table"
-      or type(delivery.snapshot.region) ~= "string") then failure = "Missing native comment recovery snapshot" end
-    if not failure and delivery.snapshot and delivery.snapshot ~= vim.NIL
-      and type(delivery.snapshot.region) == "string" then
-      editable.saved_capture(state.replica.editable, capture, { delivery.snapshot })
+    if not failure and type(review_reply) ~= "table" then failure = "Missing native comment response" end
+    if not failure and recovering and (type(review_reply.snapshot) ~= "table"
+      or type(review_reply.snapshot.region) ~= "string") then failure = "Missing native comment recovery snapshot" end
+    if not failure and review_reply.snapshot and review_reply.snapshot ~= vim.NIL
+      and type(review_reply.snapshot.region) == "string" then
+      editable.saved_capture(state.replica.editable, capture, { review_reply.snapshot })
       state.comment_by_region = state.comment_by_region or {}
-      state.comment_by_region[delivery.snapshot.region] = vim.deepcopy(delivery.snapshot)
-      local remote = delivery.remote
+      state.comment_by_region[review_reply.snapshot.region] = vim.deepcopy(review_reply.snapshot)
+      local remote = review_reply.remote
       if type(remote) == "table" and (remote.outcome == "rejected" or remote.outcome == "outcome_unknown") then
         failure = remote.message or "GitHub did not confirm the comment change"
       end
     elseif not failure then
       failure = "Missing native comment snapshot"
     end
-    if not failure and delivery.patch and delivery.patch ~= vim.NIL then
-      if not apply_patches(state, { delivery.patch }) then failure = "Could not apply the comment update" end
+    if not failure and review_reply.patch and review_reply.patch ~= vim.NIL then
+      if not apply_patches(state, { review_reply.patch }) then failure = "Could not apply the comment update" end
     end
     if failure then failed(state, failure) end
-    notify_operation(state, pending.callback, delivery, failure)
-    if not failure and type(delivery.remote) == "table" and delivery.remote.outcome == "confirmed" then
+    notify_operation(state, pending.callback, review_reply, failure)
+    if not failure and type(review_reply.remote) == "table" and review_reply.remote.outcome == "confirmed" then
       for prefix, region in pairs(state.message_regions or {}) do
-        if region == delivery.snapshot.region and prefix:match("^section:Conversation:") then
-          if delivery.snapshot.deleted then
+        if region == review_reply.snapshot.region and prefix:match("^section:Conversation:") then
+          if review_reply.snapshot.deleted then
             state.message_regions[prefix] = nil
             state.message_previews[region] = nil
           end
@@ -1777,57 +1765,10 @@ function M.read_section(state, section, cursor)
   end)
 end
 
-function M.read_file(state, path, continuation, callback)
-  if not state.active or not state.document or not state.replica or not state.shown then return end
-  local operation = continuation and rpc.github.review_document_file_page_get or rpc.github.review_document_file_get
-  local params = { document = state.document, path = path,
-    directory = not continuation and state.directory or nil }
-  request(state, operation, params, function(delivery, failure)
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native review file delivery")
-      return
-    end
-    if delivery.patch and delivery.patch ~= vim.NIL then
-      local applied = buffer.apply_patch(state.replica, delivery.patch)
-      if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then
-        failed(state, applied.reason or applied.kind)
-        return
-      end
-    end
-    if state.mode == "batched" and type(delivery.patch) ~= "table" then M.refresh(state) end
-    if callback then callback(delivery) end
-    settled(state)
-  end)
-end
-
-function M.read_thread(state, thread_node_id, cursor, callback)
-  if not state.active or not state.document or not state.replica then return end
-  request(state, rpc.github.review_document_thread_get, {
-    document = state.document, directory = state.directory,
-    thread_node_id = thread_node_id, cursor = cursor,
-  }, function(delivery, failure)
-    if failure or type(delivery) ~= "table" then
-      failed(state, failure or "Missing native thread delivery")
-      if callback then callback(nil, failure or state.failure) end
-      return
-    end
-    if delivery.patch and delivery.patch ~= vim.NIL then
-      local applied = buffer.apply_patch(state.replica, delivery.patch)
-      if applied.kind ~= "Applied" and applied.kind ~= "Deferred" then
-        failed(state, applied.reason or applied.kind)
-        if callback then callback(nil, state.failure) end
-        return
-      end
-    else M.refresh(state) end
-    if callback then callback(delivery) end
-    settled(state)
-  end)
-end
-
 function M.close(state)
   if not state.active or state.closing then return end
   state.closing = true
-  if state.diff_controller then state.diff_controller:close() end
+  if state.diff_requests then state.diff_requests:close() end
   finish_close(state)
 end
 
@@ -1859,12 +1800,12 @@ function M.rebind(state, callback)
         if load_failure then reject(load_failure) return end
         local function materialize()
         request(candidate, rpc.github.review_document_render, { document = candidate.document,
-          width = require("forge.width").capture(state.window), overview = state.mode == "overview" or nil }, function(delivery, presentation_failure)
+          width = require("forge.width").capture(state.window), overview = state.mode == "overview" or nil }, function(review_reply, presentation_failure)
           if not state.active or not vim.api.nvim_buf_is_valid(state.replica.buffer) then
             reject("Review buffer was collected during recovery") return
           end
-          if presentation_failure or type(delivery) ~= "table" or type(delivery.snapshot) ~= "table"
-            or delivery.snapshot.document ~= candidate.document then
+          if presentation_failure or type(review_reply) ~= "table" or type(review_reply.snapshot) ~= "table"
+            or review_reply.snapshot.document ~= candidate.document then
             reject(presentation_failure or "Missing replacement review snapshot") return
           end
           local capture = editable.capture_draft(state.replica.editable)
@@ -1875,10 +1816,10 @@ function M.rebind(state, callback)
           end
           local previous_field, next_field, source_identity = {}, {}, {}
           for _, field in ipairs(state.fields or {}) do previous_field[field.region] = field end
-          for _, field in ipairs(delivery.field or opened.field or {}) do next_field[field.region] = field end
+          for _, field in ipairs(review_reply.field or opened.field or {}) do next_field[field.region] = field end
           for region, comment in pairs(state.comment_by_region or {}) do previous_field[region] = comment end
-          for _, comment in ipairs(delivery.comment or {}) do next_field[comment.region] = comment end
-          for _, block in ipairs(delivery.snapshot.block) do
+          for _, comment in ipairs(review_reply.comment or {}) do next_field[comment.region] = comment end
+          for _, block in ipairs(review_reply.snapshot.block) do
             for index in ipairs(block.text) do source_identity[block.id .. ":" .. index] = true end
           end
           for _, annotation in ipairs(recovery and recovery.annotation or {}) do
@@ -1886,7 +1827,7 @@ function M.rebind(state, callback)
             local previous_anchor = annotation.comment.anchor
             if previous_anchor and previous_anchor ~= vim.NIL then
               local matching
-              for _, replacement_anchor in pairs(delivery.inline_anchor or {}) do
+              for _, replacement_anchor in pairs(review_reply.inline_anchor or {}) do
                 if vim.deep_equal(previous_anchor, replacement_anchor) then matching = true break end
               end
               if not matching then reject("Review inline revision changed during recovery") return end
@@ -1903,14 +1844,14 @@ function M.rebind(state, callback)
             end
           end
           local staged = buffer.open(candidate.document, { editable = {} })
-          local applied = buffer.apply_snapshot(staged, delivery.snapshot)
+          local applied = buffer.apply_snapshot(staged, review_reply.snapshot)
           local valid = applied.kind == "Applied"
           for _, captured in ipairs(required) do
             valid = valid and staged.editable.native.anchor[captured.region] ~= nil
           end
           local staged_state = { replica = staged, window = -1 }
           if valid and recovery then
-            valid = pcall(require("forge.review_comments").attach, staged_state, delivery, recovery)
+            valid = pcall(require("forge.review_comments").attach, staged_state, review_reply, recovery)
             require("forge.review_comments").detach(staged_state)
           end
           buffer.close(staged)
@@ -1923,14 +1864,14 @@ function M.rebind(state, callback)
           require("forge.review_comments").detach(state)
           buffer.invalidate(state.replica)
           state.document, state.generation = candidate.document, candidate.generation
-          if state.diff_controller then state.diff_controller:close() end
-          state.diff_controller, state.page_attempt = diff_view.attach(), nil
+          if state.diff_requests then state.diff_requests:close() end
+          state.diff_requests, state.page_attempt = diff_view.attach(), nil
           if state.pending_operation and state.pending_operation.params then
             state.pending_operation.params.document = state.document
           end
-          state.replica = buffer.open(state.document, { buffer = retained_buffer, generated = true, preserve_screen_row = true, source_projected = delivery.comment ~= nil,
+          state.replica = buffer.open(state.document, { buffer = retained_buffer, generated = true, preserve_screen_row = true, source_layout = review_reply.comment ~= nil,
             expected_changedtick = vim.api.nvim_buf_get_changedtick(retained_buffer), editable = { notice = state.notice } })
-          assert(buffer.apply_snapshot(state.replica, delivery.snapshot).kind == "Applied")
+          assert(buffer.apply_snapshot(state.replica, review_reply.snapshot).kind == "Applied")
           vim.bo[retained_buffer].buftype = "acwrite"
           field_editor.attach(state)
           state.replica.editable.sequence = math.max(state.replica.editable.sequence, sequence or 0)
@@ -1941,7 +1882,7 @@ function M.rebind(state, callback)
               field.base = next_field[field.region] and next_field[field.region].revision or 0
             end
           end
-          if recovery then attach_comments(state, delivery, recovery) end
+          if recovery then attach_comments(state, review_reply, recovery) end
           table.sort(capture, function(left, right)
             local anchor = state.replica.editable.native.anchor
             return (anchor[left.region] and anchor[left.region].start.row or -1)
@@ -1953,8 +1894,8 @@ function M.rebind(state, callback)
               field_editor.replace(state.replica.editable, captured.region, vim.split(captured.text, "\n", { plain = true }))
             end
           end
-          state.fields, state.save_uncertain = delivery.field or opened.field, opened.uncertain == true
-          state.diff_view = delivery.diff_view or opened.diff_view or state.diff_view
+          state.fields, state.save_uncertain = review_reply.field or opened.field, opened.uncertain == true
+          state.diff_view = review_reply.diff_view or opened.diff_view or state.diff_view
           for _, field in ipairs(state.fields or {}) do
             if field.uncertain then state.save_uncertain = true end
           end
@@ -2096,7 +2037,7 @@ function M.picker_preview(target, width, current, publish)
   local function render(ready)
     request(state, rpc.github.review_document_render, {
       document = state.document, width = width, overview = true,
-    }, function(delivery, failure)
+    }, function(review_reply, failure)
       if state.shown then
         state.initial_section_loading, state.initial_sections_complete = false, true
         if failure then failed(state, failure) end
@@ -2104,14 +2045,14 @@ function M.picker_preview(target, width, current, publish)
         M.refresh(state)
         return
       end
-      if failure or not delivery or not delivery.snapshot or delivery.snapshot.document ~= state.document then
+      if failure or not review_reply or not review_reply.snapshot or review_reply.snapshot.document ~= state.document then
         reject(failure or "Missing native review snapshot")
         return
       end
       if not ready then state.initial_section_loading, state.initial_sections_complete = false, true end
-      if delivery.diff_view then state.diff_view = delivery.diff_view end
-      adopt_walkthrough(state, delivery.walkthrough)
-      publish(delivery, nil, ready)
+      if review_reply.diff_view then state.diff_view = review_reply.diff_view end
+      adopt_walkthrough(state, review_reply.walkthrough)
+      publish(review_reply, nil, ready)
     end)
   end
   local function load_sections()
@@ -2212,7 +2153,7 @@ function M.open(options)
     or { directory = state.directory, repository = vim.deepcopy(assert(options.repository)), number = assert(options.number), initial = vim.deepcopy(options.initial) }
   local function initialize_editor()
     state.replica = state.replica or buffer.open(state.document, {
-      filetype = "forge", notice = state.notice, source_projected = true, preserve_screen_row = true,
+      filetype = "forge", notice = state.notice, source_layout = true, preserve_screen_row = true,
       recover = function() failed(state, "Review presentation requires explicit recovery") end,
       editable = { notice = state.notice },
     })
@@ -2229,7 +2170,7 @@ function M.open(options)
       local repo = repository.owner .. "/" .. repository.name
       local cache = require("github.repo_cache")
       if not repository.hostname or repository.hostname == cache.hostname() then
-        cache.enable_user_completion(state.replica.buffer, repo)
+        cache.enable_user_suggestions(state.replica.buffer, repo)
         cache.ensure_metadata(state.directory, repo)
         local issues = require("github.issue_index")
         local references = require("forge.review_references")
@@ -2277,7 +2218,7 @@ function M.open(options)
     if vim.api.nvim_buf_get_name(state.replica.buffer) ~= name then
       vim.api.nvim_buf_set_name(state.replica.buffer, name)
     end
-    state.diff_controller = state.diff_controller or diff_view.attach()
+    state.diff_requests = state.diff_requests or diff_view.attach()
     local function titled(title)
       local status = require("forge.review_walkthrough").status(state)
       return status and title .. " • " .. status or title

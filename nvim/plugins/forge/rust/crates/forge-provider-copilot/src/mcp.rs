@@ -74,7 +74,7 @@ impl StatusMap {
     }
 
     /// Prefer pushed events over racing list replies. Never cache a pending list response.
-    pub(super) fn observed(
+    pub(super) fn from_provider_status(
         &self,
         name: &str,
         status: &McpServerStatus,
@@ -137,12 +137,12 @@ pub(super) fn scope(
 
 /// Apply only session-local choices and reject a binding that failed to enforce them.
 pub async fn apply_overrides(
-    binding: &super::handle::CopilotSession,
+    binding: &super::thread::CopilotThread,
     overrides: &std::collections::BTreeMap<String, bool>,
     isolated: bool,
 ) -> Result<()> {
     super::operation::wait(async {
-        let rpc = binding.inner.rpc();
+        let rpc = binding.sdk_session.rpc();
         let mcp = rpc.mcp();
         let loaded = crate::transport::request::typed(
             "session.mcp.listConfigured",
@@ -199,12 +199,12 @@ pub async fn apply_overrides(
                 if !loaded.servers.iter().any(|server| server.name == *name) {
                     continue;
                 }
-                let observed = verified
+                let reported_enabled = verified
                     .servers
                     .iter()
                     .any(|server| server.name == *name && server.enabled);
                 crate::failure::ensure!(
-                    observed == *enabled,
+                    reported_enabled == *enabled,
                     "Copilot did not apply MCP override for {name}"
                 );
             }
@@ -227,7 +227,7 @@ pub async fn apply_overrides(
 /// before the binding can accept input. A hung server cannot delay another server's start,
 /// and Copilot can queue the first turn behind the in-flight loads.
 pub fn start_selected(
-    binding: Arc<super::handle::CopilotSession>,
+    binding: Arc<super::thread::CopilotThread>,
     launch: Vec<McpLaunch>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let selected = launch
@@ -238,7 +238,7 @@ pub fn start_selected(
         .into_iter()
         .map(|server| {
             let request = launch_request(&server);
-            let session = binding.inner.clone();
+            let session = binding.sdk_session.clone();
             let statuses = binding.events.mcp.clone();
             async move {
                 let name = request.server_name.clone();
@@ -290,11 +290,11 @@ pub fn start_selected(
 
 /// Reconcile startup results with the verified native status of every selected server.
 async fn verify_selected(
-    binding: &Arc<super::handle::CopilotSession>,
+    binding: &Arc<super::thread::CopilotThread>,
     selected: &[String],
     failure: &mut HashMap<String, String>,
 ) -> Result<()> {
-    let session = &binding.inner;
+    let session = &binding.sdk_session;
     let verified = super::operation::wait(crate::transport::request::typed(
         "session.mcp.listConfigured",
         session.rpc().mcp().list_configured(),
@@ -456,7 +456,7 @@ mod tests {
             },
         ));
         assert_eq!(
-            statuses.observed("a", &McpServerStatus::Pending, None),
+            statuses.from_provider_status("a", &McpServerStatus::Pending, None),
             (McpStatus::Connected, None)
         );
         assert_eq!(statuses.get("b"), (McpStatus::Loading, None));

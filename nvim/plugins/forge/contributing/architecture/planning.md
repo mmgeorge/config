@@ -24,12 +24,14 @@ A reference that the available evidence proves invalid or ambiguous prevents sub
 
 If the planning exchange is still running, the decision waits for its normal close. Implementation begins in a new exchange with its own workspace baseline. Stopping the submitting exchange prevents automatic advancement.
 
+The session keeps the original task command while it collects work displaced by approval. For an attached, forked or replanned design, it validates the captured source before preparing the task, then checks the same source guard at commit. The approval remains tied to the reviewed revision throughout collection. [Task commands](../../rust/crates/forge-harness/src/session/task_command.rs)
+
 ## Implementation and conformance
 
 An amendment proposes a replacement contract. The current revision remains binding until approval. Adopting an amendment invalidates comparison findings from the preceding revision.
 
 For completion, Harness compares supported declarations and configuration with the accepted design. The execution checkpoint also exposes changes outside the plan. Without that checkpoint, the report identifies the limit on coverage. An unavailable required comparison or an undecided amendment blocks completion.
 
-One comparison supplies the file summaries and the declaration pairs for the [execution report](plan-review.md#execution-reports). Differences are review information. They require no second submission and leave the accepted design intact. At exchange close Harness rechecks the revision and observed files so the report describes the implementation that actually settled. It commits the report and closes the task together.
+One comparison supplies the file summaries and the declaration pairs for the [execution report](plan-review.md#execution-reports). Differences are review information. They require no second submission and leave the accepted design intact. A provider's completion request stages the report for the same turn's settlement. Exchange close rechecks the revision and observed files, then commits the report, terminal receipt and task state together. [Task close](../../rust/crates/forge-harness/src/session/tasks/close.rs)
 
 [Project checks](project-checks.md) and manual verification provide separate evidence about behavior.

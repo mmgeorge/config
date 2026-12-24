@@ -70,7 +70,7 @@ end
 ---Open the repository inbox. Only explicit actions change notification state.
 function M.open()
   local cwd = vim.fn.getcwd()
-  local repo = repo_cache.completion_repo(0, cwd)
+  local repo = repo_cache.active_repo(0, cwd)
   local view = require("github.picker_preview").attach(cwd)
   local repository
   local closed, archived, generation = false, false, 0

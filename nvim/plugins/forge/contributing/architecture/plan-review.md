@@ -4,7 +4,7 @@ Plan review ties feedback and decisions to a specific version of a design. The w
 
 ## Document
 
-Harness supplies a working plan, a frozen revision or a completed report. `forge-plan-review` projects it into Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback.
+Harness supplies a working plan, a frozen revision or a completed report. `forge-plan-review` renders its Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback.
 
 Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision.
 
@@ -30,7 +30,7 @@ Review edits advance the working document's version. If an intervening draft cha
 
 ## Annotations and questions
 
-Comments attach to source or document targets. The host checks both the source version and the previous annotation before replacing a thread, so concurrent replies cannot silently overwrite each other. Clarification questions remain separate from requests to revise the plan.
+Neovim positions comment cards using the current review layout. Harness stores each thread with its source or document anchor. Before replacing a thread, it checks the source version and the previous annotation so concurrent replies cannot silently overwrite each other. Clarification questions remain separate from requests to revise the plan. [Review document](../../lua/forge/views/plan_review/document.lua)
 
 ## Decisions
 

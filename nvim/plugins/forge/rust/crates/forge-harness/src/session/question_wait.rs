@@ -1,4 +1,4 @@
-//! Retain question-wait observation and retirement independently of caller intake capacity.
+//! Register question waits and finish them outside the session command queue.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,128 +12,129 @@ use tokio::{
 };
 
 use crate::session::questions::{
-    LocalQuestionWait, OwnedQuestionWait, QuestionId, QuestionWaitEnd, QuestionWaitError,
-    QuestionWaitPolicy, QuestionWaitReport,
+    LocalQuestionWait, QuestionId, QuestionRecord, QuestionWait, QuestionWaitEnd, QuestionWaitError,
+    QuestionWaitPolicy, SessionQuestions,
 };
 
-/// Production limit on concurrently registered waits for one session owner.
+/// Production limit on concurrently registered waits in one session.
 const MAX_WAITS: usize = 1024;
 const RETIREMENT_BUDGET: usize = 32;
+
+type AnswerReply = oneshot::Sender<Result<Vec<QuestionRecord>, QuestionWaitError>>;
 
 /// Identify one process-local wait registration, independently of its persistent question identities.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct WaitId(uuid::Uuid);
 
-/// Distinguish a live owner from the finite retirement of all its remaining wait registrations.
-enum WaitOwnerState {
+/// Keep shutdown and the callback from ending the same wait twice.
+enum WaitStatus {
     Open,
-    Closing,
+    Submitted,
+    Closed,
 }
 
-/// Seal observation before shutdown can synthesize retirement of an otherwise live guard.
-enum ReportAdmission {
-    Open,
-    Reported,
-    Sealed,
-}
-
-/// Report answer observation or abandonment through a reserved, one-use resource channel.
+/// Return answers or abandon the wait over a dedicated channel.
 /// Dropping this capability cannot be rejected by a full caller command/event queue.
 #[must_use = "the question wait must retain this retirement capability until it ends"]
 pub(crate) struct QuestionWaitRetirement {
-    report: Option<oneshot::Sender<WaitObservation>>,
-    owner_closed: watch::Receiver<bool>,
-    admission: Arc<Mutex<ReportAdmission>>,
+    answers: Option<oneshot::Sender<ReturnedAnswers>>,
+    session_closed: watch::Receiver<bool>,
+    status: Arc<Mutex<WaitStatus>>,
 }
 
 impl QuestionWaitRetirement {
-    /// Record exactly the answers returned to the tool observer; this does not claim native SDK delivery.
-    pub(crate) async fn observed(
+    /// Record the answers before returning them to the tool callback.
+    pub(crate) async fn return_answers(
         &mut self,
-        questions: &[crate::session::questions::QuestionRecord],
-    ) -> Result<Vec<crate::session::questions::QuestionRecord>, QuestionWaitError> {
+        questions: Vec<QuestionRecord>,
+    ) -> Result<Vec<QuestionRecord>, QuestionWaitError> {
         let (reply, receipt) = oneshot::channel();
         {
-            let mut admission = self
-                .admission
+            let mut status = self
+                .status
                 .lock()
                 .map_err(|_| QuestionWaitError::RegistryUnavailable)?;
-            match *admission {
-                ReportAdmission::Open => {}
-                ReportAdmission::Sealed => return Err(QuestionWaitError::OwnerClosed),
-                ReportAdmission::Reported => return Err(QuestionWaitError::ObservationMismatch),
+            match *status {
+                WaitStatus::Open => {}
+                WaitStatus::Closed => return Err(QuestionWaitError::SessionClosed),
+                WaitStatus::Submitted => return Err(QuestionWaitError::AnswerMismatch),
             }
-            let report = self
-                .report
-                .take()
-                .ok_or(QuestionWaitError::ObservationMismatch)?;
-            if report
-                .send(WaitObservation {
-                    report: QuestionWaitReport::observed(questions),
-                    reply,
-                })
+            let sender = self.answers.take().ok_or(QuestionWaitError::AnswerMismatch)?;
+            if sender
+                .send(ReturnedAnswers { questions, reply })
                 .is_err()
             {
-                *admission = ReportAdmission::Sealed;
-                return Err(QuestionWaitError::OwnerClosed);
+                *status = WaitStatus::Closed;
+                return Err(QuestionWaitError::SessionClosed);
             }
-            *admission = ReportAdmission::Reported;
+            *status = WaitStatus::Submitted;
         }
         tokio::select! {
             biased;
-            result = receipt => result.map_err(|_| QuestionWaitError::ObservationLost)?,
-            _ = self.closed() => Err(QuestionWaitError::OwnerClosed),
+            result = receipt => result.map_err(|_| QuestionWaitError::WaitEnded)?,
+            _ = self.closed() => Err(QuestionWaitError::SessionClosed),
         }
     }
 
-    /// End a user-answer wait when its owning driver closes or disappears.
+    /// Wake when the session closes or drops its wait list.
     pub(crate) async fn closed(&mut self) {
-        let _ = self.owner_closed.wait_for(|closed| *closed).await;
+        let _ = self.session_closed.wait_for(|closed| *closed).await;
     }
 }
 
 impl Drop for QuestionWaitRetirement {
-    /// Publish abandonment before releasing its report-admission gate; a closing owner cannot discard it.
+    /// Close the answer channel before shutdown can end this wait.
     fn drop(&mut self) {
-        if let Ok(mut admission) = self.admission.lock() {
-            if matches!(*admission, ReportAdmission::Open) {
-                *admission = ReportAdmission::Reported;
+        if let Ok(mut status) = self.status.lock() {
+            if matches!(*status, WaitStatus::Open) {
+                *status = WaitStatus::Submitted;
             }
-            drop(self.report.take());
+            drop(self.answers.take());
         }
     }
 }
 
-/// Await durable logical answer retention before a tool may report successful completion.
-struct WaitObservation {
-    report: QuestionWaitReport,
-    reply:
-        oneshot::Sender<Result<Vec<crate::session::questions::QuestionRecord>, QuestionWaitError>>,
+/// Carry the answers and the channel that confirms they were recorded.
+struct ReturnedAnswers {
+    questions: Vec<QuestionRecord>,
+    reply: AnswerReply,
 }
 
-/// Keep the registered IDs until the owner commits the associated retirement fact.
+/// Keep the question IDs until the session finishes the wait.
 struct Registration {
     questions: Vec<QuestionId>,
-    admission: Arc<Mutex<ReportAdmission>>,
+    status: Arc<Mutex<WaitStatus>>,
 }
 
-/// Keep a completed observation available across failed storage writes without re-observing its channel.
+impl Registration {
+    fn close(&self, id: WaitId) -> Result<Option<Retirement>, PendingQuestionError> {
+        let mut status = self.status.lock().map_err(|_| PendingQuestionError {
+            wait_id: id.0,
+            error: QuestionWaitError::RegistryUnavailable,
+        })?;
+        if !matches!(*status, WaitStatus::Open) {
+            return Ok(None);
+        }
+        *status = WaitStatus::Closed;
+        Ok(Some(Retirement {
+            id,
+            end: QuestionWaitEnd::SessionClosed,
+            reply: None,
+        }))
+    }
+}
+
+/// Keep a finished wait available across failed writes.
 struct Retirement {
     id: WaitId,
     end: QuestionWaitEnd,
-    reply: Option<
-        oneshot::Sender<Result<Vec<crate::session::questions::QuestionRecord>, QuestionWaitError>>,
-    >,
+    reply: Option<AnswerReply>,
 }
 
 impl Retirement {
-    /// Treat an observation whose tool stopped listening as abandonment.
-    ///
-    /// A tool cancelled after reporting its answers drops the reply before the owner commits
-    /// them as observed. Marking them observed would keep them out of the outbox although no
-    /// tool result ever carried them, so they return through ordinary message delivery instead.
-    fn abandon_unreceived_observation(&mut self) {
-        if matches!(self.end, QuestionWaitEnd::Observed(_))
+    /// Keep answers eligible for the outbox if the tool stopped waiting for them.
+    fn abandon_if_callback_closed(&mut self) {
+        if matches!(self.end, QuestionWaitEnd::Returned(_))
             && self.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
         {
             self.end = QuestionWaitEnd::Abandoned;
@@ -141,87 +142,86 @@ impl Retirement {
         }
     }
 
-    /// End a live response wait without dropping the report that still requires durable retirement.
-    fn release_uncommitted_observer(&mut self) {
+    /// Report the error to the callback while keeping the wait available for retry.
+    fn fail_callback(&mut self) {
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Err(QuestionWaitError::StateUnavailable));
         }
     }
 }
 
-/// Keep the exact wait identity with a failed owner retirement, including failures before persistence.
+/// Identify the wait whose retirement failed.
 #[derive(Debug, thiserror::Error)]
 #[error("question wait {wait_id} retirement failed: {error}")]
-pub(super) struct QuestionWaitFailure {
+pub(super) struct PendingQuestionError {
     wait_id: uuid::Uuid,
     #[source]
     error: QuestionWaitError,
 }
 
-impl QuestionWaitFailure {
-    /// Get the normalized category and original typed storage/observation cause.
+impl PendingQuestionError {
+    /// Get the cause of the retirement failure.
     pub(super) fn error(&self) -> &QuestionWaitError {
         &self.error
     }
 }
 
-/// Own all production answer-destination registration and retirement transitions for one session.
+/// Track live question waits and those that still need to be retired.
 pub(super) struct QuestionWaits {
-    state: WaitOwnerState,
+    policy: QuestionWaitPolicy,
     active: HashMap<WaitId, Registration>,
-    observations: FuturesUnordered<BoxFuture<'static, Retirement>>,
-    retained: VecDeque<Retirement>,
-    owner_closed: watch::Sender<bool>,
+    outcomes: FuturesUnordered<BoxFuture<'static, Retirement>>,
+    pending: VecDeque<Retirement>,
+    session_closed: watch::Sender<bool>,
     retry_at: Option<Instant>,
 }
 
 impl Default for QuestionWaits {
-    /// Create an empty, bounded resource owner before admitting any waiting question tools.
+    /// Create an empty list of question waits.
     fn default() -> Self {
         Self {
-            state: WaitOwnerState::Open,
+            policy: QuestionWaitPolicy::Live,
             active: HashMap::new(),
-            observations: FuturesUnordered::new(),
-            retained: VecDeque::new(),
-            owner_closed: watch::channel(false).0,
+            outcomes: FuturesUnordered::new(),
+            pending: VecDeque::new(),
+            session_closed: watch::channel(false).0,
             retry_at: None,
         }
     }
 }
 
 impl QuestionWaits {
-    /// Get whether another waiting destination can be installed at this owner update.
-    /// Keep excess callbacks in the owner's staged queue until retirement frees capacity.
+    /// Check whether another tool can wait for answers.
     pub(super) fn has_capacity(&self) -> bool {
         self.active.len() < MAX_WAITS
     }
 
-    /// Publish and install one wait only after proving capacity and validating its captured scope.
+    /// Register a retry or publish new questions only while a wait slot is available.
     pub(super) fn begin(
         &mut self,
         creation: super::QuestionCreation,
-        services: &super::ExecutionServices,
-        session: &str,
-        step: u64,
-    ) -> Result<OwnedQuestionWait, super::QuestionEventError> {
-        match self.state {
-            WaitOwnerState::Closing => return Err(super::QuestionEventError::OwnerClosed),
-            WaitOwnerState::Open => {}
+        existing: Option<Vec<QuestionId>>,
+        services: &super::SessionServices,
+    ) -> Result<QuestionWait, super::QuestionEventError> {
+        if matches!(self.policy, QuestionWaitPolicy::Closing) {
+            return Err(super::QuestionEventError::SessionClosed);
         }
         if !self.has_capacity() {
             return Err(super::QuestionEventError::WaitCapacity);
         }
-        let local = creation.prepare_wait(&services.questions, services)?;
-        Ok(self.register(local, session, step))
+        let local = match existing {
+            Some(ids) => services.observer.questions.register_tool_wait(ids)
+                .map_err(super::QuestionEventError::State)?,
+            None => creation.prepare_wait(services)?,
+        };
+        Ok(self.register(local))
     }
 
-    /// Apply ready retirement facts before another event can interpret answer-destination ownership.
+    /// Finish ready waits before another event can send their answers.
     pub(super) fn update(
         &mut self,
-        services: &super::ExecutionServices,
-        session: &str,
-        step: u64,
-    ) -> Result<(), QuestionWaitFailure> {
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
         if self
             .retry_at
             .is_some_and(|deadline| Instant::now() < deadline)
@@ -229,139 +229,104 @@ impl QuestionWaits {
             return Ok(());
         }
         self.retry_at = None;
-        let result = self.advance(services, session, step);
+        let result = self.finish_pending(questions);
         if result.is_err() {
             self.retry_at = Some(Instant::now() + std::time::Duration::from_millis(250));
         }
         result
     }
 
-    /// Commit a bounded ready prefix without discarding a fact whose retirement fails.
-    fn advance(
+    /// Finish ready waits in order and retain the first failed write for retry.
+    fn finish_pending(
         &mut self,
-        services: &super::ExecutionServices,
-        _session: &str,
-        _step: u64,
-    ) -> Result<(), QuestionWaitFailure> {
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
         for _ in 0..RETIREMENT_BUDGET {
-            if self.retained.is_empty() {
-                match self.observations.next().now_or_never() {
-                    Some(Some(retired)) => self.retained.push_back(retired),
-                    Some(None) | None => {
-                        if matches!(self.state, WaitOwnerState::Closing) {
-                            let mut closing = None;
-                            for (id, registration) in &self.active {
-                                let mut admission =
-                                    registration.admission.lock().map_err(|_| {
-                                        QuestionWaitFailure {
-                                            wait_id: id.0,
-                                            error: QuestionWaitError::RegistryUnavailable,
-                                        }
-                                    })?;
-                                match *admission {
-                                    ReportAdmission::Open => {
-                                        *admission = ReportAdmission::Sealed;
-                                        closing = Some(*id);
-                                        break;
-                                    }
-                                    ReportAdmission::Reported | ReportAdmission::Sealed => {}
-                                }
-                            }
-                            if let Some(id) = closing {
-                                self.retained.push_back(Retirement {
-                                    id,
-                                    end: QuestionWaitEnd::OwnerClosed,
-                                    reply: None,
-                                });
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            let retired = self
-                .retained
-                .front_mut()
-                .expect("a ready or closing retirement was retained before applying it");
-            retired.abandon_unreceived_observation();
-            let retired = &*retired;
-            let Some(registration) = self.active.get(&retired.id) else {
-                self.retained.pop_front();
-                continue;
-            };
-            let policy = match self.state {
-                WaitOwnerState::Open => QuestionWaitPolicy::Live,
-                WaitOwnerState::Closing => QuestionWaitPolicy::Closing,
-            };
-            let result =
-                match services
-                    .questions
-                    .retire_wait(&registration.questions, &retired.end, policy)
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        let wait_id = retired.id.0;
-                        // Keep the resource fact for reconciliation, but do not make a caller wait for storage recovery.
-                        self.retained
-                            .front_mut()
-                            .expect("failed retirement remains queued")
-                            .release_uncommitted_observer();
-                        return Err(QuestionWaitFailure { wait_id, error });
-                    }
+            if self.pending.is_empty() {
+                let Some(wait) = self.next_finished()? else {
+                    break;
                 };
-            self.active.remove(&retired.id);
-            if let Some(retired) = self.retained.pop_front()
-                && let Some(reply) = retired.reply
-            {
-                let _ = reply.send(result.ok_or(QuestionWaitError::ObservationMismatch));
+                self.pending.push_back(wait);
             }
+            self.finish_first(questions)?;
         }
         Ok(())
     }
 
-    /// Observe resource facts without waiting for caller intake space or mutating question state.
+    fn finish_first(
+        &mut self,
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
+        let wait = self.pending.front_mut().expect("a finished wait is queued");
+        wait.abandon_if_callback_closed();
+        let Some(registration) = self.active.get(&wait.id) else {
+            self.pending.pop_front();
+            return Ok(());
+        };
+        let answers = match questions.retire_wait(&registration.questions, &wait.end, self.policy) {
+            Ok(answers) => answers,
+            Err(error) => {
+                // Retry the write without keeping the tool callback blocked.
+                wait.fail_callback();
+                return Err(PendingQuestionError {
+                    wait_id: wait.id.0,
+                    error,
+                });
+            }
+        };
+        self.active.remove(&wait.id);
+        if let Some(wait) = self.pending.pop_front()
+            && let Some(reply) = wait.reply
+        {
+            let _ = reply.send(answers.ok_or(QuestionWaitError::AnswerMismatch));
+        }
+        Ok(())
+    }
+
+    fn next_finished(&mut self) -> Result<Option<Retirement>, PendingQuestionError> {
+        if let Some(Some(wait)) = self.outcomes.next().now_or_never() {
+            return Ok(Some(wait));
+        }
+        if matches!(self.policy, QuestionWaitPolicy::Closing) {
+            for (&id, registration) in &self.active {
+                if let Some(wait) = registration.close(id)? {
+                    return Ok(Some(wait));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wake when a wait finishes or a retry is due.
     pub(super) async fn next(&mut self) {
         if let Some(deadline) = self.retry_at {
             tokio::time::sleep_until(deadline).await;
             return;
         }
-        if !self.retained.is_empty()
-            || matches!(self.state, WaitOwnerState::Closing) && !self.active.is_empty()
+        if !self.pending.is_empty()
+            || matches!(self.policy, QuestionWaitPolicy::Closing) && !self.active.is_empty()
         {
             tokio::task::yield_now().await;
             return;
         }
-        if self.observations.is_empty() {
+        if self.outcomes.is_empty() {
             std::future::pending::<()>().await;
             return;
         }
-        if let Some(retired) = self.observations.next().await {
-            self.retained.push_back(retired);
+        if let Some(retired) = self.outcomes.next().await {
+            self.pending.push_back(retired);
         }
     }
 
-    /// Close answer observation immediately; the owner still retires each registration at an update boundary.
+    /// Close live waits immediately and queue their retirement.
     pub(super) fn close(&mut self) {
-        self.state = WaitOwnerState::Closing;
-        for (id, registration) in &self.active {
-            if let Ok(mut admission) = registration.admission.lock() {
-                match *admission {
-                    ReportAdmission::Open => {
-                        *admission = ReportAdmission::Sealed;
-                        self.retained.push_back(Retirement {
-                            id: *id,
-                            end: QuestionWaitEnd::OwnerClosed,
-                            reply: None,
-                        });
-                    }
-                    ReportAdmission::Reported | ReportAdmission::Sealed => {}
-                }
+        self.policy = QuestionWaitPolicy::Closing;
+        for (&id, registration) in &self.active {
+            if let Ok(Some(wait)) = registration.close(id) {
+                self.pending.push_back(wait);
             }
         }
-        self.owner_closed.send_replace(true);
+        self.session_closed.send_replace(true);
     }
 
     /// Get whether all accepted wait registrations have committed their retirement outcome.
@@ -369,31 +334,26 @@ impl QuestionWaits {
         self.active.is_empty()
     }
 
-    /// Transfer local rollback custody into one owner registration before its guard reaches an external waiter.
-    fn register(
-        &mut self,
-        local: LocalQuestionWait,
-        _session: &str,
-        _step: u64,
-    ) -> OwnedQuestionWait {
+    /// Register a wait and hand the tool its answer channel.
+    fn register(&mut self, local: LocalQuestionWait) -> QuestionWait {
         let id = WaitId(uuid::Uuid::new_v4());
         let questions = local.question_ids().to_vec();
-        let (report, observation) = oneshot::channel::<WaitObservation>();
-        let admission = Arc::new(Mutex::new(ReportAdmission::Open));
+        let (answers, returned) = oneshot::channel::<ReturnedAnswers>();
+        let status = Arc::new(Mutex::new(WaitStatus::Open));
         self.active.insert(
             id,
             Registration {
-                questions: questions.clone(),
-                admission: admission.clone(),
+                questions,
+                status: status.clone(),
             },
         );
-        self.observations.push(
+        self.outcomes.push(
             async move {
-                match observation.await {
-                    Ok(observation) => Retirement {
+                match returned.await {
+                    Ok(answers) => Retirement {
                         id,
-                        end: QuestionWaitEnd::Observed(observation.report),
-                        reply: Some(observation.reply),
+                        end: QuestionWaitEnd::Returned(answers.questions),
+                        reply: Some(answers.reply),
                     },
                     Err(_) => Retirement {
                         id,
@@ -405,16 +365,16 @@ impl QuestionWaits {
             .boxed(),
         );
         local.into_owned(QuestionWaitRetirement {
-            report: Some(report),
-            owner_closed: self.owner_closed.subscribe(),
-            admission,
+            answers: Some(answers),
+            session_closed: self.session_closed.subscribe(),
+            status,
         })
     }
 }
 
 impl Drop for QuestionWaits {
-    /// Release blocked observation on abrupt owner loss without mutating state outside the update owner.
+    /// Wake callbacks if the session drops its wait list.
     fn drop(&mut self) {
-        self.owner_closed.send_replace(true);
+        self.session_closed.send_replace(true);
     }
 }

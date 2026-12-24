@@ -5,10 +5,10 @@
 #[serde(untagged)]
 pub(super) enum Notification<'a> {
     Session {
-        snapshot: &'a crate::session::state::LiveSessionSnapshot,
+        snapshot: &'a crate::session::LiveSessionSnapshot,
     },
     Configuration {
-        snapshot: &'a crate::session::state::LiveSessionSnapshot,
+        snapshot: &'a crate::session::LiveSessionSnapshot,
         operation_id: &'a str,
     },
     Command {

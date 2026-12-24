@@ -1,8 +1,8 @@
-//! Own service listeners while the exchange owner retains provider initialization work.
+//! Open provider bindings and forward startup and observation events to the session.
 
 use super::*;
 use crate::session::provider_lifecycle::{
-    ProviderInitialization, ProviderLifecycle, ProviderLifecycleFailure,
+    OpenProviderThread, ProviderInitialization, ProviderLifecycleError,
 };
 use std::{
     future::Future,
@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-pub(super) type StartupOutcome = Option<std::result::Result<(), ProviderLifecycleFailure>>;
+pub(super) type StartupOutcome = Option<std::result::Result<(), ProviderLifecycleError>>;
 
 /// Keep the startup worker joinable while multiple requests observe its outcome.
 pub(super) struct ProviderStartupTask {
@@ -28,7 +28,7 @@ impl ProviderStartupTask {
         matches!(*self.outcome.borrow(), Some(Ok(())))
     }
 
-    pub(super) fn failure(&self) -> Option<ProviderLifecycleFailure> {
+    pub(super) fn failure(&self) -> Option<ProviderLifecycleError> {
         self.outcome
             .borrow()
             .as_ref()
@@ -44,9 +44,9 @@ impl Future for ProviderStartupTask {
     }
 }
 
-/// Retain the precise inbox alongside its one observation task.
+/// Keep the provider event queue and its listener together.
 pub(super) struct SessionObservationTask {
-    inbox: Arc<crate::session::provider::session_execution::EventQueue>,
+    event_queue: Arc<crate::session::provider::threads::EventQueue>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -69,55 +69,54 @@ impl Future for SessionObservationTask {
     }
 }
 
-impl SessionControl {
-    /// Create a weak callback so retained owner work cannot form a controller cycle.
-    pub(super) fn provider_lifecycle(self: &Arc<Self>) -> ProviderLifecycle {
-        let controller = Arc::downgrade(self);
-        ProviderLifecycle::new(move |provider| {
-            let controller = controller.clone();
+impl SessionHandle {
+    /// Create a provider restart callback without keeping the session handle alive.
+    pub(super) fn reopen_thread(handle: std::sync::Weak<Self>) -> OpenProviderThread {
+        Box::new(move |provider| {
+            let handle = handle.clone();
             Box::pin(async move {
-                let controller = controller
+                let handle = handle
                     .upgrade()
-                    .ok_or(ProviderLifecycleFailure::ControllerClosed)?;
-                controller
-                    .prepare_provider_initialization(provider, None)
+                    .ok_or(ProviderLifecycleError::SessionClosed)?;
+                handle
+                    .open_provider_thread(provider, None)
                     .await
             })
         })
     }
 
-    /// Open the interactive binding after its observation listener and root owner are ready.
-    async fn prepare_provider_initialization(
+    /// Attach the provider event listener and open the root thread.
+    async fn open_provider_thread(
         self: &Arc<Self>,
         provider: Arc<crate::session::provider::Provider>,
         sink: Option<MessageSender>,
-    ) -> std::result::Result<ProviderInitialization, ProviderLifecycleFailure> {
+    ) -> std::result::Result<ProviderInitialization, ProviderLifecycleError> {
         if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ProviderLifecycleFailure::ControllerClosed);
+            return Err(ProviderLifecycleError::SessionClosed);
         }
-        let revision = self.provider.revision.load(Ordering::Acquire);
-        let session_id = self.observer.session_id();
-        let owner = crate::session::provider::ThreadOwner::root(session_id);
+        let revision = self.services.provider.revision.load(Ordering::Acquire);
+        let session_id = self.services.observer.session_id();
+        let thread = crate::session::provider::ThreadIdentity::root(session_id);
         provider
-            .check_startup_resources(&owner)
-            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
+            .check_startup_resources(&thread)
+            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
         let (request, registry, pending_fork) = {
             let lock_started = Instant::now();
-            let session_state = self.session_state.lock().await;
+            let live = self.session.lock().await;
             tracing::info!(
                 event_name = "startup.provider",
                 session_id,
                 phase = "broker_lock_wait",
                 duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
             );
-            if !Arc::ptr_eq(&provider, &session_state.provider_handle()) {
-                return Err(ProviderLifecycleFailure::GenerationChanged);
+            if !Arc::ptr_eq(&provider, &live.provider_handle()) {
+                return Err(ProviderLifecycleError::ProviderChanged);
             }
             let prepare_started = Instant::now();
-            let request = session_state.interactive_open_request().map_err(|error| {
+            let request = live.interactive_open_request().map_err(|error| {
                 lifecycle_failure(
                     forge_provider_api::ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderFailureKind::Persistence,
+                    forge_provider_api::ProviderErrorKind::Persistence,
                     forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                     error,
@@ -125,10 +124,10 @@ impl SessionControl {
             })?;
             let pending_fork = request
                 .as_ref()
-                .and_then(|target| session_state.pending_native_fork(target));
-            let registry = session_state.execution_registry();
+                .and_then(|target| live.pending_native_fork(target));
+            let registry = live.provider_threads();
             let prepared = (request, registry, pending_fork);
-            drop(session_state);
+            drop(live);
             tracing::info!(
                 event_name = "startup.provider",
                 session_id,
@@ -138,25 +137,20 @@ impl SessionControl {
             prepared
         };
         let Some(mut request) = request else {
-            return Ok(ProviderInitialization::NotRequired { provider });
+            return Ok(ProviderInitialization {
+                provider,
+                identity: None,
+            });
         };
         let attach_started = Instant::now();
         self.attach_provider_events(&provider, sink).await?;
         registry
-            .owner(request.owner().map_err(|error| {
-                lifecycle_failure(
-                    forge_provider_api::ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderFailureKind::Protocol,
-                    forge_provider_api::ProviderPhase::TransportSetup,
-                    forge_provider_api::FailureDisposition::Unchanged,
-                    error,
-                )
-            })?)
+            .open_thread(thread.session_id())
             .await
             .map_err(|error| {
                 lifecycle_failure(
                     forge_provider_api::ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderFailureKind::Persistence,
+                    forge_provider_api::ProviderErrorKind::Persistence,
                     forge_provider_api::ProviderPhase::TransportSetup,
                     forge_provider_api::FailureDisposition::Unchanged,
                     error,
@@ -170,12 +164,12 @@ impl SessionControl {
         );
         if let Some((source, fork)) = pending_fork {
             let started = Instant::now();
-            let owner = fork.target.clone();
+            let fork_thread = fork.target.clone();
             let copied = match source.thread_fork_open(fork).await {
                 Ok(copied) => copied,
                 Err(error) => {
-                    let cleanup = source.session_close_owner(&owner).await;
-                    return Err(ProviderLifecycleFailure::Provider(match cleanup {
+                    let cleanup = source.close_thread(&fork_thread).await;
+                    return Err(ProviderLifecycleError::Provider(match cleanup {
                         Ok(_) => error,
                         Err(secondary) => crate::session::provider::ProviderError::Combined {
                             primary: Box::new(error),
@@ -213,11 +207,11 @@ impl SessionControl {
                 }
             }
             request.provider_session_id = Some(copied.provider_session_id.clone());
-            self.session_state
+            self.session
                 .lock()
                 .await
                 .retain_native_fork_identity(copied.provider_session_id)
-                .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
+                .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
         }
         let open_started = Instant::now();
         let identity = provider.thread_open(request).await;
@@ -230,20 +224,20 @@ impl SessionControl {
         );
         let identity = identity?;
         provider
-            .check_startup_resources(&owner)
-            .map_err(|error| ProviderLifecycleFailure::SessionUnavailable(error.to_string()))?;
+            .check_startup_resources(&thread)
+            .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))?;
         if self.input_stopping.load(Ordering::Acquire) {
-            return Err(ProviderLifecycleFailure::ControllerClosed);
+            return Err(ProviderLifecycleError::SessionClosed);
         }
-        if revision != self.provider.revision.load(Ordering::Acquire)
+        if revision != self.services.provider.revision.load(Ordering::Acquire)
             || !Arc::ptr_eq(&provider, &self.provider_handle())
         {
-            return Err(ProviderLifecycleFailure::GenerationChanged);
+            return Err(ProviderLifecycleError::ProviderChanged);
         }
-        Ok(ProviderInitialization::Ready { provider, identity })
+        Ok(ProviderInitialization { provider, identity })
     }
 
-    /// Retain startup work while the owner alone commits its initialized native identity.
+    /// Start the provider and let the session record its native thread ID.
     pub(super) async fn start_provider(self: &Arc<Self>, sink: &MessageSender) {
         let _ = self.provider_startup_outcome(sink).await;
     }
@@ -288,19 +282,19 @@ impl SessionControl {
             .lock()
             .expect("provider startup state poisoned")
             .clone();
-        let controller = Arc::downgrade(self);
+        let handle = Arc::downgrade(self);
         let provider = self.provider_handle();
         let sink = sink.clone();
         let (complete, outcome) = watch::channel(None);
         let started = Instant::now();
         let task = tokio::spawn(async move {
-            let Some(controller) = controller.upgrade() else {
+            let Some(handle) = handle.upgrade() else {
                 return;
             };
-            let session_id = controller.observer.session_id();
+            let session_id = handle.services.observer.session_id();
             let catalog_started = Instant::now();
-            let inherited_model_catalog = controller
-                .session_state
+            let inherited_model_catalog = handle
+                .session
                 .lock()
                 .await
                 .inherited_model_catalog()
@@ -311,31 +305,31 @@ impl SessionControl {
                 phase = "inherited_model_settings",
                 duration_ms = catalog_started.elapsed().as_secs_f64() * 1000.0
             );
-            let initialized = controller
-                .prepare_provider_initialization(provider.clone(), Some(sink.clone()))
+            let initialized = handle
+                .open_provider_thread(provider.clone(), Some(sink.clone()))
                 .await;
             let commit_started = Instant::now();
-            let mut result = controller
-                .executor
+            let mut result = handle
+                .sender
                 .initialize_provider(initialized, Some(sink.clone()))
                 .await;
-            let owner = crate::session::provider::ThreadOwner::root(session_id);
+            let thread = crate::session::provider::ThreadIdentity::root(session_id);
             if result.is_ok() {
-                result = provider.check_startup_resources(&owner).map_err(|error| {
-                    ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                result = provider.check_startup_resources(&thread).map_err(|error| {
+                    ProviderLifecycleError::SessionUnavailable(error.to_string())
                 });
             }
-            if result.is_ok() && controller.input.is_provisional() {
-                result = controller
+            if result.is_ok() && handle.services.observer.input.is_provisional() {
+                result = handle
                     .attach_session_events(&sink)
                     .await
-                    .and_then(|()| controller.commit_provisional_input(&provider))
+                    .and_then(|()| handle.commit_provisional_input(&provider))
                     .map_err(|error| {
-                        ProviderLifecycleFailure::SessionUnavailable(error.to_string())
+                        ProviderLifecycleError::SessionUnavailable(error.to_string())
                     });
             }
             if result.is_ok() {
-                provider.clear_startup_resources(&owner);
+                provider.clear_startup_resources(&thread);
             }
             tracing::info!(
                 event_name = "startup.provider",
@@ -349,11 +343,11 @@ impl SessionControl {
             if let Some(catalog) = inherited_model_catalog
                 && !matches!(
                     &result,
-                    Err(ProviderLifecycleFailure::GenerationChanged
-                        | ProviderLifecycleFailure::ControllerClosed)
+                    Err(ProviderLifecycleError::ProviderChanged
+                        | ProviderLifecycleError::SessionClosed)
                 )
             {
-                controller.resolve_inherited_model_settings(&sink, catalog);
+                handle.resolve_inherited_model_settings(catalog);
             }
             tracing::info!(
                 event_name = "startup.provider",
@@ -368,33 +362,32 @@ impl SessionControl {
                 });
                 if matches!(
                     error,
-                    ProviderLifecycleFailure::GenerationChanged
-                        | ProviderLifecycleFailure::ControllerClosed
+                    ProviderLifecycleError::ProviderChanged
+                        | ProviderLifecycleError::SessionClosed
                 ) {
                     complete.send_replace(Some(Err(error)));
                     return;
                 }
                 let message = format!("Provider initialization failed: {error}");
-                *controller
+                *handle
                     .provider_startup_error
                     .lock()
                     .expect("provider startup state poisoned") = Some(error.clone());
-                let session_id = controller.observer.session_id().to_owned();
+                let session_id = handle.services.observer.session_id().to_owned();
                 // Keep startup collection independent of a disconnected or saturated UI.
-                let reported_error = match controller.publications.publish(
+                let reported_error = match handle.services.publications.publish(
                     ProviderNotice::error(message.clone(), None).event(session_id.clone()),
-                    Some(&sink),
                 ) {
                     Ok(_) => error,
                     Err(secondary) => combine_lifecycle_failures(error, secondary.into()),
                 };
-                *controller
+                *handle
                     .provider_startup_error
                     .lock()
                     .expect("provider startup state poisoned") = Some(reported_error.clone());
                 complete.send_replace(Some(Err(reported_error)));
             } else {
-                *controller
+                *handle
                     .provider_startup_error
                     .lock()
                     .expect("provider startup state poisoned") = None;
@@ -408,24 +401,24 @@ impl SessionControl {
         Some(outcome)
     }
 
-    /// Attach one listener to the current inbox, collecting the previous listener first.
+    /// Join the previous provider listener before attaching to a new event queue.
     ///
     /// The caller never waits on the session state; the listener installs the generation's root intake.
     async fn attach_provider_events(
         self: &Arc<Self>,
         provider: &Arc<crate::session::provider::Provider>,
         messages: Option<MessageSender>,
-    ) -> std::result::Result<(), ProviderLifecycleFailure> {
+    ) -> std::result::Result<(), ProviderLifecycleError> {
         let mut slot = self.session_event_task.lock().await;
-        let inbox = self.observer.session_events();
+        let event_queue = self.services.observer.session_events();
         if let Some(previous) = slot.as_mut() {
-            if Arc::ptr_eq(&previous.inbox, &inbox) {
+            if Arc::ptr_eq(&previous.event_queue, &event_queue) {
                 return Ok(());
             }
-            if !previous.inbox.is_closed() && !previous.is_finished() {
-                return Err(ProviderLifecycleFailure::PreviousObservationLive);
+            if !previous.event_queue.is_closed() && !previous.is_finished() {
+                return Err(ProviderLifecycleError::PreviousObservationLive);
             }
-            // Consume the old task only after its actual completion; cancelled joins retain it.
+            // Keep the previous listener until it exits so a cancelled join can be retried.
             let result = previous.await;
             slot.take();
             match result {
@@ -438,7 +431,7 @@ impl SessionControl {
                 Err(error) => {
                     return Err(lifecycle_failure(
                         forge_provider_api::ProviderOperation::ThreadOpen,
-                        forge_provider_api::ProviderFailureKind::Runtime,
+                        forge_provider_api::ProviderErrorKind::Runtime,
                         forge_provider_api::ProviderPhase::Observation,
                         forge_provider_api::FailureDisposition::Uncertain,
                         error,
@@ -446,57 +439,55 @@ impl SessionControl {
                 }
             }
         }
-        let session_id = self.observer.session_id().to_owned();
-        let controller = Arc::downgrade(self);
-        let session_state = Arc::clone(&self.session_state);
+        let session_id = self.services.observer.session_id().to_owned();
+        let handle = Arc::downgrade(self);
+        let live = Arc::clone(&self.session);
         let provider = Arc::clone(provider);
-        let events = inbox.clone();
+        let events = event_queue.clone();
         let task = tokio::spawn(async move {
             let result: Result<()> = async {
                 // Routing attaches this listener before every session request, including local
-                // policy commands that must not wait on a busy session's session state. The listener
-                // therefore installs root intake itself; the inbox buffers events meanwhile.
+                // policy commands that must avoid waiting on the session lock. The listener installs
+                // the root event stream while the queue buffers incoming events.
                 let registry = {
-                    let session_state = session_state.lock().await;
+                    let live = live.lock().await;
                     // A replaced generation installs its own intake through provider
                     // initialization, so a stale caller snapshot installs nothing.
-                    Arc::ptr_eq(&provider, &session_state.provider_handle())
-                        .then(|| session_state.execution_registry())
+                    Arc::ptr_eq(&provider, &live.provider_handle())
+                        .then(|| live.provider_threads())
                 };
-                drop(session_state);
+                drop(live);
                 drop(provider);
                 if let Some(registry) = registry {
                     registry
-                        .owner(crate::session::provider::ThreadOwner::root(&session_id))
+                        .open_thread(&crate::session::provider::SessionId::from(session_id.as_str()))
                         .await
                         .context("install root provider intake")?;
                 }
                 loop {
-                    // A live foreground consumes the inbox itself; draining beside it would
-                    // apply a native child's later events before the earlier ones it holds.
+                    // The live turn drains its own event queue. Draining it here could apply a
+                    // child thread's events out of order.
                     if events.has_unclaimed_pending()? {
-                        let Some(controller) = controller.upgrade() else {
+                        let Some(handle) = handle.upgrade() else {
                             return Ok(());
                         };
-                        // A restart replaces the inbox only after the owner consumed this one,
-                        // and from then on the owner drains only the replacement. A failed
-                        // generation's inbox reports its failure as pending for good, so serving
-                        // it after the replacement would wake the owner without end.
-                        if !Arc::ptr_eq(&events, &controller.observer.session_events()) {
+                        // Stop listening to the old event queue after a restart. Its failure can
+                        // stay pending and repeatedly wake the session.
+                        if !Arc::ptr_eq(&events, &handle.services.observer.session_events()) {
                             return Ok(());
                         }
-                        match controller
-                            .executor
-                            .observe_provider_retained(messages.clone())
+                        match handle
+                            .sender
+                            .apply_provider_events(messages.clone())
                             .await
                         {
                             Ok(()) => {}
                             Err(error)
-                                if error.owner_closed()
-                                    && controller.input_stopping.load(Ordering::Acquire) =>
+                                if error.session_closed()
+                                    && handle.input_stopping.load(Ordering::Acquire) =>
                             {
-                                // Explicit shutdown keeps the final inbox drain with the owner.
-                                // A late wake cannot turn that completed owner lifetime into a failure.
+                                // The session drains the last events during shutdown. Ignore a wake
+                                // that reaches the queue after it closes.
                                 return Ok(());
                             }
                             Err(error) => return Err(error.into()),
@@ -504,16 +495,16 @@ impl SessionControl {
                         continue;
                     }
                     if events.is_closed() {
-                        if let Some(controller) = controller.upgrade() {
-                            match controller
-                                .executor
-                                .observe_provider_retained(messages.clone())
+                        if let Some(handle) = handle.upgrade() {
+                            match handle
+                                .sender
+                                .apply_provider_events(messages.clone())
                                 .await
                             {
                                 Ok(()) => {}
                                 Err(error)
-                                    if error.owner_closed()
-                                        && controller.input_stopping.load(Ordering::Acquire) => {}
+                                    if error.session_closed()
+                                        && handle.input_stopping.load(Ordering::Acquire) => {}
                                 Err(error) => return Err(error.into()),
                             }
                         }
@@ -525,17 +516,16 @@ impl SessionControl {
             .await;
             match result {
                 Err(primary) => {
-                    let Some(controller) = controller.upgrade() else {
+                    let Some(handle) = handle.upgrade() else {
                         return Err(primary);
                     };
                     // Retain the diagnostic before a nonblocking offer; observer collection never waits on stale UI capacity.
-                    if let Err(secondary) = controller.publications.publish(
+                    if let Err(secondary) = handle.services.publications.publish(
                         ProviderNotice::error(
                             format!("Session observation failed: {}", primary.display_message()),
                             None,
                         )
                         .event(session_id),
-                        messages.as_ref(),
                     ) {
                         return Err(primary.with_secondary(
                             crate::error::HarnessError::from(secondary)
@@ -547,7 +537,7 @@ impl SessionControl {
                 Ok(()) => Ok(()),
             }
         });
-        *slot = Some(SessionObservationTask { inbox, task });
+        *slot = Some(SessionObservationTask { event_queue, task });
         Ok(())
     }
 
@@ -556,7 +546,7 @@ impl SessionControl {
         self: &Arc<Self>,
         messages: &MessageSender,
     ) -> Result<()> {
-        self.attach_timeout(messages).await?;
+        self.attach_timeout().await?;
         self.attach_provider_events(&self.provider_handle(), Some(messages.clone()))
             .await?;
         Ok(())
@@ -576,14 +566,14 @@ impl SessionControl {
 
 fn lifecycle_failure(
     operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderFailureKind,
+    kind: forge_provider_api::ProviderErrorKind,
     phase: forge_provider_api::ProviderPhase,
     disposition: forge_provider_api::FailureDisposition,
     source: impl std::error::Error + Send + Sync + 'static,
-) -> ProviderLifecycleFailure {
-    ProviderLifecycleFailure::Provider(
+) -> ProviderLifecycleError {
+    ProviderLifecycleError::Provider(
         crate::session::provider::ProviderError::from_failure(
-            forge_provider_api::ProviderFailure::new(operation, kind).at_phase(phase, disposition),
+            forge_provider_api::ProviderOperationError::new(operation, kind).at_phase(phase, disposition),
             None,
         )
         .with_source(source),
@@ -591,25 +581,25 @@ fn lifecycle_failure(
 }
 
 fn combine_lifecycle_failures(
-    primary: ProviderLifecycleFailure,
+    primary: ProviderLifecycleError,
     secondary: crate::error::HarnessError,
-) -> ProviderLifecycleFailure {
-    use forge_provider_api::{ProviderFailureKind, ProviderOperation};
+) -> ProviderLifecycleError {
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
 
     let primary = match primary {
-        ProviderLifecycleFailure::Provider(error) => error,
+        ProviderLifecycleError::Provider(error) => error,
         error => crate::session::provider::ProviderError::failure(
             ProviderOperation::ThreadOpen,
-            ProviderFailureKind::Unknown,
+            ProviderErrorKind::Unknown,
         )
         .with_source(error),
     };
     let secondary = crate::session::provider::ProviderError::failure(
         ProviderOperation::ThreadOpen,
-        ProviderFailureKind::Transport,
+        ProviderErrorKind::Transport,
     )
     .with_source(secondary);
-    ProviderLifecycleFailure::Provider(crate::session::provider::ProviderError::Combined {
+    ProviderLifecycleError::Provider(crate::session::provider::ProviderError::Combined {
         primary: Box::new(primary),
         secondary: vec![secondary],
     })
@@ -623,12 +613,12 @@ mod tests {
     fn lifecycle_failure_retains_source_type() {
         let failure = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
-            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderErrorKind::Persistence,
             forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
         );
-        let ProviderLifecycleFailure::Provider(provider) = failure else {
+        let ProviderLifecycleError::Provider(provider) = failure else {
             panic!("provider failure should retain a provider error");
         };
         let source = std::error::Error::source(&provider).expect("provider cause is retained");
@@ -639,7 +629,7 @@ mod tests {
     fn lifecycle_combination_retains_both_failures() {
         let primary = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
-            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderErrorKind::Persistence,
             forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
@@ -648,7 +638,7 @@ mod tests {
             primary,
             crate::error::HarnessError::Io(std::io::Error::other("notice delivery failed")),
         );
-        let ProviderLifecycleFailure::Provider(crate::session::provider::ProviderError::Combined {
+        let ProviderLifecycleError::Provider(crate::session::provider::ProviderError::Combined {
             primary,
             secondary,
         }) = combined
@@ -670,7 +660,7 @@ mod tests {
     async fn startup_watch_retains_typed_lifecycle_failure() {
         let failure = lifecycle_failure(
             forge_provider_api::ProviderOperation::ThreadOpen,
-            forge_provider_api::ProviderFailureKind::Persistence,
+            forge_provider_api::ProviderErrorKind::Persistence,
             forge_provider_api::ProviderPhase::TransportSetup,
             forge_provider_api::FailureDisposition::Unchanged,
             std::io::Error::other("state read failed"),
@@ -680,7 +670,7 @@ mod tests {
             task: tokio::spawn(async {}),
             outcome,
         };
-        let ProviderLifecycleFailure::Provider(provider) = startup
+        let ProviderLifecycleError::Provider(provider) = startup
             .failure()
             .expect("startup watch retains the provider failure")
         else {

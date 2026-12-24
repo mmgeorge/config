@@ -1,0 +1,202 @@
+//! Read display rows and pinned text ranges in the caller's history snapshot.
+use crate::Result;
+use crate::ensure;
+use crate::{activity::DisplayOrder, content, fork_lineage};
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub mod body;
+pub mod children;
+pub mod diff;
+pub mod exchange;
+mod plan_edits;
+pub mod version;
+
+/// Pin a body to the byte extent visible to the requesting transcript.
+pub struct Body<'entry> {
+    pub stream_id: &'entry str,
+    pub byte_end: Option<usize>,
+}
+
+impl Body<'_> {
+    /// Read up to `limit` bytes inside the event's visible body extent.
+    ///
+    /// The caller owns the read snapshot. Invalid offsets and zero limits fail.
+    /// Byte boundaries can split UTF-8 sequences.
+    pub fn read(
+        &self,
+        connection: &Connection,
+        offset: usize,
+        limit: usize,
+    ) -> Result<content::ContentPage<Vec<u8>>> {
+        ensure!(limit > 0, "body page limit must be greater than zero");
+        let Some(byte_end) = self.byte_end else {
+            return content::read_bytes(connection, self.stream_id, offset, limit);
+        };
+        ensure!(offset <= byte_end, "body offset exceeds its visible extent");
+        let count = limit.min(byte_end - offset);
+        if count == 0 {
+            return Ok(content::ContentPage {
+                content: Vec::new(),
+                total: byte_end,
+                next_offset: None,
+            });
+        }
+        let mut page = content::read_bytes(connection, self.stream_id, offset, count)?;
+        ensure!(
+            page.total >= byte_end,
+            "body extent exceeds its committed stream"
+        );
+        page.total = byte_end;
+        page.next_offset = (offset + count < byte_end).then_some(offset + count);
+        Ok(page)
+    }
+}
+
+/// Get the saved tool identity for its exact owner and provider item.
+pub fn indexed_tool_opening(
+    connection: &Connection,
+    session_id: &str,
+    address: &forge_exchange::turn::ToolAddress,
+) -> Result<Option<i64>> {
+    let scope = &address.turn.scope;
+    let exchange_id = scope.exchange_id.as_str().parse::<i64>()?;
+    let turn_id = scope.turn_id.as_str().parse::<i64>()?;
+    Ok(connection.query_row(
+            "SELECT tool.id FROM tool_call AS tool JOIN exchange AS owner ON owner.id = tool.exchange_id
+             WHERE owner.session_id = ?1 AND tool.exchange_id = ?2 AND tool.turn_id = ?3 AND tool.item_id = ?4",
+            params![session_id, exchange_id, turn_id, address.item_id.as_str()],
+            |row| row.get(0),
+        ).optional()?)
+}
+
+/// Read the workspace and provider needed to resolve a saved preview's display settings.
+pub fn indexed_preview_scope(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(connection
+        .query_row(
+            "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Check whether a saved exchange needs a separator before its opening.
+pub fn has_preceding_entry(
+    connection: &Connection,
+    session_id: &str,
+    inherited_ids: &[i64],
+    opening: DisplayOrder,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM exchange
+                       WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
+                         AND history_disposition = 0 AND retracted_at_ms IS NULL)
+             OR EXISTS(SELECT 1 FROM exchange
+                       WHERE id IN (SELECT value FROM json_each(?4))
+                         AND (opened_at_ms, id) < (?2, ?3))
+             OR EXISTS(SELECT 1 FROM notice
+                       WHERE session_id = ?1 AND exchange_id IS NULL
+                         AND display_at_ms < ?2 AND kind NOT BETWEEN 17 AND 21 AND kind NOT IN (0, 1, 2)
+                         AND retired_at_ms IS NULL)
+             OR EXISTS(SELECT 1 FROM compaction
+                       WHERE session_id = ?1 AND exchange_id IS NULL
+                         AND display_at_ms < ?2 AND visible = 1 AND state IN (1, 2, 3))",
+        params![
+            session_id,
+            opening.0,
+            opening.2,
+            serde_json::to_string(inherited_ids)?
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Only exchange-owned, inherited rows may be opened through their source session.
+pub enum InheritedRow {
+    Notice,
+    Compaction,
+}
+
+pub fn inherited_row_exchange(
+    connection: &Connection,
+    session_id: &str,
+    kind: InheritedRow,
+    row_id: i64,
+) -> Result<Option<i64>> {
+    let owner_query = match kind {
+        InheritedRow::Notice => "SELECT exchange_id FROM notice WHERE id = ?1",
+        InheritedRow::Compaction => "SELECT exchange_id FROM compaction WHERE id = ?1",
+    };
+    let stored_id = connection
+        .prepare_cached(owner_query)?
+        .query_row([row_id], |row| row.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten();
+    let Some(exchange_id) = stored_id else {
+        return Ok(None);
+    };
+    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
+    Ok(inherited_ids.contains(&exchange_id).then_some(exchange_id))
+}
+
+/// Distinguish an invisible exchange from a visible opening without a question set.
+pub fn opening_question(
+    connection: &Connection,
+    viewing_session: &str,
+    exchange_id: i64,
+) -> Result<Option<Option<String>>> {
+    let local = connection
+        .query_row(
+            "SELECT owner.opening_question_set_id FROM exchange AS owner
+         WHERE owner.id = ?1 AND owner.session_id = ?2
+           AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL",
+            params![exchange_id, viewing_session],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+
+    Ok(local)
+}
+
+/// Validate a standalone compaction's session and lack of exchange ownership.
+pub fn standalone_compaction(connection: &Connection, session_id: &str, id: i64) -> Result<bool> {
+    let standalone = connection
+        .query_row(
+            "SELECT exchange_id IS NULL FROM compaction WHERE id = ?1 AND session_id = ?2",
+            params![id, session_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+
+    Ok(standalone == Some(true))
+}
+
+/// Get the source session for the addressed exchange's retained checks.
+pub fn source_session(connection: &Connection, exchange_id: i64) -> Result<String> {
+    let source_session_id: String = connection.query_row(
+        "SELECT session_id FROM exchange WHERE id = ?1",
+        [exchange_id],
+        |row| row.get(0),
+    )?;
+
+    Ok(source_session_id)
+}
+
+/// Read the stream identity and pinned extent for opening-version checks.
+pub fn opening_version(
+    connection: &Connection,
+    exchange_id: i64,
+) -> Result<Option<(Option<String>, Option<i64>)>> {
+    let source: Option<(Option<String>, Option<i64>)> = connection
+        .query_row(
+            "SELECT opening_stream_id, opening_text_end_byte FROM exchange WHERE id = ?1",
+            [exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    Ok(source)
+}

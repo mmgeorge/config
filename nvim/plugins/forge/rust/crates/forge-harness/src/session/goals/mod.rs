@@ -15,8 +15,6 @@ pub struct GoalRecord {
     pub updated_at_ms: i64,
 }
 
-pub use forge_provider_api::completion::TurnEvidence;
-
 /// Track the Harness-owned lifecycle of one durable goal.
 ///
 /// Harness applies total-turn and no-progress limits through [`ContinuationBudget`].
@@ -69,14 +67,6 @@ pub enum ContinuationDecision {
 }
 
 impl GoalRecord {
-    /// Resolve the next goal action from turn evidence and continuation guards.
-    pub fn observe(&mut self, evidence: TurnEvidence, now_ms: i64) -> ContinuationDecision {
-        if self.state == GoalState::Active {
-            self.updated_at_ms = now_ms;
-        }
-        observe(&mut self.state, &mut self.continuation, evidence)
-    }
-
     /// Resume goal execution with a fresh continuation budget.
     pub fn resume(&mut self, now_ms: i64) {
         self.state = GoalState::Active;
@@ -88,26 +78,17 @@ impl GoalRecord {
 pub(crate) fn observe(
     state: &mut GoalState,
     continuation: &mut ContinuationBudget,
-    evidence: TurnEvidence,
+    workspace_changed: bool,
 ) -> ContinuationDecision {
     if *state != GoalState::Active {
         return ContinuationDecision::Stop;
     }
-    if evidence.structured_complete {
-        *state = GoalState::Complete;
-        return ContinuationDecision::Complete;
-    }
-    if evidence.structured_blocked {
-        *state = GoalState::Blocked;
-        return ContinuationDecision::Blocked;
-    }
-    let progress = evidence.workspace_changed;
-    let may_continue = continuation.observe(progress);
+    let may_continue = continuation.observe(workspace_changed);
     if !may_continue {
         *state = GoalState::Stalled;
         return ContinuationDecision::Stalled;
     }
-    if progress {
+    if workspace_changed {
         return ContinuationDecision::Continue;
     }
     ContinuationDecision::RetryNoProgress

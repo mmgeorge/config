@@ -1,6 +1,52 @@
 //! Typed observations from one ordered native provider connection.
-use crate::*;
+use crate::{
+    AgentId, BindingId, EventSequence, InvocationScope, ItemId, OperationId, ProviderErrorKind,
+    ProviderOperationError, ProviderSessionId, SanitizedMessage, SubmissionId, ThreadId, TurnId,
+    TurnUsageReport,
+};
 use serde::{Deserialize, Serialize};
+
+/// Identify the binding, turn or session operation that produced an event.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventScope {
+    /// Observe a retained live binding without inventing an invocation or mutation operation.
+    Binding {
+        /// Thread associated with the stream's binding.
+        thread_id: ThreadId,
+    },
+    Invocation {
+        invocation: InvocationScope,
+    },
+    SessionOperation {
+        thread_id: ThreadId,
+        operation_id: OperationId,
+    },
+}
+
+impl EventScope {
+    /// Get the host thread that owns this scope.
+    pub fn thread_id(&self) -> &ThreadId {
+        match self {
+            Self::Invocation { invocation } => &invocation.thread_id,
+            Self::Binding { thread_id } | Self::SessionOperation { thread_id, .. } => thread_id,
+        }
+    }
+
+    /// Get the invocation when the event belongs to a turn.
+    pub fn invocation(&self) -> Option<&InvocationScope> {
+        match self {
+            Self::Invocation { invocation } => Some(invocation),
+            Self::Binding { .. } | Self::SessionOperation { .. } => None,
+        }
+    }
+}
+
+impl From<InvocationScope> for EventScope {
+    fn from(invocation: InvocationScope) -> Self {
+        Self::Invocation { invocation }
+    }
+}
 
 /// Bind a normalized observation to its original connection and stream position.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,14 +98,14 @@ pub enum ProviderConnectionEvent {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ThreadEvent {
     Error {
-        error: ProviderFailure,
+        error: ProviderOperationError,
         /// Live explanation scoped to this thread notification.
         #[serde(skip)]
         message: Option<String>,
     },
     IdentityResolved(ProviderSessionId),
     ContextUsage(crate::context::ContextUsage),
-    TerminalsUpdated(Result<crate::terminal::TerminalInventory, ProviderFailure>),
+    TerminalsUpdated(Result<crate::terminal::TerminalInventory, ProviderOperationError>),
     /// Report context compaction with its native turn owner when the provider supplies one.
     CompactionUpdated {
         /// Keep session operations and uncorrelated observations scoped to the thread.
@@ -79,6 +125,32 @@ impl ThreadEvent {
             compaction: Box::new(compaction),
         }
     }
+}
+
+/// Report turn lifecycle and metadata changes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnEvent {
+    /// Replace or clear the live status without changing the turn outcome.
+    Status(#[serde(with = "status_message")] Option<SanitizedMessage>),
+    /// Publish the retained result after provider-owned foreground cleanup succeeds.
+    Completed(crate::CompletedTurn),
+    /// Observe native failure explicitly correlated to this turn without completing it.
+    Error {
+        error: ProviderOperationError,
+        /// Live explanation scoped to this turn notification.
+        #[serde(skip)]
+        message: Option<String>,
+    },
+    /// Request a fresh read of the binding's todos.
+    TodosChanged,
+    Started(crate::turn::TurnStarted),
+    /// Report identified accounting without ending the turn.
+    Usage(TurnUsageReport),
+    /// Preserve the positively confirmed model for this response cycle.
+    ModelResolved(crate::model::ResolvedModel),
+    /// Retain a confirmed instruction read under its original turn.
+    InstructionRead(InstructionRead),
 }
 
 /// Permit native activity without completion or host-policy publication authority.
@@ -141,7 +213,7 @@ impl AdapterActivity {
                 }),
             )),
             item(crate::message::ItemEvent::Completed(
-                crate::message::ItemCompletion::UserMessage(crate::message::MessageCompletion {
+                crate::message::FinishedItem::UserMessage(crate::message::MessageSnapshot {
                     text: std::sync::Arc::new(text),
                     outcome: crate::message::MessageOutcome::Completed,
                 }),
@@ -158,7 +230,7 @@ impl AdapterActivity {
         turn_id: &TurnId,
         item_id: &ItemId,
         start: crate::message::AgentMessageStart,
-        completion: crate::message::MessageCompletion,
+        message: crate::message::MessageSnapshot,
     ) -> [Self; 2] {
         let item = |event| Self::Item {
             thread_id: thread_id.clone(),
@@ -171,7 +243,7 @@ impl AdapterActivity {
                 crate::message::ItemStart::AgentMessage(start),
             )),
             item(crate::message::ItemEvent::Completed(
-                crate::message::ItemCompletion::AgentMessage(completion),
+                crate::message::FinishedItem::AgentMessage(message),
             )),
         ]
     }
@@ -183,7 +255,7 @@ pub enum TurnMetadataEvent {
     /// Show a transient pause until progress resumes or the turn ends.
     Status(Option<SanitizedMessage>),
     Error {
-        error: ProviderFailure,
+        error: ProviderOperationError,
         /// Live explanation scoped to this turn notification.
         message: Option<String>,
     },
@@ -284,7 +356,7 @@ pub enum ProviderWarningKind {
     /// Optional compaction summary or metrics are missing while its known state remains visible.
     IncompleteCompactionMetadata,
     /// Report a classified native notice that does not itself establish turn failure.
-    NativeNotice { category: ProviderFailureKind },
+    NativeNotice { category: ProviderErrorKind },
     /// A native notification outside the adapter's mapping was observed and not applied.
     UnsupportedNativeEvent,
 }
@@ -312,7 +384,7 @@ pub struct ProviderWarning {
 /// Fence an unusable connection without manufacturing a completed turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProviderUnavailable {
-    pub failure: ProviderFailure,
+    pub failure: ProviderOperationError,
     pub message: SanitizedMessage,
     /// Preserve the native cause for the live owner without serializing private evidence.
     #[serde(skip)]
@@ -321,7 +393,7 @@ pub struct ProviderUnavailable {
 
 impl ProviderEvent {
     /// Get a native timestamp when this observation carries one.
-    pub fn observed_at_ms(&self, fallback: i64) -> i64 {
+    pub fn event_time_ms(&self, fallback: i64) -> i64 {
         match self {
             Self::Turn {
                 event: TurnEvent::Started(started),
@@ -334,7 +406,7 @@ impl ProviderEvent {
             Self::Turn {
                 event: TurnEvent::Usage(usage),
                 ..
-            } => *usage.observed_at_ms(),
+            } => *usage.reported_at_ms(),
             Self::Provider { .. }
             | Self::Thread { .. }
             | Self::Turn { .. }
@@ -349,4 +421,28 @@ impl ProviderEvent {
 pub struct ProviderRuntime {
     pub provider: String,
     pub model: Option<String>,
+}
+
+// Internally tagged turn events need an object even when the status is cleared.
+mod status_message {
+    use crate::SanitizedMessage;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize, Serialize)]
+    struct Status<T> {
+        message: T,
+    }
+
+    pub fn serialize<S: Serializer>(
+        message: &Option<SanitizedMessage>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Status { message }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SanitizedMessage>, D::Error> {
+        Ok(Status::deserialize(deserializer)?.message)
+    }
 }

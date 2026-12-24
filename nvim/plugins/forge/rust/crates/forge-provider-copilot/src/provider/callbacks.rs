@@ -1,12 +1,12 @@
 //! Route native callbacks to the invocation that owns their tools and permissions.
 
-use crate::handle::CopilotSession;
+use crate::thread::CopilotThread;
 use async_trait::async_trait;
 use forge_provider_api::control::{ProviderTools, ToolCall};
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::session::{BindingId, ResourceLease};
-use forge_provider_api::turn_control::{HostTurnStatus, TurnControl};
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::turn_control::TurnControl;
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ impl InvocationCallbacks {
         }
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Authorization,
+            ProviderErrorKind::Authorization,
         ))
     }
 }
@@ -89,7 +89,7 @@ enum CallbackAdmission {
     Closed,
 }
 
-/// Retain one admitted native callback through asynchronous permission and effect work.
+/// Track each native callback until its permission check and work finish.
 struct NativeCallbackGuard<'a> {
     router: &'a CallbackRouter,
 }
@@ -115,7 +115,7 @@ impl CallbackRouter {
         let revoked = self
             .revoked
             .lock()
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?;
         if self
             .provider_closed
             .as_ref()
@@ -124,7 +124,7 @@ impl CallbackRouter {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         self.running_callbacks.fetch_add(1, Ordering::AcqRel);
@@ -135,14 +135,14 @@ impl CallbackRouter {
         if error.is_clean_cancellation()
             || error
                 .primary_failure()
-                .is_some_and(|failure| failure.kind() == ProviderFailureKind::BindingClosed)
+                .is_some_and(|failure| failure.kind() == ProviderErrorKind::BindingClosed)
         {
             return;
         }
         self.callback_failures.lock().await.push(error);
     }
 
-    /// Revoke native effect admission without waiting for network or callback completion.
+    /// Close callback admission before waiting for outstanding requests.
     pub(super) fn revoke(&self) {
         let mut admission = self
             .revoked
@@ -163,8 +163,8 @@ impl CallbackRouter {
         self.callbacks_changed.notify_waiters();
     }
 
-    /// Check authority again after an asynchronous permission barrier.
-    fn permits_effect(&self) -> bool {
+    /// Check callback admission again after awaiting permission.
+    fn accepts_callbacks(&self) -> bool {
         !self
             .provider_closed
             .as_ref()
@@ -198,8 +198,8 @@ impl CallbackRouter {
     /// otherwise hold `list_tools` until the open deadline and fail the whole binding. A server
     /// can only request permission for a tool once it is running, so the catalog reads that
     /// server's tools when its first permission request arrives.
-    pub(super) async fn register_mcp_tools(&self, session: &CopilotSession) {
-        *self.mcp_session.write().await = Some(session.inner.clone());
+    pub(super) async fn register_mcp_tools(&self, session: &CopilotThread) {
+        *self.mcp_session.write().await = Some(session.sdk_session.clone());
         self.mcp_tools.write().await.clear();
     }
 
@@ -263,7 +263,7 @@ impl CallbackRouter {
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             *admission = CallbackAdmission::Open;
@@ -292,7 +292,7 @@ impl CallbackRouter {
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })
     }
@@ -315,7 +315,7 @@ impl CallbackRouter {
         Ok(())
     }
 
-    /// Bind a positively observed native call only to its original admitted invocation.
+    /// Bind a native tool call to the invocation that received it.
     async fn bind_native_call(
         &self,
         call_id: &str,
@@ -339,7 +339,7 @@ impl CallbackRouter {
         }) {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             ));
         }
         self.retired_native_calls.write().await.remove(call_id);
@@ -400,7 +400,7 @@ impl CallbackRouter {
             if self.retired_native_calls.read().await.contains(call_id) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             if let Some(callbacks) = self.native_calls.read().await.get(call_id).cloned() {
@@ -417,7 +417,7 @@ impl CallbackRouter {
                 .as_ref()
                 .is_some_and(|closed| closed.load(Ordering::Acquire));
             if closed
-                || !self.permits_effect()
+                || !self.accepts_callbacks()
                 || !self
                     .active
                     .read()
@@ -427,37 +427,11 @@ impl CallbackRouter {
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             changed.await;
         }
-    }
-}
-
-#[async_trait]
-impl TurnControl for CallbackRouter {
-    async fn before_send(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        self.callbacks(scope)
-            .await?
-            .control
-            .before_send(scope)
-            .await
-    }
-    async fn receive(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        self.callbacks(scope).await?.control.receive(scope).await
-    }
-    async fn status(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<HostTurnStatus, ProviderError> {
-        self.callbacks(scope).await?.control.status(scope).await
     }
 }
 
@@ -480,7 +454,7 @@ impl NativeCallbackRouter for CallbackRouter {
         actor: &str,
         data: &copilot_sdk::session_events::SubagentStartedData,
         now_ms: i64,
-    ) -> Result<Option<forge_provider_runtime::agent::ObservedAgent>, ProviderError> {
+    ) -> Result<Option<forge_provider_runtime::agent::AgentPublisher>, ProviderError> {
         let Some(launch) = self
             .native_calls
             .read()
@@ -498,7 +472,7 @@ impl NativeCallbackRouter for CallbackRouter {
             return Ok(None);
         };
         let id = forge_provider_api::AgentId::new(actor).map_err(|_| rejected_child())?;
-        let observed = forge_provider_runtime::agent::ObservedAgent::start(
+        let agent = forge_provider_runtime::agent::AgentPublisher::start(
             sink,
             scope,
             id,
@@ -525,10 +499,10 @@ impl NativeCallbackRouter for CallbackRouter {
             actor.to_owned(),
             Child {
                 parent,
-                address: observed.address().clone(),
+                address: agent.address().clone(),
             },
         );
-        Ok(Some(observed))
+        Ok(Some(agent))
     }
 
     async fn end_child(&self, actor: &str) {
@@ -560,7 +534,7 @@ impl NativeCallbackRouter for CallbackRouter {
         child
             .parent
             .permissions
-            .before_observed_child(&child.parent.scope, &child.address)
+            .before_child_tool(&child.parent.scope, &child.address)
             .await
     }
 
@@ -582,7 +556,7 @@ impl NativeCallbackRouter for CallbackRouter {
         child
             .parent
             .tools
-            .call_observed_child_reply(&child.parent.scope, &child.address, call)
+            .call_child_tool_reply(&child.parent.scope, &child.address, call)
             .await
     }
 
@@ -596,7 +570,7 @@ impl NativeCallbackRouter for CallbackRouter {
         child
             .parent
             .permissions
-            .authorize_observed_child(&child.parent.scope, &child.address, request)
+            .authorize_child_tool(&child.parent.scope, &child.address, request)
             .await
     }
 
@@ -608,7 +582,7 @@ impl NativeCallbackRouter for CallbackRouter {
         std::mem::take(&mut *self.callback_failures.lock().await)
     }
 
-    /// Wait for the exact observed outer call before admitting a helper-side permission or tool.
+    /// Wait for the matching outer tool call before accepting a helper callback.
     async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
         let mut cancellation = self.shell().map(|shell| shell.cancellation());
         let native = self
@@ -630,24 +604,24 @@ impl NativeCallbackRouter for CallbackRouter {
             if foreground.next().is_some() {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::ResourceConflict,
+                    ProviderErrorKind::ResourceConflict,
                 ));
             }
             original.ok_or_else(|| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
             })?
         };
         loop {
             let changed = self.callbacks_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self.permits_effect() {
+            if !self.accepts_callbacks() {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
-            if original.control.status(&original.scope).await?.cancelled {
+            if original.control.is_cancelled(&original.scope)? {
                 return Err(ProviderError::Cancelled);
             }
             if let Some(callbacks) = self.native_calls.read().await.get(call_id).cloned() {
@@ -656,7 +630,7 @@ impl NativeCallbackRouter for CallbackRouter {
                 {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     ));
                 }
                 break;
@@ -673,7 +647,7 @@ impl NativeCallbackRouter for CallbackRouter {
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             tokio::select! {
@@ -687,13 +661,13 @@ impl NativeCallbackRouter for CallbackRouter {
             }
         }
         original.permissions.before_tool(&original.scope).await?;
-        if original.control.status(&original.scope).await?.cancelled {
+        if original.control.is_cancelled(&original.scope)? {
             return Err(ProviderError::Cancelled);
         }
-        if !self.permits_effect() {
+        if !self.accepts_callbacks() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         Ok(())
@@ -706,7 +680,7 @@ impl NativeCallbackRouter for CallbackRouter {
     ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
         let _callback = self.begin_callback()?;
         call.id = forge_provider_api::control::ToolCallId::new(call_id)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?;
         let native = self.callbacks_for_native_call(call_id).await?;
         if let Some(actor) = native.actor {
             return self.call_child(&actor, call).await;
@@ -715,10 +689,10 @@ impl NativeCallbackRouter for CallbackRouter {
         callbacks.authorize_tool(&call)?;
         callbacks.permissions.before_tool(&callbacks.scope).await?;
         call.item_id = self.native_call_items.read().await.get(call_id).cloned();
-        if !self.permits_effect() {
+        if !self.accepts_callbacks() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         callbacks.tools.call_reply(&callbacks.scope, call).await
@@ -772,7 +746,7 @@ impl NativeCallbackRouter for CallbackRouter {
                 .authorize(&callbacks.scope, request)
                 .await
         };
-        if self.permits_effect() {
+        if self.accepts_callbacks() {
             response
         } else {
             PermissionResponse::Cancelled
@@ -800,19 +774,19 @@ impl NativeCallbackRouter for CallbackRouter {
         if callbacks.is_empty() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         for callbacks in callbacks {
             callbacks.permissions.before_tool(&callbacks.scope).await?;
-            if callbacks.control.status(&callbacks.scope).await?.cancelled {
+            if callbacks.control.is_cancelled(&callbacks.scope)? {
                 return Err(ProviderError::Cancelled);
             }
         }
-        if !self.permits_effect() {
+        if !self.accepts_callbacks() {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         Ok(())
@@ -889,7 +863,7 @@ pub(crate) trait NativeCallbackRouter: Send + Sync {
         _actor: &str,
         _data: &copilot_sdk::session_events::SubagentStartedData,
         _now_ms: i64,
-    ) -> Result<Option<forge_provider_runtime::agent::ObservedAgent>, ProviderError> {
+    ) -> Result<Option<forge_provider_runtime::agent::AgentPublisher>, ProviderError> {
         Ok(None)
     }
     /// Revoke authority before exposing a terminal result.
@@ -984,7 +958,7 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
     ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
     async fn authorize_native(&self, _: &str, _: PermissionRequest) -> PermissionResponse {
@@ -993,7 +967,7 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
     async fn before_tool_native(&self, _: NativeToolIdentity<'_>) -> Result<(), ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ))
     }
     async fn bind_native_call(
@@ -1009,7 +983,7 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
 fn rejected_child() -> ProviderError {
     failure(
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Authorization,
+        ProviderErrorKind::Authorization,
     )
 }
 
@@ -1259,7 +1233,7 @@ mod retained_recovery_tests {
 
     /// A native terminal result waits for admitted callbacks before any root completion is published.
     #[tokio::test(start_paused = true)]
-    async fn root_completion_waits_for_callback_collection_and_survives_dropped_waiter() {
+    async fn root_result_waits_for_callback_collection_and_survives_dropped_waiter() {
         async {
             let (provider, opened, _root, peer) =
                 support::open(tempfile::tempdir().unwrap(), None, support::session_reply).await;
@@ -1274,7 +1248,7 @@ mod retained_recovery_tests {
                 forge_provider_api::InvocationScope::new(state.owner.clone(), "collected-root");
             let receipt = Arc::new(AcceptedReceipt {
                 id: "collected-input".try_into().unwrap(),
-                attempt: forge_provider_api::DeliveryAttemptId::new("collected-attempt").unwrap(),
+                attempt: forge_provider_api::SendAttemptId::new("collected-attempt").unwrap(),
                 accepted: AtomicU64::new(0),
             });
             let request = queued_request(
@@ -1312,7 +1286,7 @@ mod retained_recovery_tests {
             tokio::time::advance(std::time::Duration::from_secs(11)).await;
             assert!(
                 state
-                    .session
+                    .thread
                     .read()
                     .await
                     .generation
@@ -1330,12 +1304,12 @@ mod retained_recovery_tests {
                     event: forge_provider_api::TurnEvent::Completed(completed),
                 } = &event.event
                 {
-                    assert_eq!(turn_id, &scope.turn_id().unwrap());
-                    assert_eq!(thread_id, &scope.thread_id.clone());
+                    assert_eq!(turn_id, &scope.turn_id);
+                    assert_eq!(thread_id, &scope.thread_id);
                     assert!(matches!(
                         completed.result().outcome(),
                         forge_provider_api::turn::TurnOutcome::Completed {
-                            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
+                            stop_reason: forge_provider_api::turn::TurnEndReason::Normal
                         }
                     ));
                     assert_eq!(
@@ -1360,7 +1334,7 @@ mod retained_recovery_tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(interruption.turn_id, scope.turn_id().unwrap());
+            assert_eq!(interruption.turn_id, scope.turn_id);
             provider
                 .thread_close(context("collected-close"), &binding)
                 .await

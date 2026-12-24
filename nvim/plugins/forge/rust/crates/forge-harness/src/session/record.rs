@@ -92,7 +92,6 @@ impl ExchangeObservation for Exchange {
                         &address,
                         forge_exchange::ReadEvidence::Skills(read),
                         now_ms,
-                        |_, _| Ok::<_, forge_exchange::ExchangeError>(true),
                     )?,
                     ExchangeChange::Read { .. }
                 ));
@@ -107,7 +106,7 @@ impl ExchangeObservation for Exchange {
             | HostEvent::CapabilitiesNegotiated { .. }
             | HostEvent::Failure { .. } => return Ok(false),
         }
-        self.metrics.observe_elapsed(self.elapsed(now_ms));
+        self.metrics.record_elapsed(self.elapsed(now_ms));
         Ok(true)
     }
 }

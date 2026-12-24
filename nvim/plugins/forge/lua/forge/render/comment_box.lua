@@ -8,11 +8,11 @@ local display_text = require("forge.render.display_text")
 ---@field body_lines? string[]
 ---@field literal? boolean
 ---@field status? ForgeCommentStatusSegment[] Literal, styled status displayed on one row.
----@field message? ForgeInlineMessageAddress
+---@field message? ForgeInlineMessageLink
 ---@field preview? ForgeMarkdownPreview Native rows and decorations.
 ---@field suggestion? ForgeSuggestionContext Thread requests that turn this answer's suggestion fence into a preview.
 
---- Box content the renderer reads; the full descriptor adds identity/anchor for dispatch.
+--- Box content the renderer reads; the full descriptor adds an identity and an anchor for interaction.
 ---@class ForgeCommentBoxContent
 ---@field heading string preformatted heading text drawn in the box top border
 ---@field body_lines string[] newline-split body, never empty
@@ -27,7 +27,7 @@ local display_text = require("forge.render.display_text")
 ---@field full_width? boolean Extend the frame to the last text column.
 
 ---@class ForgeCommentDescriptor : ForgeCommentBoxContent
----@field id string? stable identity; drives focus dispatch (required for editable surfaces)
+---@field id string? stable identity; selects the target to focus (required for editable surfaces)
 ---@field anchor { file: string, side: string, line: integer }? required for editable surfaces
 ---@field readonly boolean? when true this comment never morphs to editable rows
 ---@field source any opaque back-pointer (the comment/step table)

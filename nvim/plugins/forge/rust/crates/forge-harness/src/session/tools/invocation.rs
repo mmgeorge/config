@@ -73,17 +73,24 @@ pub(crate) fn waits_for_answer<'de>(
 #[error(
     "the task changed to {current} while this turn was running, so this call for the replaced task was not applied. Finish your current step and end the turn; the new task starts in the next turn"
 )]
-pub(crate) struct TaskReplaced {
+pub(crate) struct TaskReplacedError {
     current: String,
 }
 
-impl TaskReplaced {
+impl TaskReplacedError {
     /// Refuse when the session's current task is no longer the one `captured` names.
     pub(crate) fn check(
-        controller: &crate::session::tasks::SessionTaskController,
+        tasks: &crate::session::tasks::SessionTasks,
         captured: &crate::session::tasks::TaskPermit,
     ) -> crate::error::Result<()> {
-        let Some(task) = controller.current()? else {
+        Self::check_task(tasks.current()?.as_ref(), captured)
+    }
+
+    fn check_task(
+        task: Option<&crate::session::tasks::Task>,
+        captured: &crate::session::tasks::TaskPermit,
+    ) -> crate::error::Result<()> {
+        let Some(task) = task else {
             return Ok(());
         };
         if &task.id == captured.task_id() {
@@ -102,9 +109,9 @@ impl TaskReplaced {
 }
 
 impl ControlToolInvocation {
-    pub(crate) fn admit_task_control(
+    fn admit_goal_control(
         &mut self,
-        controller: Option<&crate::session::tasks::SessionTaskController>,
+        tasks: Option<&crate::session::tasks::SessionTasks>,
         turn_permit: Option<&crate::session::tasks::TaskPermit>,
     ) -> crate::error::Result<()> {
         if !matches!(
@@ -113,37 +120,30 @@ impl ControlToolInvocation {
         ) {
             return Ok(());
         }
-        let controller = crate::error::Context::context(
-            controller,
-            "goal control requires a session task controller",
+        let tasks = crate::error::Context::context(
+            tasks,
+            "goal control requires an active session task",
         )?;
         let captured = crate::error::Context::context(
             turn_permit,
             "goal control has no admitted turn permit",
         )?;
-        TaskReplaced::check(controller, captured)?;
-        let current =
-            controller.admit_dispatched_goal(captured, self.request.name() == "goal_complete")?;
-        if self
-            .task_permit
-            .as_ref()
-            .is_some_and(|permit| permit.revision() != current.revision())
-        {
-            return Err(crate::session::tasks::StaleTask.into());
-        }
-        self.task_permit = Some(current);
-        Ok(())
+        let task = tasks.current()?;
+        TaskReplacedError::check_task(task.as_ref(), captured)?;
+        let task = crate::error::Context::context(task.as_ref(), "session has no active task")?;
+        captured.validate_goal_callback(task, self.request.name() == "goal_complete")?;
+        self.record_task_permit(captured)
     }
 
     /// Captures task authority before a turn-scoped control can wait for execution.
     pub(crate) fn admit_turn_control(
         &mut self,
-        controller: Option<&crate::session::tasks::SessionTaskController>,
+        tasks: Option<&crate::session::tasks::SessionTasks>,
         turn_permit: Option<&crate::session::tasks::TaskPermit>,
         mode: crate::session::provider::PromptMode,
     ) -> crate::error::Result<()> {
-        self.admit_task_control(controller, turn_permit)?;
-        let Some(controller) = controller else {
+        self.admit_goal_control(tasks, turn_permit)?;
+        let Some(tasks) = tasks else {
             return Ok(());
         };
         let scoped = self.request.name().starts_with("plan_")
@@ -167,10 +167,11 @@ impl ControlToolInvocation {
             turn_permit,
             "task control has no admitted turn permit",
         )?;
-        TaskReplaced::check(controller, captured)?;
+        let task = tasks.current()?;
+        TaskReplacedError::check_task(task.as_ref(), captured)?;
         if kind == crate::session::tasks::TaskKind::Implement
             && self.request.name() == "plan_complete"
-            && controller.current()?.is_some_and(|task| {
+            && task.as_ref().is_some_and(|task| {
                 &task.id == captured.task_id()
                     && matches!(&task.workflow, crate::session::tasks::WorkflowSnapshot::Implement { execution }
                         if execution.record.pending_revision_reason.is_some())
@@ -180,23 +181,27 @@ impl ControlToolInvocation {
         }
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.
-        let current = if kind == crate::session::tasks::TaskKind::Implement
+        if kind == crate::session::tasks::TaskKind::Implement
             && self.request.name() == forge_tools::plan::STATUS
         {
-            captured.validate(controller.current()?.as_ref())?;
-            captured.clone()
+            captured.validate(task.as_ref())?;
         } else {
-            controller.admit_dispatched(kind, captured)?
-        };
-        if captured.revision() != current.revision() {
-            return Err(crate::session::tasks::StaleTask.into());
+            let task = crate::error::Context::context(task.as_ref(), "session has no active task")?;
+            captured.validate_callback(task, kind)?;
         }
+        self.record_task_permit(captured)
+    }
+
+    fn record_task_permit(
+        &mut self,
+        captured: &crate::session::tasks::TaskPermit,
+    ) -> crate::error::Result<()> {
         if self
             .task_permit
             .as_ref()
             .is_some_and(|permit| permit.revision() != captured.revision())
         {
-            return Err(crate::session::tasks::StaleTask.into());
+            return Err(crate::session::tasks::StaleTaskError.into());
         }
         self.task_permit = Some(captured.clone());
         Ok(())

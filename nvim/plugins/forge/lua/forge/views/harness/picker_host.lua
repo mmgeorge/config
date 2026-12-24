@@ -25,7 +25,7 @@ function M.for_session(state)
   end
   return {
     action_list = actions,
-    status_view = state.presentation and state.presentation.status_view,
+    status_view = state.transcript_view and state.transcript_view.status_view,
     window_list = window_list,
     control_win = control_win,
     transcript_win = state.transcript_win,

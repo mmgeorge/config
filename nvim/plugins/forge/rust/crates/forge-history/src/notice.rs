@@ -4,7 +4,7 @@ mod task;
 use crate::{Context, Result};
 use crate::{
     artifact::record::ArtifactId,
-    state_code::{StoredState, UnknownStateCode},
+    state_code::{StoredState, UnknownStateCodeError},
     stored_state,
 };
 use crate::{bail, ensure};
@@ -100,7 +100,7 @@ struct StoredNoticeKind<'notice> {
 
 /// Address a notice within its session, exchange, and optional turn.
 #[derive(Clone, Copy, Debug)]
-pub enum NoticeOwner<'session> {
+pub enum NoticeLocation<'session> {
     Session(&'session str),
     Exchange {
         session_id: &'session str,
@@ -116,7 +116,7 @@ pub enum NoticeOwner<'session> {
     },
 }
 
-impl<'session> NoticeOwner<'session> {
+impl<'session> NoticeLocation<'session> {
     /// Resolve integer ownership from the invocation's decimal boundary IDs.
     pub fn invocation(session_id: &'session str, exchange: &str, turn: &str) -> Result<Self> {
         Ok(Self::Exchange {
@@ -152,7 +152,7 @@ pub struct Notice {
 /// Prepare one notice owned by a session or exchange in entity history.
 pub struct NoticeRowWrite<'notice> {
     /// Session and optional exchange and turn that own the row.
-    pub owner: NoticeOwner<'notice>,
+    pub location: NoticeLocation<'notice>,
     /// Domain identity used for exact retries within the session.
     pub item_id: Option<&'notice str>,
     /// Structured task detail retained for explicit workflow inspection.
@@ -170,13 +170,13 @@ pub struct NoticeRowWrite<'notice> {
 /// Save a timed-out approval and its body under the exact original tool.
 pub fn record_approval_timeout(
     connection: &Connection,
-    owner: NoticeOwner<'_>,
+    location: NoticeLocation<'_>,
     request_id: &str,
     display_at_ms: i64,
     heading: &str,
     detail: &str,
 ) -> Result<()> {
-    let NoticeOwner::Tool { exchange_id, .. } = owner else {
+    let NoticeLocation::Tool { exchange_id, .. } = location else {
         bail!("an approval timeout notice requires a tool owner");
     };
     let key = format!("approval-timeout:{exchange_id}:{request_id}");
@@ -187,7 +187,7 @@ pub fn record_approval_timeout(
     insert_row(
         connection,
         NoticeRowWrite {
-            owner,
+            location,
             item_id: Some(&key),
             detail_json: None,
             display_at_ms,
@@ -199,7 +199,7 @@ pub fn record_approval_timeout(
     Ok(())
 }
 
-/// Write a notice with its durable owner and optional replay identity.
+/// Write a notice with its durable location and optional replay identity.
 ///
 /// The caller supplies an existing write transaction. An identical keyed retry
 /// returns the original row ID. A conflicting retry fails without changing
@@ -209,14 +209,14 @@ pub fn insert_row(connection: &Connection, notice: NoticeRowWrite<'_>) -> Result
         !connection.is_autocommit(),
         "notice writes require an owner transaction"
     );
-    let (session_id, exchange_id, turn_id, tool_item_id) = match notice.owner {
-        NoticeOwner::Session(session_id) => (session_id, None, None, None),
-        NoticeOwner::Exchange {
+    let (session_id, exchange_id, turn_id, tool_item_id) = match notice.location {
+        NoticeLocation::Session(session_id) => (session_id, None, None, None),
+        NoticeLocation::Exchange {
             session_id,
             exchange_id,
             turn_id,
         } => (session_id, Some(exchange_id), turn_id, None),
-        NoticeOwner::Tool {
+        NoticeLocation::Tool {
             session_id,
             exchange_id,
             turn_id,
@@ -313,7 +313,7 @@ pub fn retire_standalone_tasks(
 /// Write one status notice using an identity from the originating operation.
 pub fn record_turn_status_row(
     connection: &Connection,
-    owner: NoticeOwner<'_>,
+    location: NoticeLocation<'_>,
     item_id: &str,
     display_at_ms: i64,
     kind: StatusNotice,
@@ -321,8 +321,8 @@ pub fn record_turn_status_row(
 ) -> Result<()> {
     ensure!(
         matches!(
-            owner,
-            NoticeOwner::Exchange {
+            location,
+            NoticeLocation::Exchange {
                 turn_id: Some(_),
                 ..
             }
@@ -332,7 +332,7 @@ pub fn record_turn_status_row(
     insert_row(
         connection,
         NoticeRowWrite {
-            owner,
+            location,
             item_id: Some(item_id),
             detail_json: None,
             display_at_ms,
@@ -394,7 +394,7 @@ pub fn current_timeline_window(
             SELECT id FROM standalone
             UNION ALL
             SELECT id FROM notice WHERE exchange_id IN (SELECT value FROM json_each(:ids))
-                AND retired_at_ms IS NULL AND kind NOT BETWEEN 17 AND 21
+                AND retired_at_ms IS NULL AND kind NOT BETWEEN 18 AND 21
          )
          SELECT n.id, n.exchange_id, n.turn_id, n.display_at_ms, n.kind, n.heading,
                 n.body_stream_id, n.body_end_byte, n.path, n.plan_id, n.plan_revision, n.artifact_id, n.tool_item_id
@@ -446,13 +446,13 @@ pub fn current_for_session_by_id(
 
 fn read_current(
     connection: &Connection,
-    owner: &str,
+    condition: &str,
     parameters: impl rusqlite::Params,
 ) -> Result<Vec<Notice>> {
     let mut statement = connection.prepare_cached(&format!(
         "SELECT id, exchange_id, turn_id, display_at_ms, kind, heading, body_stream_id,
                 body_end_byte, path, plan_id, plan_revision, artifact_id, tool_item_id
-         FROM notice WHERE {owner} AND retired_at_ms IS NULL
+         FROM notice WHERE {condition} AND retired_at_ms IS NULL
            AND kind NOT BETWEEN 18 AND 21 AND (exchange_id IS NOT NULL OR kind NOT IN (0, 1, 2, 17))
          ORDER BY exchange_id, display_at_ms, kind, id"
     ))?;
@@ -559,7 +559,7 @@ impl NoticeKind {
                 }
             }
             0..=22 => bail!("invalid notice payload for code {code}"),
-            _ => return Err(UnknownStateCode::new("notice kind", code).into()),
+            _ => return Err(UnknownStateCodeError::new("notice kind", code).into()),
         };
         Ok(kind)
     }

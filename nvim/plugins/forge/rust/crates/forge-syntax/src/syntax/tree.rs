@@ -11,18 +11,18 @@ use crate::workers::WorkBudget;
 use super::service::stop_error;
 use super::{SyntaxError, SyntaxLanguage};
 
-/// Immutable full-document parse and its successful projections.
+/// Immutable full-document parse and its cached declaration analysis.
 pub struct ParsedSource {
     normalized: OnceCell<Arc<[super::normalized::Unit]>>,
     pub(super) references: OnceCell<Arc<[super::normalized::Reference]>>,
     pub(super) scopes: OnceCell<Box<[super::rename::ScopeRecord]>>,
-    pub(super) projections: Arc<super::projections::Projections>,
+    pub(super) declaration_cache: Arc<super::declaration_cache::DeclarationCache>,
     source: SourceVersion,
     language: SyntaxLanguage,
     pub(super) tree: Tree,
     pub(super) protected: OnceCell<Vec<std::ops::Range<usize>>>,
     pub(super) layout: OnceCell<Arc<super::declaration::LayoutTokenMap>>,
-    pub(super) projection: super::evidence::Evidence,
+    pub(super) overview_facts: super::evidence::Evidence,
     pub(super) facts: super::evidence::Evidence,
     pub(super) imports: super::evidence::Evidence,
     pub(super) repair: OnceCell<Option<Arc<ParsedSource>>>,
@@ -81,7 +81,7 @@ impl ParsedSource {
         usage.declarations += usize::from(self.declaration.get().is_some());
         usage.layouts += usize::from(self.layout.get().is_some());
         usage.protected_ranges += usize::from(self.protected.get().is_some());
-        self.projections.account(usage);
+        self.declaration_cache.account(usage);
         if let Some(highlights) = self.highlights.get() {
             usage.injected_trees += highlights.tree.len();
             usage.captures += highlights.capture.len();
@@ -91,8 +91,8 @@ impl ParsedSource {
             usage.injected_trees += trees;
             usage.captures += captures;
         }
-        usage.declaration_indexes += usize::from(self.projections.index.get().is_some());
-        usage.evidence_sets += [&self.facts, &self.imports, &self.projection]
+        usage.declaration_indexes += usize::from(self.declaration_cache.index.get().is_some());
+        usage.evidence_sets += [&self.facts, &self.imports, &self.overview_facts]
             .into_iter()
             .filter(|slot| slot.ready())
             .count();
@@ -160,8 +160,8 @@ fn from_tree(source: SourceVersion, language: SyntaxLanguage, tree: Tree) -> Par
         normalized: OnceCell::new(),
         references: OnceCell::new(),
         scopes: OnceCell::new(),
-        projections: Arc::default(),
-        projection: Default::default(),
+        declaration_cache: Arc::default(),
+        overview_facts: Default::default(),
         protected: OnceCell::new(),
         layout: OnceCell::new(),
         facts: Default::default(),
@@ -345,7 +345,7 @@ fn parse_native(
     Ok(tree)
 }
 
-/// Supply observed versions and the current worker budget to nested transformations.
+/// Share source versions and the current worker budget to nested transformations.
 pub trait SourceProvider: Send + Sync {
     /// Get the current worker's cancellation and deadline policy.
     fn budget(&self) -> WorkBudget;

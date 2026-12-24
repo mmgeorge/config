@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Retain the host owner's published session defaults for resource preparation and UI reads.
+/// Retain the published session defaults for resource preparation and UI reads.
 /// Native discovery receives an explicit workspace or binding context instead of this snapshot.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ProviderSessionSettings {
-    /// Identify the independent agent owner while preserving the visible settings scope.
-    pub execution_owner: Option<super::ThreadOwner>,
-    /// Identify the host session whose owner publishes these defaults.
+    /// Identify the session that publishes these defaults.
     pub harness_session_id: String,
     /// Select the settings and resource workspace.
     pub workspace: String,
@@ -19,27 +17,38 @@ pub struct ProviderSessionSettings {
 }
 
 impl ProviderSessionSettings {
-    /// Get the runtime key owned by the published session snapshot.
-    pub fn runtime_key(&self) -> Result<String, crate::session::provider::ThreadOwnerError> {
-        Ok(self.owner()?.runtime_key())
-    }
-
-    /// Resolve the exact host owner without changing the visible preference scope.
-    pub fn owner(&self) -> Result<super::ThreadOwner, crate::session::provider::ThreadOwnerError> {
-        super::ThreadOwner::resolve(&self.execution_owner, &self.harness_session_id)
+    /// Resolve the provider's root thread for this session.
+    pub fn thread(&self) -> Result<super::ThreadIdentity, crate::session::provider::ThreadIdentityError> {
+        super::ThreadIdentity::try_root(&self.harness_session_id)
     }
 
     /// Capture the validated owner for an asynchronous capability inspection.
-    pub(crate) fn inspection_owner(&self) -> Result<super::ThreadOwner, super::ProviderError> {
-        self.owner().map_err(|_| {
+    pub(crate) fn inspection_thread(&self) -> Result<super::ThreadIdentity, super::ProviderError> {
+        self.thread().map_err(|_| {
             use forge_provider_api::error::{
-                ProviderFailure, ProviderFailureKind, ProviderOperation,
+                ProviderOperationError, ProviderErrorKind, ProviderOperation,
             };
-            super::ProviderError::from(ProviderFailure::new(
+            super::ProviderError::from(ProviderOperationError::new(
                 ProviderOperation::Inspect,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ))
         })
+    }
+}
+
+impl Serialize for ProviderSessionSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut fields = serializer.serialize_struct("ProviderSessionSettings", 6)?;
+        // Existing snapshots used null for a session's root thread.
+        fields.serialize_field("execution_owner", &None::<()>)?;
+        fields.serialize_field("harness_session_id", &self.harness_session_id)?;
+        fields.serialize_field("workspace", &self.workspace)?;
+        fields.serialize_field("access", &self.access)?;
+        fields.serialize_field("approval_mode", &self.approval_mode)?;
+        fields.serialize_field("provider_session_id", &self.provider_session_id)?;
+        fields.end()
     }
 }
 

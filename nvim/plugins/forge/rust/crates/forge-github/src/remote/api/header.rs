@@ -10,7 +10,7 @@ use super::{
 use crate::header::{Field, HeaderEdit, HeaderValues, labels_text, parse_assignees, parse_labels};
 use crate::model::GithubRepositoryId;
 use crate::pull_request::{DesiredPullRequestState, PullRequestLifecycle};
-use crate::remote::{RemoteFailure, ReviewReceipt};
+use crate::remote::{RemoteError, ReviewReceipt};
 use crate::review_mutation::{
     PullRequestAction, ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest,
 };
@@ -108,7 +108,7 @@ impl Header {
         }
     }
 
-    fn authorize(&self, field: Field, text: &str) -> Result<(), RemoteFailure> {
+    fn authorize(&self, field: Field, text: &str) -> Result<(), RemoteError> {
         let allowed = match field {
             Field::Title | Field::Body => self.viewer_can_update,
             Field::Assignees => self.viewer_can_assign == Some(true),
@@ -221,7 +221,7 @@ impl GithubClient {
         repository: &GithubRepositoryId,
         number: u64,
         node_id: Option<&str>,
-    ) -> Result<Header, RemoteFailure> {
+    ) -> Result<Header, RemoteError> {
         if number == 0 || number > i32::MAX as u64 {
             return Err(invalid("invalid GitHub header number"));
         }
@@ -307,7 +307,7 @@ impl GithubClient {
         number: u64,
         edit: &HeaderEdit,
         parent: Option<&str>,
-    ) -> Result<Prepared, RemoteFailure> {
+    ) -> Result<Prepared, RemoteError> {
         edit.validate().map_err(header_error)?;
         let header = self
             .read_header_at(repository, number, edit.node_id.as_deref())
@@ -397,7 +397,7 @@ impl GithubClient {
         &self,
         request: &ReviewMutationRequest,
         edit: &HeaderEdit,
-    ) -> Result<Vec<ReviewMutation>, RemoteFailure> {
+    ) -> Result<Vec<ReviewMutation>, RemoteError> {
         let prepared = self
             .prepare_header(
                 &request.resource.repository,
@@ -439,7 +439,7 @@ impl GithubClient {
         &self,
         request: &ReviewMutationRequest,
         edit: &HeaderEdit,
-    ) -> Result<ReviewReceipt, RemoteFailure> {
+    ) -> Result<ReviewReceipt, RemoteError> {
         let header = self
             .read_header_at(
                 &request.resource.repository,
@@ -454,13 +454,13 @@ impl GithubClient {
         {
             return Err(invalid("GitHub header node changed"));
         }
-        let observed = header.values();
-        if !edit.pending(&observed).map_err(header_error)?.is_empty() {
+        let remote_values = header.values();
+        if !edit.pending(&remote_values).map_err(header_error)?.is_empty() {
             return Err(invalid(
-                "observed GitHub header does not confirm the submitted changes",
+                "GitHub header does not confirm the submitted changes",
             ));
         }
-        Ok(ReviewReceipt::Header(Box::new(observed)))
+        Ok(ReviewReceipt::Header(Box::new(remote_values)))
     }
 
     /// Send one update, preserving unknown outcomes after possible dispatch.
@@ -549,7 +549,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         endpoint: String,
-    ) -> Result<T, RemoteFailure> {
+    ) -> Result<T, RemoteError> {
         let route = format!("repos/{}/{endpoint}", repository.repository_name());
         remote_result(
             self.send(ApiRequest::get(repository.hostname(), route), |response| {
@@ -565,7 +565,7 @@ impl GithubClient {
         existing: &[Member],
         names: Vec<String>,
         field: Field,
-    ) -> Result<Vec<String>, RemoteFailure> {
+    ) -> Result<Vec<String>, RemoteError> {
         let mut ids = Vec::new();
         for name in names {
             if let Some(member) = existing
@@ -616,7 +616,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         title: &str,
-    ) -> Result<Option<String>, RemoteFailure> {
+    ) -> Result<Option<String>, RemoteError> {
         if title.is_empty() {
             return Ok(None);
         }
@@ -642,11 +642,11 @@ impl GithubClient {
     }
 }
 
-fn header_error(error: crate::error::GithubError) -> RemoteFailure {
+fn header_error(error: crate::error::GithubError) -> RemoteError {
     invalid(error.to_string()).with_source(error)
 }
 
-fn named_failure(mut failure: RemoteFailure, name: &str) -> RemoteFailure {
+fn named_failure(mut failure: RemoteError, name: &str) -> RemoteError {
     failure.message = format!("Cannot resolve {name}: {}", failure.message);
     failure
 }

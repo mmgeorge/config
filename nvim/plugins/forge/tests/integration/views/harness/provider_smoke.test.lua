@@ -26,7 +26,7 @@ local function smoke(provider)
   } })
   require("forge.views.harness").open()
   wait_until(function()
-    return state.session and state.presentation and state.presentation.ready
+    return state.session and state.transcript_view and state.transcript_view.ready
   end, "Harness documents did not open",
     { timeout_ms = 4000, errors = errors })
   MiniTest.expect.equality(state.session.provider, provider)

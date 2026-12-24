@@ -245,8 +245,8 @@ local function open_exchange_picker(state, title, option_list, selected_index, e
     height_ratio = 0.3,
     column_headers = { "Time", "Checkpoint", "Details" },
     flexible_column = 3,
-    preview = state.presentation and state.presentation.exchange_preview
-      and state.presentation.exchange_preview(state.transcript_win),
+    preview = state.transcript_view and state.transcript_view.exchange_preview
+      and state.transcript_view.exchange_preview(state.transcript_win),
   })
 end
 
@@ -271,8 +271,8 @@ function M.open_fork_at_picker(restore_draft)
       return session.harness == state and state.session ~= nil and state.session.id == session_id
     end,
     preview = function()
-      return state.presentation and state.presentation.exchange_preview
-        and state.presentation.exchange_preview(state.transcript_win)
+      return state.transcript_view and state.transcript_view.exchange_preview
+        and state.transcript_view.exchange_preview(state.transcript_win)
     end,
     refused = restore_draft,
     choose = function(destination)
@@ -285,7 +285,7 @@ end
 ---
 ---Each exchange row names the last exchange to keep. The host takes the first exchange to remove,
 ---which also supplies the file checkpoint and the prompt to return to the composer.
----@param recovery? table restore journal status from `session.active.exchange.recovery`
+---@param recovery? table interrupted restore status from `session.active.exchange.recovery`
 ---@param refused fun() puts the `/undo` command back when no list opens
 local function open_exchange_undo_picker(recovery, refused)
   local state = session.harness

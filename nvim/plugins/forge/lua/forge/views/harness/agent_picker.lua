@@ -21,7 +21,7 @@ end
 ---@return integer
 local function option_list(state, selected_run_id)
   local result = {
-    { id = "main", value = { kind = "main" }, label = "Main", detail = "Parent conversation", columns = { "Main", "—", "Parent conversation" } },
+    { id = "main", value = { kind = "main" }, label = "Main", detail = "Parent session", columns = { "Main", "—", "Parent session" } },
   }
   -- The host stamps running clocks in epoch milliseconds; whole seconds would shift every
   -- duration by up to a second against the status row that counts the same clock.
@@ -73,16 +73,14 @@ end
 local function build_spec(instance)
   local state = instance.state_provider()
   if instance.history then
-    -- Keep live observations authoritative for runs present in both views.
+    -- Use the live child state when it also appears in history.
     local agent = { run = {}, summary = vim.tbl_extend("force", {}, instance.history.summary or {}, (state.agent or {}).summary or {}) }
     local seen = {}
     for _, source in ipairs({ state.agent or {}, instance.history }) do
-      for _, runs in ipairs({ source.run or {}, source.observed or {} }) do
-        for _, run in ipairs(runs) do
-          if not seen[run.id] then
-            seen[run.id] = true
-            agent.run[#agent.run + 1] = run
-          end
+      for _, run in ipairs(agent_catalog.runs(source)) do
+        if not seen[run.id] then
+          seen[run.id] = true
+          agent.run[#agent.run + 1] = run
         end
       end
     end

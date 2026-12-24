@@ -9,23 +9,23 @@ use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_protocol::outbound::MessageSender;
-use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::syntax::SourceAnalysis;
 use serde::Deserialize;
 use serde_json::Value;
 
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 #[cfg(test)]
-use crate::history::SqliteStore;
+use crate::history::HistoryStore;
 use crate::protocol::{RuntimeMethod, validate_root_control};
-use crate::session::SessionOwnerUnavailable;
+use crate::session::SessionUnavailableError;
 use crate::session::planning::analysis::PlanCacheCounts;
 use crate::session::provider::SessionProvider;
 use crate::session::receipts::{
-    CommandAdmission, CommandIdentity, ExecutionPermit, RequestReceipts,
+    CommandAdmission, CommandIdentity, RequestReceipts,
 };
-use crate::session::runner::Session;
-use crate::session::state::{InitializeRequest, SessionRuntime, SessionState, TurnCancellation};
+use crate::session::{Session, SessionQueue};
+use crate::session::{InitializeRequest, WorkspaceRuntime};
 use crate::settings::TextGenerationConfig;
 
 /// Keep omitted keys distinct from explicitly supplied nulls in RPC parameters.
@@ -66,8 +66,8 @@ fn requested_action(request: &Request) -> Option<&str> {
     request.params.get("action").and_then(Value::as_str)
 }
 
-/// Bound the controller's own workers while stopping a failed owner.
-const FAILED_OWNER_STOP_BOUND: Duration = Duration::from_secs(10);
+/// Bound the time spent stopping workers after a session fails.
+const FAILED_SESSION_STOP_BOUND: Duration = Duration::from_secs(10);
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -102,7 +102,7 @@ struct DocumentChange<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct CommandCompletionNotice<'a> {
+struct CommandRevision<'a> {
     id: &'a str,
     revision: u64,
 }
@@ -113,19 +113,19 @@ struct StartupPhases {
     repository_ready_ms: f64,
     runtime_ready_ms: f64,
     settings_catalog_ms: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    broker_ready_ms: Option<f64>,
+    #[serde(rename = "broker_ready_ms", skip_serializing_if = "Option::is_none")]
+    handle_ready_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_serialized_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    controller_ready_ms: Option<f64>,
+    #[serde(rename = "controller_ready_ms", skip_serializing_if = "Option::is_none")]
+    session_ready_ms: Option<f64>,
 }
 
 #[derive(serde::Serialize)]
 struct StartupTiming {
     phases: StartupPhases,
     #[serde(skip_serializing_if = "Option::is_none")]
-    broker: Option<Option<crate::session::state::SessionStartupTiming>>,
+    broker: Option<Option<crate::session::SessionStartupTiming>>,
 }
 
 #[derive(serde::Serialize)]
@@ -187,8 +187,15 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
     }
 }
 
+mod session_handle;
+use session_handle::SessionHandle;
+mod session_registry;
+use session_registry::SessionRegistry;
+mod fork;
+use fork::{record_fork_timing, start_session_fork};
+mod delete_session;
+use delete_session::delete_session;
 mod cancellation;
-mod check_completion;
 mod command;
 /// Repository prompt previews and independent utility generation.
 pub mod commit_message;
@@ -197,14 +204,12 @@ mod compaction;
 mod attachment;
 /// Own the read-only context inspection for an open Harness session.
 mod context;
-mod document;
-pub use document::{DocumentReply, SessionDocument};
-pub use forge_plan_review::review_document::{OpenedReview, ReviewDelivery};
-mod generation;
+mod view;
+pub use view::SessionViewReply;
+pub use forge_plan_review::review_document::{OpenedReview, ReviewResponse};
+mod utility_provider;
 mod inherited_model_settings;
-mod input_delivery;
-#[cfg(test)]
-mod input_durability_test;
+mod input;
 mod local_configuration;
 mod native_permission;
 mod native_settings;
@@ -235,7 +240,7 @@ pub use usage_breakdown::{Report as UsageReport, Row as UsageRow};
 pub enum InitializationMode {
     /// Initialize the shared runtime without acquiring a session lease.
     Services,
-    /// Acquire the requested conversation and its controller.
+    /// Open the requested session and acquire its lease.
     Session,
     /// Attach a view that can accept input before native creation commits.
     Interactive,
@@ -247,6 +252,17 @@ pub enum InitializationMode {
 enum QuestionPayload {
     Command(crate::session::questions::QuestionCommand),
     Batch(crate::session::questions::QuestionBatch),
+}
+
+fn retain_shutdown_failure(
+    failure: &mut Option<crate::error::HarnessError>,
+    secondary: impl Into<crate::error::HarnessError>,
+) {
+    let secondary = secondary.into();
+    *failure = Some(match failure.take() {
+        Some(primary) => primary.with_secondary(secondary),
+        None => secondary,
+    });
 }
 
 fn normalize_request(
@@ -297,9 +313,9 @@ pub struct HarnessHost {
     syntax: Arc<SourceAnalysis>,
     markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
     registry: Mutex<Option<Arc<SessionRegistry>>>,
-    /// Independent owner for non-interactive persistent conversations.
-    pub background: Arc<crate::generation::BackgroundManager>,
-    generation: generation::GenerationRuntimes,
+    /// Persistent sessions for non-interactive work.
+    pub background: Arc<crate::background::BackgroundSessions>,
+    utility_providers: utility_provider::UtilityProviders,
     utility: commit_message::UtilityAdmission,
     accepting: AtomicBool,
     activity: RwLock<()>,
@@ -330,11 +346,12 @@ impl HarnessHost {
         let registry = self.registry.lock().await.clone();
         if let Some(registry) = registry {
             let caches: Vec<_> = registry
-                .controller_by_id
+                .sessions
                 .read()
                 .await
+                .handles
                 .values()
-                .map(|controller| controller.observer.plan_file.analysis.clone())
+                .map(|handle| handle.services.observer.plan_file.analysis.clone())
                 .collect();
             for cache in caches {
                 cache.account(&mut counts);
@@ -343,14 +360,14 @@ impl HarnessHost {
         counts
     }
 
-    /// Generate isolated text from provider settings without resolving a conversation controller.
+    /// Generate isolated text using provider settings without opening an interactive session.
     pub async fn generate_text(
         &self,
         mut config: TextGenerationConfig,
         workspace: &str,
         purpose: crate::session::provider::TextGeneration,
         input: &str,
-        cancellation: crate::generation::CancellationToken,
+        cancellation: crate::background::CancellationToken,
     ) -> Result<String> {
         let _activity = self.admit().await?;
         let workspace = match crate::workspace::resolve(Path::new(workspace))? {
@@ -375,60 +392,58 @@ impl HarnessHost {
                 crate::settings::ProviderFeatures::read_workspace(&config.data_root, &workspace)?;
             features.apply(self.providers, &mut config.provider);
         }
-        self.generation
+        self.utility_providers
             .generate(&config, &workspace, purpose, input, Some(cancellation))
             .await
     }
 
-    /// Analyze outside the presentation lock and publish through the normal visual batch.
+    /// Analyze outside the timeline lock and publish through the normal visual batch.
     /// Background previews have no live publication channel and still pull their own work.
     fn schedule_syntax(
         &self,
-        controller: &Arc<SessionControl>,
-        presentation: &mut crate::session::presentation::session::SessionPresentation,
+        handle: &Arc<SessionHandle>,
+        timeline: &mut crate::session::timeline::SessionTimeline,
     ) {
-        let Some((document, token)) = presentation.reserve_syntax() else {
+        use crate::session::timeline::{SessionTimeline, syntax::{self, SyntaxSource}};
+
+        let Some((document, token)) = syntax::reserve_queue(timeline) else {
             return;
         };
         let engine = self.syntax.clone();
         let math = self.markdown_math.clone();
         let repositories = self.repositories.clone();
         let diff = self.diff.clone();
-        let owner = Arc::downgrade(controller);
+        let weak_handle = Arc::downgrade(handle);
         tokio::spawn(async move {
-            let Some(controller) = owner.upgrade() else {
+            let Some(handle) = weak_handle.upgrade() else {
                 return;
             };
-            let workspace = PathBuf::from(&controller.provider.catalog.read().await.workspace);
-            let session = controller.observer.session_id().to_owned();
-            let publications = controller.publications.clone();
-            let presentation = controller.presentation.clone();
-            let data_root = controller.data_root.clone();
-            drop(controller);
+            let workspace = PathBuf::from(&handle.services.provider.catalog.read().await.workspace);
+            let session = handle.services.observer.session_id().to_owned();
+            let publications = handle.services.publications.clone();
+            let timeline = handle.services.observer.timeline.clone();
+            let data_root = handle.services.observer.data_root.clone();
+            drop(handle);
             let result: Result<()> = async {
                 loop {
-                    let job = {
-                        let mut state = presentation.lock().map_err(|_| {
-                            crate::error::HarnessError::Poisoned(
-                                "session presentation lock poisoned",
-                            )
-                        })?;
-                        if !state.owns_syntax(&token) || owner.strong_count() == 0 {
+                    let source = {
+                        let mut state = SessionTimeline::lock(&timeline)?;
+                        if !syntax::owns_queue(&state, &token) || weak_handle.strong_count() == 0 {
                             return Ok(());
                         }
-                        let Some(job) = state.capture_syntax(&document)? else {
+                        let Some(source) = SyntaxSource::next(&mut state, &document)? else {
                             // Release before unlocking so a concurrent sync can claim new work.
                             drop(token);
                             return Ok(());
                         };
-                        job
+                        source
                     };
-                    let analysis = job
+                    let analysis = source
                         .analyze(
                             &engine,
                             Some(&workspace),
                             math.as_deref(),
-                            crate::session::presentation::linked_diff::Reader {
+                            crate::session::timeline::linked_diff::Reader {
                                 root: &data_root,
                                 workspace: &workspace,
                                 repositories: &repositories,
@@ -437,15 +452,11 @@ impl HarnessHost {
                         )
                         .await?;
                     {
-                        let mut state = presentation.lock().map_err(|_| {
-                            crate::error::HarnessError::Poisoned(
-                                "session presentation lock poisoned",
-                            )
-                        })?;
-                        if !state.owns_syntax(&token) || owner.strong_count() == 0 {
+                        let mut state = SessionTimeline::lock(&timeline)?;
+                        if !syntax::owns_queue(&state, &token) || weak_handle.strong_count() == 0 {
                             return Ok(());
                         }
-                        state.apply_syntax(&document, &job, analysis)?;
+                        source.install(&mut state, analysis)?;
                         publications.publish(
                             SessionEvent::new(
                                 session.clone(),
@@ -455,7 +466,6 @@ impl HarnessHost {
                                     revision: state.revision(),
                                 },
                             )?,
-                            None,
                         )?;
                     }
                     tokio::task::yield_now().await;
@@ -469,13 +479,12 @@ impl HarnessHost {
                         None,
                     )
                     .event(session),
-                    None,
                 );
             }
         });
     }
 
-    /// Construct the owner without discovering repositories, opening stores, or launching providers.
+    /// Construct the host without opening stores, discovering repositories or launching providers.
     pub fn new(
         source: impl Into<forge_provider_api::registry::ProviderSource>,
         repositories: Arc<RepositoryStore>,
@@ -490,7 +499,7 @@ impl HarnessHost {
             default_log_level: Default::default(),
             provider_instances: provider_instances.clone(),
             check_commands: Arc::new(crate::session::checks::LocalCheckCommands),
-            background: crate::generation::BackgroundManager::new(
+            background: crate::background::BackgroundSessions::new(
                 provider_instances.clone(),
                 Arc::clone(&repositories),
                 Arc::clone(&diff),
@@ -501,7 +510,7 @@ impl HarnessHost {
             syntax,
             markdown_math: None,
             registry: Mutex::new(None),
-            generation: generation::GenerationRuntimes::new(provider_instances),
+            utility_providers: utility_provider::UtilityProviders::new(provider_instances),
             utility: Default::default(),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
@@ -540,15 +549,15 @@ impl HarnessHost {
         self.registry.lock().await.is_some()
     }
 
-    /// Start the opened conversation's provider without waiting for network initialization.
+    /// Start the session's provider without waiting for network initialization.
     pub async fn start_provider_session(
         &self,
         session_id: &str,
         sink: &MessageSender,
     ) -> Result<()> {
         let registry = self.registry().await?;
-        let controller = registry.owner(session_id).await?;
-        controller.start_provider(sink).await;
+        let handle = registry.open_session(session_id).await?;
+        handle.start_provider(sink).await;
         Ok(())
     }
 
@@ -562,43 +571,43 @@ impl HarnessHost {
     }
 
     /// Hold admission until the operation has sent its response.
-    pub async fn dispatch(
+    pub async fn handle_request(
         &self,
         session_id: Option<String>,
         mut method: RuntimeMethod,
         mut request: Request,
         sink: &MessageSender,
     ) -> Result<()> {
-        use forge_protocol::method_policy::Ownership;
+        use forge_protocol::method_policy::SessionAccess;
         let question = normalize_request(&mut method, &mut request)?;
         let (_activity, registry) = self.admit_initialized(sink).await?;
         let policy = forge_protocol::contract::method_policy(&request.method)
             .context("unknown Forge method")?;
-        if policy.ownership != Ownership::Required || method == RuntimeMethod::SessionStop {
+        if policy.session_access != SessionAccess::Required || method == RuntimeMethod::SessionStop {
             ensure!(
                 request.take_command::<CommandIdentity>()?.is_none(),
-                "command requires a local owner"
+                "command requires a local session"
             );
-            return Box::pin(host_requests::dispatch(
+            return Box::pin(host_requests::handle_host_request(
                 self, registry, session_id, request, sink, method,
             ))
             .await;
         }
         let session_id = session_id.context("an explicit session_id is required")?;
-        let controller = registry.owner(&session_id).await?;
+        let handle = registry.open_session(&session_id).await?;
         ensure!(
-            !controller.input_stopping.load(Ordering::Acquire),
-            SessionOwnerUnavailable::Closing
+            !handle.input_stopping.load(Ordering::Acquire),
+            SessionUnavailableError::Closing
         );
         if method == RuntimeMethod::SessionCommandStatusGet {
-            return command::respond_status(&controller, &request, sink).await;
+            return command::respond_status(&handle, &request, sink).await;
         }
         let identity = request.take_command::<CommandIdentity>()?;
         let route = command::classify(method, &request)?;
         if let Some(identity) = &identity {
             if let Some(epoch) = &identity.runtime_epoch {
                 ensure!(
-                    epoch == controller.observer.runtime_epoch(),
+                    epoch == handle.services.observer.runtime_epoch(),
                     "command belongs to a previous host lifetime"
                 );
             }
@@ -610,7 +619,7 @@ impl HarnessHost {
         let mut receipt = None;
         let recorded;
         let sink = if let Some(identity) = identity.filter(|_| route.is_none()) {
-            let lease = match controller.receipts.admit(&identity, &request)? {
+            let lease = match handle.receipts.admit(&identity, &request)? {
                 CommandAdmission::Recorded(response) => {
                     sink.send_response(response).await?;
                     return Ok(());
@@ -629,19 +638,18 @@ impl HarnessHost {
             let attempt = lease.attempt;
             let command_id = identity.id;
             let complete = {
-                let owner = controller.clone();
+                let handle = handle.clone();
                 move |response: &Response| -> Result<()> {
-                    owner.receipts.complete(&command_id, attempt, response)?;
-                    owner.publications.publish(
+                    handle.receipts.complete(&command_id, attempt, response)?;
+                    handle.services.publications.publish(
                         SessionEvent::new(
-                            owner.observer.session_id().into(),
+                            handle.services.observer.session_id().into(),
                             forge_protocol::contract::SessionEventName::CommandCompleted,
-                            CommandCompletionNotice {
+                            CommandRevision {
                                 id: &command_id,
                                 revision: 0,
                             },
                         )?,
-                        None,
                     )?;
                     Ok(())
                 }
@@ -658,13 +666,13 @@ impl HarnessHost {
             sink
         };
         let result = Box::pin(
-            self.handle_session(registry, controller, method, request, route, question, sink),
+            self.handle_session(registry, handle, method, request, route, question, sink),
         )
         .await;
         if let (Some((_lease, complete)), Err(error)) = (receipt, &result) {
             let code = if matches!(
                 error.kind(),
-                crate::error::HarnessError::RequestNotAdmitted(_)
+                crate::error::HarnessError::RequestAdmissionError(_)
             ) {
                 "not_admitted"
             } else {
@@ -689,16 +697,12 @@ impl HarnessHost {
         Ok((activity, registry))
     }
 
-    /// Close each session owner and retain all effect handles until collection and dispatch finish.
-    /// A deadline leaves the registry and unfinished joins available for a later shutdown attempt.
-    ///
-    /// Background generation owns separate runtimes, so it shuts down concurrently with the
-    /// sessions under the same deadline. A slow or failed Background task must not skip closing
-    /// session owners, provider runtimes, and leases.
+    /// Close all sessions and utility providers under one deadline. If shutdown times out,
+    /// keep the registry and unfinished joins for another shutdown attempt.
     pub async fn shutdown(&self, deadline: Duration) -> Result<()> {
         self.accepting.store(false, Ordering::Release);
         let collect_by = tokio::time::Instant::now() + deadline;
-        let (background, sessions, generation) = tokio::join!(
+        let (background, sessions, utilities) = tokio::join!(
             async {
                 tokio::time::timeout(deadline, self.background.shutdown())
                     .await
@@ -706,9 +710,9 @@ impl HarnessHost {
             },
             self.shutdown_sessions(deadline),
             async {
-                tokio::time::timeout(deadline, self.generation.shutdown())
+                tokio::time::timeout(deadline, self.utility_providers.shutdown())
                     .await
-                    .context("Repository generation shutdown timed out")?
+                    .context("Utility provider shutdown timed out")?
             },
         );
         let result = match (background, sessions) {
@@ -718,11 +722,11 @@ impl HarnessHost {
                 Err(sessions.context(format!("Background shutdown also failed: {background:#}")))
             }
         };
-        match (result, generation) {
-            (Ok(()), generation) => generation,
+        match (result, utilities) {
+            (Ok(()), utilities) => utilities,
             (Err(error), Ok(())) => Err(error),
-            (Err(error), Err(generation)) => Err(error.context(format!(
-                "Repository generation shutdown also failed: {generation:#}"
+            (Err(error), Err(utilities)) => Err(error.context(format!(
+                "Utility provider shutdown also failed: {utilities:#}"
             ))),
         }?;
         let context = crate::session::provider::operation::OperationControl::fresh(
@@ -736,52 +740,50 @@ impl HarnessHost {
         Ok(())
     }
 
-    /// Quiesce every session owner, then release provider runtimes, presentations, and leases.
+    /// Stop session work before releasing provider runtimes, timelines and leases.
     async fn shutdown_sessions(&self, deadline: Duration) -> Result<()> {
         tokio::time::timeout(deadline, async {
             let registry = self.registry.lock().await.clone();
             if let Some(registry) = &registry {
                 registry.fork_wait_shutdown.send_replace(true);
                 registry.runtime.lsp.close();
-                let controllers: Vec<_> = registry
-                    .controller_by_id
+                let sessions: Vec<_> = registry
+                    .sessions
                     .read()
                     .await
+                    .handles
                     .values()
                     .cloned()
                     .collect();
-                // Fence unpublished delivery before collecting in-flight work.
-                for controller in &controllers {
-                    controller.input_stopping.store(true, Ordering::Release);
-                    controller.input.close_admission();
-                    controller.observer.pending.retire();
-                    controller.stop_inherited_model_resolution();
-                    controller.plan_review.close_all()?;
-                    controller.executor.close().await;
+                // Stop accepting new input before collecting work already in flight.
+                for handle in &sessions {
+                    handle.begin_shutdown();
+                    handle.services.observer.input.pending.retire();
+                    handle.plan_review.close_all()?;
+                    handle.sender.close().await;
                 }
-                for controller in &controllers {
-                    controller.finish_exchange_owner().await?;
-                    // Retire unclaimed fixture holds only after the owner has recorded and
-                    // collected its shutdown stop. Cancelling them first fabricates a native
-                    // interruption before that stop has an owning invocation.
-                    if let Some(control) = controller.provider_handle().mock_response_control() {
-                        control.cancel_session(controller.observer.session_id());
+                for handle in &sessions {
+                    handle.finish_session_task().await?;
+                    // Cancelling a held fixture before Stop is recorded would produce an
+                    // interruption with no matching provider invocation.
+                    if let Some(control) = handle.provider_handle().mock_response_control() {
+                        control.cancel_session(handle.services.observer.session_id());
                     }
-                    controller.finish_prompt_workers().await?;
-                    let mut startup = controller.provider_startup.lock().await;
+                    handle.finish_prompt_workers().await?;
+                    let mut startup = handle.provider_startup.lock().await;
                     if let Some(task) = startup.as_mut() {
                         task.await
                             .context("provider startup failed during shutdown")?;
                         startup.take();
                     }
-                    let mut input = controller.input_task.lock().await;
+                    let mut input = handle.input_task.lock().await;
                     if let Some(task) = input.as_mut() {
                         task.await.context("input worker shutdown failed")?;
                         input.take();
                     }
-                    controller.input.retire();
+                    handle.services.observer.input.retire();
                     {
-                        let mut subscription = controller.timeout_task.lock().await;
+                        let mut subscription = handle.timeout_task.lock().await;
                         if let Some(task) = subscription.as_mut() {
                             task.abort();
                             if let Err(error) = task.await
@@ -795,51 +797,51 @@ impl HarnessHost {
                 }
             }
             let _quiescence = self.activity.write().await;
-            let mut owner = self.registry.lock().await;
-            if let Some(registry) = owner.as_ref() {
+            let mut registry_slot = self.registry.lock().await;
+            if let Some(registry) = registry_slot.as_ref() {
                 // Every admitted request has finished, so none can retain the connection again.
                 registry.release_client_sink();
-                let controllers: Vec<_> = registry
-                    .controller_by_id
+                let sessions: Vec<_> = registry
+                    .sessions
                     .read()
                     .await
+                    .handles
                     .values()
                     .cloned()
                     .collect();
-                for controller in &controllers {
-                    controller.input_stopping.store(true, Ordering::Release);
-                    controller.input.close_admission();
-                    controller.finish_exchange_owner().await?;
-                    controller.finish_prompt_workers().await?;
+                for handle in &sessions {
+                    handle.begin_shutdown();
+                    handle.finish_session_task().await?;
+                    handle.finish_prompt_workers().await?;
                 }
                 registry
                     .runtime
                     .shutdown()
                     .await
                     .context("collect Harness provider runtime")?;
-                for controller in controllers {
-                    controller.finish_session_events().await?;
-                    controller
-                        .presentation
+                for handle in sessions {
+                    handle.finish_session_events().await?;
+                    handle
+                        .services.observer.timeline
                         .lock()
                         .map_err(|_| {
                             crate::error::HarnessError::Poisoned(
-                                "session presentation lock poisoned",
+                                "session timeline lock poisoned",
                             )
                         })?
                         .close_all()?;
-                    controller.session_state.lock().await.release_lease()?;
+                    handle.session.lock().await.release_lease()?;
                 }
                 let trace = registry.runtime.trace();
                 tokio::task::spawn_blocking(move || trace.close())
                     .await
                     .context("collect Harness trace writer")??;
             }
-            owner.take();
+            registry_slot.take();
             Ok(())
         })
         .await
-        .context("Harness shutdown deadline expired before session owners quiesced")?
+        .context("Harness shutdown deadline expired before all sessions stopped")?
     }
 
     async fn admit(&self) -> Result<RwLockReadGuard<'_, ()>> {
@@ -916,7 +918,7 @@ impl HarnessHost {
             let syntax = Arc::clone(&self.syntax);
             let check_commands = self.check_commands.clone();
             tokio::task::spawn_blocking(move || {
-                SessionRuntime::initialize(
+                WorkspaceRuntime::initialize(
                     providers,
                     &request,
                     workspace_kind,
@@ -962,75 +964,68 @@ impl HarnessHost {
             }));
         }
         // Services-only initialization may already have resolved sessions in this registry, each
-        // holding its session lock. Selecting one of them adopts its live controller, because a
+        // holding its session lock. Selecting one of them adopts its live handle, because a
         // second session state would collide with this process's own lock.
         let existing = harness.clone();
         let force_new_session = initialize.new_session_name.is_some();
         let mut adopted = match (&existing, &initialize.session_id) {
-            (Some(registry), Some(session_id)) if !force_new_session => registry
-                .controller_by_id
-                .read()
-                .await
-                .get(session_id)
-                .cloned(),
+            (Some(registry), Some(session_id)) if !force_new_session => {
+                registry.get(session_id).await
+            }
             _ => None,
         };
         let mut state_timing = None;
         if adopted.is_none() {
             let startup_request = initialize.clone();
             let startup_runtime = runtime.clone();
-            let session_state = tokio::task::spawn_blocking(move || {
+            let live = tokio::task::spawn_blocking(move || {
                 if mode == InitializationMode::Interactive {
-                    SessionState::initialize_interactive(startup_request, startup_runtime)
+                    Session::initialize_interactive(startup_request, startup_runtime)
                 } else {
-                    SessionState::initialize_with_runtime(startup_request, startup_runtime)
+                    Session::initialize_with_runtime(startup_request, startup_runtime)
                 }
             })
             .await
             .context("Harness session startup worker failed")?;
-            match session_state {
-                Ok(mut session_state) => {
-                    state_timing = Some(std::mem::take(&mut session_state.startup_timing));
-                    adopted = Some(SessionControl::start(session_state)?);
+            match live {
+                Ok(mut live) => {
+                    state_timing = Some(std::mem::take(&mut live.startup_timing));
+                    adopted = Some(SessionHandle::start(live)?);
                 }
                 Err(error) => {
                     // The default selection can pick a session this registry already owns.
                     let owned = match (&existing, error.kind()) {
                         (
                             Some(registry),
-                            crate::error::HarnessError::SessionLeaseConflict(conflict),
-                        ) => registry
-                            .controller_by_id
-                            .read()
-                            .await
-                            .get(&conflict.session_id)
-                            .cloned(),
+                            crate::error::HarnessError::SessionLeaseConflictError(conflict),
+                        ) => registry.get(&conflict.session_id).await,
                         _ => None,
                     };
                     adopted = Some(owned.ok_or(error)?);
                 }
             }
         }
-        let controller = adopted.expect("session selection produced a controller");
-        startup_timing.broker_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
+        let handle = adopted.expect("session selection produced a handle");
+        startup_timing.handle_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
         let opening_publication = (mode == InitializationMode::Interactive)
-            .then(|| controller.publications.live_boundary());
-        let snapshot = controller.attachment_snapshot()?;
-        // Detect serialization failures before registering the owner or consuming the reset
+            .then(|| handle.services.publications.live_boundary());
+        let snapshot = handle.attachment_snapshot()?;
+        // Detect serialization failures before registering the session or consuming the reset
         // notice. Reuse these fields so snapshot_serialized_ms measures the actual response.
         let serialized_snapshot = serde_json::to_value(&snapshot)?;
         let data_root = PathBuf::from(&initialize.data_root);
         startup_timing.snapshot_serialized_ms =
             Some(startup_started.elapsed().as_secs_f64() * 1000.0);
         match &existing {
-            // Keep every live controller; replacing the registry would drop their owners.
+            // Retain existing session handles when attaching another view.
             Some(registry) => {
                 registry
-                    .controller_by_id
+                    .sessions
                     .write()
                     .await
+                    .handles
                     .entry(snapshot.session.id.clone())
-                    .or_insert(controller);
+                    .or_insert(handle);
                 registry
                     .initial_session_id
                     .set(snapshot.session.id.clone())
@@ -1042,13 +1037,13 @@ impl HarnessHost {
             }
             None => {
                 *harness = Some(SessionRegistry::new(
-                    Some((snapshot.session.id.clone(), controller)),
+                    Some((snapshot.session.id.clone(), handle)),
                     runtime,
                     initialize,
                 ));
             }
         }
-        startup_timing.controller_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
+        startup_timing.session_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
         // The session is registered, so no later failure can discard a notice this start took.
         // A failed take leaves the session usable and the notice pending for the next start.
         let storage_notice =
@@ -1065,1069 +1060,23 @@ impl HarnessHost {
     }
 }
 
-/// Keep one conversation's execution, provider and approval authority together.
-struct SessionControl {
-    publications: Arc<crate::session::SessionPublications>,
-    prompt_workers: Mutex<prompt::PromptWorkers>,
-    questions: Arc<crate::session::questions::QuestionController>,
-    provider_startup: Mutex<Option<provider_lifecycle::ProviderStartupTask>>,
-    provider_startup_error:
-        std::sync::Mutex<Option<crate::session::provider_lifecycle::ProviderLifecycleFailure>>,
-    fork_timing: std::sync::Mutex<Option<Vec<crate::session::provider::ProviderTimingRecord>>>,
-    /// Retain the one background check of the inherited model settings against the catalog.
-    inherited_model_resolution: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    goal_max_turns: u32,
-    task_controller: Arc<crate::session::tasks::SessionTaskController>,
-    input: Arc<crate::session::input::SessionInputQueue>,
-    execution: Arc<crate::session::receipts::ExecutionAdmission>,
-    control: Arc<tokio::sync::Semaphore>,
-    receipts: Arc<RequestReceipts>,
-    submission_store: Arc<crate::session::provider::submission::SubmissionStore>,
-    input_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    input_stopping: AtomicBool,
-    /// Serialize shutdown of this controller with deletion and other stop requests.
-    stop_request: Mutex<()>,
-    /// Notify the caller when collection stops making progress and needs an explicit retry.
-    shutdown_failure: tokio::sync::watch::Sender<Option<String>>,
-    /// Name the automatic plan acceptance whose stop was last reported, so input admission
-    /// reports a journaled acceptance it will not resubmit once rather than on every pass.
-    stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
-    data_root: PathBuf,
-    observer: Arc<crate::session::state::SessionObserver>,
-    timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    checks: Arc<crate::session::checks::CheckSupervisor>,
-    parent_input: crate::session::provider::SteeringLane,
-    session_event_task: Mutex<Option<provider_lifecycle::SessionObservationTask>>,
-    plan_review: Arc<crate::session::planning::review_document::PlanReviewStore>,
-    /// Serialize lookup, fork creation, and answer turns within each saved annotation chain.
-    session_state: Arc<Mutex<SessionState>>,
-    executor: crate::session::SessionSender,
-    exchange_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    presentation: Arc<std::sync::Mutex<crate::session::presentation::session::SessionPresentation>>,
-    cancellation: Arc<TurnCancellation>,
-    provider: Arc<SessionProvider>,
-    permission: Arc<crate::session::provider::approval::PermissionCoordinator>,
-}
-
-impl SessionControl {
-    async fn drain_provider(&self) -> Result<()> {
-        let release = self.session_state.lock().await.drain_provider();
-        release.await
-    }
-
-    /// Route document changes through the session's visual publication queue.
-    async fn publish_request_event(&self, event: SessionEvent, sink: &MessageSender) -> Result<()> {
-        if event.event == "document_changed" && event.session_id == self.observer.session_id() {
-            self.publications.publish(event, None)?;
-        } else {
-            sink.send_event(event).await?;
-        }
-        Ok(())
-    }
-
-    /// Snapshot the current provider without retaining the generation lock across I/O.
-    fn provider_handle(&self) -> Arc<crate::session::provider::Provider> {
-        self.provider.snapshot()
-    }
-
-    /// Gate dependent provider requests on completed, successful initialization.
-    async fn provider_ready(&self) -> bool {
-        self.provider_startup
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|startup| startup.is_finished())
-            && self
-                .provider_startup_error
-                .lock()
-                .expect("provider startup state poisoned")
-                .is_none()
-    }
-
-    async fn background_terminals(
-        &self,
-    ) -> Result<crate::session::provider::terminal_status::BackgroundTerminalStatus> {
-        let pending = || {
-            crate::session::provider::terminal_status::BackgroundTerminalStatus::pending_startup(
-                self.provider_startup_error
-                    .lock()
-                    .expect("provider startup state poisoned")
-                    .is_none(),
-            )
-        };
-        if !self.provider_ready().await {
-            return Ok(pending());
-        }
-        // Select the advertised generation only after retirement exclusion is acquired.
-        let Ok(generation) = self.provider.lane.clone().try_read_owned() else {
-            return Ok(pending());
-        };
-        if !self.provider_ready().await {
-            return Ok(pending());
-        }
-        let request = self.provider.catalog.read().await.clone();
-        let revision = self.provider.revision.load(Ordering::Acquire);
-        let provider = self.provider_handle();
-        let observed = provider.clone();
-        let mut query = tokio::spawn(async move {
-            // A caller timeout detaches this task; the generation remains leased until actual completion.
-            let _generation = generation;
-            observed.terminal_list(request).await
-        });
-        let result = tokio::time::timeout(Duration::from_secs(8), &mut query)
-            .await
-            .context("background terminal query timed out")
-            .and_then(|result| result.context("background terminal query task failed"));
-        if revision != self.provider.revision.load(Ordering::Acquire)
-            || !Arc::ptr_eq(&provider, &self.provider_handle())
-            || !self.provider_ready().await
-        {
-            return Ok(pending());
-        }
-        Ok(
-            crate::session::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
-                result??,
-            ),
-        )
-    }
-
-    /// Reuse the state prepared by the live owner without waiting behind an active turn.
-    fn attachment_snapshot(&self) -> Result<crate::session::state::LiveSessionSnapshot> {
-        match self.session_state.try_lock() {
-            Ok(session_state) => self.observer.publish_resident(&session_state),
-            Err(_) => self.observer.client_snapshot(),
-        }
-    }
-
-    /// Start the sole session receiver and retain its join handle.
-    fn start(mut session_state: SessionState) -> Result<Arc<Self>> {
-        let check_runs = crate::session::checks::owner::CheckOwnerRuns::new(session_state.checks());
-        let observer = session_state.observer();
-        // The inherited model settings are checked against the catalog after the open, in
-        // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
-        let catalog_request = session_state.provider_session_settings()?;
-        if let Some(plan) = observer.admission.runtime()?.active_plan.as_deref() {
-            observer.plan_file.reconcile_plan_artifacts(plan)?;
-            if matches!(
-                plan.state,
-                crate::session::planning::PlanState::Generating
-                    | crate::session::planning::PlanState::Revising
-                    | crate::session::planning::PlanState::AwaitingInput
-                    | crate::session::planning::PlanState::AwaitingReview
-            ) {
-                observer
-                    .plan_file
-                    .restore_baseline_copies(&plan.session_id, &plan.id)?;
-            }
-        }
-
-        let input = observer.input.clone();
-        if session_state.is_provisional() {
-            input.begin_provisional();
-        }
-        session_state.input_wakeup = Some(input.changed.clone());
-        let history = session_state.history_writer.clone();
-        let pending = session_state.pending.clone();
-        let publications = Arc::new(crate::session::SessionPublications::new(
-            &catalog_request.harness_session_id,
-        )?);
-        let (executor, runner) = Session::open(
-            &session_state.data_root,
-            &catalog_request.harness_session_id,
-            publications.clone(),
-        )?;
-        session_state.question_events = Some(executor.question_events());
-        session_state
-            .presentation()
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("session presentation lock poisoned")
-            })?
-            .enable_document_batching();
-        let controller = Arc::new(Self {
-            publications,
-            prompt_workers: Mutex::new(prompt::PromptWorkers::default()),
-            questions: session_state.questions.clone(),
-            provider_startup: Mutex::new(None),
-            provider_startup_error: std::sync::Mutex::new(None),
-            fork_timing: std::sync::Mutex::new(None),
-            inherited_model_resolution: std::sync::Mutex::new(None),
-            stopped_plan_acceptance: std::sync::Mutex::new(None),
-            task_controller: session_state.task_controller.clone(),
-            goal_max_turns: session_state.goal_max_turns,
-            input,
-            execution: Arc::new(crate::session::receipts::ExecutionAdmission::new()),
-            control: Arc::new(tokio::sync::Semaphore::new(1)),
-            receipts: RequestReceipts::new(),
-            submission_store: session_state.submission_store.clone(),
-            input_task: Mutex::new(None),
-            input_stopping: AtomicBool::new(false),
-            stop_request: Mutex::new(()),
-            shutdown_failure: tokio::sync::watch::Sender::new(None),
-            data_root: session_state.data_root.clone(),
-            observer,
-            timeout_task: Mutex::new(None),
-            checks: session_state.checks(),
-            parent_input: session_state.parent_input.clone(),
-            session_event_task: Mutex::new(None),
-            plan_review: Arc::clone(&session_state.plan_review),
-            presentation: session_state.presentation(),
-            cancellation: session_state.turn_cancellation(),
-            provider: Arc::new(SessionProvider {
-                current: std::sync::RwLock::new(session_state.provider_handle()),
-                lane: Arc::new(tokio::sync::RwLock::new(())),
-                catalog: RwLock::new(catalog_request),
-                revision: AtomicU64::new(0),
-            }),
-            permission: session_state.permission_coordinator(),
-            session_state: Arc::new(Mutex::new(session_state)),
-            executor,
-            exchange_task: Mutex::new(None),
-        });
-        let task = tokio::spawn(runner.run(
-            controller.session_state.clone(),
-            controller.observer.session_id().to_owned(),
-            crate::session::ExecutionServices {
-                shutdown_failure: controller.shutdown_failure.clone(),
-                provider_lifecycle: controller.provider_lifecycle(),
-                publications: controller.publications.clone(),
-                input: controller.input.clone(),
-                pending,
-                submissions: controller.submission_store.clone(),
-                provider: controller.provider.clone(),
-                root: controller.data_root.clone(),
-                history,
-                tasks: controller.task_controller.clone(),
-                questions: controller.questions.clone(),
-                observer: controller.observer.clone(),
-                presentation: controller.presentation.clone(),
-                execution: controller.execution.clone(),
-                control: controller.control.clone(),
-                cancellation: controller.cancellation.clone(),
-                permissions: controller.permission.clone(),
-                checks: controller.checks.clone(),
-                goal_max_turns: controller.goal_max_turns,
-            },
-            check_runs,
-        ));
-        *controller
-            .exchange_task
-            .try_lock()
-            .expect("new controller has no exchange-task waiter") = Some(task);
-        Ok(controller)
-    }
-
-    /// Get whether the owner has failed for good and refuses all execution.
-    fn execution_failed(&self) -> bool {
-        self.observer
-            .activity
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .phase
-            == crate::session::ActivityPhase::Unavailable
-    }
-
-    /// Stop a failed owner and release its session, so a fresh controller can resume it.
-    ///
-    /// A failed owner never executes again, so its shutdown commits nothing: the exchange task is
-    /// aborted rather than closed, which drops the session state lock and every resource it retained, and
-    /// storage keeps the transcript and input queue as last committed. If session closure fails,
-    /// the provider instance must be collected before the replacement can acquire that conversation.
-    ///
-    /// Only a binding that could not be collected fails retirement. A lease that
-    /// cannot be released is reported and left to the replacement, which takes over a lease this
-    /// client holds once the old session state drops its runtime lock.
-    async fn stop_failed_owner(&self, reported_startup_failure: bool) -> Result<()> {
-        let session_id = self.observer.session_id().to_owned();
-        let mut failure = None;
-        if let Some(mut startup) = self.provider_startup.lock().await.take() {
-            match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, &mut startup.task).await {
-                Ok(Ok(())) => {
-                    if !reported_startup_failure && let Some(error) = startup.failure() {
-                        retain_shutdown_failure(
-                            &mut failure,
-                            crate::error::HarnessError::from(error),
-                        );
-                    }
-                }
-                Ok(Err(error)) => retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context("provider startup worker failed before reopening"),
-                ),
-                Err(error) => {
-                    startup.task.abort();
-                    let _ = startup.task.await;
-                    retain_shutdown_failure(
-                        &mut failure,
-                        crate::error::HarnessError::from(error)
-                            .context("provider startup did not stop before reopening"),
-                    );
-                }
-            }
-        }
-        self.stop_inherited_model_resolution();
-        self.input_stopping.store(true, Ordering::Release);
-        self.input.close_admission();
-        self.observer.pending.retire();
-        if let Err(error) = self.plan_review.close_all() {
-            retain_shutdown_failure(&mut failure, error);
-        }
-        if let Some(task) = self.exchange_task.lock().await.take() {
-            task.abort();
-            if let Err(error) = task.await
-                && !error.is_cancelled()
-            {
-                retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context("failed exchange owner did not stop before reopening"),
-                );
-            }
-        }
-        match tokio::time::timeout(FAILED_OWNER_STOP_BOUND, self.finish_prompt_workers()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => retain_shutdown_failure(&mut failure, error),
-            Err(error) => retain_shutdown_failure(
-                &mut failure,
-                crate::error::HarnessError::from(error)
-                    .context("prompt workers did not stop before reopening"),
-            ),
-        }
-        match tokio::time::timeout(
-            FAILED_OWNER_STOP_BOUND,
-            self.stop_session_tasks("before reopening"),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => retain_shutdown_failure(&mut failure, error),
-            Err(error) => retain_shutdown_failure(
-                &mut failure,
-                crate::error::HarnessError::from(error)
-                    .context("session tasks did not stop before reopening"),
-            ),
-        }
-        let owner = crate::session::provider::ThreadOwner::root(&session_id);
-        let registry = self.session_state.lock().await.execution_registry();
-        if let Err(primary) = registry.forget(&owner).await {
-            match registry.recover_failed_retirement(&owner, &primary).await {
-                Ok(diagnostic) => {
-                    tracing::warn!(%session_id, error = %primary, ?diagnostic,
-                        "collected failed provider binding");
-                }
-                Err(error) => retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error).context(primary),
-                ),
-            }
-        }
-        match self.presentation.lock() {
-            Ok(mut presentation) => {
-                if let Err(error) = presentation.close_all() {
-                    retain_shutdown_failure(&mut failure, error);
-                }
-            }
-            Err(_) => retain_shutdown_failure(
-                &mut failure,
-                crate::error::HarnessError::Poisoned("session presentation lock poisoned"),
-            ),
-        }
-        self.drain_provider().await?;
-        if let Err(error) = self.session_state.lock().await.release_lease() {
-            retain_shutdown_failure(&mut failure, error);
-        }
-        self.execution.close();
-        self.control.close();
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Join the input worker and stop the session's subscriptions and observation listener.
-    ///
-    /// The caller has marked input as stopping and collected the exchange owner, so the input
-    /// worker ends by itself. The listeners have no work to finish and are aborted. `stage`
-    /// names the caller's purpose in each failure, such as "before deletion".
-    async fn stop_session_tasks(&self, stage: &str) -> Result<()> {
-        self.observer.pending.retire();
-        let mut failure = None;
-        {
-            let mut input = self.input_task.lock().await;
-            if let Some(task) = input.as_mut() {
-                if let Err(error) = task
-                    .await
-                    .with_context(|| format!("input worker failed {stage}"))
-                {
-                    retain_shutdown_failure(&mut failure, error);
-                }
-                input.take();
-            }
-        }
-        {
-            let mut slot = self.timeout_task.lock().await;
-            if let Some(task) = slot.as_mut() {
-                task.abort();
-                if let Err(error) = task.await
-                    && !error.is_cancelled()
-                {
-                    retain_shutdown_failure(
-                        &mut failure,
-                        crate::error::HarnessError::from(error)
-                            .context(format!("session subscription failed {stage}")),
-                    );
-                }
-                slot.take();
-            }
-        }
-        let mut observation = self.session_event_task.lock().await;
-        self.input.retire();
-        if let Some(task) = observation.as_mut() {
-            task.abort();
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => retain_shutdown_failure(
-                    &mut failure,
-                    error.context(format!("session observation failed {stage}")),
-                ),
-                Err(error) if error.is_cancelled() => {}
-                Err(error) => retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context(format!("session observation failed {stage}")),
-                ),
-            }
-            observation.take();
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    async fn finish_exchange_owner(&self) -> Result<()> {
-        let mut task = self.exchange_task.lock().await;
-        if let Some(pending) = task.as_mut() {
-            let mut failures = self.shutdown_failure.subscribe();
-            self.executor.close().await;
-            tokio::select! {
-                result = &mut *pending => {
-                    task.take();
-                    result.context("exchange owner failed during shutdown")?;
-                }
-                _ = failures.changed() => {
-                    let failure = failures.borrow_and_update().clone();
-                    return Err(crate::HarnessError::Rejected(failure.context("session shutdown lost its result")?));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Await owner-controlled recovery before the caller attaches its observation listener.
-    async fn recover_session_events(self: &Arc<Self>) -> Result<()> {
-        let selected = self.observer.session_events();
-        if !selected.is_closed() && !self.task_controller.configuration_is_uncertain() {
-            return Ok(());
-        }
-        self.executor.recover_observation(selected).await?;
-        Ok(())
-    }
-
-    /// Request owner-controlled recovery for an input the owner will queue, without waiting.
-    ///
-    /// The input reaches the owner's live queue during provider recovery without
-    /// blocking later requests. The owner
-    /// starts no delivery until the recovery ends, and a failed recovery leaves the input
-    /// queued beside the reported cause.
-    async fn recover_session_events_for_queued_input(
-        self: &Arc<Self>,
-        message_sink: &MessageSender,
-    ) -> Result<()> {
-        let selected = self.observer.session_events();
-        if !selected.is_closed() && !self.task_controller.configuration_is_uncertain() {
-            return Ok(());
-        }
-        let recovery = self.executor.request_observation_recovery(selected).await?;
-        let controller = self.clone();
-        let message_sink = message_sink.clone();
-        tokio::spawn(async move {
-            let attached = match recovery.await {
-                Ok(()) => controller.attach_session_events(&message_sink).await,
-                Err(error) => Err(error.into()),
-            };
-            let _ = attached;
-        });
-        Ok(())
-    }
-
-    async fn attach_timeout(self: &Arc<Self>, _message_sink: &MessageSender) -> Result<()> {
-        let mut task = self.timeout_task.lock().await;
-        if task.is_some() {
-            return Ok(());
-        }
-        let mut schedule = self.observer.input_schedule.subscribe();
-        let owner = crate::session::provider::ThreadOwner::root(
-            self.provider
-                .catalog
-                .read()
-                .await
-                .harness_session_id
-                .clone(),
-        );
-        let mut feedback = self.permission.subscribe_timeout_feedback(&owner)?;
-        let mut cancellation = self.cancellation.subscribe();
-        let controller = Arc::downgrade(self);
-        *task = Some(tokio::spawn(async move {
-            let mut attempted = None;
-            loop {
-                let current = schedule.borrow_and_update().clone();
-                let pending_feedback = *feedback.borrow_and_update();
-                let cancelled = *cancellation.borrow_and_update();
-                let identity = (current.revision, pending_feedback);
-                let ready = async {
-                    if cancelled || attempted == Some(identity) {
-                        return std::future::pending::<()>().await;
-                    }
-                    if current.approval_allowed && pending_feedback {
-                        return;
-                    }
-                    if let Some(mut deadline) = current.deadline.clone() {
-                        tokio::time::sleep_until(deadline.instant(0)).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    changed = schedule.changed() => { if changed.is_err() { return; } continue; }
-                    changed = feedback.changed() => { if changed.is_err() { return; } attempted = None; continue; }
-                    changed = cancellation.changed() => {
-                        // `TurnCancellation::arm` installs a fresh signal for every invocation and
-                        // closes the one this watcher observed, so a closed signal means a new
-                        // turn began, not that the session ended. Follow the current invocation.
-                        if changed.is_err() {
-                            let Some(controller) = controller.upgrade() else {
-                                return;
-                            };
-                            cancellation = controller.cancellation.subscribe();
-                        }
-                        attempted = None;
-                        continue;
-                    }
-                    () = ready => {}
-                }
-                let Some(controller) = controller.upgrade() else {
-                    return;
-                };
-                attempted = Some(identity);
-                if controller
-                    .executor
-                    .approval_timeout(current.revision)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }));
-        Ok(())
-    }
-}
-
-fn retain_shutdown_failure(
-    failure: &mut Option<crate::error::HarnessError>,
-    secondary: impl Into<crate::error::HarnessError>,
-) {
-    let secondary = secondary.into();
-    *failure = Some(match failure.take() {
-        Some(primary) => primary.with_secondary(secondary),
-        None => secondary,
-    });
-}
-
-impl Drop for SessionControl {
-    fn drop(&mut self) {
-        if let Some(task) = self.provider_startup.get_mut().take() {
-            task.task.abort();
-        }
-        self.input_stopping.store(true, Ordering::Release);
-        self.input.retire();
-        self.observer.pending.retire();
-        if let Some(task) = self.timeout_task.get_mut().take() {
-            task.abort();
-        }
-        if let Some(task) = self.session_event_task.get_mut().take() {
-            task.abort();
-        }
-    }
-}
-
-/// Stores live session controllers for one persistent session state process.
-struct SessionRegistry {
-    controller_by_id: RwLock<HashMap<String, Arc<SessionControl>>>,
-    /// Epochs fenced by an explicit stop. Access under the controller map lock.
-    stopped_epoch_by_id: std::sync::Mutex<HashMap<String, String>>,
-    /// Serialize replacing failed owners, so concurrent resumes stop one controller once.
-    reopen: Mutex<()>,
-    /// Serialize lookup and creation of a discussion reservation.
-    thread_open: Mutex<()>,
-    /// Release source-turn waits before shutdown waits for request activity.
-    fork_wait_shutdown: tokio::sync::watch::Sender<bool>,
-    /// The editor connection, retained from requests so work no request started, such as a
-    /// message one session sends another, can publish the events it causes.
-    client_sink: std::sync::Mutex<Option<MessageSender>>,
-    runtime: Arc<SessionRuntime>,
-    initialize: InitializeRequest,
-    /// Set once by the first full initialization, which may follow services-only initialization.
-    initial_session_id: std::sync::OnceLock<String>,
-}
-
-/// Delivers messages between the sessions one registry owns.
-struct RegistryMessageRoute {
-    /// Weak, because the registry owns the runtime that holds this route.
-    registry: std::sync::Weak<SessionRegistry>,
-}
-
-#[async_trait::async_trait]
-impl crate::session::state::session_message::SessionMessageRoute for RegistryMessageRoute {
-    async fn deliver(
-        &self,
-        message: crate::session::state::session_message::SessionMessage,
-    ) -> Result<()> {
-        self.registry
-            .upgrade()
-            .context("Harness is shutting down")?
-            .deliver_session_message(message)
-            .await
-    }
-}
-
-impl SessionRegistry {
-    /// Build the registry with the session selected by session state initialization.
-    fn new(
-        initial: Option<(String, Arc<SessionControl>)>,
-        runtime: Arc<SessionRuntime>,
-        initialize: InitializeRequest,
-    ) -> Arc<Self> {
-        let initial_session_id = std::sync::OnceLock::new();
-        if let Some((session_id, _)) = &initial {
-            initial_session_id.get_or_init(|| session_id.clone());
-        }
-        let registry = Arc::new(Self {
-            controller_by_id: RwLock::new(initial.into_iter().collect()),
-            stopped_epoch_by_id: std::sync::Mutex::default(),
-            reopen: Mutex::new(()),
-            thread_open: Mutex::new(()),
-            fork_wait_shutdown: tokio::sync::watch::channel(false).0,
-            client_sink: std::sync::Mutex::new(None),
-            runtime,
-            initialize,
-            initial_session_id,
-        });
-        registry
-            .runtime
-            .session_messages
-            .bind(Arc::new(RegistryMessageRoute {
-                registry: Arc::downgrade(&registry),
-            }));
-        registry
-    }
-
-    /// Keep an open editor connection for work that no request carries a sink for.
-    fn retain_client_sink(&self, message_sink: &MessageSender) {
-        let mut client_sink = self
-            .client_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if client_sink.as_ref().is_none_or(MessageSender::is_closed) {
-            *client_sink = Some(message_sink.clone());
-        }
-    }
-
-    /// Release the retained editor connection at shutdown, so its channel closes once the
-    /// editor's own senders drop instead of staying open for as long as the registry lives.
-    fn release_client_sink(&self) {
-        self.client_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
-
-    /// Queue one message in its target session, as that session's editor queues user input.
-    ///
-    /// The addressed owner must already be live so a successful message has a recipient.
-    async fn deliver_session_message(
-        self: &Arc<Self>,
-        message: crate::session::state::session_message::SessionMessage,
-    ) -> Result<()> {
-        use crate::session::state::session_message::SessionMessageDelivery;
-        let client_sink = self
-            .client_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .context("no editor connection can show the message")?;
-        let target_session_id = message.target_session_id;
-        let controller = self
-            .controller_by_id
-            .read()
-            .await
-            .get(&target_session_id)
-            .cloned()
-            .with_context(|| format!("target session {target_session_id} is offline"))?;
-        ensure!(
-            !controller.input_stopping.load(Ordering::Acquire),
-            "target session {target_session_id} is closing"
-        );
-        controller.recover_session_events().await?;
-        controller.attach_session_events(&client_sink).await?;
-        controller.attach_input(&client_sink).await?;
-        // Steering carries the queue's current control revision, as the editor's own input does,
-        // so it resumes a queue the user suspended. Queued delivery never resumes one.
-        let (intent, control_revision) = match message.delivery {
-            SessionMessageDelivery::Queue => (crate::session::input::InputIntent::Queue, 0),
-            SessionMessageDelivery::Steer => (
-                crate::session::input::InputIntent::Auto,
-                controller.input.snapshot()?.control_revision,
-            ),
-        };
-        // The queue shows the turn's label, which names the sender; the model receives the
-        // typed `<session_message>` turn.
-        let turn = forge_provider_api::forge::TurnInput::new(
-            forge_provider_api::forge::TurnKind::SessionMessage {
-                message: message.content,
-            },
-        );
-        let mut operation =
-            crate::protocol::input::ApplyInput::submit(&message.input_id, &turn.label(), intent)
-                .operation;
-        operation.control_revision = control_revision;
-        let command = crate::session::command::CommandRequest::from_host_input(operation, turn)?;
-        let operation_id = command.id.clone();
-        let admitted = controller.execute_command(command, &client_sink).await;
-        let receipt = controller.input.operation(operation_id.as_str())?;
-        match (admitted, receipt) {
-            (_, Some(receipt)) => match receipt.error {
-                Some(rejection) => {
-                    crate::error::bail!(
-                        "target session {target_session_id} rejected the message: {rejection}"
-                    )
-                }
-                None => Ok(()),
-            },
-            (Err(error), None) => Err(crate::error::HarnessError::from(error).context(format!(
-                "target session {target_session_id} did not accept the message"
-            ))),
-            (Ok(_), None) => {
-                crate::error::bail!(
-                    "target session {target_session_id} recorded no receipt for the message"
-                )
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn initial_session_id(&self) -> &str {
-        self.initial_session_id
-            .get()
-            .expect("test requires an opened session")
-    }
-
-    /// Resolve an existing controller or resume its durable session into this process.
-    /// Select an already-open controller without running recovery or acquiring its lease.
-    async fn owner(&self, session_id: &str) -> Result<Arc<SessionControl>> {
-        let controller = self
-            .controller_by_id
-            .read()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or(SessionOwnerUnavailable::Absent)?;
-        ensure!(
-            !controller.input_stopping.load(Ordering::Acquire),
-            SessionOwnerUnavailable::Closing
-        );
-        Ok(controller)
-    }
-
-    async fn resolve(&self, session_id: &str) -> Result<Arc<SessionControl>> {
-        self.resolve_with(session_id, SessionState::initialize_local)
-            .await
-    }
-
-    /// Keep implicit owner lookups local. Only a user resume can change workspaces.
-    async fn resolve_with(
-        &self,
-        session_id: &str,
-        open: fn(InitializeRequest, Arc<SessionRuntime>) -> Result<SessionState>,
-    ) -> Result<Arc<SessionControl>> {
-        {
-            let lock_started = Instant::now();
-            let controllers = self.controller_by_id.read().await;
-            tracing::info!(
-                event_name = "startup.resolve",
-                session_id,
-                phase = "controller_read_wait",
-                duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
-            );
-            ensure!(
-                self.stopped_epoch(session_id)?.is_none(),
-                "Harness session is stopped. Resume it before using it."
-            );
-            if let Some(controller) = controllers.get(session_id) {
-                return Ok(controller.clone());
-            }
-        }
-        let lock_started = Instant::now();
-        let mut controllers = self.controller_by_id.write().await;
-        tracing::info!(
-            event_name = "startup.resolve",
-            session_id,
-            phase = "controller_write_wait",
-            duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
-        );
-        let load_started = Instant::now();
-        ensure!(
-            self.stopped_epoch(session_id)?.is_none(),
-            "Harness session is stopped. Resume it before using it."
-        );
-        if let Some(controller) = controllers.get(session_id) {
-            return Ok(controller.clone());
-        }
-        let controller = self.load_controller(session_id, open).await?;
-        controllers.insert(session_id.to_owned(), controller.clone());
-        drop(controllers);
-        tracing::info!(
-            event_name = "startup.resolve",
-            session_id,
-            phase = "controller_write_hold",
-            duration_ms = load_started.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(controller)
-    }
-
-    /// Get the owner epoch fenced by a user stop while holding the controller map lock.
-    fn stopped_epoch(&self, session_id: &str) -> Result<Option<String>> {
-        let stopped = self
-            .stopped_epoch_by_id
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?;
-        Ok(stopped.get(session_id).cloned())
-    }
-
-    /// Load a saved session while the controller map writer excludes other owners.
-    async fn load_controller(
-        &self,
-        session_id: &str,
-        open: fn(InitializeRequest, Arc<SessionRuntime>) -> Result<SessionState>,
-    ) -> Result<Arc<SessionControl>> {
-        let mut initialize = self.initialize.clone();
-        initialize.session_id = Some(session_id.to_owned());
-        initialize.new_session_name = None;
-        let runtime = self.runtime.clone();
-        let session_state = tokio::task::spawn_blocking(move || open(initialize, runtime))
-            .await
-            .context("Harness session resume worker failed")??;
-        crate::error::ensure!(
-            session_state.observer().session_id() == session_id,
-            "resolved Harness controller does not own requested session {session_id}"
-        );
-        SessionControl::start(session_state)
-    }
-
-    /// Read a source session without waiting on its execution owner.
-    fn saved_root(&self, session_id: &str) -> Result<crate::session::HarnessSession> {
-        let data_root = Path::new(&self.initialize.data_root);
-        let session = crate::history::HistoryReader::current(data_root)?
-            .load_session(session_id)?
-            .context("source session not found")?;
-        crate::error::ensure!(
-            !session.background,
-            "source session is a Background conversation"
-        );
-        let workspace = match self.runtime.workspace_kind() {
-            crate::workspace::WorkspaceKind::Git(path)
-            | crate::workspace::WorkspaceKind::Untracked(path) => path,
-        };
-        crate::error::ensure!(
-            crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
-            "session uses a different workspace"
-        );
-        Ok(session)
-    }
-
-    /// Resolve a session for the editor to show, reopening a loaded owner that has failed.
-    ///
-    /// An owner whose provider stopped and could not be restarted never executes again, and the
-    /// cached controller would keep answering every prompt with that failure. Resuming such a
-    /// session stops its controller, retires its binding, and resolves a fresh controller from
-    /// storage with its committed transcript and an empty inbox. A healthy owner is returned
-    /// unchanged. Only this session's binding is rebuilt: a provider runtime that the host shares
-    /// between sessions and that cannot start again stays failed until the host restarts.
-    async fn resolve_reopening(
-        &self,
-        session_id: &str,
-        attached: bool,
-    ) -> Result<Arc<SessionControl>> {
-        let open = if attached {
-            SessionState::initialize_interactive
-        } else {
-            SessionState::initialize_with_runtime
-        };
-        let _reopen = self.reopen.lock().await;
-        let stopped = {
-            let _controllers = self.controller_by_id.read().await;
-            self.stopped_epoch(session_id)?.is_some()
-        };
-        if stopped {
-            let mut controllers = self.controller_by_id.write().await;
-            ensure!(
-                !controllers.contains_key(session_id),
-                "Harness session stop has not completed"
-            );
-            let controller = self.load_controller(session_id, open).await?;
-            controllers.insert(session_id.to_owned(), controller.clone());
-            self.stopped_epoch_by_id
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?
-                .remove(session_id);
-            return Ok(controller);
-        }
-        let controller = self.resolve_with(session_id, open).await?;
-        if !controller.execution_failed() {
-            return Ok(controller);
-        }
-        let stop = controller.stop_request.try_lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("Harness session is already closing".into())
-        })?;
-        drop(_reopen);
-        Box::pin(controller.stop_failed_owner(false))
-            .await
-            .context("reopen the failed session")?;
-        {
-            let mut controllers = self.controller_by_id.write().await;
-            if controllers
-                .get(session_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &controller))
-            {
-                controllers.remove(session_id);
-            }
-        }
-        drop(stop);
-        drop(controller);
-        self.resolve(session_id).await
-    }
-}
-
-async fn analyze_plan_source(
-    source: &mut crate::session::planning::review_source::ReviewSourceData,
-    syntax: &Arc<SourceAnalysis>,
-    check: impl Fn() -> Result<()> + Send + Sync,
-) -> Result<()> {
-    let review_check =
-        || check().map_err(|error| forge_plan_review::PlanReviewError::Callback(Box::new(error)));
-    source.analyze_narrative(syntax, &review_check).await?;
-    if let Some(design) = &source.revision.document.design {
-        let parsed = design.parsed()?;
-        let paths = match &source.files {
-            Some(inventory) => inventory
-                .files
-                .iter()
-                .filter(|file| inventory.loaded.contains(&file.id))
-                .flat_map(|file| [&file.before, &file.after])
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            None => design.changed_paths().into_iter().collect(),
-        };
-        for path in paths {
-            for (side, text) in [
-                (
-                    "baseline",
-                    design.baseline.get(&path).map(|file| &file.text),
-                ),
-                ("proposed", parsed.proposed.get(&path)),
-            ] {
-                let Some(text) = text else { continue };
-                if source
-                    .syntax
-                    .declaration
-                    .contains_key(&(path.clone(), side.into()))
-                {
-                    continue;
-                }
-                let calls = if side == "baseline" {
-                    &design.baseline_calls
-                } else {
-                    &parsed.proposed_calls
-                };
-                let presentation = source.analysis.clone().run(|| {
-                    crate::session::planning::calls::present(
-                        &path,
-                        text,
-                        calls.get(&path).map(Vec::as_slice).unwrap_or_default(),
-                    )
-                })?;
-                check()?;
-                if let Some(handle) = forge_plan_review::review_source::analyze_review_side(
-                    &path,
-                    &presentation,
-                    syntax,
-                    &review_check,
-                )
-                .await?
-                {
-                    source
-                        .syntax
-                        .declaration
-                        .insert((path.clone(), side.into()), handle);
-                } else {
-                    continue;
-                }
-            }
-        }
-    } else {
-        source.syntax.legacy = Some(forge_syntax::syntax::HighlightedSource::scoped(
-            syntax
-                .parse(ParseRequest {
-                    source: forge_syntax::source::SourceVersion::new(
-                        source.rendered.markdown.as_bytes().to_vec(),
-                        forge_syntax::source::Representation::Raw,
-                    )?,
-                    language: SyntaxLanguage::Markdown,
-                    priority: forge_syntax::workers::WorkPriority::Visible,
-                    deadline: Some(Instant::now() + Duration::from_secs(10)),
-                })
-                .await
-                .map_err(|error| {
-                    crate::error::HarnessError::Rejected(format!(
-                        "PlanReview syntax analysis failed: {error:?}"
-                    ))
-                })?,
-        ));
-    }
-    Ok(())
-}
-
 impl HarnessHost {
     async fn handle_session(
         &self,
         registry: Arc<SessionRegistry>,
-        controller: Arc<SessionControl>,
+        handle: Arc<SessionHandle>,
         method: RuntimeMethod,
         mut request: Request,
         route: Option<command::CommandRoute>,
         question: Option<QuestionPayload>,
         message_sink: &MessageSender,
     ) -> Result<()> {
+        let observer = &handle.services.observer;
         use command::CommandRoute::*;
-        let session_id = controller.observer.session_id().to_owned();
+        let session_id = observer.session_id().to_owned();
         let syntax = &self.syntax;
-        // Normalization rewrites `session.active.plan.accept` into the `execute` owner command,
-        // so acceptance from PlanReview is recognized by its review document. Without
-        // this capture the command carries no reviewed digest and would accept
-        // whichever revision is latest instead of the one the user reviewed.
+        // Plan review sends the same execute command as direct input. Capture the reviewed
+        // digest so a newer revision cannot be accepted by mistake.
         let reviewed_execute = method == RuntimeMethod::SessionCommandApply
             && matches!(
                 route,
@@ -2145,7 +1094,7 @@ impl HarnessHost {
                     | RuntimeMethod::SessionPlanCheckUpdate
             )
         {
-            task_state::normalize_review(&controller, &mut request, method, reviewed_execute)
+            task_state::normalize_review(&handle, &mut request, method, reviewed_execute)
                 .await?;
         }
         registry.retain_client_sink(message_sink);
@@ -2187,7 +1136,7 @@ impl HarnessHost {
             return Ok(());
         }
         if method == RuntimeMethod::SessionCommandApply {
-            ensure!(route.is_some(), "unsupported owner task action");
+            ensure!(route.is_some(), "unsupported session task action");
         }
         if route.is_none()
             && !matches!(
@@ -2198,18 +1147,18 @@ impl HarnessHost {
             crate::session::ordering::complete();
         }
         ensure!(
-            !controller.input_stopping.load(Ordering::Acquire),
-            SessionOwnerUnavailable::Closing
+            !handle.input_stopping.load(Ordering::Acquire),
+            SessionUnavailableError::Closing
         );
         if method == RuntimeMethod::SessionStateGet {
-            return reconnect::respond(&controller, request, message_sink).await;
+            return reconnect::respond(&handle, request, message_sink).await;
         }
         if method == RuntimeMethod::SessionProviderUsageGet {
-            let provider = controller.provider_handle();
-            let catalog = controller.provider.catalog.read().await.clone();
+            let provider = handle.provider_handle();
+            let catalog = handle.services.provider.catalog.read().await.clone();
             let result = provider.usage_read(&catalog).await;
             ensure!(
-                Arc::ptr_eq(&provider, &controller.provider_handle()),
+                Arc::ptr_eq(&provider, &handle.provider_handle()),
                 "Provider changed while reading usage"
             );
             message_sink
@@ -2219,7 +1168,7 @@ impl HarnessHost {
         }
         if method == RuntimeMethod::SessionUsageBillingGet {
             return usage_breakdown::respond_billing(
-                &controller,
+                &handle,
                 session_id,
                 request,
                 message_sink,
@@ -2227,16 +1176,16 @@ impl HarnessHost {
             .await;
         }
         if method == RuntimeMethod::SessionProviderContextGet {
-            return context::respond(&controller, request, message_sink).await;
+            return context::respond(&handle, request, message_sink).await;
         }
         if method == RuntimeMethod::SessionPlanFreshness {
-            return task_state::respond_plan_freshness(&controller, request, message_sink).await;
+            return task_state::respond_plan_freshness(&handle, request, message_sink).await;
         }
-        if controller.input.is_provisional() && matches!(route, Some(Cancel)) {
-            cancellation::apply(&controller, &request, message_sink).await?;
+        if observer.input.is_provisional() && matches!(route, Some(Cancel)) {
+            cancellation::apply(&handle, &request, message_sink).await?;
             return Ok(());
         }
-        if controller.input.is_provisional()
+        if observer.input.is_provisional()
             && matches!(
                 method,
                 RuntimeMethod::SessionInputApply
@@ -2244,17 +1193,16 @@ impl HarnessHost {
                     | RuntimeMethod::SessionInputOperationGet
             )
         {
-            controller.attach_input(message_sink).await?;
-            return controller
+            handle.attach_input(message_sink).await?;
+            return handle
                 .input_request(request, method, message_sink)
                 .await;
         }
-        // A submission, retry, or queue resume can start delivery, so it recovers a closed or
-        // uncertain provider generation first, as a prompt does. A resumed queue in a session
-        // loaded with an uncertain configuration otherwise waits for a later submission.
-        let starts_delivery = if method == RuntimeMethod::SessionInputApply
-            && (controller.observer.session_events().is_closed()
-                || controller.task_controller.configuration_is_uncertain())
+        // A retry or resume can send queued input immediately. Reconnect a closed provider
+        // or resolve uncertain settings first, even when no new prompt is submitted.
+        let starts_input = if method == RuntimeMethod::SessionInputApply
+            && (observer.session_events().is_closed()
+                || observer.session_cache.configuration_is_uncertain())
         {
             let operation: crate::session::input::InputOperation = request.decode_params()?;
             matches!(
@@ -2263,49 +1211,49 @@ impl HarnessHost {
                     | crate::session::input::InputAction::Compact { .. }
                     | crate::session::input::InputAction::Retry { .. }
                     | crate::session::input::InputAction::Resume
-            ) && controller.input.operation(&operation.id)?.is_none()
+            ) && observer.input.operation(&operation.id)?.is_none()
         } else {
             false
         };
-        if starts_delivery {
-            controller
+        if starts_input {
+            handle
                 .recover_session_events_for_queued_input(message_sink)
                 .await?;
         } else if method == RuntimeMethod::SessionPromptSubmit
             || (method == RuntimeMethod::SessionConfigure
-                && controller.task_controller.configuration_is_uncertain())
+                && observer.session_cache.configuration_is_uncertain())
         {
-            controller.recover_session_events().await?;
+            handle.recover_session_events().await?;
         }
-        controller.attach_session_events(message_sink).await?;
-        controller.attach_input(message_sink).await?;
+        handle.attach_session_events(message_sink).await?;
+        handle.attach_input(message_sink).await?;
         if let Some(route) = route {
             return match route {
-                Prompt => prompt::apply(&controller, request, message_sink).await,
-                Rollback => rollback::apply(&controller, &request, method, message_sink).await,
+                Prompt => prompt::apply(&handle, request, message_sink).await,
+                Rollback => rollback::apply(&handle, &request, method, message_sink).await,
                 Input => {
-                    controller
+                    handle
                         .input_request(request, method, message_sink)
                         .await
                 }
-                Permission => native_permission::apply(&controller, &request, message_sink).await,
+                Permission => native_permission::apply(&handle, &request, message_sink).await,
                 Local(policy) => {
-                    local_configuration::apply(&controller, &request, policy, message_sink).await
+                    local_configuration::apply(&handle, &request, policy, message_sink).await
                 }
-                Configure => native_settings::apply(&controller, &request, message_sink).await,
-                Compact => compaction::apply(&controller, &request, message_sink).await,
+                Configure => native_settings::apply(&handle, &request, message_sink).await,
+                Compact => compaction::apply(&handle, &request, message_sink).await,
                 Continue => {
-                    task_state::apply_continuation(&controller, &request, message_sink).await
+                    task_state::apply_continuation(&handle, &request, message_sink).await
                 }
-                Cancel => cancellation::apply(&controller, &request, message_sink).await,
+                Cancel => cancellation::apply(&handle, &request, message_sink).await,
                 EditPlan => {
-                    task_state::apply_plan_edit(&controller, &request, message_sink, syntax).await
+                    task_state::apply_plan_edit(&handle, &request, message_sink, syntax).await
                 }
                 Task(action) => {
                     let command = crate::session::tasks::command::SessionCommand::parse_request(
                         &request, action,
                     )?;
-                    task_state::apply_command(&controller, &command, Some(request.id), message_sink)
+                    task_state::apply_command(&handle, &command, Some(request.id), message_sink)
                         .await
                 }
             };
@@ -2314,20 +1262,20 @@ impl HarnessHost {
             method,
             RuntimeMethod::SessionInputGet | RuntimeMethod::SessionInputOperationGet
         ) {
-            return controller
+            return handle
                 .input_request(request, method, message_sink)
                 .await;
         }
         if method == RuntimeMethod::SessionProviderMockResponse {
-            let mock_provider = controller.provider_handle();
+            let mock_provider = handle.provider_handle();
             let control = mock_provider
                 .mock_response_control()
                 .context("provider.mock_response requires the mock provider")?;
             let command = request.decode_params()?;
             let response = match command {
                 crate::session::provider::mock_response::MockResponseCommand::ExpireApproval => {
-                    let owner = crate::session::provider::ThreadOwner::root(&session_id);
-                    let expired_count = controller.permission.expire_pending_for_owner(&owner)?;
+                    let root_thread = crate::session::provider::ThreadIdentity::root(&session_id);
+                    let expired_count = observer.approvals.expire_pending_for_thread(&root_thread)?;
                     crate::error::ensure!(
                         expired_count > 0,
                         "no timed approval is pending for {session_id}"
@@ -2344,13 +1292,13 @@ impl HarnessHost {
                     )?
                 }
                 command => {
-                    Response::success(request.id, control.dispatch(&session_id, command).await?)?
+                    Response::success(request.id, control.apply_command(&session_id, command).await?)?
                 }
             };
             message_sink.send_response(response).await?;
             return Ok(());
         }
-        if let Some(value) = controller.observer.query(method, &request)? {
+        if let Some(value) = observer.query(method, &request)? {
             message_sink
                 .send_response(Response::success(request.id, value)?)
                 .await?;
@@ -2374,10 +1322,10 @@ impl HarnessHost {
             return Ok(());
         }
         if method == RuntimeMethod::SessionCommandOperationGet {
-            return command::respond_operation(&controller, request, message_sink).await;
+            return command::respond_operation(&handle, request, message_sink).await;
         }
         if let Some(question) = question {
-            let events = controller.executor.question_events();
+            let events = handle.sender.question_events();
             let response = match question {
                 QuestionPayload::Batch(batch) => {
                     let result = events
@@ -2420,8 +1368,8 @@ impl HarnessHost {
             };
             let result = match answer {
                 Ok(answer) => {
-                    controller
-                        .executor
+                    handle
+                        .sender
                         .question_events()
                         .answer_plan(answer)
                         .await
@@ -2437,7 +1385,7 @@ impl HarnessHost {
         }
         let response = match method {
             RuntimeMethod::SessionProviderModelList => {
-                let catalog = controller.provider.catalog.read().await.clone();
+                let catalog = handle.services.provider.catalog.read().await.clone();
                 let selected = crate::history::writer::HistoryWriter::lease_for(
                     PathBuf::from(&registry.initialize.data_root).as_path(),
                 )?
@@ -2445,9 +1393,9 @@ impl HarnessHost {
                 .context("model catalog session is missing")?;
                 let mut model_list = tokio::time::timeout(
                     Duration::from_secs(30),
-                    controller
+                    handle
                         .provider_handle()
-                        .model_list(controller.provider_handle().query_context(&catalog).await?),
+                        .model_list(handle.provider_handle().query_context(&catalog).await?),
                 )
                 .await
                 .context("model catalog exceeded 30 seconds")??;
@@ -2462,57 +1410,56 @@ impl HarnessHost {
                 Response::success(request.id, model_list)?
             }
             RuntimeMethod::SessionProviderCapabilitiesGet => {
-                let provider = controller.provider_handle();
-                let owner = controller
-                    .provider
+                let provider = handle.provider_handle();
+                let thread = handle
+                    .services.provider
                     .catalog
                     .read()
                     .await
-                    .inspection_owner()?;
+                    .inspection_thread()?;
                 let manifest = tokio::time::timeout(
                     Duration::from_secs(30),
-                    provider.capability_report(&owner),
+                    provider.capability_report(&thread),
                 )
                 .await
                 .context("capability discovery exceeded 30 seconds")??;
                 ensure!(
-                    Arc::ptr_eq(&provider, &controller.provider_handle()),
+                    Arc::ptr_eq(&provider, &handle.provider_handle()),
                     "Provider changed while reading capabilities"
                 );
                 let menu = crate::session::capabilities::CapabilityMenu::compose(
                     provider.descriptor().label.clone(),
                     manifest,
-                    &controller.observer.client_snapshot()?.permission_state,
+                    &observer.client_snapshot()?.permission_state,
                 );
                 Response::success(request.id, menu)?
             }
             RuntimeMethod::SessionCheckList => {
-                let task = controller.task_controller.current()?;
+                let task = handle.services.tasks.current()?;
                 let task_id = task.as_ref().map(|task| task.id.as_str());
-                Response::success(request.id, controller.checks.catalog(task_id)?)?
+                Response::success(request.id, observer.check_runner.catalog(task_id)?)?
             }
             RuntimeMethod::SessionCheckStatus => {
                 #[derive(Deserialize)]
                 struct CheckStatus<'a> {
                     run_id: &'a str,
-                    #[serde(default, deserialize_with = "advisory")]
-                    wait_for_completion: bool,
+                    #[serde(default, rename = "wait_for_completion", deserialize_with = "advisory")]
+                    until_finished: bool,
                     #[serde(default, deserialize_with = "advisory")]
                     wait_ms: Option<u64>,
                 }
                 let CheckStatus {
                     run_id,
-                    wait_for_completion,
+                    until_finished,
                     wait_ms,
                 } = request
                     .decode_params::<CheckStatus>()
                     .context("run_id required")?;
-                let wait_ms = wait_ms.unwrap_or(if wait_for_completion { 60000 } else { 0 });
+                let wait_ms = wait_ms.unwrap_or(if until_finished { 60000 } else { 0 });
                 Response::success(
                     request.id,
-                    controller
-                        .checks
-                        .status(run_id, wait_ms, wait_for_completion)
+                    observer.check_runner
+                        .status(run_id, wait_ms, until_finished)
                         .await?,
                 )?
             }
@@ -2527,8 +1474,8 @@ impl HarnessHost {
                     request
                         .decode_params::<ProviderSelection>()
                         .context("background model catalog requires provider")?;
-                let workspace = controller.provider.catalog.read().await.workspace.clone();
-                // The background provider can differ from the active conversation.
+                let workspace = handle.services.provider.catalog.read().await.workspace.clone();
+                // Background sessions can use a different provider.
                 let models = host_requests::query_catalog(
                     &registry,
                     None,
@@ -2547,14 +1494,12 @@ impl HarnessHost {
             RuntimeMethod::SessionApprovalResolve => {
                 use crate::protocol::approval::{Resolution, Resolve};
                 let params: Resolve = request.take_params()?;
-                let approval = controller
-                    .permission
+                let approval = observer.approvals
                     .resolve_for_session(
-                        controller.observer.session_id(),
+                        observer.session_id(),
                         &params.approval_id,
                         &params.answer_list,
-                    )
-                    .await?;
+                    )?;
                 Response::success(
                     request.id,
                     Resolution {
@@ -2564,8 +1509,8 @@ impl HarnessHost {
                 )?
             }
             RuntimeMethod::SessionProviderSkillList => {
-                let provider = controller.provider_handle();
-                let catalog_request = controller.provider.catalog.read().await.clone();
+                let provider = handle.provider_handle();
+                let catalog_request = handle.services.provider.catalog.read().await.clone();
                 let context = provider.query_context(&catalog_request).await?;
                 let skills = provider.reported_skills(context).await?;
                 Response::success(request.id, skills)?
@@ -2577,15 +1522,15 @@ impl HarnessHost {
                 } else {
                     None
                 };
-                let catalog_request = controller.provider.catalog.read().await.clone();
-                let instructions = controller
+                let catalog_request = handle.services.provider.catalog.read().await.clone();
+                let instructions = handle
                     .provider_handle()
                     .instruction_catalog(&catalog_request, selection)
                     .await?;
                 Response::success(request.id, instructions)?
             }
             RuntimeMethod::SessionProviderMcpList => {
-                if let Some(error) = controller
+                if let Some(error) = handle
                     .provider_startup_error
                     .lock()
                     .expect("provider startup state poisoned")
@@ -2594,8 +1539,8 @@ impl HarnessHost {
                     crate::error::bail!(error);
                 }
                 let params: crate::protocol::settings::ListMcp = request.take_params()?;
-                let provider = controller.provider_handle();
-                let catalog_request = controller.provider.catalog.read().await.clone();
+                let provider = handle.provider_handle();
+                let catalog_request = handle.services.provider.catalog.read().await.clone();
                 let context = provider.query_context(&catalog_request).await?;
                 let server_list = crate::session::provider::mcp::snapshot(
                     &provider,
@@ -2606,7 +1551,7 @@ impl HarnessHost {
                 .await?;
                 Response::success(request.id, server_list)?
             }
-            _ => return handle_state_request(&controller, method, request, message_sink).await,
+            _ => return handle_state_request(&handle, method, request, message_sink).await,
         };
         message_sink.send_response(response).await?;
         Ok(())
@@ -2614,21 +1559,21 @@ impl HarnessHost {
 }
 
 async fn handle_state_request(
-    controller: &Arc<SessionControl>,
+    handle: &Arc<SessionHandle>,
     method: RuntimeMethod,
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    use crate::session::state::DispatchResult;
-    controller
-        .executor
+    use crate::session::SessionReply;
+    handle
+        .sender
         .attach_publications(message_sink.clone())
         .await?;
     if method == RuntimeMethod::SessionCheckIgnoreSet {
         let result = request
             .decode_params()
             .map_err(crate::error::HarnessError::from)
-            .and_then(|params| controller.checks.set_definition_ignore(params));
+            .and_then(|params| handle.services.observer.check_runner.set_definition_ignore(params));
         let response = match result {
             Ok(catalog) => Response::success(request.id, catalog)?,
             Err(error) => Response::failure(request.id, "harness_error", error.to_string()),
@@ -2636,22 +1581,34 @@ async fn handle_state_request(
         message_sink.send_response(response).await?;
         return Ok(());
     }
-    let (mut session_state, _admission) = lock_session_state(controller, method).await?;
+    let _permit = if method.requires_provider_fork() {
+        None
+    } else {
+        Some(handle.services.provider_slot.try_acquire()
+            .map_err(|_| crate::session::RequestAdmissionError(
+                "This operation requires a settled session. Use a session command while execution is active"))?)
+    };
     let id = request.id;
     let mut result = if method == RuntimeMethod::SessionCheckComplete {
-        drop(session_state);
-        check_completion::drive(controller, id).await
+        let snapshot = snapshot_after_checks(handle, id).await;
+        SessionReply {
+            response: snapshot.unwrap_or_else(|error| {
+                Response::failure(id, "request_failed", error.display_message())
+            }),
+            event: Vec::new(),
+        }
     } else {
+        let mut live = lock_session(handle).await?;
         let outcome = async {
             let mut event = Vec::new();
             let response = match method {
                 RuntimeMethod::SessionCheckDelete => {
                     let params: crate::protocol::settings::DeleteCheck = request.decode_params()?;
-                    let catalog = delete_check(controller, params, message_sink).await?;
+                    let catalog = delete_check(handle, params, message_sink).await?;
                     Response::success(id, catalog)?
                 }
                 RuntimeMethod::SessionAgentHistoryList => {
-                    Response::success(id, session_state.agent_history()?)?
+                    Response::success(id, live.agent_history()?)?
                 }
                 RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip => {
                     #[derive(Deserialize)]
@@ -2672,50 +1629,48 @@ async fn handle_state_request(
                         request.decode_params::<Answer>()?
                     };
                     let (snapshot, events) =
-                        session_state.answer_question(answer.question_id, answer.response)?;
+                        live.answer_question(answer.question_id, answer.response)?;
                     event = events;
                     Response::success(id, snapshot)?
                 }
                 _ => crate::error::bail!("unsupported session operation {}", request.method),
             };
-            Ok(DispatchResult { response, event })
+            Ok(SessionReply { response, event })
         }
         .await;
-        let result = session_state.finish_request(id, outcome);
-        drop(session_state);
-        result
+        live.finish_request(id, outcome)
     };
     for event in result.event.drain(..) {
-        controller
+        handle
             .publish_request_event(event, message_sink)
             .await?;
     }
-    let catalog_request = controller
-        .session_state
+    let catalog_request = handle
+        .session
         .lock()
         .await
         .provider_session_settings()?;
     if catalog_request.provider_session_id.is_some() {
-        *controller
+        *handle
             .provider_startup_error
             .lock()
             .expect("provider startup state poisoned") = None;
     }
-    controller.provider.publish(catalog_request).await;
-    controller.input.changed.notify_one();
+    handle.services.provider.publish(catalog_request).await;
+    handle.services.observer.input.changed.notify_one();
     message_sink.send_response(result.response).await?;
     Ok(())
 }
 
 async fn delete_check(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     params: crate::protocol::settings::DeleteCheck,
     sink: &MessageSender,
 ) -> Result<crate::session::checks::tools::Catalog> {
-    let (updates, mut events) = crate::session::state::publication::channel();
+    let (updates, mut events) = crate::session::updates::channel();
     let edit = async move {
-        controller
-            .checks
+        handle
+            .services.observer.check_runner
             .edit_definition(
                 params.check_id,
                 params.expected_revision,
@@ -2726,436 +1681,17 @@ async fn delete_check(
     };
     let forward = async {
         while let Some(event) = events.recv().await? {
-            let event = crate::session::state::publication::encode_session_event(
-                controller.observer.session_id(),
+            let event = crate::session::updates::encode_session_event(
+                handle.services.observer.session_id(),
                 &event,
             )?;
-            controller.publish_request_event(event, sink).await?;
+            handle.publish_request_event(event, sink).await?;
         }
         Ok::<(), crate::error::HarnessError>(())
     };
     let (result, published) = tokio::join!(edit, forward);
     published?;
     result
-}
-
-/// Reserve the selected fork, letting attached callers see its pinned history during the copy.
-async fn start_session_fork(
-    registry: Arc<SessionRegistry>,
-    session_id: String,
-    params: crate::protocol::session::ForkSession,
-    response_id: Option<u64>,
-    attachment: Option<&Value>,
-    target: crate::session::state::ForkTarget,
-    message_sink: &MessageSender,
-) -> Result<()> {
-    let started = Instant::now();
-    let source_session_id = params.session_id.as_deref().unwrap_or(&session_id);
-    let mut timing = Vec::new();
-    let source = registry
-        .controller_by_id
-        .read()
-        .await
-        .get(source_session_id)
-        .cloned();
-    let provider = source
-        .as_ref()
-        .map(|controller| controller.provider_handle());
-    let mut descriptor = match &provider {
-        Some(provider) => provider.descriptor().clone(),
-        None => {
-            let saved = registry.saved_root(source_session_id)?;
-            let kind = registry.runtime.providers.select(&saved.provider)?;
-            registry.runtime.providers.resolve(&kind)?.descriptor()
-        }
-    };
-    record_fork_timing(&mut timing, source_session_id, "service.source", started);
-    descriptor.capability.live_fork = match &provider {
-        Some(provider) => {
-            provider
-                .supports_live_fork(&crate::session::provider::ThreadOwner::root(
-                    source_session_id,
-                ))
-                .await
-        }
-        None => false,
-    };
-    let data_root = Path::new(&registry.initialize.data_root);
-    let resident_source = source
-        .as_ref()
-        .and_then(|source| source.session_state.try_lock().ok()?.resident_fork_source());
-    let pending = {
-        let lease_started = Instant::now();
-        let store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
-        record_fork_timing(
-            &mut timing,
-            source_session_id,
-            "storage.select_lease_wait",
-            lease_started,
-        );
-        let select_started = Instant::now();
-        let pending = SessionState::select_fork(
-            &store,
-            &registry.runtime.settings_cache,
-            &descriptor,
-            &session_id,
-            &params,
-            target,
-            resident_source,
-        )?;
-        record_fork_timing(
-            &mut timing,
-            source_session_id,
-            "storage.select_fork_boundary",
-            select_started,
-        );
-        pending
-    };
-    // Capture the immutable rendering before native work. A cache miss leaves the normal read path.
-    let fork_prefix = source
-        .as_ref()
-        .zip(pending.record.rendered_boundary())
-        .and_then(|(source, (exchange_id, keep_inherited_prefix))| {
-            let lock_started = Instant::now();
-            let presentation = source.presentation.lock().ok()?;
-            record_fork_timing(
-                &mut timing,
-                source_session_id,
-                "presentation.source_lock_wait",
-                lock_started,
-            );
-            let capture_started = Instant::now();
-            let prefix =
-                presentation.capture_fork_prefix(&exchange_id.to_string(), keep_inherited_prefix);
-            drop(presentation);
-            record_fork_timing(
-                &mut timing,
-                source_session_id,
-                "presentation.capture_prefix",
-                capture_started,
-            );
-            prefix
-        });
-
-    let fork_notice = fork_prefix.as_ref().and(pending.notice.as_ref()).cloned();
-    if provider.is_none()
-        && let Some(request) = &pending.provider_request
-    {
-        ensure!(
-            request.checkpoint_id.is_some(),
-            "a saved conversation needs a native checkpoint to fork"
-        );
-    }
-    let native_fork = pending.provider_request.is_some();
-    let controller = if native_fork {
-        // Both attached editors and callers collecting the completed copy use the same owner.
-        let child_started = Instant::now();
-        let initialize = registry.initialize.clone();
-        let runtime = registry.runtime.clone();
-        let session_state = tokio::task::spawn_blocking(move || {
-            SessionState::initialize_native_fork(initialize, runtime, pending, provider)
-        })
-        .await
-        .context("fork reservation worker failed")??;
-        let controller = SessionControl::start(session_state)?;
-        let child_id = controller.observer.session_id().to_owned();
-        registry
-            .controller_by_id
-            .write()
-            .await
-            .insert(child_id.clone(), controller.clone());
-        record_fork_timing(
-            &mut timing,
-            &child_id,
-            "service.reserve_child",
-            child_started,
-        );
-        controller
-    } else {
-        // A discussion with no native source can commit its standalone reservation immediately.
-        let child_id = {
-            let lease_started = Instant::now();
-            let mut store = crate::history::writer::HistoryWriter::lease_for(data_root)?;
-            record_fork_timing(
-                &mut timing,
-                source_session_id,
-                "storage.commit_lease_wait",
-                lease_started,
-            );
-            let commit_started = Instant::now();
-            let child_id = store.commit_session_fork(pending.record, pending.creation, None)?;
-            record_fork_timing(
-                &mut timing,
-                source_session_id,
-                "storage.commit_child",
-                commit_started,
-            );
-            child_id
-        };
-        let child_started = Instant::now();
-        let controller = registry
-            .resolve(&child_id)
-            .await
-            .context("open forked session")?;
-        record_fork_timing(
-            &mut timing,
-            &child_id,
-            "service.resolve_child",
-            child_started,
-        );
-        controller
-    };
-    let child_id = controller.observer.session_id().to_owned();
-    if let Some(prefix) = fork_prefix {
-        let lock_started = Instant::now();
-        let mut presentation = controller
-            .presentation
-            .lock()
-            .map_err(|_| crate::HarnessError::Poisoned("session presentation lock poisoned"))?;
-        record_fork_timing(
-            &mut timing,
-            &child_id,
-            "presentation.child_lock_wait",
-            lock_started,
-        );
-        let stage_started = Instant::now();
-        presentation.stage_fork_prefix(prefix, fork_notice.as_ref())?;
-        drop(presentation);
-        record_fork_timing(
-            &mut timing,
-            &child_id,
-            "presentation.stage_prefix",
-            stage_started,
-        );
-    }
-    if native_fork && attachment.is_none() {
-        if response_id.is_some() {
-            *controller
-                .fork_timing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-        }
-        let wait_started = Instant::now();
-        if let Err(error) = controller.wait_for_provider(message_sink).await {
-            let error = error.context("copy the selected native checkpoint");
-            let cleanup = controller.stop_failed_owner(true).await;
-            let mut controllers = registry.controller_by_id.write().await;
-            if controllers
-                .get(&child_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &controller))
-            {
-                controllers.remove(&child_id);
-            }
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => error.with_secondary(cleanup),
-            });
-        }
-        if let Some(records) = controller
-            .fork_timing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            timing.extend(records);
-        }
-        record_fork_timing(
-            &mut timing,
-            &child_id,
-            "service.await_provider",
-            wait_started,
-        );
-    }
-    let snapshot_started = Instant::now();
-    let publication = controller.publications.live_boundary();
-    let snapshot = controller.attachment_snapshot()?;
-    let child = snapshot.session.clone();
-    if let Some(response_id) = response_id {
-        record_fork_timing(&mut timing, &child_id, "service.snapshot", snapshot_started);
-        let result = crate::protocol::session::ForkSnapshot {
-            snapshot,
-            fork_performance: crate::protocol::session::ForkPerformance {
-                total_ms: started.elapsed().as_secs_f64() * 1000.0,
-                timing,
-                provider_pending: native_fork && attachment.is_some(),
-            },
-        };
-        controller
-            .send_attached(response_id, publication, result, attachment, message_sink)
-            .await?;
-    }
-    message_sink
-        .send_event(SessionEvent::new(
-            child_id,
-            forge_protocol::contract::SessionEventName::SessionCreated,
-            child,
-        )?)
-        .await?;
-    if !native_fork && attachment.is_none() {
-        controller.start_provider(message_sink).await;
-    }
-    Ok(())
-}
-
-/// Record individual stages as they finish, including lock wait apart from their owned work.
-fn record_fork_timing(
-    records: &mut Vec<crate::session::provider::ProviderTimingRecord>,
-    session_id: &str,
-    phase: &'static str,
-    started: Instant,
-) {
-    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-    tracing::info!(event_name = "startup.fork", session_id, phase, duration_ms);
-    records.push(crate::session::provider::ProviderTimingRecord {
-        phase: phase.into(),
-        duration_ms,
-    });
-}
-
-/// Close the selected idle owner before deleting its durable session records.
-async fn delete_session(
-    registry: Arc<SessionRegistry>,
-    source_session_id: &str,
-    request: Request,
-    message_sink: &MessageSender,
-) -> Result<()> {
-    let target = request
-        .decode_params::<crate::protocol::session::DeleteSession>()
-        .context("session.delete requires session_id")?
-        .session_id;
-    ensure!(
-        target != source_session_id,
-        "cannot delete the active session"
-    );
-    let selected = registry.controller_by_id.read().await.get(&target).cloned();
-    let _stop = selected
-        .as_ref()
-        .map(|controller| controller.stop_request.try_lock())
-        .transpose()
-        .context("cannot delete a session while its stop is in progress")?;
-    if let Some(controller) = &selected {
-        ensure!(
-            !controller.input_stopping.load(Ordering::Acquire),
-            "cannot delete a session while its stop is incomplete"
-        );
-        require_idle_deletion(controller)?;
-        {
-            let mut startup = controller.provider_startup.lock().await;
-            if let Some(task) = startup.as_mut() {
-                tokio::time::timeout(Duration::from_secs(60), &mut task.task)
-                    .await
-                    .context("session startup did not settle before deletion")?
-                    .context("session startup failed before deletion")?;
-                startup.take();
-            }
-        }
-        controller.input_stopping.store(true, Ordering::Release);
-        controller.input.close_admission();
-    }
-    let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
-    if let Err(error) = deleted {
-        // Evict the closed controller so a later deletion or explicit resume can take its lease.
-        if let Some(controller) = &selected {
-            let mut controllers = registry.controller_by_id.write().await;
-            if controllers
-                .get(&target)
-                .is_some_and(|current| Arc::ptr_eq(current, controller))
-            {
-                controllers.remove(&target);
-            }
-        }
-        return Err(error);
-    }
-    message_sink
-        .send_response(Response::success(
-            request.id,
-            crate::protocol::session::DeletedSession {
-                deleted: target,
-                provider_session_preserved: true,
-            },
-        )?)
-        .await?;
-    Ok(())
-}
-
-/// Quiesce a controller already marked stopping, then delete the session's durable records.
-async fn delete_stopping_session(
-    registry: &SessionRegistry,
-    target: &str,
-    selected: Option<&Arc<SessionControl>>,
-) -> Result<()> {
-    if let Some(controller) = selected {
-        // The owner retains every admitted command and collection effect when this wait is cancelled.
-        tokio::time::timeout(Duration::from_secs(60), controller.finish_exchange_owner())
-            .await
-            .context("session owner did not settle before deletion")??;
-        controller.finish_prompt_workers().await?;
-        require_idle_deletion(controller)?;
-        controller.stop_session_tasks("before deletion").await?;
-        let execution = controller.session_state.lock().await.execution_registry();
-        execution
-            .forget(&crate::session::provider::ThreadOwner::root(target))
-            .await?;
-        controller.drain_provider().await?;
-    }
-    let mut controllers = registry.controller_by_id.write().await;
-    ensure!(
-        match (selected, controllers.get(target)) {
-            (Some(selected), Some(current)) => Arc::ptr_eq(selected, current),
-            (None, None) => true,
-            _ => false,
-        },
-        "session controller changed while deletion waited for its owner"
-    );
-    if let Some(controller) = selected {
-        require_idle_deletion(controller)?;
-        controller.session_state.lock().await.release_lease()?;
-    }
-    crate::history::writer::HistoryWriter::lease_for(Path::new(&registry.initialize.data_root))?
-        .delete_session(target)?;
-    if let Some(controller) = selected {
-        controller.execution.close();
-        controller.control.close();
-        controllers.remove(target);
-    }
-    registry
-        .stopped_epoch_by_id
-        .lock()
-        .map_err(|_| crate::error::HarnessError::Poisoned("stopped session map poisoned"))?
-        .remove(target);
-    Ok(())
-}
-
-/// Reject deletion while any local execution, input, or check still owns session work.
-fn require_idle_deletion(controller: &SessionControl) -> Result<()> {
-    // A closed semaphore means a failed collection fenced the session, not that work is running.
-    let blocked = |error: tokio::sync::TryAcquireError, work: &str| {
-        match error {
-        tokio::sync::TryAcquireError::NoPermits => {
-            crate::error::HarnessError::Rejected(format!("cannot delete a session with active {work}"))
-        }
-        tokio::sync::TryAcquireError::Closed => crate::error::HarnessError::Rejected("cannot delete this session because its last execution could not be confirmed stopped; restart Harness and delete it again".to_string()),
-    }
-    };
-    let _control = controller
-        .control
-        .clone()
-        .try_acquire_owned()
-        .map_err(|error| blocked(error, "control work"))?;
-    let _execution = controller
-        .execution
-        .clone()
-        .try_acquire_owned()
-        .map_err(|error| blocked(error, "execution"))?;
-    ensure!(
-        controller.input.snapshot()?.messages.is_empty(),
-        "cannot delete a session with queued input"
-    );
-    ensure!(
-        controller.checks.active()?.is_none(),
-        "cannot delete a session with active checks"
-    );
-    Ok(())
 }
 
 async fn resume_session(
@@ -3166,15 +1702,15 @@ async fn resume_session(
     let params: crate::protocol::session::ResumeSession = request
         .decode_params()
         .context("session.resume requires session_id")?;
-    let controller = registry
+    let handle = registry
         .resolve_reopening(
             &params.session_id,
             request.params.get("attachment").is_some(),
         )
         .await?;
-    let publication = controller.publications.live_boundary();
-    let snapshot = controller.attachment_snapshot()?;
-    controller
+    let publication = handle.services.publications.live_boundary();
+    let snapshot = handle.attachment_snapshot()?;
+    handle
         .send_attached(
             request.id,
             publication,
@@ -3186,22 +1722,19 @@ async fn resume_session(
     Ok(())
 }
 
-async fn lock_session_state(
-    controller: &SessionControl,
-    method: RuntimeMethod,
-) -> Result<(MutexGuard<'_, SessionState>, Option<ExecutionPermit>)> {
-    let admission = if method.requires_provider_fork() {
-        None
-    } else {
-        Some(Arc::clone(&controller.execution).try_acquire_owned()
-            .map_err(|_| crate::session::state::RequestNotAdmitted(
-                "This operation requires a settled session. Use a session command while execution is active"))?)
-    };
-    let session_state =
-        tokio::time::timeout(Duration::from_secs(10), controller.session_state.lock())
-            .await
-            .context("Session maintenance did not release the session lock within 10 seconds")?;
-    Ok((session_state, admission))
+async fn snapshot_after_checks(handle: &SessionHandle, id: u64) -> Result<Response> {
+    let _permit = handle.services.provider_slot.acquire().await.map_err(|_| {
+        crate::session::checks::tool_runs::CheckRequestError::Unavailable
+    })?;
+    let live = lock_session(handle).await?;
+    live.require_restore_recovered()?;
+    Ok(Response::success(id, live.snapshot()?)?)
+}
+
+async fn lock_session(handle: &SessionHandle) -> Result<MutexGuard<'_, Session>> {
+    tokio::time::timeout(Duration::from_secs(10), handle.session.lock())
+        .await
+        .context("Session maintenance did not release the session lock within 10 seconds")
 }
 
 #[cfg(test)]

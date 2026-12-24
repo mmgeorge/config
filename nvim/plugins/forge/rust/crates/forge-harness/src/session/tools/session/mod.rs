@@ -1,6 +1,5 @@
 use super::error::ToolContext;
-use super::runtime::ControlToolRuntime;
-use super::{ControlToolInvocation, ControlToolResult, ToolResult};
+use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 
 mod inspection;
 mod logs;

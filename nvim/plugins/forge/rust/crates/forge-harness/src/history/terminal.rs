@@ -17,7 +17,7 @@ pub(crate) enum TerminalResult {
         revision: Option<u32>,
     },
     PlanAcceptance(super::PlanAcceptance),
-    Execution(forge_plan::verification::ExecutionStatus),
+    Execution(forge_plan::ExecutionStatus),
     Goal(
         Box<(
             crate::session::tasks::GoalSnapshot,
@@ -28,26 +28,15 @@ pub(crate) enum TerminalResult {
 }
 use serde::Serialize;
 
-use super::SqliteStore;
+use super::HistoryStore;
 
-/// A committed terminal receipt's change to the resident acceptance and notice.
+/// A committed terminal receipt's change to the active acceptance and notice.
 pub(super) struct TerminalNoticeChange {
     pub(super) id: String,
     pub(super) detail: Option<forge_exchange::timeline::SessionEventKind>,
 }
 
-impl SqliteStore {
-    /// Verify an exact replay inside the receipt transaction.
-    #[cfg(test)]
-    pub(crate) fn record_terminal_request(
-        &mut self,
-        session: &str,
-        id: &str,
-        intent: &impl Serialize,
-    ) -> Result<()> {
-        self.record_task_terminal_request(session, id, None, intent, None)
-    }
-
+impl HistoryStore {
     /// Record immutable intent and its optional presentation under the original task owner.
     pub(crate) fn record_task_terminal_request(
         &mut self,
@@ -136,7 +125,7 @@ impl SqliteStore {
         if !receipt_store::reject(&transaction, session, id, reason)? {
             return Ok(transaction.commit()?);
         }
-        let detail = Self::refresh_event_terminal_notice(
+        let detail = Self::refresh_terminal_notice(
             &transaction,
             session,
             id,
@@ -169,11 +158,11 @@ impl SqliteStore {
                 event.session_id == session,
                 "terminal event belongs to another session"
             );
-            Self::event_task_timeline(&transaction, event)?;
+            Self::write_task_notice(&transaction, event)?;
         }
         transaction.commit()?;
-        if inserted {
-            self.publish_terminal_request(session, event)?;
+        if inserted && let Some(event) = event {
+            self.publish_task_notice(event)?;
         }
         Ok(())
     }
@@ -188,7 +177,7 @@ pub(super) fn commit_indexed(
     let Some((id, next)) = receipt_store::commit(transaction, session, receipt)? else {
         return Ok(None);
     };
-    let detail = SqliteStore::refresh_event_terminal_notice(transaction, session, &id, &next)?;
+    let detail = HistoryStore::refresh_terminal_notice(transaction, session, &id, &next)?;
     Ok(Some(TerminalNoticeChange { id, detail }))
 }
 fn acceptance_key(selection: &crate::session::command::PlanExecutionSelection) -> Result<String> {

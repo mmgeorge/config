@@ -10,7 +10,7 @@ local redraw_namespace
 ---@field mark fun(phase: string, fields?: table)
 ---@field finish fun(status: string, fields?: table)
 ---@field watch fun(buffer: integer)
----@field execution fun(ready: boolean, failure?: string)
+---@field provider_opened fun(ready: boolean, failure?: string)
 
 ---@return string
 function M.path()
@@ -36,7 +36,7 @@ function M.begin(fields)
   local started = vim.uv.hrtime()
   local previous = started
   local trace = { id = vim.fn.getpid() .. ":" .. sequence, finished = false }
-  local drew_transcript, settled_execution = false, false
+  local drew_transcript, provider_reported = false, false
   active[trace.id] = trace
   function trace.mark(phase, metadata)
     if trace.finished then return end
@@ -58,9 +58,9 @@ function M.begin(fields)
     active[trace.id] = nil
     for buffer, entry in pairs(watched) do if entry.trace == trace then watched[buffer] = nil end end
   end
-  function trace.execution(ready, failure)
-    if settled_execution or not (ready or failure) then return end
-    settled_execution = true
+  function trace.provider_opened(ready, failure)
+    if provider_reported or not (ready or failure) then return end
+    provider_reported = true
     trace.mark(ready and "provider.ready" or "provider.failed", { error = failure })
     if drew_transcript then trace.finish("settled") end
   end
@@ -91,7 +91,7 @@ function M.begin(fields)
     watched[buffer] = { trace = trace, visible = false, first_redraw = function()
       drew_transcript = true
       trace.mark("first_redraw")
-      if settled_execution then trace.finish("settled") end
+      if provider_reported then trace.finish("settled") end
     end }
     vim.api.nvim_create_autocmd("BufWipeout", { buffer = buffer, once = true,
       callback = function() trace.finish(drew_transcript and "closed_before_ready" or "closed_before_redraw") end })

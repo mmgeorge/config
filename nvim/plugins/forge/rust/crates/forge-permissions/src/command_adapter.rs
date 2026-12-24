@@ -3,7 +3,7 @@ use forge_shell::shell::CommandShell;
 
 mod git;
 
-/// Match literal tokens and any supported CLI projection without rewriting execution source.
+/// Match literal tokens and any supported CLI view without rewriting execution source.
 pub(super) fn pattern_score(pattern: &[String], invocation: &CommandInvocation) -> Option<usize> {
     let pattern: Vec<&str> = pattern.iter().map(String::as_str).collect();
     let actual: Vec<&str> = invocation.token_list.iter().map(String::as_str).collect();

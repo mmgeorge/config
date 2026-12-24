@@ -23,7 +23,7 @@ pub(super) struct ImportStatement<'tree> {
     pub indexed_literal: bool,
     pub display_only: bool,
     pub skip_summary: bool,
-    pub projection_group: bool,
+    pub group_in_overview: bool,
     pub skip_contract: bool,
     pub public_contract: bool,
     pub leaf: Vec<ImportLeaf>,
@@ -60,7 +60,7 @@ struct ImportFacts<'tree> {
     glob_if_empty: bool,
     display_only: bool,
     skip_summary: bool,
-    projection_group: bool,
+    group_in_overview: bool,
     skip_contract: bool,
     public_contract: bool,
     group_self: Option<&'static str>,
@@ -133,7 +133,7 @@ impl<'tree> ImportSet<'tree> {
                 facts.glob_if_empty |= has("glob_if_empty");
                 facts.display_only |= has("display_only");
                 facts.skip_summary |= has("summary.ignore");
-                facts.projection_group |= has("projection.group");
+                facts.group_in_overview |= has("overview.group");
                 facts.skip_contract |= has("contract.ignore");
                 facts.public_contract |= has("contract.public_only");
                 facts.group_self = property("group_self").or(facts.group_self);
@@ -278,7 +278,7 @@ impl<'tree> ImportSet<'tree> {
                     indexed_literal: facts.indexed_literal,
                     display_only: facts.display_only,
                     skip_summary: facts.skip_summary,
-                    projection_group: facts.projection_group,
+                    group_in_overview: facts.group_in_overview,
                     skip_contract: facts.skip_contract,
                     public_contract: facts.public_contract,
                     leaf,

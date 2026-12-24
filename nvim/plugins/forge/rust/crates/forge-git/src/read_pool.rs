@@ -91,7 +91,7 @@ struct ReadReservation {
 pub struct ReadTask<Output> {
     id: ReadId,
     cancellation: ReadCancellation,
-    handle: JoinHandle<ReadCompletion<Output>>,
+    handle: JoinHandle<ReservedReadResult<Output>>,
 }
 
 struct ReadAdmission {
@@ -100,7 +100,7 @@ struct ReadAdmission {
     reservation: ReadReservation,
 }
 
-struct ReadCompletion<Output> {
+struct ReservedReadResult<Output> {
     // Dispose uncollected output before releasing its admission charge.
     result: Result<Output>,
     _reservation: ReadReservation,
@@ -263,7 +263,7 @@ impl ReadAdmission {
                 worker_cancellation.check()?;
                 result
             })();
-            ReadCompletion {
+            ReservedReadResult {
                 result,
                 _reservation: reservation,
             }
@@ -316,11 +316,11 @@ impl<Output> ReadTask<Output> {
     }
 
     pub async fn finish(mut self) -> Result<Output> {
-        let completion = (&mut self.handle)
+        let read = (&mut self.handle)
             .await
             .context("repository read worker did not complete normally")?;
         self.cancellation.check()?;
-        completion.result
+        read.result
     }
 }
 
@@ -334,7 +334,7 @@ impl<Output> Drop for ReadTask<Output> {
 mod tests {
     use super::*;
 
-    async fn wait_for_native_completion<Output>(task: &ReadTask<Output>) {
+    async fn wait_for_worker<Output>(task: &ReadTask<Output>) {
         async {
             while !task.handle.is_finished() {
                 tokio::task::yield_now().await;
@@ -386,7 +386,7 @@ mod tests {
     async fn waiting_reads_resume_after_collection_and_shutdown_wakes_waiters() {
         let pool = BlockingReadPool::new(1).unwrap();
         let first = pool.submit(8, |_| Ok(())).unwrap();
-        wait_for_native_completion(&first).await;
+        wait_for_worker(&first).await;
         let waiting = pool.submit_wait(8, |_| Ok("second"));
         tokio::pin!(waiting);
         assert!(is_pending_after_one_poll(waiting.as_mut()).await);

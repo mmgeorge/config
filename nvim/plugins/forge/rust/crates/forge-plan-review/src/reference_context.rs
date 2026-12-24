@@ -99,18 +99,13 @@ impl ReferenceContext {
                 design.baseline_calls.clear();
             }
             design.moved.clear();
-            // The projected side stands alone, so its parsed structure must describe exactly the
+            // Each side renders independently, so its parsed structure must describe exactly the
             // proposed source left after clearing the other side.
             let fingerprint = design.source_fingerprint()?;
             design.parsed_mut()?.source_fingerprint = fingerprint;
-            super::design_review::project(
+            super::design_review::render_blocks(
                 &document,
                 &WidthProfile::default(),
-                crate::design_review::ReviewAnnotationView {
-                    annotation: &[],
-                    revision: &HashMap::new(),
-                    focused: None,
-                },
                 &source.syntax,
                 None,
                 super::design_review::ReviewSelection {
@@ -120,13 +115,7 @@ impl ReferenceContext {
                 },
             )?
         } else {
-            super::review_projection::project(
-                source,
-                &WidthProfile::default(),
-                &[],
-                &HashMap::new(),
-                None,
-            )?
+            super::review_blocks::render(source, &WidthProfile::default())?
         };
         let mut row = HashMap::new();
         for block in blocks {

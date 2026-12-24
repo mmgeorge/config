@@ -13,11 +13,11 @@ function M.marks(result, source_row, row, prefix, fragment)
   local marks = {}
   local text = result.block.text[source_row + 1]
   local metadata = result.block.metadata
-  local project = require("forge.decorations").project_row
+  local build_row_mark = require("forge.decorations").build_row_mark
   local background, priority
   local function add_decorations(spans, capture_table)
     for _, decoration in ipairs(spans or {}) do
-      local mark, padding = project(decoration, source_row, row, #text, prefix, fragment, capture_table)
+      local mark, padding = build_row_mark(decoration, source_row, row, #text, prefix, fragment, capture_table)
       if mark then
         marks[#marks + 1] = mark
         local prio = mark.options.priority

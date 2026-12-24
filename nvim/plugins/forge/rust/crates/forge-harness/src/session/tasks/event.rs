@@ -11,6 +11,6 @@ pub(crate) enum TaskEvent {
     PlanGenerationFailed,
     ExecutionUpdated(Box<PlanExecutionRecord>),
     ExecutionBaselineCaptured(String),
-    GoalWorkspaceObserved(String),
+    GoalWorkspaceCaptured(String),
     EntryReady,
 }

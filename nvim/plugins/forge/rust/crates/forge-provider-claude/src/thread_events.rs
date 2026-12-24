@@ -1,0 +1,1222 @@
+//! Binding state, frame normalization, and callback authority for one Claude Code thread.
+//!
+//! The decoder turns stream-json frames into `AdapterActivity` and reports native start to the
+//! retained turn. A Forge turn ends at the CLI `result` that leaves none of its inputs queued.
+//! Steering queued behind one CLI turn can start a follow-up CLI turn in the same Forge turn.
+
+mod callbacks;
+mod compactions;
+mod frames;
+
+use self::compactions::Compactions;
+use self::frames::decode::{classify_pending, finished_tool, item};
+use crate::tools::targets::ToolKind;
+use crate::transport::wire::content::Usage;
+use crate::transport::wire::stdout::{CommandLifecycleFrame, CommandState, ResultFrame};
+use forge_provider_api::*;
+use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, provider_failure};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio_util::sync::CancellationToken;
+
+/// Whether the client had asked the CLI to stop the turn when a tool's result arrived.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TurnProgress {
+    Running,
+    Interrupting,
+}
+
+/// The native end of one Forge turn.
+#[derive(Clone, Debug)]
+pub(crate) struct TurnEnd {
+    pub outcome: turn::TurnOutcome,
+    /// The CLI's explanation for the failed result that ended this turn.
+    pub failure_message: Option<String>,
+    pub completed_at_ms: i64,
+    /// The summed time of the CLI turns that reported the turn's token usage.
+    pub duration_ms: Option<u64>,
+    /// The last transcript chain entry of the turn, which is its rewind checkpoint.
+    pub checkpoint: Option<String>,
+    /// Inputs the turn consumed, in write order.
+    pub commands: Vec<String>,
+    /// Whether the CLI saved a user input that no assistant entry answers.
+    pub unanswered: bool,
+}
+
+/// Capture immutable callback routing for the admitted provider turn.
+struct ActiveTurn {
+    generation: Arc<()>,
+    revocation: CancellationToken,
+    sink: ProviderEventSink,
+    address: TurnAddress,
+    permissions: Option<Arc<dyn permissions::ProviderPermissions>>,
+    provider_tools: Option<Arc<dyn control::ProviderTools>>,
+    execution_started: bool,
+    native_start: NativeTurnStart,
+    /// Inputs written for this turn: the prompt first, then steering in write order.
+    commands: Vec<String>,
+    /// Whether the CLI is running a turn for one of these inputs, and so owes a `result`.
+    native_turn_running: bool,
+    interrupting: bool,
+}
+
+impl ActiveTurn {
+    fn revoke_callbacks(&mut self) {
+        self.revocation.cancel();
+        self.permissions = None;
+        self.provider_tools = None;
+    }
+}
+
+/// One streamed message or reasoning item.
+struct MessageItem {
+    item_id: ItemId,
+    api_message_id: String,
+    block_index: u64,
+    reasoning: bool,
+    text: String,
+    role: Option<AgentMessageRole>,
+}
+
+/// One tool invocation item.
+struct ToolItem {
+    item_id: ItemId,
+    kind: ToolKind,
+    descriptor: ToolDescriptor,
+    started: bool,
+    finished: bool,
+    denied: Option<String>,
+    progress_output: String,
+    delegation: Option<frames::children::Assignment>,
+}
+
+/// Per-turn normalization state.
+#[derive(Default)]
+struct TurnDecoder {
+    children: HashMap<String, frames::children::Child>,
+    child_calls: HashSet<String>,
+    ambiguous_calls: HashSet<String>,
+    native_agents: bool,
+    agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
+    applied_agent_settings: std::collections::BTreeMap<String, AgentOverride>,
+    current_api_message: Option<String>,
+    native_tool_waits: Vec<(std::time::Instant, std::time::Instant)>,
+    native_wait_started: Option<std::time::Instant>,
+    native_message_open: bool,
+    native_message_completed: bool,
+    native_timing_incomplete: bool,
+    /// Partial inputs waiting for an authoritative assistant tool block to admit the call.
+    partial_inputs: HashMap<(String, u64), Vec<String>>,
+    /// Complete `assistant` frames received per API message, which locate each frame's block.
+    assistant_blocks: HashMap<String, u64>,
+    messages: Vec<MessageItem>,
+    tools: HashMap<String, ToolItem>,
+    tool_order: Vec<String>,
+    checkpoint: Option<String>,
+    /// Whether the CLI started an input of this turn after the turn's last assistant entry.
+    ///
+    /// The CLI records a started input as a user entry. A steer still queued at a CLI turn's
+    /// `result` starts a follow-up CLI turn after the answer, so a stop can leave a request
+    /// unanswered behind an answered checkpoint.
+    unanswered_input: bool,
+    /// The `duration_ms` of each CLI turn whose `result` reported usage, in arrival order.
+    ///
+    /// A Forge turn's duration covers only these, because a speed figure divides the reported
+    /// output by it: a follow-up CLI turn that a stop ended before any message reports no usage,
+    /// and its few milliseconds once stood in for the whole answer's time.
+    usage_durations: Vec<Option<u64>>,
+    model_resolved: bool,
+    last_result: Option<ResultFrame>,
+    /// Latest usage of each API message in the current CLI turn, in arrival order.
+    ///
+    /// A result the client aborted mid-stream reports zero usage although its messages already
+    /// consumed their prompts; these figures stand in for it. Each result clears them, so the
+    /// next CLI turn of a steered Forge turn starts empty.
+    message_usage: Vec<MessageUsage>,
+}
+
+impl TurnDecoder {
+    /// Require one live tool-use block for inherited calls. A retired child ID never falls back to Main.
+    fn caller(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        agent: Option<&str>,
+    ) -> Option<(Option<TurnAddress>, Option<ItemId>)> {
+        if !self.native_agents {
+            if agent.is_some() || name == "Agent" || id.is_some_and(|id| self.child_calls.contains(id)) {
+                return None;
+            }
+            return Some((None, id.and_then(|id| self.tools.get(id)).map(|t| t.item_id.clone())));
+        }
+        let id = id?;
+        if self.ambiguous_calls.contains(id) {
+            return None;
+        }
+        if self.child_calls.contains(id) {
+            if self.tools.contains_key(id) || name == "Agent" { return None }
+            let child = self.children.values().find(|run| run.decoder.tools.contains_key(id))?;
+            let tool = child.decoder.tools.get(id)?;
+            if tool.finished || tool.descriptor.name != name || child.native_id.is_none()
+                || agent.is_some_and(|agent| Some(agent) != child.native_id.as_deref()) {
+                return None;
+            }
+            return Some((Some(child.agent.address().clone()), Some(tool.item_id.clone())));
+        }
+        let tool = self.tools.get(id)?;
+        (agent.is_none() && !tool.finished && tool.descriptor.name == name)
+            .then(|| (None, Some(tool.item_id.clone())))
+    }
+
+    /// Sum the durations of the CLI turns that reported usage, unknown when one of them gave no
+    /// duration or none reported usage.
+    fn usage_duration_ms(&self) -> Option<u64> {
+        if self.usage_durations.is_empty() {
+            return None;
+        }
+        self.usage_durations
+            .iter()
+            .try_fold(0_u64, |total, duration| total.checked_add((*duration)?))
+    }
+}
+
+/// One API message's latest usage report and whether its output count is final.
+///
+/// Input counts are fixed when the message starts. The output count is final only in a
+/// `message_delta` that names a stop reason; the CLI copies the `message_start` count into the
+/// message's assistant frames and into the `message_delta` it writes to close an abandoned
+/// stream, so any other count is the few tokens generated before the stream began, not an
+/// estimate. A frame's `stop_reason` does not prove its count final, because an interrupted
+/// answer was reported as five output tokens from such frames.
+struct MessageUsage {
+    message_id: String,
+    usage: Usage,
+    output_final: bool,
+}
+
+/// How far a usage report's output count can be trusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputCount {
+    /// The count as of a frame sent while the message still streamed.
+    Provisional,
+    /// The message's completed output count.
+    Final,
+}
+
+/// A tracked steering input written to the CLI whose consumption is not yet reported.
+///
+/// The CLI reports `command_lifecycle started` for the input's frame `uuid` when it adds the
+/// input to the next model request, both when the input folds into the running CLI turn after a
+/// tool result and when it starts a follow-up CLI turn. The model's first output after that
+/// report is the input's consumption evidence, which the adapter publishes as a native user item
+/// carrying `submission_id`. A stop that ends the request before any output leaves the steer
+/// unread, and the adapter withdraws its request from the CLI history.
+#[derive(Clone)]
+struct RecordedSteering {
+    submission_id: SubmissionId,
+    /// The invocation that steered, which the report must still address.
+    scope: InvocationScope,
+    text: String,
+}
+
+/// Own native observations and callback authority for one binding.
+pub(crate) struct ThreadEvents {
+    admission: AtomicBool,
+    admission_revocation: CancellationToken,
+    collected: AtomicBool,
+    provider_admission: Arc<AtomicBool>,
+    first_failure: Mutex<Option<ProviderError>>,
+    active: RwLock<Option<ActiveTurn>>,
+    retained: RwLock<Option<ActiveTurn>>,
+    callback_work: Arc<RwLock<()>>,
+    compactions: Compactions,
+    capabilities: RwLock<Option<(ProviderEventSink, capability::CapabilityManifest)>>,
+    host_tools: std::sync::Mutex<Vec<control::ControlToolDefinition>>,
+    decoder: Mutex<TurnDecoder>,
+    commands: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<CommandState>>>,
+    /// Tracked steering by frame `uuid`, held until the CLI starts, cancels, or loses it.
+    steering: std::sync::Mutex<HashMap<String, RecordedSteering>>,
+    /// Tracked steering the CLI started, in start order, held until the model's next output.
+    started_steering: std::sync::Mutex<Vec<RecordedSteering>>,
+    turn_end: std::sync::Mutex<Option<oneshot::Sender<Result<TurnEnd, ProviderError>>>>,
+    selected_model: RwLock<Option<String>>,
+    reported_notices: Mutex<HashSet<String>>,
+    unsupported_events: Mutex<HashSet<String>>,
+    instructions: Mutex<forge_provider_runtime::instructions::InstructionTracker>,
+    instruction_workspace: RwLock<String>,
+}
+
+impl ThreadEvents {
+    /// Create native callback state sharing the provider's immediate shutdown admission gate.
+    pub(crate) fn new(provider_admission: Arc<AtomicBool>) -> Self {
+        Self {
+            admission: AtomicBool::new(true),
+            admission_revocation: CancellationToken::new(),
+            collected: AtomicBool::new(false),
+            provider_admission,
+            first_failure: Mutex::new(None),
+            active: RwLock::new(None),
+            retained: RwLock::new(None),
+            callback_work: Arc::new(RwLock::new(())),
+            compactions: Compactions::default(),
+            capabilities: RwLock::new(None),
+            host_tools: std::sync::Mutex::new(Vec::new()),
+            decoder: Mutex::new(TurnDecoder::default()),
+            commands: std::sync::Mutex::new(HashMap::new()),
+            steering: std::sync::Mutex::new(HashMap::new()),
+            started_steering: std::sync::Mutex::new(Vec::new()),
+            turn_end: std::sync::Mutex::new(None),
+            selected_model: RwLock::new(None),
+            reported_notices: Mutex::new(HashSet::new()),
+            unsupported_events: Mutex::new(HashSet::new()),
+            instructions: Mutex::new(Default::default()),
+            instruction_workspace: RwLock::new(String::new()),
+        }
+    }
+
+    // ----- Admission -----------------------------------------------------------------------
+
+    /// Identify whether this binding still needs its initial instruction-file query.
+    pub(crate) async fn instructions_initialized(&self) -> bool {
+        self.instructions.lock().await.initialized()
+    }
+
+    /// Keep initial instruction files until the CLI starts the first turn.
+    pub(crate) async fn initialize_instructions(&self, paths: Vec<String>, workspace: &str) {
+        *self.instruction_workspace.write().await = workspace.to_owned();
+        self.instructions
+            .lock()
+            .await
+            .initialize(paths, Vec::new(), workspace);
+    }
+
+    /// Get whether this native binding still permits new operations.
+    pub(crate) fn is_admitting(&self) -> bool {
+        self.admission.load(Ordering::Acquire) && self.provider_admission.load(Ordering::Acquire)
+    }
+
+    /// Close native admission before any asynchronous cleanup boundary.
+    pub(crate) fn close_admission(&self) {
+        self.admission.store(false, Ordering::Release);
+        self.admission_revocation.cancel();
+    }
+
+    /// Get the original failure after admission was revoked by native observation.
+    pub(crate) async fn binding_failure(&self) -> Option<ProviderError> {
+        self.first_failure.lock().await.clone()
+    }
+
+    /// Retain the original typed binding failure across cleanup retries.
+    pub(crate) async fn retain_failure(&self, cause: ProviderError) -> ProviderError {
+        self.first_failure.lock().await.get_or_insert(cause).clone()
+    }
+
+    /// Record positive full-resource collection separately from admission revocation.
+    pub(crate) async fn mark_collected(&self) {
+        let mut decoder = self.decoder.lock().await;
+        decoder.children.clear();
+        decoder.native_agents = false;
+        self.collected.store(true, Ordering::Release);
+    }
+
+    /// Reject revoked work as invalidated until native owners prove full collection.
+    pub(crate) fn ensure_admission(
+        &self,
+        operation: ProviderOperation,
+    ) -> Result<(), ProviderError> {
+        if self.is_admitting() {
+            return Ok(());
+        }
+        let (kind, disposition) = if self.collected.load(Ordering::Acquire) {
+            (
+                ProviderErrorKind::BindingClosed,
+                FailureDisposition::Closed,
+            )
+        } else {
+            (
+                ProviderErrorKind::BindingInvalidated,
+                FailureDisposition::Invalidated,
+            )
+        };
+        Err(ProviderError::from(
+            ProviderOperationError::new(operation, kind).at_phase(ProviderPhase::Admission, disposition),
+        ))
+    }
+
+    /// Revoke a failed native binding without waiting on the callback currently reporting it.
+    pub(crate) async fn invalidate_binding(&self, mut cause: ProviderError) {
+        self.close_admission();
+        self.recorded_steering().clear();
+        self.started_steering().clear();
+        self.revoke_authority().await;
+        if let Err(error) = self.compactions.binding_failed().await {
+            cause = ProviderError::Combined {
+                primary: Box::new(cause),
+                secondary: vec![provider_failure(ProviderErrorKind::Transport).with_source(error)],
+            };
+        }
+        self.retain_failure(cause.clone()).await;
+        self.end_turn(Err(cause));
+    }
+
+    /// Revoke authority locally without waiting for callback collection.
+    pub(crate) async fn revoke_authority(&self) {
+        for slot in [&self.active, &self.retained] {
+            if let Some(turn) = slot.write().await.as_mut() {
+                turn.revoke_callbacks();
+            }
+        }
+    }
+
+    /// Revoke invocation callback authority, then wait for running callbacks to finish.
+    pub(crate) async fn revoke_callbacks(&self) {
+        self.revoke_authority().await;
+        self.wait_for_callbacks().await;
+    }
+
+    /// Wait until callbacks return after authority has been revoked.
+    pub(crate) async fn wait_for_callbacks(&self) {
+        let _collected = self.callback_work.write().await;
+    }
+
+    /// Revoke only the named invocation when cancellation races with a successor.
+    pub(crate) async fn revoke_invocation_callbacks(&self, scope: &InvocationScope) {
+        let mut revoked = false;
+        for slot in [&self.active, &self.retained] {
+            if let Some(turn) = slot
+                .write()
+                .await
+                .as_mut()
+                .filter(|turn| &turn.address.scope == scope)
+            {
+                turn.revoke_callbacks();
+                revoked = true;
+            }
+        }
+        if revoked {
+            self.wait_for_callbacks().await;
+        }
+    }
+
+    /// Report whether a foreground turn or compaction is active.
+    pub(crate) async fn has_active_work(&self) -> bool {
+        self.active.read().await.is_some() || self.compactions.is_active().await
+    }
+
+    // ----- Turn lifecycle ------------------------------------------------------------------
+
+    /// Snapshot confirmed settings from the most recently admitted invocation.
+    pub(crate) async fn applied_agent_settings(&self) -> std::collections::BTreeMap<String, AgentOverride> {
+        self.decoder.lock().await.applied_agent_settings.clone()
+    }
+
+    /// Install the invocation's callback authority before its prompt is written.
+    pub(crate) async fn begin_turn(
+        &self,
+        sink: ProviderEventSink,
+        address: TurnAddress,
+        permissions: Arc<dyn permissions::ProviderPermissions>,
+        provider_tools: Arc<dyn control::ProviderTools>,
+        start: NativeTurnStart,
+        native_agents: bool,
+        agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
+    ) -> Result<oneshot::Receiver<Result<TurnEnd, ProviderError>>, ProviderError> {
+        if self.compactions.is_active().await {
+            return Err(provider_failure(ProviderErrorKind::ExecutionActive));
+        }
+        let mut active = self.active.write().await;
+        self.ensure_admission(ProviderOperation::TurnStart)?;
+        if active.is_some() {
+            return Err(provider_failure(ProviderErrorKind::ExecutionActive));
+        }
+        *self.retained.write().await = None;
+        *self.decoder.lock().await = TurnDecoder {
+            native_agents,
+            agent_overrides,
+            ..TurnDecoder::default()
+        };
+        let (ended, receiver) = oneshot::channel();
+        *self.turn_end.lock_unpoisoned() = Some(ended);
+        *active = Some(ActiveTurn {
+            generation: Arc::new(()),
+            revocation: CancellationToken::new(),
+            sink,
+            address,
+            permissions: Some(permissions),
+            provider_tools: Some(provider_tools),
+            execution_started: false,
+            native_start: start,
+            commands: Vec::new(),
+            native_turn_running: false,
+            interrupting: false,
+        });
+        Ok(receiver)
+    }
+
+    /// Register an input before writing it and return its native acknowledgement receiver.
+    ///
+    /// An input that joins the active turn keeps the turn open until the CLI starts it. Joining
+    /// fails once the turn's end was decided, so steering never reaches a turn nobody owns.
+    pub(crate) async fn track_command(
+        &self,
+        uuid: &str,
+        joins_active_turn: bool,
+    ) -> Result<tokio::sync::watch::Receiver<CommandState>, ProviderError> {
+        let (sender, receiver) = tokio::sync::watch::channel(CommandState::Other);
+        {
+            let mut active = self.active.write().await;
+            if joins_active_turn {
+                let ending = self.turn_end.lock_unpoisoned().is_none();
+                let active = active
+                    .as_mut()
+                    .filter(|active| !ending && !active.interrupting)
+                    .ok_or_else(|| provider_failure(ProviderErrorKind::WrongInvocation))?;
+                active.commands.push(uuid.to_owned());
+            }
+            self.commands
+                .lock_unpoisoned()
+                .insert(uuid.to_owned(), sender);
+        }
+        if joins_active_turn {
+            // Prose already streaming when the steer joins cannot be the final answer.
+            self.demote_pending_prose().await?;
+        }
+        Ok(receiver)
+    }
+
+    /// Forget a command the CLI never received.
+    pub(crate) async fn forget_command(&self, uuid: &str) {
+        self.commands.lock_unpoisoned().remove(uuid);
+        self.recorded_steering().remove(uuid);
+        if let Some(active) = self.active.write().await.as_mut() {
+            active.commands.retain(|command| command != uuid);
+        }
+    }
+
+    /// Retain a tracked steering input before its frame is written, so the CLI's `started`
+    /// report for `uuid` can publish its consumption under the steering invocation.
+    pub(crate) fn record_steering(
+        &self,
+        uuid: &str,
+        submission_id: SubmissionId,
+        scope: InvocationScope,
+        text: String,
+    ) {
+        self.recorded_steering().insert(
+            uuid.to_owned(),
+            RecordedSteering {
+                submission_id,
+                scope,
+                text,
+            },
+        );
+    }
+
+    fn recorded_steering(&self) -> std::sync::MutexGuard<'_, HashMap<String, RecordedSteering>> {
+        self.steering.lock_unpoisoned()
+    }
+
+    fn started_steering(&self) -> std::sync::MutexGuard<'_, Vec<RecordedSteering>> {
+        self.started_steering.lock_unpoisoned()
+    }
+
+    /// Publish the consumption of every started steer once the model's output follows it.
+    ///
+    /// Callers run this before they emit the output, so each consumption report precedes the
+    /// output that answers it.
+    async fn publish_started_steering(&self) -> Result<(), ProviderError> {
+        let started = std::mem::take(&mut *self.started_steering());
+        for steering in started {
+            self.publish_consumed_steering(steering).await?;
+        }
+        Ok(())
+    }
+
+    /// Publish a started steering input's consumption on its original turn.
+    ///
+    /// The report addresses the active turn only while that turn still belongs to the steering
+    /// invocation; evidence for a retired invocation is dropped rather than attached to its
+    /// successor.
+    async fn publish_consumed_steering(
+        &self,
+        steering: RecordedSteering,
+    ) -> Result<(), ProviderError> {
+        let Some(address) = self
+            .active_address()
+            .await
+            .filter(|address| address.scope == steering.scope)
+        else {
+            return Ok(());
+        };
+        let item_id = ItemId::new(format!("steering:{}", steering.submission_id.as_str()))
+            .map_err(|error| provider_failure(ProviderErrorKind::Protocol).with_source(error))?;
+        for activity in AdapterActivity::input_consumed(
+            &address.thread_id,
+            &address.turn_id,
+            &item_id,
+            steering.submission_id,
+            steering.text,
+        ) {
+            self.emit(activity).await?;
+        }
+        Ok(())
+    }
+
+    /// Mark the active turn as interrupted so its next result ends it even with queued input.
+    pub(crate) async fn mark_interrupting(&self, scope: &InvocationScope) -> bool {
+        let mut active = self.active.write().await;
+        match active
+            .as_mut()
+            .filter(|active| &active.address.scope == scope)
+        {
+            Some(active) => {
+                active.interrupting = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Get the written command identities after steering admission has been fenced.
+    pub(crate) async fn interrupt_commands(&self, scope: &InvocationScope) -> Vec<String> {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .filter(|active| &active.address.scope == scope)
+            .map(|active| active.commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Report whether native observations established the active turn.
+    pub(crate) async fn execution_started(&self) -> bool {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|active| active.execution_started)
+            || self
+                .retained
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|retained| retained.execution_started)
+    }
+
+    /// Record positive processing evidence independently of input acceptance.
+    pub(crate) async fn record_native_start(
+        &self,
+        received_at_ms: i64,
+    ) -> Result<(), ProviderError> {
+        let (start, address, first) = {
+            let mut active = self.active.write().await;
+            let Some(active) = active.as_mut() else {
+                return Ok(());
+            };
+            let first = !active.execution_started;
+            active.execution_started = true;
+            (active.native_start.clone(), active.address.clone(), first)
+        };
+        start.publish_started(received_at_ms).await?;
+        if first {
+            let workspace = self.instruction_workspace.read().await.clone();
+            let instructions = self.instructions.lock().await.initial(&address, &workspace);
+            for instruction in instructions {
+                self.publish(instruction).await?;
+            }
+            let model = self.selected_model().await;
+            if let Some(model_id) = model.and_then(|model| ModelId::new(model).ok()) {
+                self.decoder.lock().await.model_resolved = true;
+                self.publish(AdapterActivity::Turn {
+                    thread_id: address.thread_id,
+                    turn_id: address.turn_id,
+                    event: TurnMetadataEvent::ModelResolved(ResolvedModel {
+                        model_id,
+                        confirmed_at_ms: received_at_ms,
+                    }),
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Close unfinished items, then retain the turn's routing for late collection.
+    pub(crate) async fn finish(&self, outcome: turn::TurnOutcome) -> Result<(), ProviderError> {
+        let address = self
+            .active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| active.address.clone());
+        let Some(address) = address else {
+            return Ok(());
+        };
+        // Steering the retiring invocation never started, or that no output answered, has no
+        // turn left to report into.
+        self.recorded_steering()
+            .retain(|_, steering| steering.scope != address.scope);
+        self.started_steering()
+            .retain(|steering| steering.scope != address.scope);
+        let completed = matches!(outcome, turn::TurnOutcome::Completed { .. });
+        let (events, unfinished) = {
+            let mut decoder = self.decoder.lock().await;
+            let unfinished = !decoder.children.is_empty() || decoder.tools.values().any(|tool| {
+                decoder.native_agents && tool.delegation.is_some() && !tool.finished
+            });
+            (finish_items(&mut decoder, &address, completed), unfinished)
+        };
+        let mut result = Ok(());
+        for event in events {
+            if let Err(error) = self.publish(event).await {
+                result = Err(error);
+                break;
+            }
+        }
+        *self.retained.write().await = self.active.write().await.take();
+        if unfinished {
+            // A root result alone cannot retire a child.
+            let failure = provider_failure(ProviderErrorKind::ResourceConflict);
+            self.invalidate_binding(failure.clone()).await;
+            return Err(failure);
+        }
+        if self.is_admitting() {
+            self.decoder.lock().await.native_agents = false;
+        }
+        result
+    }
+
+    /// Collect waits from complete API message and tool-result boundaries.
+    pub(crate) async fn take_native_tool_waits(
+        &self,
+    ) -> Option<Vec<(std::time::Instant, std::time::Instant)>> {
+        let mut decoder = self.decoder.lock().await;
+        (decoder.native_message_completed
+            && !decoder.native_message_open
+            && !decoder.native_timing_incomplete
+            && decoder.native_wait_started.is_none()
+            && decoder.tools.values().all(|tool| tool.finished))
+        .then(|| std::mem::take(&mut decoder.native_tool_waits))
+    }
+
+    /// Publish context usage for the finished turn on its thread.
+    ///
+    /// The query runs after `finish` retired the turn, so the retained turn names the thread
+    /// when no successor is active.
+    pub(crate) async fn publish_context_usage(
+        &self,
+        usage: context::ContextUsage,
+    ) -> Result<(), ProviderError> {
+        let active = self
+            .active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| active.address.thread_id.clone());
+        let thread_id = match active {
+            Some(thread_id) => thread_id,
+            None => match self.retained.read().await.as_ref() {
+                Some(retained) => retained.address.thread_id.clone(),
+                None => return Ok(()),
+            },
+        };
+        self.publish(AdapterActivity::Thread {
+            thread_id,
+            event: ThreadEvent::ContextUsage(usage),
+        })
+        .await
+    }
+
+    /// Record a command acknowledgement and apply it to the active turn.
+    ///
+    /// The CLI ends a running turn with a `result`. An interrupt that reaches an input still in the
+    /// CLI's queue, as when the CLI is starting after a resume or a fork, cancels that input and
+    /// prints no `result`, because no CLI turn ran for it. Once the active turn has neither a CLI
+    /// turn running nor an input left to start one, the cancellation is the last frame the CLI
+    /// sends for it, so the cancellation ends the turn as interrupted. Waiting for a `result`
+    /// instead runs out the interrupt grace period and invalidates a healthy binding.
+    async fn command_lifecycle(
+        &self,
+        lifecycle: CommandLifecycleFrame,
+    ) -> Result<(), ProviderError> {
+        {
+            let mut commands = self.commands.lock_unpoisoned();
+            if let Some(record) = commands.get(&lifecycle.command_uuid) {
+                record.send_replace(lifecycle.state);
+            }
+            if matches!(
+                lifecycle.state,
+                CommandState::Completed | CommandState::Cancelled
+            ) {
+                commands.remove(&lifecycle.command_uuid);
+            }
+        }
+        // `started` is the boundary where steering joins the next model request, and the model's
+        // next output reports its consumption. A cancelled input, or one that completes without
+        // starting, never reached the model.
+        let steering = match lifecycle.state {
+            CommandState::Started | CommandState::Cancelled | CommandState::Completed => {
+                self.recorded_steering().remove(&lifecycle.command_uuid)
+            }
+            _ => None,
+        };
+        if lifecycle.state == CommandState::Started
+            && let Some(steering) = steering
+        {
+            self.started_steering().push(steering);
+        }
+        if !matches!(
+            lifecycle.state,
+            CommandState::Started | CommandState::Cancelled
+        ) {
+            return Ok(());
+        }
+        let (checkpoint, unanswered, duration_ms) = {
+            let decoder = self.decoder.lock().await;
+            (
+                decoder.checkpoint.clone(),
+                decoder.unanswered_input,
+                decoder.usage_duration_ms(),
+            )
+        };
+        let mut active_turn = self.active.write().await;
+        let Some(active) = active_turn
+            .as_mut()
+            .filter(|active| active.commands.contains(&lifecycle.command_uuid))
+        else {
+            return Ok(());
+        };
+        if lifecycle.state == CommandState::Started {
+            active.native_turn_running = true;
+            drop(active_turn);
+            // The CLI records a started input as a user entry before its model request.
+            self.decoder.lock().await.unanswered_input = true;
+            return Ok(());
+        }
+        if active.native_turn_running || self.awaits_native_start(active) {
+            return Ok(());
+        }
+        self.end_turn(Ok(TurnEnd {
+            outcome: turn::TurnOutcome::Interrupted,
+            failure_message: None,
+            completed_at_ms: now_ms(),
+            duration_ms,
+            checkpoint,
+            commands: active.commands.clone(),
+            unanswered,
+        }));
+        Ok(())
+    }
+
+    /// Report whether the active turn holds a steer the CLI has not started yet.
+    ///
+    /// The CLI reads such a steer only at its next model step, or starts another turn for it,
+    /// so no prose streamed before then can be the turn's final answer.
+    async fn steering_waits(&self) -> bool {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|active| !active.interrupting && self.awaits_native_start(active))
+    }
+
+    /// Mark the turn's unclassified prose as commentary once a steer joins it.
+    async fn demote_pending_prose(&self) -> Result<(), ProviderError> {
+        let Some(address) = self.active_address().await else {
+            return Ok(());
+        };
+        let events = classify_pending(
+            &mut *self.decoder.lock().await,
+            &address,
+            Some(AgentMessageRole::Commentary),
+        );
+        for event in events {
+            self.emit(event).await?;
+        }
+        Ok(())
+    }
+
+    /// Report whether the CLI still holds an input of this turn that it has not started.
+    fn awaits_native_start(&self, active: &ActiveTurn) -> bool {
+        let commands = self.commands.lock_unpoisoned();
+        active.commands.iter().any(|command| {
+            commands.get(command).is_some_and(|record| {
+                matches!(*record.borrow(), CommandState::Queued | CommandState::Other)
+            })
+        })
+    }
+
+    /// Deliver the turn's native end to its waiting runner.
+    fn end_turn(&self, end: Result<TurnEnd, ProviderError>) {
+        if let Some(ended) = self.turn_end.lock_unpoisoned().take() {
+            let _ = ended.send(end);
+        }
+    }
+
+    // ----- Compaction ----------------------------------------------------------------------
+
+    /// Begin a `/compact` operation published under its own operation scope.
+    ///
+    /// `compaction_id` is the host operation identity, so the notifications and the returned
+    /// result settle the one timeline record the host created for this attempt.
+    pub(crate) async fn begin_compaction(
+        &self,
+        sink: ProviderEventSink,
+        thread_id: &ThreadId,
+        compaction_id: &str,
+    ) -> Result<oneshot::Receiver<Option<Compaction>>, ProviderError> {
+        if self.active.read().await.is_some() {
+            return Err(provider_failure(ProviderErrorKind::ExecutionActive));
+        }
+        self.compactions.begin(sink, thread_id, compaction_id).await
+    }
+
+    /// Release the compaction operation after its result was collected.
+    pub(crate) async fn finish_compaction(&self) {
+        self.compactions.release().await;
+    }
+
+    // ----- Native compaction ---------------------------------------------------------------
+
+    /// Get the thread, and the active turn when one runs, that owns a CLI-started compaction.
+    ///
+    /// The CLI compacts mid-turn when the context fills, or between turns, where the retained
+    /// turn names the thread.
+    async fn compaction_scope(&self) -> Option<(ThreadId, Option<TurnId>)> {
+        if let Some(active) = self.active.read().await.as_ref() {
+            return Some((
+                active.address.thread_id.clone(),
+                Some(active.address.turn_id.clone()),
+            ));
+        }
+        self.retained
+            .read()
+            .await
+            .as_ref()
+            .map(|retained| (retained.address.thread_id.clone(), None))
+    }
+
+    /// Publish a CLI-started compaction on its thread.
+    async fn publish_native_compaction(&self, compaction: Compaction) -> Result<(), ProviderError> {
+        let Some((thread_id, turn_id)) = self.compaction_scope().await else {
+            return Ok(());
+        };
+        self.publish(AdapterActivity::Thread {
+            thread_id,
+            event: ThreadEvent::CompactionUpdated {
+                turn_id,
+                compaction: Box::new(compaction),
+            },
+        })
+        .await
+    }
+
+    // ----- Catalog and capabilities -------------------------------------------------------
+
+    /// Install the binding publisher independently of any foreground invocation.
+    pub(crate) async fn install_capabilities(
+        &self,
+        sink: ProviderEventSink,
+        manifest: capability::CapabilityManifest,
+    ) {
+        *self.capabilities.write().await = Some((sink, manifest));
+    }
+
+    /// Get support already published on this binding's ordered stream.
+    pub(crate) async fn effective_capabilities(&self) -> Option<capability::CapabilityManifest> {
+        self.capabilities
+            .read()
+            .await
+            .as_ref()
+            .map(|(_, manifest)| manifest.clone())
+    }
+
+    /// Get the model selected for subsequent turns.
+    /// Get the model used for event attribution.
+    pub(crate) async fn selected_model(&self) -> Option<String> {
+        self.selected_model.read().await.clone()
+    }
+
+    /// Record the launch model if no previous process established a selection.
+    pub(crate) async fn initialize_model(&self, model: Option<&str>) {
+        self.selected_model
+            .write()
+            .await
+            .get_or_insert_with(|| model.unwrap_or("default").to_owned());
+    }
+
+    /// Record a model change acknowledged by the CLI.
+    pub(crate) async fn set_model(&self, model: Option<&str>) {
+        *self.selected_model.write().await = Some(model.unwrap_or("default").to_owned());
+    }
+
+    /// Replace the host tools served over the SDK MCP server and report whether they changed.
+    pub(crate) fn replace_host_tools(&self, tools: Vec<control::ControlToolDefinition>) -> bool {
+        let mut current = self.host_tools.lock_unpoisoned();
+        if *current == tools {
+            return false;
+        }
+        *current = tools;
+        true
+    }
+
+    // ----- Publication ---------------------------------------------------------------------
+
+    /// Get the active operation's publisher before falling back to a settled invocation.
+    async fn publication_sink(&self) -> Option<ProviderEventSink> {
+        if let Some(active) = self.active.read().await.as_ref() {
+            return Some(active.sink.clone());
+        }
+        if let Some(sink) = self.compactions.requested_sink().await {
+            return Some(sink);
+        }
+        if let Some(retained) = self.retained.read().await.as_ref() {
+            return Some(retained.sink.clone());
+        }
+        self.capabilities
+            .read()
+            .await
+            .as_ref()
+            .map(|(sink, _)| sink.clone())
+    }
+
+    /// Publish root-turn activity after recording native start evidence.
+    async fn emit(&self, event: AdapterActivity) -> Result<(), ProviderError> {
+        if matches!(
+            event,
+            AdapterActivity::Item { .. }
+                | AdapterActivity::Turn {
+                    event: TurnMetadataEvent::Usage(_) | TurnMetadataEvent::TodosChanged,
+                    ..
+                }
+        ) {
+            self.record_native_start(now_ms()).await?;
+        }
+        self.publish(event).await
+    }
+
+    /// Publish activity through the current owner without recording start evidence.
+    async fn publish(&self, event: AdapterActivity) -> Result<(), ProviderError> {
+        let sink = self
+            .publication_sink()
+            .await
+            .ok_or_else(|| provider_failure(ProviderErrorKind::Rejected))?;
+        let workspace = self.instruction_workspace.read().await.clone();
+        let reads = self.instructions.lock().await.observe(&event, &workspace);
+        let writer = sink.activity_writer();
+        writer.send_wait(event).await?;
+        for read in reads {
+            writer.send_wait(read).await?;
+        }
+        Ok(())
+    }
+
+    /// Get the active turn's address.
+    async fn active_address(&self) -> Option<TurnAddress> {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| active.address.clone())
+    }
+
+    /// Get the thread that owns binding-scoped warnings.
+    async fn warning_thread(&self) -> Option<ThreadId> {
+        let sink = self.publication_sink().await?;
+        Some(sink.scope().thread_id().clone())
+    }
+
+    /// Surface a native notice once per binding.
+    async fn notice(&self, text: &str) -> Result<(), ProviderError> {
+        self.native_notice(text, ProviderNoticeSeverity::Warning, ProviderErrorKind::Unknown)
+            .await
+    }
+
+    async fn native_notice(
+        &self,
+        text: &str,
+        severity: ProviderNoticeSeverity,
+        category: ProviderErrorKind,
+    ) -> Result<(), ProviderError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let Some(thread_id) = self.warning_thread().await else {
+            return Ok(());
+        };
+        let Ok(message) = SanitizedMessage::new(text) else {
+            return Ok(());
+        };
+        if severity != ProviderNoticeSeverity::Error
+            && !self.reported_notices.lock().await.insert(text.to_owned())
+        {
+            return Ok(());
+        }
+        self.publish(AdapterActivity::Warning(ProviderWarning {
+            scope: WarningScope::Thread { thread_id },
+            kind: ProviderWarningKind::NativeNotice { category },
+            severity,
+            message,
+        }))
+        .await
+    }
+
+    /// Warn once per binding about a frame kind this adapter does not apply.
+    async fn unsupported(&self, kind: &str) -> Result<(), ProviderError> {
+        if !self.unsupported_events.lock().await.insert(kind.to_owned()) {
+            return Ok(());
+        }
+        let Some(thread_id) = self.warning_thread().await else {
+            return Ok(());
+        };
+        let message = SanitizedMessage::new(format!(
+            "Claude Code reported `{kind}`, which Forge does not apply"
+        ))
+        .map_err(|error| provider_failure(ProviderErrorKind::Protocol).with_source(error))?;
+        self.publish(AdapterActivity::Warning(ProviderWarning {
+            scope: WarningScope::Thread { thread_id },
+            kind: ProviderWarningKind::UnsupportedNativeEvent,
+            severity: ProviderNoticeSeverity::Warning,
+            message,
+        }))
+        .await
+    }
+
+
+}
+
+/// Wait for a command acknowledgement that satisfies the caller.
+pub(crate) async fn wait_for_command(
+    observer: &mut tokio::sync::watch::Receiver<CommandState>,
+    reached: impl Fn(CommandState) -> bool,
+    operation: ProviderOperation,
+) -> Result<CommandState, ProviderError> {
+    observer
+        .wait_for(|state| reached(*state))
+        .await
+        .map(|state| *state)
+        .map_err(|error| failure(operation, ProviderErrorKind::Transport).with_source(error))
+}
+
+/// Finish one decoder's pending messages and tools in their original order.
+fn finish_items(decoder: &mut TurnDecoder, address: &TurnAddress, completed: bool) -> Vec<AdapterActivity> {
+    let mut events = Vec::new();
+    // The end of the turn settles every pending role, whatever the outcome. Harness
+    // hides an interrupted response and keeps other prose, so a reply left unclassified
+    // at an interruption would stay in the transcript as no other provider's does.
+    events.extend(classify_pending(
+        decoder,
+        address,
+        Some(AgentMessageRole::Response),
+    ));
+    for message in std::mem::take(&mut decoder.messages) {
+        let snapshot = MessageSnapshot {
+            text: message.text.into(),
+            outcome: if completed {
+                MessageOutcome::Completed
+            } else {
+                MessageOutcome::Interrupted
+            },
+        };
+        events.push(item(
+            address,
+            &message.item_id,
+            ItemEvent::Completed(if message.reasoning {
+                FinishedItem::Reasoning(snapshot)
+            } else {
+                FinishedItem::AgentMessage(snapshot)
+            }),
+        ));
+    }
+    for tool_use_id in std::mem::take(&mut decoder.tool_order) {
+        let Some(tool) = decoder.tools.get_mut(&tool_use_id) else {
+            continue;
+        };
+        if tool.finished {
+            continue;
+        }
+        tool.finished = true;
+        events.push(item(
+            address,
+            &tool.item_id,
+            ItemEvent::Completed(finished_tool(
+                tool.kind,
+                ToolSnapshot {
+                    outcome: ToolOutcome::Interrupted,
+                    descriptor: Some(tool.descriptor.clone()),
+                    output: None,
+                    changes: Default::default(),
+                },
+            )),
+        ));
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frames::decode::{append_text, complete_text, without_cwd_reset};
+    use super::{
+        AdapterActivity, ItemEvent, MessageItemEvent, TurnAddress, TurnDecoder,
+    };
+
+    #[test]
+    fn streamed_message_keeps_authoritative_final_text() {
+        let thread_id = forge_provider_api::testing::root_thread("claude-output");
+        let address = TurnAddress {
+            scope: forge_provider_api::InvocationScope::new(thread_id.clone(), "exchange"),
+            thread_id,
+            turn_id: forge_provider_api::TurnId::new("turn").unwrap(),
+        };
+        let mut decoder = TurnDecoder::default();
+        append_text(&mut decoder, &address, "message", 0, false, "é".into()).unwrap();
+
+        let delta = String::from("lan");
+        let events = append_text(&mut decoder, &address, "message", 0, false, delta).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AdapterActivity::Item {
+                event: ItemEvent::Message { event: MessageItemEvent::Delta(text) },
+                ..
+            }] if text == "lan"
+        ));
+
+        let events = complete_text(
+            &mut decoder,
+            &address,
+            "message",
+            0,
+            false,
+            "élan 🍃".into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AdapterActivity::Item {
+                event: ItemEvent::Message { event: MessageItemEvent::Delta(text) },
+                ..
+            }] if text == " 🍃"
+        ));
+        let corrected =
+            complete_text(&mut decoder, &address, "message", 0, false, "élan!".into()).unwrap();
+        assert!(corrected.is_empty());
+        assert_eq!(decoder.messages[0].text, "élan!");
+    }
+
+    /// The CLI's directory-restore footer is dropped, and ordinary output stays intact.
+    #[test]
+    fn shell_output_drops_the_cwd_reset_footer() {
+        assert_eq!(
+            without_cwd_reset("hi\nShell cwd was reset to C:\\work".into()),
+            "hi"
+        );
+        assert_eq!(without_cwd_reset("Shell cwd was reset to /work".into()), "");
+        assert_eq!(
+            without_cwd_reset("line one\nline two".into()),
+            "line one\nline two"
+        );
+    }
+}

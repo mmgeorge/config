@@ -279,10 +279,10 @@ fn mark_check_files(
                 let mut bytes = Vec::new();
                 checked_reader(&path, check)?.read_to_end(&mut bytes)?;
                 if let Some(run) = decode_saved_record(&bytes, crate::state::VERSION, &identity)?
-                    && run.owner.exchange_id().is_none()
+                    && run.placement.exchange_id().is_none()
                 {
                     ensure!(
-                        run.owner.session_id() == session,
+                        run.placement.session_id() == session,
                         "saved check belongs to another session"
                     );
                     marks.add_check_run(&run, check)?;

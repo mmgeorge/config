@@ -3,7 +3,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::{ApiRequest, ApiResponse, GithubClient, diagnostic, remote_result};
 use crate::model::{ConversationComment, GithubRepositoryId, IssueDetail};
-use crate::remote::{ConversationHead, IssueDetailRequest, RemoteFailure, RemoteFailureKind};
+use crate::remote::{ConversationHead, IssueDetailRequest, RemoteError, RemoteFailureKind};
 
 const CONVERSATION_HEAD_QUERY: &str = "
 query($owner:String!, $name:String!, $number:Int!) {
@@ -160,7 +160,7 @@ impl GithubClient {
         &self,
         repository: &GithubRepositoryId,
         number: u64,
-    ) -> Result<ConversationHead, RemoteFailure> {
+    ) -> Result<ConversationHead, RemoteError> {
         if number == 0 || i32::try_from(number).is_err() {
             return Err(invalid_response(
                 "Invalid GitHub issue or pull request number",
@@ -186,7 +186,7 @@ impl GithubClient {
     pub(super) async fn read_detail(
         &self,
         request: IssueDetailRequest,
-    ) -> Result<std::result::Result<IssueDetail, RemoteFailure>> {
+    ) -> Result<std::result::Result<IssueDetail, RemoteError>> {
         ensure!(
             request.number > 0 && request.number <= i32::MAX as u64,
             "invalid GitHub issue number"
@@ -207,7 +207,7 @@ impl GithubClient {
                     .data
                     .and_then(|data| data.repository)
                     .and_then(|repository| repository.issue)
-                    .ok_or_else(|| RemoteFailure {
+                    .ok_or_else(|| RemoteError {
                         source: None,
                         kind: RemoteFailureKind::NotFound,
                         message: format!("GitHub returned no issue #{}", request.number),
@@ -228,7 +228,7 @@ impl GithubClient {
         &self,
         hostname: &str,
         issue: &mut DetailResponse,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<(), RemoteError> {
         self.complete_connection(
             hostname,
             &issue.id,
@@ -275,7 +275,7 @@ impl GithubClient {
         connection: &str,
         selection: &str,
         collection: &mut Connection<Node>,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<(), RemoteError> {
         while collection.page_info.has_next_page {
             let cursor = collection
                 .page_info
@@ -315,7 +315,7 @@ fn decode_conversation_head(
     response: ApiResponse,
     repository: &GithubRepositoryId,
     number: u64,
-) -> Result<ConversationHead, RemoteFailure> {
+) -> Result<ConversationHead, RemoteError> {
     let data = response
         .into_json::<super::GraphResponse<ConversationData>>()?
         .data
@@ -354,7 +354,7 @@ fn decode_conversation_head(
 fn decode_detail(
     response: DetailResponse,
     request: &IssueDetailRequest,
-) -> std::result::Result<IssueDetail, RemoteFailure> {
+) -> std::result::Result<IssueDetail, RemoteError> {
     let repository = request.repository.repository_name();
     let expected_url = format!(
         "https://{}/{}/issues/{}",
@@ -464,8 +464,8 @@ fn decode_detail(
     })
 }
 
-fn invalid_response(message: &str) -> RemoteFailure {
-    RemoteFailure {
+fn invalid_response(message: &str) -> RemoteError {
+    RemoteError {
         source: None,
         kind: RemoteFailureKind::InvalidResponse,
         message: diagnostic(message),
@@ -496,7 +496,7 @@ mod tests {
 
     // The public read requires gh credentials and HTTPS. Feed the private decoder wire
     // bytes so missing, null and partial comment connections cannot masquerade as empty.
-    fn read(body: &str) -> Result<ConversationHead, RemoteFailure> {
+    fn read(body: &str) -> Result<ConversationHead, RemoteError> {
         let repository = GithubRepositoryId::new("github.com", "owner", "repo").unwrap();
         let response = ApiResponse {
             status: reqwest::StatusCode::OK,

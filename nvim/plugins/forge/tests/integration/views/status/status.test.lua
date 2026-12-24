@@ -204,9 +204,9 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
       section = { { kind = "unstaged", file = {} } }, pending = {} }
     local start = vim.uv.hrtime()
     local physical = require("forge.buffer")
-    local publish = physical.apply_projected_patch
+    local publish = physical.apply_buffer_patch
     local allowed = {}
-    physical.apply_projected_patch = function(session, patch)
+    physical.apply_buffer_patch = function(session, patch)
       for _, change in ipairs(patch.metadata_edit) do
         local id = change.block:match("^file:(%d+)")
         assert(not id or allowed[tonumber(id)], "rewrote unrelated metadata: " .. change.block)
@@ -219,7 +219,7 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
       end
       return publish(session, patch)
     end
-    MiniTest.finally(function() physical.apply_projected_patch = publish end)
+    MiniTest.finally(function() physical.apply_buffer_patch = publish end)
     allowed[1] = true
     local applied = render.apply_patch(replica, delta)
     assert(applied.kind == "Applied", applied.diagnostic)
@@ -343,7 +343,7 @@ T["initial_status_prepares_folds_before_atomic_publication"] = function()
   render.apply_snapshot(replica, value, function(result) done = result.kind end)
   wait_until(function() return done end, "initial publication did not complete", 5000)
   MiniTest.expect.equality(done, "Applied")
-  assert(yielded, "fold and decoration preparation blocked until the inventory was committed")
+  assert(yielded, "building folds and decorations blocked until the file list appeared")
 end
 
 T["collapsed_inventory_opens_without_building_file_bodies"] = function()
@@ -361,12 +361,12 @@ T["collapsed_inventory_opens_without_building_file_bodies"] = function()
   render.apply_snapshot(replica, snapshot, function(result) done = result end)
   wait_until(function() return done end, "collapsed list did not open")
   assert(done.kind == "Applied", done.diagnostic)
-  assert(not replica.projection.source.block["file:1999:placeholder"], "allocated an unloaded file body before first paint")
+  assert(not replica.block_view.source.block["file:1999:placeholder"], "allocated an unloaded file body before first paint")
   local row = vim.fn.search("searchable-1999$", "w")
   assert(row > 0 and render.locate(replica, row - 1, 0).location.id == 1999)
-  local delivery = fixture.body(replica.document, { "inside 1999" })
-  delivery.file, delivery.snapshot.document = 1999, "body:1999:1"
-  assert(render.apply_body(replica, delivery, true).kind == "Applied")
+  local body_page = fixture.body(replica.document, { "inside 1999" })
+  body_page.file, body_page.snapshot.document = 1999, "body:1999:1"
+  assert(render.apply_body(replica, body_page, true).kind == "Applied")
   MiniTest.expect.equality(vim.api.nvim_buf_get_lines(replica.buffer, row, row + 2, true),
     { "inside 1999", "Modified searchable-2000" })
 end
@@ -384,17 +384,17 @@ local function measure_file_expansion_visits(size)
     inventory.section[1].file[index] = index
   end
   assert(render.apply_snapshot(replica, inventory).kind == "Applied")
-  local root, source = replica.root, replica.projection.source
+  local root, source = replica.root, replica.block_view.source
   local function visits() return root.visits + source.sequence.visits + replica.sequence.visits end
   local first_visit = visits()
   for _, file in ipairs({ 1, math.floor(size / 2), size }) do
-    local delivery = fixture.body(replica.document, { "before", "after" }, { block = "hunk:" .. file })
-    delivery.file, delivery.snapshot.document = file, "body:" .. file .. ":1"
+    local body_page = fixture.body(replica.document, { "before", "after" }, { block = "hunk:" .. file })
+    body_page.file, body_page.snapshot.document = file, "body:" .. file .. ":1"
     local record = fixture.file("source-" .. file, file)
     record.stats, record.header = { state = "exact", added = 1, deleted = 1 }, fixture.header(record.path, 1, 1)
-    delivery.file_record = record
-    assert(render.apply_body(replica, delivery, true).kind == "Applied")
-    assert(root == replica.root and source == replica.projection.source, "body delivery rebuilt the inventory")
+    body_page.file_record = record
+    assert(render.apply_body(replica, body_page, true).kind == "Applied")
+    assert(root == replica.root and source == replica.block_view.source, "body response rebuilt the inventory")
     local _, row = replica.sequence:position("file:" .. file)
     MiniTest.expect.equality(vim.api.nvim_buf_get_lines(replica.buffer, row, row + 3, true),
       { "Modified source-" .. file .. " +1 -1", "before", "after" })
@@ -678,7 +678,7 @@ T["discussion effort keys follow the Harness jumplist and typed commands update 
   local function command(line)
     eq(prompt.supports_command(editor, line), true)
     vim.api.nvim_set_current_line(line)
-    eq(prompt.dispatch_command(editor), true)
+    eq(prompt.run_command(editor), true)
     eq(vim.api.nvim_get_current_line(), "")
   end
   command("/model Second high")
@@ -727,7 +727,7 @@ T["standalone provider choice owns the catalog and the first send"] = function()
   local choices
   stub(picker, "open", function(spec) choices = spec end)
   vim.api.nvim_set_current_line("/provider")
-  eq(require("forge.shared.prompt").dispatch_command(editor), true)
+  eq(require("forge.shared.prompt").run_command(editor), true)
   eq(choices.page_list[1].title, "Select Harness")
   choices.on_confirm({ option = { value = "fixture_beta" } })
   local next_catalog = host:take(rpc.settings_get)
@@ -804,12 +804,12 @@ end
 
 local function replace_rows(replica, rows, revision, anchor)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local delivery = fixture.body(replica.document, rows)
-  delivery.snapshot.revision = revision
-  local block = delivery.snapshot.block[1]
+  local body_page = fixture.body(replica.document, rows)
+  body_page.snapshot.revision = revision
+  local block = body_page.snapshot.block[1]
   block.metadata.source_anchor = { owner = "version" .. revision, after = { start = 0, ["end"] = #rows } }
   block.metadata.diff_question_anchor = anchor
-  local result = require("forge.views.status.render").apply_body(replica, delivery)
+  local result = require("forge.views.status.render").apply_body(replica, body_page)
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
 end
 
@@ -929,13 +929,13 @@ T["old and new sides at the same line stay separate when replies arrive in rever
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local delivery = fixture.body(replica.document, { "removed" })
-  delivery.snapshot.revision = 2
-  delivery.snapshot.block[1].metadata.source_anchor = { owner = "old", before = { start = 0, ["end"] = 1 } }
+  local body_page = fixture.body(replica.document, { "removed" })
+  body_page.snapshot.revision = 2
+  body_page.snapshot.block[1].metadata.source_anchor = { owner = "old", before = { start = 0, ["end"] = 1 } }
   local added = fixture.metadata("added", 1)
   added.source_anchor = { owner = "new", after = { start = 0, ["end"] = 1 } }
-  delivery.snapshot.block[2] = { id = "added", text = { "inserted" }, metadata = added }
-  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
+  body_page.snapshot.block[2] = { id = "added", text = { "inserted" }, metadata = added }
+  eq(require("forge.views.status.render").apply_body(replica, body_page).kind, "Applied")
   local old = { blob = string.rep("b", 40), side = "old", line_range = { 1, 1 } }
   local id = restored_pair(host, questions, workspace, old)
   local first, second = next_mapping(host), next_mapping(host)
@@ -987,10 +987,10 @@ T["an unchanged snapshot waits for its own line instead of moving to another vis
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local delivery = fixture.body(replica.document, { "different line" })
-  delivery.snapshot.revision = 2
-  delivery.snapshot.block[1].metadata.source_anchor = { owner = "later", after = { start = 5, ["end"] = 6 } }
-  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
+  local body_page = fixture.body(replica.document, { "different line" })
+  body_page.snapshot.revision = 2
+  body_page.snapshot.block[1].metadata.source_anchor = { owner = "later", after = { start = 5, ["end"] = 6 } }
+  eq(require("forge.views.status.render").apply_body(replica, body_page).kind, "Applied")
   restored_pair(host, questions, workspace)
   local request = next_mapping(host)
   eq(replica.status_cards.threads, {})
@@ -1017,10 +1017,10 @@ T["a mapped range beyond a partial page waits for its source without a second co
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local delivery = fixture.body(replica.document, { "above" }, { more = true })
-  delivery.snapshot.revision = 2
-  delivery.snapshot.block[1].metadata.source_anchor = { owner = "partial", after = { start = 0, ["end"] = 1 } }
-  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
+  local body_page = fixture.body(replica.document, { "above" }, { more = true })
+  body_page.snapshot.revision = 2
+  body_page.snapshot.block[1].metadata.source_anchor = { owner = "partial", after = { start = 0, ["end"] = 1 } }
+  eq(require("forge.views.status.render").apply_body(replica, body_page).kind, "Applied")
   restored_pair(host, questions, workspace)
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
   eq(replica.status_cards.threads, {})
@@ -1169,7 +1169,7 @@ local function staged_pair()
   local staged = fixture.body(replica.document, { "index text" }, { block = "index" })
   staged.file, staged.snapshot.document = 2, "body:2:1"
   staged.snapshot.block[1].metadata.source_anchor = { owner = "index", after = { start = 0, ["end"] = 1 } }
-  replica.projection.choice["file:2"] = false
+  replica.block_view.choice["file:2"] = false
   local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "settled", body = { staged },
     delta = { document = replica.document, base = 0, next = 1, removed = {}, file = { file },
@@ -1215,8 +1215,8 @@ T["closing a preceding hunk shifts the card with its source and closing its own 
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
   local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
-  local delivery = fixture.body(replica.document, {})
-  delivery.snapshot.revision = 2
+  local body_page = fixture.body(replica.document, {})
+  body_page.snapshot.revision = 2
   for i, text in ipairs({ "first hunk", "preceding", "second hunk", "new content", "tail" }) do
     local metadata = fixture.metadata(nil, 1)
     if i == 1 or i == 3 then
@@ -1226,9 +1226,9 @@ T["closing a preceding hunk shifts the card with its source and closing its own 
       local line = i == 5 and 2 or i / 2 - 1
       metadata.source_anchor = { owner = "text", after = { start = line, ["end"] = line + 1 } }
     end
-    delivery.snapshot.block[i] = { id = "test:" .. i, text = { text }, metadata = metadata }
+    body_page.snapshot.block[i] = { id = "test:" .. i, text = { text }, metadata = metadata }
   end
-  local result = require("forge.views.status.render").apply_body(replica, delivery)
+  local result = require("forge.views.status.render").apply_body(replica, body_page)
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
   local id = restored_pair(host, questions, workspace)
   next_mapping(host):reply(mock_client.recording("status-discussion-placement.json"))
@@ -1979,8 +1979,8 @@ T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
   local commit = require("forge.integrations.commit")
   local ai_commit = require("forge.integrations.ai_commit")
 
-  local background_settings = require("forge.integrations.commit_settings")
-  background_settings.request = function(_, _, callback)
+  local utility_settings = require("forge.integrations.background_settings").utility
+  utility_settings.request = function(_, _, callback)
     callback({ settings = { provider = "fixture_alpha", models = {
       fixture_alpha = { model = "fixture-model", thinking = "low" },
       fixture_beta = { model = "fixture-model", thinking = "low" },
@@ -2033,11 +2033,11 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local generation = require("forge.integrations.ai_commit")
   local workspace = temp.directory("commit-draft")
-  stub(require("forge.integrations.commit_settings"), "request", function(_, _, callback)
+  stub(require("forge.integrations.background_settings").utility, "request", function(_, _, callback)
     callback({ settings = { provider = "mock", models = { mock = { model = "fixture-model" } } } })
   end)
   local pending = {}
-  stub(require("forge.integrations.generation"), "request", function(_, callback)
+  stub(require("forge.integrations.text_generation"), "request", function(_, callback)
     pending[#pending + 1] = callback
     return function() end
   end)
@@ -2162,12 +2162,12 @@ local function open_revision_status()
     elseif params.operation == "demand" then
       local id = params.input.location.id
       local name = ({ "a", "b", "c" })[id]
-      local delivery = fixture.body(params.input.document, { "old " .. name .. ".txt", "NEW " .. name .. ".txt" })
-      delivery.file, delivery.snapshot.document = id, "body:" .. id .. ":1"
-      delivery.snapshot.block[1].id = name .. "-hunk"
-      delivery.snapshot.block[1].metadata = metadata({ { id = name .. "-deleted", start_row = 0, end_row = 1 },
+      local body_page = fixture.body(params.input.document, { "old " .. name .. ".txt", "NEW " .. name .. ".txt" })
+      body_page.file, body_page.snapshot.document = id, "body:" .. id .. ":1"
+      body_page.snapshot.block[1].id = name .. "-hunk"
+      body_page.snapshot.block[1].metadata = metadata({ { id = name .. "-deleted", start_row = 0, end_row = 1 },
         { id = name .. "-added", start_row = 1, end_row = 2 } })
-      request:reply(delivery)
+      request:reply(body_page)
     elseif params.operation == "close_view" or params.operation == "refresh" then
       request:reply(nil)
     elseif params.operation == "open_target" then
@@ -2390,13 +2390,13 @@ T["revision_commands"] = function()
       kill = function() end,
     }
   end)
-  vim.fn.systemlist = function() error("completion executed synchronous Git") end
+  vim.fn.systemlist = function() error("suggestion executed synchronous Git") end
   local first = vim.fn.getcompletion("ForgeBranchDiff branch-", "cmdline")
   assert(#first == 0 and host_count == 0, "cold command callback performed I/O")
   wait_until(function()
     local values = vim.fn.getcompletion("ForgeBranchDiff branch-", "cmdline")
     return #values == #expected
-  end, "branch completion did not publish every paged candidate", { timeout_ms = 2000 })
+  end, "branch suggestion did not publish every paged candidate", { timeout_ms = 2000 })
   assert(host_count == 1 and harness_count == 0 and page_count > 1)
   local requests = page_count
   local values = vim.fn.getcompletion("ForgeFileRevision file branch-04999", "cmdline")
@@ -2411,7 +2411,7 @@ T["revision_commands"] = function()
     sample[index] = (vim.uv.hrtime() - started) / 1000000
   end
   table.sort(sample)
-  MiniTest.add_note(vim.json.encode({ completion_values = #expected, samples = #sample, p95_ms = sample[38], maximum_ms = sample[40] }))
+  MiniTest.add_note(vim.json.encode({ candidate_count = #expected, samples = #sample, p95_ms = sample[38], maximum_ms = sample[40] }))
   client.session_initialize(function(_, start_error)
     assert(not start_error, start_error)
     initialized = true
@@ -2452,12 +2452,12 @@ T["diff_controls"] = function()
       request:reply(fixture.initial)
     elseif params.operation == "line_counts" then request:reply({})
     elseif params.operation == "demand" then
-      for _, delivery in ipairs(fixture.full) do
-        if delivery.document == params.input.document and delivery.file == params.input.location.id then
-          if not full_delivered[delivery.document] then
-            full_delivered[delivery.document] = true
-            request:reply(delivery)
-          else request:reply({ document = delivery.document, file = delivery.file, generation = delivery.generation, more = false, state = "ready" }) end
+      for _, body_page in ipairs(fixture.full) do
+        if body_page.document == params.input.document and body_page.file == params.input.location.id then
+          if not full_delivered[body_page.document] then
+            full_delivered[body_page.document] = true
+            request:reply(body_page)
+          else request:reply({ document = body_page.document, file = body_page.file, generation = body_page.generation, more = false, state = "ready" }) end
           return
         end
       end
@@ -2485,9 +2485,9 @@ T["diff_controls"] = function()
   state.replica.commit[commit] = owner
   assert(render.apply_snapshot(state.replica, state.replica.inventory).kind == "Applied")
   local parent_file = fixture.full[1].file
-  for _, delivery in ipairs(fixture.full) do
-    assert(render.apply_body(state.replica, delivery).kind == "Applied", notice_text())
-    full_delivered[delivery.document] = true
+  for _, body_page in ipairs(fixture.full) do
+    assert(render.apply_body(state.replica, body_page).kind == "Applied", notice_text())
+    full_delivered[body_page.document] = true
   end
   local child_file = require("forge.status_history").file_key(owner, fixture.full[2].file)
   assert(nodes.set_open(state.replica, 0, "status:context:recent:" .. commit, true))
@@ -2574,7 +2574,7 @@ T["diff_controls"] = function()
   child.snapshot = fixture.child_initial
   replica.commit[commit] = child
   assert(render.apply_snapshot(replica, fixture.initial).kind == "Applied")
-  for _, delivery in ipairs(fixture.full) do assert(render.apply_body(replica, delivery).kind == "Applied") end
+  for _, body_page in ipairs(fixture.full) do assert(render.apply_body(replica, body_page).kind == "Applied") end
   local retained_parent = replica.file[parent_file].body
   local retained_child = replica.file[child_file].body
   local parent_revision, child_revision = retained_parent.revision, retained_child.revision
@@ -3000,9 +3000,9 @@ end
 
 T["Enter opens the current call and gd visits the helper"] = function()
   local state, take, go = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "const handoffs = this.prepare()", "private prepare() {" })
-  delivery.snapshot.block[1].metadata.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  local body_page = review_body(state.document, 1, { "const handoffs = this.prepare()", "private prepare() {" })
+  body_page.snapshot.block[1].metadata.extraction_target = { block = body_page.snapshot.block[2].id, position = { row = 0, column = 0 } }
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   go("const handoffs")
   keymap.invoke("gd")
   wait_until(function() return vim.api.nvim_get_current_line() == "private prepare() {" end, "helper jump")
@@ -3010,17 +3010,17 @@ T["Enter opens the current call and gd visits the helper"] = function()
   keymap.invoke("<CR>")
   local input = take("open_target").spec.params.input
   eq(input.action, "open")
-  eq(input.location.block, delivery.snapshot.block[1].id)
+  eq(input.location.block, body_page.snapshot.block[1].id)
 end
 
 T["Tab toggles an extraction from the call and each expanded deletion"] = function()
   local state, take, go = review_status("unstaged", nil, true)
   local call = "const handoffs = this.prepare()"
   local function body(revision, expanded)
-    local delivery = review_body(state.document, 1, expanded
+    local body_page = review_body(state.document, 1, expanded
       and { "// Validate", "const handoffs = map()", "})", call, "next()" } or { call, "next()" })
-    delivery.snapshot.revision = revision
-    local rows = delivery.snapshot.block
+    body_page.snapshot.revision = revision
+    local rows = body_page.snapshot.block
     local index = expanded and 4 or 1
     rows[index].id = "call"
     rows[index].metadata.extraction_target = { block = "helper", position = { row = 0, column = 0 } }
@@ -3028,7 +3028,7 @@ T["Tab toggles an extraction from the call and each expanded deletion"] = functi
       rows[i].metadata.source_anchor = { owner = "old", before = { start = i, ["end"] = i + 1 } }
       rows[i].metadata.extraction_target = { block = "call", position = { row = 0, column = #"const handoffs = " } }
     end
-    return delivery
+    return body_page
   end
   eq(require("forge.views.status.render").apply_body(state.replica, body(1, false), true).kind, "Applied")
   local revision = 1
@@ -3052,13 +3052,13 @@ end
 T["Tab splits a replacement and refolds from either side"] = function()
   local state, take, go = review_status("unstaged", nil, true)
   local function body(revision, split)
-    local delivery = review_body(state.document, 1, split and { "old()", "new()" } or { "new()" })
-    delivery.snapshot.revision = revision
-    for i, block in ipairs(delivery.snapshot.block) do
+    local body_page = review_body(state.document, 1, split and { "old()", "new()" } or { "new()" })
+    body_page.snapshot.revision = revision
+    for i, block in ipairs(body_page.snapshot.block) do
       block.id = split and i == 1 and "removed" or "combined"
       block.metadata.replacement_target = "combined"
     end
-    return delivery
+    return body_page
   end
   eq(require("forge.views.status.render").apply_body(state.replica, body(1, false), true).kind, "Applied")
   for i, text in ipairs({ "new()", "old()", "new()", "new()" }) do
@@ -3075,8 +3075,8 @@ end
 
 T["hiding documentation keeps signature token colors and the original action row"] = function()
   local state, _, go = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "unused" })
-  local block = delivery.snapshot.block[1]
+  local body_page = review_body(state.document, 1, { "unused" })
+  local block = body_page.snapshot.block[1]
   block.text = { "/** units */", "function load()" }
   local function token(row, last, capture)
     return { capture = capture, priority = 110,
@@ -3085,7 +3085,7 @@ T["hiding documentation keeps signature token colors and the original action row
   block.metadata.visible_decoration = { token(0, 12, "@comment.typescript"), token(1, 8, "@keyword.typescript") }
   vim.api.nvim_set_hl(0, "@keyword.typescript", { fg = "#123456" })
   local render = require("forge.views.status.render")
-  eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(render.apply_body(state.replica, body_page, true).kind, "Applied")
   vim.api.nvim__inspect_cell(1, 0, 0)
   for _, hidden in ipairs({ false, true, false }) do
     go("function load")
@@ -3103,12 +3103,12 @@ T["Tab reveals the only changed import in a file"] = function()
   local state, take, go = review_status("unstaged")
   go("A.txt")
   keymap.invoke("<Tab>")
-  local delivery = review_body(state.document, 1, { "@@ +1 -0", "use orchard::Basket" })
-  local heading, import = delivery.snapshot.block[1], delivery.snapshot.block[2]
+  local body_page = review_body(state.document, 1, { "@@ +1 -0", "use orchard::Basket" })
+  local heading, import = body_page.snapshot.block[1], body_page.snapshot.block[2]
   heading.metadata.fold = { { id = heading.id, start = { row = 0, column = 0 },
     ["end"] = { block = import.id, position = { row = 1, column = 0 } }, closed = false } }
   import.metadata.import_row = true
-  take("demand"):reply(delivery)
+  take("demand"):reply(body_page)
   wait_until(function() return state.replica.file[1].body end, "body did not arrive")
   eq(buffer.find_row(state.replica.buffer, "use orchard::Basket") ~= nil, true)
 end
@@ -3116,13 +3116,13 @@ end
 T["Full diff keeps imports hidden until toggled and remembers the choice on updates"] = function()
   local state = review_status("unstaged", nil, true)
   local function publish(revision)
-    local delivery = review_body(state.document, 1, { "@@ +1 -0", "import { foo } from 'foo'", "foo()" })
-    delivery.snapshot.revision = revision
-    local heading, import = delivery.snapshot.block[1], delivery.snapshot.block[2]
+    local body_page = review_body(state.document, 1, { "@@ +1 -0", "import { foo } from 'foo'", "foo()" })
+    body_page.snapshot.revision = revision
+    local heading, import = body_page.snapshot.block[1], body_page.snapshot.block[2]
     heading.metadata.fold = { { id = heading.id, start = { row = 0, column = 0 },
       ["end"] = { block = import.id, position = { row = 1, column = 0 } }, closed = false } }
     import.metadata.import_row = true
-    eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+    eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   end
   local function visible()
     local shown = buffer.find_row(state.replica.buffer, "import { foo }") ~= nil
@@ -3145,8 +3145,8 @@ T["modified row keeps the added type wrapper green"] = function()
   local state, _, go = review_status("unstaged")
   require("forge.infra.highlights").setup()
   local line = "    score: &Box<Melody>,"
-  local delivery = review_body(state.document, 1, { line })
-  local metadata = delivery.snapshot.block[1].metadata
+  local body_page = review_body(state.document, 1, { line })
+  local metadata = body_page.snapshot.block[1].metadata
   local function span(capture, priority, first, last)
     return { capture = capture, priority = priority,
       range = { start = { row = 0, column = first }, ["end"] = { row = 0, column = last } } }
@@ -3157,7 +3157,7 @@ T["modified row keeps the added type wrapper green"] = function()
     chunk = { { text = " 17   19  ~ ", capture = "ForgeModifyLineNr" } } } }
   metadata.visible_decoration = { span("@type.rust", 100, 12, 15), span("@type.rust", 100, 16, 22),
     span("ForgeInlineAddBg", 200, 12, 16), span("ForgeInlineAddBg", 200, 22, 23) }
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   go("score:")
   vim.cmd("redraw!")
   local pos = vim.fn.screenpos(0, vim.fn.line("."), 13)
@@ -3172,10 +3172,10 @@ T["extraction caption follows gap colors and cursor focus without covering its t
   local state, _, go = review_status("unstaged", nil, true)
   require("forge.infra.highlights").setup()
   local caption = "↳ extracted L143–153"
-  local delivery = review_body(state.document, 1, { "const rows = prepare()", caption, "function prepare() {" })
-  local label = delivery.snapshot.block[2].metadata
+  local body_page = review_body(state.document, 1, { "const rows = prepare()", caption, "function prepare() {" })
+  local label = body_page.snapshot.block[2].metadata
   label.target, label.source_anchor = {}, nil
-  label.extraction_target = { block = delivery.snapshot.block[1].id, position = { row = 0, column = 0 } }
+  label.extraction_target = { block = body_page.snapshot.block[1].id, position = { row = 0, column = 0 } }
   label.gutter = { { position = { row = 0, column = 0 }, priority = 100,
     chunk = { { text = "  ", capture = "ForgeDiffGapCount" } } } }
   label.decoration = {
@@ -3183,7 +3183,7 @@ T["extraction caption follows gap colors and cursor focus without covering its t
     { capture = "ForgeDiffGapArrow", priority = 100, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"↳ " } } },
     { capture = "ForgeDiffGapCount", priority = 100, range = { start = { row = 0, column = #"↳ " }, ["end"] = { row = 0, column = #caption } } },
   }
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   go("extracted L", #"↳ extracted ")
   vim.cmd("redraw!")
   local row = vim.fn.screenpos(0, vim.fn.line("."), 1).row - 1
@@ -3205,18 +3205,18 @@ T["Enter and dot follow selectable extraction labels without staging them"] = fu
   for revision, key in ipairs({ "<CR>", "." }) do
     local target = revision == 1 and call or original
     local column = revision == 1 and #"const handoffs = " or 0
-    local delivery = review_body(state.document, 1, { target, caption, "/** Doc */", "private prepare() {" })
-    delivery.snapshot.revision = revision
-    local label = delivery.snapshot.block[2].metadata
+    local body_page = review_body(state.document, 1, { target, caption, "/** Doc */", "private prepare() {" })
+    body_page.snapshot.revision = revision
+    local label = body_page.snapshot.block[2].metadata
     label.target, label.source_anchor = {}, nil
-    label.extraction_target = { block = delivery.snapshot.block[1].id, position = { row = 0, column = column } }
-    eq(render.apply_body(state.replica, delivery, true).kind, "Applied")
+    label.extraction_target = { block = body_page.snapshot.block[1].id, position = { row = 0, column = column } }
+    eq(render.apply_body(state.replica, body_page, true).kind, "Applied")
     go("extracted L", #"↳ extracted ")
     eq(vim.api.nvim_get_current_line(), caption)
     local row = vim.fn.line(".") - 1
     local selected = render.selection(state.replica, row, row + 1, "stage")
     eq(#selected.target, 1)
-    eq(selected.target[1].block, delivery.snapshot.block[3].id)
+    eq(selected.target[1].block, body_page.snapshot.block[3].id)
     keymap.invoke(key)
     eq(vim.api.nvim_get_current_line(), target)
     eq(vim.api.nvim_win_get_cursor(0)[2], column)
@@ -3250,10 +3250,10 @@ T["Status queues the rename toggle and preserves subsequent cursor movement"] = 
   eq(rename.spec.params.input.action, "toggle_rename_references")
   eq(rename.spec.params.input.document, state.document)
   go("return finalPickup", 7)
-  local delivery = review_body(state.document, 1, lines)
-  delivery.snapshot.revision = 2
+  local body_page = review_body(state.document, 1, lines)
+  body_page.snapshot.revision = 2
   local options = vim.tbl_extend("force", opening.spec.params.diff_view, { hide_rename_references = false })
-  rename:reply({ { document = state.document, body = { delivery }, delta = {
+  rename:reply({ { document = state.document, body = { body_page }, delta = {
     document = state.document, base = 0, next = 1, file = {}, removed = {}, section = {}, diff_view = options,
   } } })
   wait_until(function() return state.replica.revision == 1 end, "rename toggle did not settle")
@@ -3274,13 +3274,13 @@ end
 
 T["neutral delimiter and whitespace rows retain their change filters"] = function()
   local state = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "  }", "   ", "  )", "  ]" })
+  local body_page = review_body(state.document, 1, { "  }", "   ", "  )", "  ]" })
   for i, capture in ipairs({ "ForgeInlineAddLineNr", "ForgeInlineAddLineNr", "ForgeInlineDeleteLineNr", "ForgeInlineModifyLineNr" }) do
-    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+    body_page.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
       chunk = { { text = tostring(i), capture = capture }, { text = " ", capture = "ForgeContextLineNr" } } } }
   end
   local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
   local function rows()
     return vim.tbl_filter(function(line) return line:match("^  [})%] ]$") end,
       vim.api.nvim_buf_get_lines(replica.buffer, 0, -1, true))
@@ -3297,9 +3297,9 @@ end
 T["structural filters separate inline punctuation, deletions and substitutions"] = function()
   local state = review_status("unstaged", nil, true)
   local lines = { "warehouse,", "send()", "quota = 8", "trackingNumber,", "unchanged" }
-  local delivery = review_body(state.document, 1, lines)
+  local body_page = review_body(state.document, 1, lines)
   for i, text in ipairs(lines) do
-    local meta = delivery.snapshot.block[i].metadata
+    local meta = body_page.snapshot.block[i].metadata
     local capture = ({ [3] = "ForgeModifyLineNr", [4] = "ForgeAddLineNr" })[i] or "ForgeContextLineNr"
     meta.gutter = { { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "1", capture = capture } } } }
     if i == 1 or i == 3 then
@@ -3312,7 +3312,7 @@ T["structural filters separate inline punctuation, deletions and substitutions"]
     end
   end
   local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
   local function visible()
     local displayed = { "warehouse,", "send(4)", "quota4 = 8", "trackingNumber,", "unchanged" }
     return vim.tbl_filter(function(text) return buffer.find_row(replica.buffer, text) ~= nil end, displayed)
@@ -3329,13 +3329,13 @@ end
 
 T["inline modifications are selectable and filter as one row"] = function()
   local state = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "quota = 8" })
-  delivery.snapshot.block[1].metadata.gutter = {
+  local body_page = review_body(state.document, 1, { "quota = 8" })
+  body_page.snapshot.block[1].metadata.gutter = {
     { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "~", capture = "ForgeModifyLineNr" } } },
     { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "4", capture = "ForgeInlineRemovedText" } } },
   }
   local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
   keymap.invoke("<leader>a")
   keymap.invoke("<leader>r")
   local row = assert(buffer.find_row(replica.buffer, "quota = 48"))
@@ -3352,13 +3352,13 @@ end
 
 T["visual selections quote only selected deletion bytes and W keeps the gutter"] = function()
   local state, _, go = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "a = run(β)" })
-  delivery.snapshot.block[1].metadata.gutter = {
+  local body_page = review_body(state.document, 1, { "a = run(β)" })
+  body_page.snapshot.block[1].metadata.gutter = {
     { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = "~ ", capture = "ForgeModifyLineNr" } } },
     { position = { row = 0, column = 4 }, priority = 101, chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } },
     { position = { row = 0, column = 8 }, priority = 101, chunk = { { text = "α", capture = "ForgeInlineRemovedText" } } },
   }
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   go("a = ", 5)
   eq(vim.api.nvim_get_current_line(), "a = <inline>run(αβ)")
   keymap.feed("v5ly")
@@ -3378,12 +3378,12 @@ end
 T["Enter and dot on the inline marker jump to the extracted helper"] = function()
   local state, take, go = review_status("unstaged", nil, true)
   local helper = "private run() {"
-  local delivery = review_body(state.document, 1, { "a = run()", helper })
-  local meta = delivery.snapshot.block[1].metadata
-  meta.extraction_target = { block = delivery.snapshot.block[2].id, position = { row = 0, column = 0 } }
+  local body_page = review_body(state.document, 1, { "a = run()", helper })
+  local meta = body_page.snapshot.block[1].metadata
+  meta.extraction_target = { block = body_page.snapshot.block[2].id, position = { row = 0, column = 0 } }
   meta.gutter = { { position = { row = 0, column = 4 }, priority = 101,
     chunk = { { text = "<inline>", capture = "ForgeInlineRemovedText" } } } }
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   for _, key in ipairs({ "<CR>", "." }) do
     go("a = ", 6)
     keymap.invoke(key)
@@ -3401,13 +3401,13 @@ end
 
 T["modification filters keep both halves together across source blocks"] = function()
   local state = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "quota = 4", "announce()", "quota = 8" })
+  local body_page = review_body(state.document, 1, { "quota = 4", "announce()", "quota = 8" })
   for i, capture in ipairs({ "ForgeModifyLineNr", "ForgeAddLineNr", "ForgeModifyLineNr" }) do
-    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+    body_page.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
       chunk = { { text = i == 2 and "+" or "~", capture = capture } } } }
   end
   local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
   keymap.invoke("<leader>a")
   keymap.invoke("<leader>r")
   eq(buffer.find_row(replica.buffer, "announce()"), nil)
@@ -3422,13 +3422,13 @@ end
 
 T["filters hide the file heading when its last changed row disappears"] = function()
   local state = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "removed", "context", "added" })
+  local body_page = review_body(state.document, 1, { "removed", "context", "added" })
   for i, capture in ipairs({ "ForgeDeleteLineNr", "ForgeContextLineNr", "ForgeAddLineNr" }) do
-    delivery.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
+    body_page.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
       chunk = { { text = "1", capture = capture } } } }
   end
   local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, delivery, true).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
   keymap.invoke("<leader>a")
   eq(buffer.find_row(replica.buffer, "A.txt") ~= nil, true)
   keymap.invoke("<leader>r")
@@ -3678,13 +3678,13 @@ T["new checkout links shared directories before running repository setup"] = fun
   buffer.set(0, "garden/topic")
   keymap.invoke("<CR>")
   local request = flow.request()
-  local observed
+  local setup_call
   stub(vim.fn, "executable", function(program) return program == "seed" and 1 or 0 end)
   stub(vim, "system", function(command, options)
-    observed = { command, options.cwd, vim.uv.fs_realpath(destination .. "/.plants") }
+    setup_call = { command, options.cwd, vim.uv.fs_realpath(destination .. "/.plants") }
   end)
   request:reply({ path = destination, branch = "garden/topic", commit = flow.repository.bases[1].commit })
-  eq(observed, { { "seed" }, destination, vim.uv.fs_realpath(root .. "/plants") })
+  eq(setup_call, { { "seed" }, destination, vim.uv.fs_realpath(root .. "/plants") })
 end
 
 T["checked out branch deletion waits for worktree removal"] = function()
@@ -4196,7 +4196,7 @@ T["new issue worktrees use the configured base and prefix with a generated descr
   local base = { reference = "refs/heads/canopy", commit = "abc" }
   flow.repository.bases = { base }
   stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
-  stub(require("forge.integrations.generation"), "utility_config", function(_, done) done({ model = "small" }) end)
+  stub(require("forge.integrations.background_settings"), "utility_config", function(_, done) done({ model = "small" }) end)
   flow.host:respond(require("forge.rpc").repository_generation, { message = "nest-count" })
   require("forge.views.status.worktree").for_issue(flow.repository.source, 72, "Nest", "Count birds")
   flow.request():reply(flow.repository)
@@ -4654,9 +4654,9 @@ T["worktree events refresh the open status and coalesce during a refresh"] = fun
     host:publish_document(state.document, "status.changed", {})
   end
   changed()
-  local dispatched = false
-  vim.schedule(function() dispatched = true end)
-  wait_until(function() return dispatched end, "worktree event did not dispatch")
+  local event_handled = false
+  vim.schedule(function() event_handled = true end)
+  wait_until(function() return event_handled end, "worktree event handler did not run")
   eq(state.refresh_active, true)
   local first = take("refresh")
   changed()
@@ -4851,11 +4851,11 @@ T["a replacement clamps its column and a blank successor stays outside its gutte
   eq(vim.api.nvim_win_get_cursor(0), { row, 2 })
   replace_rows(replica, { "above", "target", "", "tail" }, 4)
   vim.api.nvim_win_set_cursor(0, { row, 2 })
-  local delivery = review_body(replica.document, 1, { "above", "", "tail" })
-  delivery.snapshot.revision = 5
-  delivery.snapshot.block[2].metadata.gutter = { { placement = "inline", priority = 100,
+  local body_page = review_body(replica.document, 1, { "above", "", "tail" })
+  body_page.snapshot.revision = 5
+  body_page.snapshot.block[2].metadata.gutter = { { placement = "inline", priority = 100,
     position = { row = 0, column = 0 }, chunk = { { text = "  2  + ", capture = "ForgeAddLineNr" } } } }
-  eq(require("forge.views.status.render").apply_body(replica, delivery).kind, "Applied")
+  eq(require("forge.views.status.render").apply_body(replica, body_page).kind, "Applied")
   eq(vim.api.nvim_win_get_cursor(0), { row, 0 })
   eq(vim.fn.getcurpos()[4], 7)
   require("forge.gutter").release_blank(replica)
@@ -4865,9 +4865,9 @@ T["return to a hidden Status view resolves the source after its neighbors disapp
   local state, _, go = review_status("unstaged", { "@@ one", "above", "before", "target", "after", "below", "tail" })
   go("target", 2)
   vim.cmd("enew")
-  local delivery = review_body(state.document, 1, { "@@ one", "above", "below", "tail" })
-  delivery.snapshot.revision = 2
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery).kind, "Applied")
+  local body_page = review_body(state.document, 1, { "@@ one", "above", "below", "tail" })
+  body_page.snapshot.revision = 2
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page).kind, "Applied")
   vim.api.nvim_win_set_buf(0, state.replica.buffer)
   eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "below", 3 })
 end
@@ -4971,7 +4971,7 @@ T["a passive window follows a uniquely attached answer into the other section"] 
   body.file, body.snapshot.document = 2, "body:2:1"
   body.snapshot.block[1].metadata.diff_question_anchor = "raw:new:0"
   body.snapshot.block[1].metadata.source_anchor = { owner = "moved", after = { start = 0, ["end"] = 1 } }
-  replica.projection.choice["file:2"] = false
+  replica.block_view.choice["file:2"] = false
   local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "accepted", operation_id = 12, body = { body },
     delta = { document = replica.document, base = 0, next = 1, removed = { 1 },
@@ -5177,7 +5177,7 @@ T["a delayed body and its queued confirmation publish the accepted move once"] =
   keymap.invoke("S")
   local item = take("input")
   local update = accepted_edit(state, item, { "@@ two", "third" })
-  local delivery = table.remove(update.body)
+  local body_page = table.remove(update.body)
   item:reply({ operation_id = 17, update = update })
   local demand = take("demand")
   eq(vim.api.nvim_get_current_line(), "first")
@@ -5185,7 +5185,7 @@ T["a delayed body and its queued confirmation publish the accepted move once"] =
   status.apply_update(state, { document = state.document, phase = "settled", operation_id = 17,
     delta = { document = state.document, base = 1, next = 2, file = {}, section = {}, removed = {} }, body = {} })
   eq(state.replica.revision, 0)
-  demand:reply(delivery)
+  demand:reply(body_page)
   wait_until(function() return state.replica.revision == 2 end, "queued acceptance did not publish")
   eq(vim.api.nvim_get_current_line(), "@@ two")
   go("third", 2)
@@ -5243,9 +5243,9 @@ local function gap_body(document, revision, down, up, direction)
   if gap.remaining > 0 then lines[#lines + 1] = "" end
   for index = 37 - up, 36 do lines[#lines + 1] = "line " .. index end
   lines[#lines + 1] = "lower"
-  local delivery = review_body(document, 1, lines)
-  delivery.snapshot.revision = revision
-  for _, block in ipairs(delivery.snapshot.block) do
+  local body_page = review_body(document, 1, lines)
+  body_page.snapshot.revision = revision
+  for _, block in ipairs(body_page.snapshot.block) do
     local text = block.text[1]
     if text == "" then
       block.id = "source-gap"
@@ -5256,13 +5256,13 @@ local function gap_body(document, revision, down, up, direction)
       block.id = "source:" .. text
     end
   end
-  return delivery
+  return body_page
 end
 
 local function status_gap(direction)
   local state, take = review_status("unstaged")
-  local delivery = gap_body(state.document, 1, 0, 0, direction)
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  local body_page = gap_body(state.document, 1, 0, 0, direction)
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   state.done[1] = true
   local _, row = state.replica.sequence:position("source-gap")
   vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
@@ -5453,10 +5453,10 @@ T["expanding two files dispatches concurrent demand requests"] = function()
   wait_until(function() return state.done[1] and not state.pending and not state.request_active end, "first file did not apply")
 end
 
-T["cached file toggle reuses region projection cache"] = function()
+T["toggling a loaded file reuses its cached blocks"] = function()
   local state, _, go = review_status("unstaged", nil, true)
-  local delivery = review_body(state.document, 1, { "@@ one", "first line", "second line" })
-  eq(require("forge.views.status.render").apply_body(state.replica, delivery, true).kind, "Applied")
+  local body_page = review_body(state.document, 1, { "@@ one", "first line", "second line" })
+  eq(require("forge.views.status.render").apply_body(state.replica, body_page, true).kind, "Applied")
   state.done[1] = true
   local model = state.replica.file[1]
   assert(model and model.region and model.region.cache, "first expand should populate region cache")
@@ -5468,7 +5468,7 @@ T["cached file toggle reuses region projection cache"] = function()
   assert(require("forge.nodes").closed(state.replica, "file:1"), "file should collapse")
   keymap.invoke("<Tab>")
   assert(not require("forge.nodes").closed(state.replica, "file:1"), "file should reopen")
-  eq(state.replica.projection.cache["row:1:2"].block, cached_block)
+  eq(state.replica.block_view.cache["row:1:2"].block, cached_block)
 end
 
 return T

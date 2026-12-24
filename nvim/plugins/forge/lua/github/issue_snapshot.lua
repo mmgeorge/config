@@ -121,14 +121,14 @@ end
 local function validate(value, repo)
   if type(value) ~= "table" or value.repo ~= repo or value.state ~= "open" or type(value.issues) ~= "table" or not vim.islist(value.issues)
       or value.issue_count ~= #value.issues then
-    return nil, "Invalid completion snapshot identity or record count"
+    return nil, "Invalid issue snapshot identity or record count"
   end
   local titles = {}
   for _, issue in ipairs(value.issues) do
     if type(issue) ~= "table" or issue.repo ~= repo or type(issue.number) ~= "number" or issue.number < 1
         or issue.number % 1 ~= 0 or type(issue.title) ~= "string" or type(issue.state) ~= "string"
         or type(issue.url) ~= "string" then
-      return nil, "Invalid completion issue record"
+      return nil, "Invalid issue issue record"
     end
     if issue.title ~= "" then titles[issue.number] = issue.title end
   end
@@ -159,7 +159,7 @@ local function read(request)
         read(request)
         return
       elseif request.reload then
-        failure = "Completion snapshot kept changing during preload"
+        failure = "Issue snapshot kept changing during preload"
       end
       if not failure and issues then
         local entry = request.entry
@@ -207,7 +207,7 @@ local function read(request)
         local encoded = table.concat(chunks)
         chunks = {}
         local ok, value = pcall(vim.json.decode, encoded)
-        if not ok then finish("Invalid completion snapshot JSON: " .. tostring(value)) return end
+        if not ok then finish("Invalid issue snapshot JSON: " .. tostring(value)) return end
         if expected_revision ~= nil and (type(value) ~= "table" or value.revision ~= expected_revision) then
           request.reload = true
           finish(nil)
@@ -221,7 +221,7 @@ local function read(request)
     end
     vim.uv.fs_read(descriptor, math.min(READ_BYTES, size - offset), offset, vim.schedule_wrap(function(failure, bytes)
       if failure then finish(tostring(failure)) return end
-      if not bytes or bytes == "" then finish("Completion snapshot ended before its recorded size") return end
+      if not bytes or bytes == "" then finish("Issue snapshot ended before its recorded size") return end
       chunks[#chunks + 1] = bytes
       offset = offset + #bytes
       next_chunk()
@@ -241,7 +241,7 @@ local function read(request)
         if stat_failure then finish(tostring(stat_failure)) return end
         size = stat.size
         source_signature = signature(stat)
-        if stat.type ~= "file" then finish("Completion snapshot is not a regular file") return end
+        if stat.type ~= "file" then finish("Issue snapshot is not a regular file") return end
         if not request.force and request.entry.signature == source_signature
           and (expected_revision == nil or request.entry.revision == expected_revision) then finish(nil) return end
         next_chunk()
@@ -289,7 +289,7 @@ function M.load(repo, path, callback, force, prepare)
   local pending = request_by_repo[repo]
   if pending and pending.path ~= path then M.invalidate(repo) pending = nil end
   if pending then
-    if #pending.callback >= 64 then callback("Completion snapshot waiter capacity is full") return end
+    if #pending.callback >= 64 then callback("Issue snapshot waiter capacity is full") return end
     pending.callback[#pending.callback + 1] = callback
     if prepare and not pending.prepare then
       pending.prepare, pending.entry.prepare, pending.reload = prepare, prepare, true
@@ -297,12 +297,12 @@ function M.load(repo, path, callback, force, prepare)
     pending.reload = pending.reload or force == true or pending.path ~= path
     return
   end
-  if #queued_read >= MAX_QUEUED_READS then callback("Completion snapshot read queue is full") return end
+  if #queued_read >= MAX_QUEUED_READS then callback("Issue snapshot read queue is full") return end
   ---@type GithubIssueSnapshotEntry?
   local entry = entry_by_repo[repo]
   if entry and entry.path ~= path then M.invalidate(repo) entry = nil end
   if not entry then
-    if not make_room(repo, 0, true) then callback("Completion snapshot repository capacity is full") return end
+    if not make_room(repo, 0, true) then callback("Issue snapshot repository capacity is full") return end
     entry = { path = path, issues = {}, bytes = 0, touched = access }
     entry_by_repo[repo] = entry
   end
@@ -316,7 +316,7 @@ function M.load(repo, path, callback, force, prepare)
   pump()
 end
 
----Borrows immutable completion records without filesystem access or JSON decoding.
+---Borrows immutable issue records without filesystem access or JSON decoding.
 ---@param repo string
 ---@return table[]
 function M.records(repo)

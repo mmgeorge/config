@@ -1,9 +1,9 @@
-//! Capture workflow continuation authority independently of the transport route.
+//! Capture the plan or question revision selected by a continuation request.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    PlanExecutionSelection, PlanQuestionSetSelection, PlanSelection, TaskCommandFailure,
+    PlanExecutionSelection, PlanQuestionSetSelection, PlanSelection, TaskCommandError,
     TaskSelection,
 };
 use crate::session::Exchange;
@@ -19,20 +19,28 @@ pub(crate) struct WorkflowContinuationRequest {
     pub(crate) message: Option<String>,
 }
 
-/// Distinguish saved-plan approval, completed work, and explicitly scoped question completion.
+/// Select saved-plan approval or explicitly scoped questions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "owner", content = "selection", rename_all = "snake_case")]
 pub(crate) enum WorkflowContinuationTarget {
     /// Reuse the captured execution approval gate for a submitted plan.
     Plan(Box<PlanExecutionSelection>),
-    /// Advance only the captured completed exchange and its current task.
-    Exchange(ExchangeContinuationSelection),
     /// Revalidate the question-set revision before advancing its workflow.
     Questions(QuestionContinuationSelection),
 }
 
 impl WorkflowContinuationRequest {
-    /// Get plan approval intent when this continuation passes through ExecutePlan preparation.
+    pub(crate) fn question_exchange(&self) -> Option<&ExchangeContinuationSelection> {
+        match &self.target {
+            WorkflowContinuationTarget::Questions(QuestionContinuationSelection {
+                workflow: QuestionWorkflow::Exchange(exchange),
+                ..
+            }) => Some(exchange),
+            _ => None,
+        }
+    }
+
+    /// Get the plan approval selected directly or through its review questions.
     pub(crate) fn execution(&self) -> Option<&PlanExecutionSelection> {
         match &self.target {
             WorkflowContinuationTarget::Plan(selection) => Some(selection),
@@ -40,27 +48,17 @@ impl WorkflowContinuationRequest {
                 workflow: QuestionWorkflow::PlanReview(selection),
                 ..
             }) => Some(selection),
-            WorkflowContinuationTarget::Exchange(_) | WorkflowContinuationTarget::Questions(_) => {
-                None
-            }
+            WorkflowContinuationTarget::Questions(_) => None,
         }
     }
 }
 
 pub(crate) use forge_exchange::input::ExchangeContinuationSelection;
 
-/// Revalidate recorded continuation authority against live task and exchange state.
-pub(crate) trait ExchangeContinuationAuthority: Sized {
-    fn capture(exchange: &Exchange, task: Option<&Task>) -> Result<Self, TaskCommandFailure>;
-    fn validate(&self, exchange: &Exchange, task: Option<&Task>) -> Result<(), TaskCommandFailure>;
-}
-
-impl ExchangeContinuationAuthority for ExchangeContinuationSelection {
-    /// Capture exchange state and the task authority selected by the same admission snapshot.
-    fn capture(exchange: &Exchange, task: Option<&Task>) -> Result<Self, TaskCommandFailure> {
-        let id = exchange.id.clone().into();
-        Ok(Self {
-            id,
+impl QuestionWorkflow {
+    pub(crate) fn for_exchange(exchange: &Exchange, task: Option<&Task>) -> Self {
+        Self::Exchange(ExchangeContinuationSelection {
+            id: exchange.id.clone().into(),
             task: task.map(|task| TaskSelection::capture(task).0),
             completed_turn: TaskTurnId {
                 exchange_ordinal: exchange.ordinal,
@@ -69,21 +67,25 @@ impl ExchangeContinuationAuthority for ExchangeContinuationSelection {
             state: exchange.state(),
         })
     }
+}
 
-    /// Reject changed exchange or task authority before reserving or dispatching continuation.
-    fn validate(&self, exchange: &Exchange, task: Option<&Task>) -> Result<(), TaskCommandFailure> {
-        if self.id.as_str() != exchange.id
-            || self.state != exchange.state()
-            || self.completed_turn.exchange_ordinal != exchange.ordinal
-            || self.completed_turn.turn_ordinal != exchange.turn.len()
-        {
-            return Err(TaskCommandFailure::Changed);
-        }
-        match &self.task {
-            Some(selected) => TaskSelection::validate_selected(selected, task),
-            None if task.is_none() => Ok(()),
-            None => Err(TaskCommandFailure::Changed),
-        }
+/// Reject a continuation if the exchange has advanced or its task has changed.
+pub(crate) fn validate_question_exchange(
+    selected: &ExchangeContinuationSelection,
+    exchange: &Exchange,
+    task: Option<&Task>,
+) -> Result<(), TaskCommandError> {
+    if selected.id.as_str() != exchange.id
+        || selected.state != exchange.state()
+        || selected.completed_turn.exchange_ordinal != exchange.ordinal
+        || selected.completed_turn.turn_ordinal != exchange.turn.len()
+    {
+        return Err(TaskCommandError::Changed);
+    }
+    match &selected.task {
+        Some(selected) => TaskSelection::validate_selected(selected, task),
+        None if task.is_none() => Ok(()),
+        None => Err(TaskCommandError::Changed),
     }
 }
 

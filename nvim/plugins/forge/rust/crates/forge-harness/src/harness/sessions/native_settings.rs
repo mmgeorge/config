@@ -1,9 +1,9 @@
-//! Decode settings intent and observe the exchange owner's finite command completion.
+//! Decode settings changes and await the session's result.
 
 use super::*;
 use crate::protocol::configuration::{ConfigurationAction, ConfigurationReceipt, ConfigureSession};
 use crate::session::command::{
-    Command, CommandId, CommandRequest, ConfigurationChange, InputControl,
+    Command, CommandId, CommandRequest, ConfigurationChange,
     SessionConfigurationPatch,
 };
 use serde::Deserialize;
@@ -42,13 +42,12 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
     Ok(CommandRequest {
         id,
         command: Command::ConfigureSession(ConfigurationChange::Settings(Box::new(patch))),
-        input_control: InputControl::AtExecution,
     })
 }
 
 /// Submit one settings command; its caller never owns collection or the replacement response.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     messages: &MessageSender,
 ) -> Result<()> {
@@ -60,7 +59,7 @@ pub(super) async fn apply(
             for setting in fields.keys().filter(|key| *key != "operation_id") {
                 tracing::trace!(
                     event_name = "session.configure",
-                    session_id = controller.observer.session_id(),
+                    session_id = handle.services.observer.session_id(),
                     request_id = request.id,
                     command_id = id.as_str(),
                     setting = setting.as_str(),
@@ -68,7 +67,7 @@ pub(super) async fn apply(
             }
         }
     }
-    let result = controller.execute_command(command, messages).await;
+    let result = handle.execute_command(command, messages).await;
     let response =
         ConfigurationReceipt::response(request, id, ConfigurationAction::Configure, result)?;
     messages.send_control_response(response).await?;

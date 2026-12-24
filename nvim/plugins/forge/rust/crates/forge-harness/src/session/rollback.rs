@@ -96,9 +96,9 @@ pub(crate) fn rewind_target(
     exchanges: &[Exchange],
     first_removed: usize,
     provider: &RewindProvider<'_>,
-) -> Result<Option<Option<String>>, RollbackFailure> {
-    if !provider.capability.native_conversation_rewind {
-        return Err(RollbackFailure::Unsupported {
+) -> Result<Option<Option<String>>, RollbackError> {
+    if !provider.capability.native_thread_rewind {
+        return Err(RollbackError::Unsupported {
             reason: format!(
                 "Conversation rollback is unsupported: {} cannot rewind its conversation",
                 provider.label
@@ -115,13 +115,13 @@ pub(crate) fn rewind_target(
     };
     match NativeBoundary::after(retained()) {
         NativeBoundary::Checkpoint(_)
-            if provider.capability.conversation_rewind_stops_at_compaction
+            if provider.capability.thread_rewind_stops_at_compaction
                 && retained()
                     .rev()
                     .find(|exchange| exchange.native_checkpoint().is_some())
                     .is_some_and(|kept| compacted_after(exchanges, kept, provider)) =>
         {
-            Err(RollbackFailure::Unsupported {
+            Err(RollbackError::Unsupported {
                 reason: format!(
                     "Conversation rollback is unsupported here: {} cannot rewind to before its context was compacted",
                     provider.label
@@ -129,13 +129,13 @@ pub(crate) fn rewind_target(
             })
         }
         NativeBoundary::Checkpoint(checkpoint) => Ok(Some(Some(checkpoint))),
-        NativeBoundary::Unrecorded { ordinal } => Err(RollbackFailure::Unsupported {
+        NativeBoundary::Unrecorded { ordinal } => Err(RollbackError::Unsupported {
             reason: format!(
                 "Conversation rollback is unsupported here: interaction {ordinal} has no recorded provider checkpoint"
             ),
         }),
-        NativeBoundary::Empty if provider.capability.conversation_rewind_requires_checkpoint => {
-            Err(RollbackFailure::Unsupported {
+        NativeBoundary::Empty if provider.capability.thread_rewind_requires_checkpoint => {
+            Err(RollbackError::Unsupported {
                 reason: format!(
                     "Conversation rollback is unsupported here: {} can rewind only to the end of an earlier interaction",
                     provider.label
@@ -173,7 +173,7 @@ fn compacted_after_time(
     checkpoint_recorded_at_ms: i64,
     provider: &RewindProvider<'_>,
 ) -> bool {
-    let root_thread = crate::session::provider::ThreadOwner::root(&kept.session_id)
+    let root_thread = crate::session::provider::ThreadIdentity::root(&kept.session_id)
         .thread_id()
         .to_string();
     let compacted_in_exchange = exchanges.iter().any(|exchange| {
@@ -256,7 +256,7 @@ pub(crate) struct ExchangeRollbackReview {
     /// first line. An execution start follows an accepted plan, which no command recreates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_command: Option<String>,
-    /// Whether the exchange is parked: its state stays `running` in history while a paused task
+    /// Whether the exchange is waiting: its state stays `running` in history while a paused task
     /// holds it open with no turn running, so the list names it paused instead.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) paused: bool,
@@ -330,7 +330,7 @@ fn task_command(
     }
 }
 
-/// Select a checkpoint and the history observed by the caller.
+/// Select a checkpoint from the history shown to the caller.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct RollbackSelection {
     pub(crate) exchange_id: String,
@@ -339,7 +339,7 @@ pub(crate) struct RollbackSelection {
     pub(super) history_digest: Option<String>,
 }
 impl RollbackSelection {
-    /// Create caller selection whose complete history authority is captured at admission.
+    /// Select the start of the rollback and the latest exchange shown by the editor.
     pub(crate) fn new(exchange_id: String, latest_exchange_id: String) -> Self {
         Self {
             exchange_id,
@@ -347,12 +347,12 @@ impl RollbackSelection {
             history_digest: None,
         }
     }
-    /// Bind the caller selection to one observed history snapshot.
-    pub(crate) fn capture_history(
-        &mut self,
+    /// Get the digest of the selected history and reject changes after admission.
+    pub(super) fn checked_history_digest(
+        &self,
         history: &[crate::session::Exchange],
-    ) -> Result<(), RollbackFailure> {
-        let authority: Vec<_> = history
+    ) -> Result<String, RollbackError> {
+        let checkpoints: Vec<_> = history
             .iter()
             .map(|exchange| {
                 (
@@ -362,16 +362,15 @@ impl RollbackSelection {
                 )
             })
             .collect();
-        let observed = digest(&authority)?;
+        let current = digest(&checkpoints)?;
         if self
             .history_digest
             .as_ref()
-            .is_some_and(|expected| expected != &observed)
+            .is_some_and(|expected| expected != &current)
         {
-            return Err(RollbackFailure::StaleAuthority);
+            return Err(RollbackError::SelectionChanged);
         }
-        self.history_digest = Some(observed);
-        Ok(())
+        Ok(current)
     }
 }
 /// Bind application to an exact retained preview.
@@ -383,13 +382,14 @@ pub(crate) enum PreparedRollbackToken {
         digest: String,
         recovery: Option<RestoreRevision>,
     },
-    Conversation {
+    #[serde(rename = "conversation")]
+    Thread {
         selection: RollbackSelection,
     },
 }
 impl PreparedRollbackToken {
     /// Capture all preview contents.
-    pub(crate) fn capture(preview: &RestorePreview) -> Result<Self, RollbackFailure> {
+    pub(crate) fn capture(preview: &RestorePreview) -> Result<Self, RollbackError> {
         Ok(Self::Workspace {
             preview_id: preview.id.clone(),
             digest: digest(preview)?,
@@ -397,15 +397,15 @@ impl PreparedRollbackToken {
         })
     }
     /// Reject replacement after admission.
-    pub(crate) fn validate(&self, preview: &RestorePreview) -> Result<(), RollbackFailure> {
+    pub(crate) fn validate(&self, preview: &RestorePreview) -> Result<(), RollbackError> {
         match self {
             Self::Workspace {
                 preview_id,
                 digest: expected,
                 ..
             } if preview_id == &preview.id && expected == &digest(preview)? => Ok(()),
-            Self::Workspace { .. } | Self::Conversation { .. } => {
-                Err(RollbackFailure::StaleAuthority)
+            Self::Workspace { .. } | Self::Thread { .. } => {
+                Err(RollbackError::SelectionChanged)
             }
         }
     }
@@ -418,21 +418,21 @@ pub(crate) struct RestoreRevision {
 }
 impl RestoreRevision {
     /// Capture progress without authorizing new restoration.
-    pub(crate) fn capture(journal: &RestoreJournal) -> Result<Self, RollbackFailure> {
+    pub(crate) fn capture(journal: &RestoreJournal) -> Result<Self, RollbackError> {
         Ok(Self {
             preview_id: journal.preview.id.clone(),
             digest: digest(journal)?,
         })
     }
-    /// Reject changed progress or file authority.
-    pub(crate) fn validate(&self, journal: &RestoreJournal) -> Result<(), RollbackFailure> {
+    /// Reject a different journal or progress version.
+    pub(crate) fn validate(&self, journal: &RestoreJournal) -> Result<(), RollbackError> {
         if self.preview_id != journal.preview.id || self.digest != digest(journal)? {
-            return Err(RollbackFailure::StaleAuthority);
+            return Err(RollbackError::SelectionChanged);
         }
         Ok(())
     }
 }
-/// Separate preparation from authorized restoration.
+/// Select a preview, a rollback, or a recovery action.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", content = "selection", rename_all = "snake_case")]
 pub(crate) enum RollbackCommand {
@@ -454,7 +454,7 @@ impl RollbackCommand {
     /// Identify commands requiring execution collection.
     ///
     /// A files preview compares the workspace with the retained history's closing checkpoint, which
-    /// a running or paused exchange has not written yet, so preparation collects active execution
+    /// a running or paused exchange has not written yet, so previewing collects active execution
     /// first, as applying does. Undoing a restore reads only its own journal.
     pub(crate) fn requires_collection(&self) -> bool {
         matches!(
@@ -463,7 +463,7 @@ impl RollbackCommand {
         )
     }
 }
-/// Preserve preparation and restoration postconditions.
+/// Report the available preview or a successful restore.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub(crate) enum RollbackOutcome {
@@ -476,17 +476,19 @@ pub(crate) enum RollbackOutcome {
 }
 /// Preserve recovery decisions independently of display text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
-pub enum RollbackFailure {
-    #[error("rollback authority changed; prepare again")]
-    StaleAuthority,
+pub enum RollbackError {
+    #[error("rollback selection changed. Review the latest history and try again")]
+    #[serde(rename = "StaleAuthority")]
+    SelectionChanged,
     #[error("restore journal is missing")]
     JournalMissing,
-    #[error("rollback authority could not be read or encoded")]
-    AuthorityUnavailable,
-    #[error("rollback preparation failed")]
+    #[error("could not read or encode the rollback selection")]
+    #[serde(rename = "AuthorityUnavailable")]
+    SelectionUnavailable,
+    #[error("could not preview rollback")]
     #[serde(rename = "PreparationFailed")]
     PreviewUnavailable,
-    /// Preserve the phase and diagnostic of a failed preparation step.
+    /// Report which operation failed to build the restore preview.
     #[error("rollback preparation failed while {operation}: {cause}")]
     #[serde(rename = "PreparationStepFailed")]
     PreviewStepFailed { operation: String, cause: String },
@@ -504,7 +506,8 @@ pub enum RollbackFailure {
     #[error(
         "the files were restored, but the conversation was not rolled back ({cause}); open /undo and choose Continue interrupted restore to retry the conversation, or Restore pre-restore files to return the files to their state before the rollback"
     )]
-    ConversationNotRewound { cause: String },
+    #[serde(rename = "ConversationNotRewound")]
+    ThreadNotRewound { cause: String },
     /// The provider cannot rewind this conversation, so nothing changed.
     #[error("{reason}")]
     Unsupported { reason: String },
@@ -513,26 +516,26 @@ pub enum RollbackFailure {
     RewindFailed { cause: String },
 }
 
-impl From<RollbackFailure> for crate::error::HarnessError {
-    fn from(error: RollbackFailure) -> Self {
+impl From<RollbackError> for crate::error::HarnessError {
+    fn from(error: RollbackError) -> Self {
         Self::External(Box::new(error))
     }
 }
 
-impl RollbackFailure {
+impl RollbackError {
     /// Get a stable transport failure code.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::StaleAuthority => "rollback_stale_authority",
+            Self::SelectionChanged => "rollback_stale_authority",
             Self::JournalMissing => "restore_journal_missing",
-            Self::AuthorityUnavailable => "rollback_authority_unavailable",
+            Self::SelectionUnavailable => "rollback_authority_unavailable",
             Self::PreviewUnavailable | Self::PreviewStepFailed { .. } => {
                 "rollback_preparation_failed"
             }
             Self::MissingClosingCheckpoint { .. } => "rollback_missing_closing_checkpoint",
             Self::RecoveryRequired
             | Self::RestoreIncomplete { .. }
-            | Self::ConversationNotRewound { .. } => "restore_recovery_required",
+            | Self::ThreadNotRewound { .. } => "restore_recovery_required",
             Self::Unsupported { .. } => "rollback_unsupported",
             Self::RewindFailed { .. } => "rollback_rewind_failed",
         }
@@ -540,21 +543,21 @@ impl RollbackFailure {
 }
 
 /// Require a saved closing checkpoint for each current exchange with a workspace baseline.
-pub(crate) fn require_workspace_checkpoints(exchanges: &[Exchange]) -> Result<(), RollbackFailure> {
+pub(crate) fn require_workspace_checkpoints(exchanges: &[Exchange]) -> Result<(), RollbackError> {
     if let Some(exchange) = exchanges.iter().find(|exchange| {
         exchange.disposition() == HistoryDisposition::Current
             && exchange.checkpoint_before.is_some()
             && exchange.checkpoint_after.is_none()
     }) {
-        return Err(RollbackFailure::MissingClosingCheckpoint {
+        return Err(RollbackError::MissingClosingCheckpoint {
             exchange_id: exchange.id.clone(),
         });
     }
     Ok(())
 }
-/// Fingerprint every retained authority field.
-fn digest(value: &impl Serialize) -> Result<String, RollbackFailure> {
-    forge_plan::digest_serialized(value).map_err(|_| RollbackFailure::AuthorityUnavailable)
+/// Fingerprint the selected record.
+fn digest(value: &impl Serialize) -> Result<String, RollbackError> {
+    forge_plan::digest_serialized(value).map_err(|_| RollbackError::SelectionUnavailable)
 }
 
 #[cfg(test)]
@@ -582,7 +585,7 @@ mod tests {
             compacted.observe_compaction(
                 crate::session::provider::Compaction {
                     id: "mid-turn".into(),
-                    thread_id: crate::session::provider::ThreadOwner::root("session")
+                    thread_id: crate::session::provider::ThreadIdentity::root("session")
                         .thread_id()
                         .to_string(),
                     state: crate::session::provider::CompactionState::Completed,
@@ -603,9 +606,9 @@ mod tests {
         let exchanges = fixture();
         let capability = crate::session::provider::ProviderCapability {
             native_fork: true,
-            native_conversation_rewind: true,
-            conversation_rewind_requires_checkpoint: true,
-            conversation_rewind_stops_at_compaction: true,
+            native_thread_rewind: true,
+            thread_rewind_requires_checkpoint: true,
+            thread_rewind_stops_at_compaction: true,
             ..Default::default()
         };
         let provider = RewindProvider {
@@ -642,7 +645,7 @@ mod tests {
 
         // A provider that rewinds across a compaction offers every target after the first.
         let crosses = crate::session::provider::ProviderCapability {
-            conversation_rewind_stops_at_compaction: false,
+            thread_rewind_stops_at_compaction: false,
             ..capability.clone()
         };
         let crosses = RewindProvider {

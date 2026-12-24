@@ -1,12 +1,12 @@
 use super::*;
-use forge_history::exchange::current as admission;
+use forge_history::exchange::current;
 
-impl SqliteStore {
+impl HistoryStore {
     pub(crate) fn follow_up_check_setup(
         &self,
         session_id: &str,
     ) -> Result<Option<(forge_exchange::checks::CheckSetupState, i64)>> {
-        Ok(admission::follow_up_check_setup(
+        Ok(current::follow_up_check_setup(
             &self.connection,
             session_id,
         )?)
@@ -14,13 +14,19 @@ impl SqliteStore {
 
     /// Check automatic naming eligibility without loading root content or output.
     pub(crate) fn has_current_root_exchange(&self, session_id: &str) -> Result<bool> {
-        admission::has_current_root_exchange(&self.connection, session_id)
+        current::has_current_root_exchange(&self.connection, session_id)
+            .map_err(crate::HarnessError::from)
+    }
+
+    /// Read the latest visible exchange ID in this session's history order.
+    pub(crate) fn latest_exchange_id(&self, session_id: &str) -> Result<Option<String>> {
+        current::latest_exchange_id(&self.connection, session_id)
             .map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
         let read = || {
-            let id = admission::latest_exchange_id(&self.connection, session_id)?;
+            let id = self.latest_exchange_id(session_id)?;
             match id {
                 Some(id) => self.load_exchange(&id),
                 None => Ok(None),

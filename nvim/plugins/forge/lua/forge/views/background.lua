@@ -1,15 +1,15 @@
 local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = { views = {} }
-local generation = require("forge.integrations.generation")
+local text_generation = require("forge.integrations.text_generation")
 local notifications = require("forge.infra.notifications")
 
---- Open a provider-free inspection view of a durable Background conversation.
+--- Open a provider-free inspection view of a saved Background session.
 ---@param session_id? string
 ---@param workspace? string
 function M.open(session_id, workspace)
   workspace = workspace or vim.fn.getcwd()
-  generation.config(function(generation, failure)
+  text_generation.load_config(function(generation, failure)
     if not generation then notifications.error(failure or "Background configuration unavailable", "Background timeline") return end
     local function request(extra, callback)
       rpc.background_session_document(vim.tbl_extend("force", {
@@ -46,7 +46,7 @@ function M.open(session_id, workspace)
         if timer then timer:stop() timer:close() timer = nil end
         if owner then owner.close() owner = nil end
       end
-      require("forge.views.harness.presentation").open({
+      require("forge.views.harness.transcript_view").open({
         read_only = true, session_id = session_id, transcript_buffer = buffer, transcript_window = window, composer_buffer = composer,
         is_alive = alive, notice = notice,
         request = function(params, callback)
@@ -55,9 +55,9 @@ function M.open(session_id, workspace)
             callback(result and result.result, failure)
           end)
         end,
-      }, function(presentation, failure)
+      }, function(transcript_view, failure)
         if failure then close() notice(failure) return end
-        owner = presentation
+        owner = transcript_view
         if not timer then return end
         timer:start(750, 750, vim.schedule_wrap(function()
           if alive() and owner and vim.api.nvim_get_current_tabpage() == vim.api.nvim_win_get_tabpage(window) then owner.sync() end

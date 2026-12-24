@@ -58,8 +58,9 @@ pub struct NativeCompactionContext {
     pub token_limit: Option<u64>,
     /// Retained message count.
     pub messages_length: Option<u64>,
-    /// Tokens belonging to conversation messages.
-    pub conversation_tokens: Option<u64>,
+    /// Tokens belonging to thread messages.
+    #[serde(rename = "conversationTokens")]
+    pub message_tokens: Option<u64>,
     /// Tokens belonging to system instructions.
     pub system_tokens: Option<u64>,
     /// Tokens belonging to tool definitions.
@@ -90,9 +91,9 @@ pub struct NativeCompactionResult {
     pub summary_content: Option<String>,
     /// Failure details supplied by the provider.
     pub error: Option<String>,
-    /// Conversation tokens before context replacement.
+    /// Message tokens before context replacement.
     pub pre_compaction_tokens: Option<u64>,
-    /// Conversation tokens after context replacement.
+    /// Message tokens after context replacement.
     pub post_compaction_tokens: Option<u64>,
     /// Tokens removed by context replacement.
     pub tokens_removed: Option<u64>,
@@ -108,8 +109,9 @@ pub struct NativeCompactionResult {
     pub compaction_tokens_used: Option<NativeCompactionUsage>,
     /// Provider-reported context composition after manual compaction.
     pub context_window: Option<NativeCompactionContext>,
-    /// Conversation tokens after automatic compaction.
-    pub conversation_tokens: Option<u64>,
+    /// Message tokens after automatic compaction.
+    #[serde(rename = "conversationTokens")]
+    pub message_tokens: Option<u64>,
     /// System instruction tokens after automatic compaction.
     pub system_tokens: Option<u64>,
     /// Tool definition tokens after automatic compaction.
@@ -145,7 +147,7 @@ impl From<NativeCompactionContext> for forge_provider_api::compaction::Compactio
             current_tokens,
             token_limit,
             messages_length,
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
         } = native;
@@ -153,7 +155,7 @@ impl From<NativeCompactionContext> for forge_provider_api::compaction::Compactio
             current_tokens,
             token_limit,
             messages_length,
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
         }
@@ -182,22 +184,22 @@ impl From<NativeCompactionResult> for forge_provider_api::compaction::Compaction
             checkpoint_path: _,
             compaction_tokens_used,
             context_window,
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
         } = native;
         let normalized_error = (error.is_some() || status_code.is_some_and(|status| status >= 400))
             .then(|| {
-                forge_provider_api::ProviderFailure::new(
+                forge_provider_api::ProviderOperationError::new(
                     forge_provider_api::ProviderOperation::ThreadCompact,
                     match status_code {
-                        Some(401) => forge_provider_api::ProviderFailureKind::Authentication,
-                        Some(403) => forge_provider_api::ProviderFailureKind::Authorization,
-                        Some(408 | 504) => forge_provider_api::ProviderFailureKind::Timeout,
-                        Some(429) => forge_provider_api::ProviderFailureKind::RateLimited,
-                        Some(400 | 422) => forge_provider_api::ProviderFailureKind::Rejected,
-                        Some(500 | 502 | 503) => forge_provider_api::ProviderFailureKind::Transport,
-                        _ => forge_provider_api::ProviderFailureKind::Unknown,
+                        Some(401) => forge_provider_api::ProviderErrorKind::Authentication,
+                        Some(403) => forge_provider_api::ProviderErrorKind::Authorization,
+                        Some(408 | 504) => forge_provider_api::ProviderErrorKind::Timeout,
+                        Some(429) => forge_provider_api::ProviderErrorKind::RateLimited,
+                        Some(400 | 422) => forge_provider_api::ProviderErrorKind::Rejected,
+                        Some(500 | 502 | 503) => forge_provider_api::ProviderErrorKind::Transport,
+                        _ => forge_provider_api::ProviderErrorKind::Unknown,
                     },
                 )
                 .at_phase(
@@ -220,7 +222,7 @@ impl From<NativeCompactionResult> for forge_provider_api::compaction::Compaction
             messages_removed,
             compaction_tokens_used: compaction_tokens_used.map(Into::into),
             context_window: context_window.map(Into::into),
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
             provider_explanation: None,

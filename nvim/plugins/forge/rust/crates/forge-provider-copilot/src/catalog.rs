@@ -1,5 +1,43 @@
+use copilot_sdk::rpc::Skill;
+use copilot_sdk::session_events::SkillSource;
+use forge_provider_api::catalog::{ResourceScope, SkillDefinition};
 use forge_provider_api::{ProviderContextWindow, ProviderModel};
 use copilot_sdk::Model;
+
+/// Map native discovery and live skill rows into the shared catalog.
+pub(super) fn skill_definition(skill: Skill) -> SkillDefinition {
+    SkillDefinition {
+        scope: match skill.source {
+            SkillSource::Project => Some(ResourceScope::Workspace),
+            SkillSource::PersonalCopilot | SkillSource::PersonalAgents => {
+                Some(ResourceScope::Global)
+            }
+            _ => None,
+        },
+        resource_id: None,
+        name: skill.name,
+        description: skill.description,
+        enabled: skill.enabled,
+        user_invocable: skill.user_invocable,
+        path: skill.path,
+        source: Some(
+            match skill.source {
+                SkillSource::Project => "project",
+                SkillSource::Inherited => "inherited",
+                SkillSource::PersonalCopilot => "personal-copilot",
+                SkillSource::PersonalAgents => "personal-agents",
+                SkillSource::Plugin => "plugin",
+                SkillSource::Custom => "custom",
+                SkillSource::Builtin => "builtin",
+                SkillSource::Sdk => "sdk",
+                SkillSource::Mcp => "mcp",
+                SkillSource::Unknown => "Unknown",
+            }
+            .to_owned(),
+        ),
+        argument_hint: skill.argument_hint,
+    }
+}
 
 /// Normalize a native model with tier-specific context sizes when available.
 pub fn model_descriptor(model: Model) -> ProviderModel {

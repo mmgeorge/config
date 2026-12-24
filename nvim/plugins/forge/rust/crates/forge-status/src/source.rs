@@ -1,22 +1,140 @@
 use forge_diff::source::DocumentPair;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Result, ensure};
 use forge_diff::body::BodyKind;
 use forge_git::{
-    content::{ContentSource, SourceUnavailable, WorktreeConversion, acquire_source},
+    content::{ContentSource, SourceUnavailableError, WorktreeConversion, acquire_source},
     repository::RepositoryState,
     snapshot::{ChangeKind, ObjectState, PathRecord, PathState},
     store::RepositoryStore,
 };
-use forge_syntax::syntax::SyntaxLanguage;
+use forge_diff_view::blocks::optional_syntax_pair;
+use forge_syntax::{
+    syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage},
+    workers::WorkPriority,
+};
 
-use crate::StatusSection;
+use crate::{StatusSection, StatusService, mutation::IndexPreview};
+
+/// Text analysis and syntax, or the summary of an unsupported diff body.
+pub(crate) enum LoadedBody {
+    Text(
+        forge_diff::cache::AnalysisHandle,
+        Option<HighlightedSource>,
+        Option<HighlightedSource>,
+        Option<String>,
+    ),
+    Summary(String),
+}
 
 struct SourceSelection {
     old: Option<ContentSource>,
     new: Option<ContentSource>,
     kind: BodyKind,
+}
+
+/// Load a file comparison from the captured sources and attach any available syntax.
+pub(crate) async fn load_body(
+    service: &StatusService,
+    repository: &Arc<RepositoryState>,
+    record: &PathRecord,
+    section: StatusSection,
+    prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
+    preview: Option<&IndexPreview>,
+) -> Result<LoadedBody> {
+    let generation = repository.generation();
+    let content =
+        load_content(&service.store, repository, record, section, prepared, preview).await?;
+    let source = match content {
+        forge_diff::body::DiffContent::Text(source) => source,
+        forge_diff::body::DiffContent::Binary { before, after } => {
+            return Ok(LoadedBody::Summary(
+                forge_diff_view::file_header::binary_summary(Some((before, after))),
+            ));
+        }
+        forge_diff::body::DiffContent::MissingPayload { before, after } => {
+            return Err(forge_git::content::SourceUnavailableError(format!(
+                "LFS content not downloaded: {}",
+                forge_diff_view::file_header::size_change(before, after)
+            ))
+            .into());
+        }
+    };
+    let (old_syntax, new_syntax, diagnostic) = source_syntax(&service.syntax, record, &source).await;
+    let analysis = source
+        .prepare(&service.diff, [old_syntax.as_ref(), new_syntax.as_ref()])
+        .analyze_one(WorkPriority::Visible)
+        .await
+        .map_err(|error| crate::StatusError::external("compare Status sources", error))?;
+    ensure!(
+        preview.is_some() || generation == repository.generation(),
+        "status body source generation changed"
+    );
+    Ok(LoadedBody::Text(
+        analysis, old_syntax, new_syntax, diagnostic,
+    ))
+}
+
+/// Load binary, text, or missing-payload content for the current index or its preview.
+pub(crate) async fn load_content(
+    store: &RepositoryStore,
+    repository: &Arc<RepositoryState>,
+    record: &PathRecord,
+    section: StatusSection,
+    prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
+    preview: Option<&IndexPreview>,
+) -> Result<forge_diff::body::DiffContent> {
+    if preview.is_some()
+        && !repository
+            .lfs_paths(store, record.source_paths().cloned().collect())
+            .await?
+            .value
+            .is_empty()
+    {
+        return Err(forge_git::content::SourceUnavailableError(
+            "LFS content awaits index settlement".into(),
+        )
+        .into());
+    }
+    if let Some(preview) = preview {
+        Ok(forge_diff::body::DiffContent::Text(
+            preview.sources(store, repository, section).await?,
+        ))
+    } else {
+        body_sources(store, repository, record, section, prepared).await
+    }
+}
+
+/// Load highlights for the comparison sides and capture parser diagnostics.
+pub(crate) async fn source_syntax(
+    syntax: &Arc<SourceAnalysis>,
+    record: &PathRecord,
+    source: &DocumentPair<forge_syntax::source::SourceVersion>,
+) -> (
+    Option<HighlightedSource>,
+    Option<HighlightedSource>,
+    Option<String>,
+) {
+    let Some(language) = diff_language(&record.path, source) else {
+        return (None, None, None);
+    };
+    optional_syntax_pair(
+        syntax,
+        ParseRequest {
+            source: source.old().clone(),
+            language,
+            priority: WorkPriority::Visible,
+            deadline: None,
+        },
+        ParseRequest {
+            source: source.new_side().clone(),
+            language,
+            priority: WorkPriority::Visible,
+            deadline: None,
+        },
+    )
+    .await
 }
 
 fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelection> {
@@ -50,7 +168,7 @@ fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelect
             BodyKind::Added,
         ),
         _ => {
-            return Err(SourceUnavailable(
+            return Err(SourceUnavailableError(
                 "conflicted or unsupported source requires explicit index-stage selection".into(),
             )
             .into());
@@ -60,7 +178,7 @@ fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelect
 }
 
 /// Load a verified cached analysis source or acquire fresh canonical bytes.
-pub(crate) async fn body_sources(
+async fn body_sources(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
@@ -128,6 +246,14 @@ pub(crate) fn diff_language(
         return None;
     }
     SyntaxLanguage::for_path(&path.display_label())
+}
+
+/// Include the old path when a write removes the origin of a rename.
+pub(crate) fn write_paths(record: &PathRecord) -> impl Iterator<Item = forge_git::RepositoryPath> + '_ {
+    record
+        .source_paths()
+        .filter(move |path| record.affects(path))
+        .cloned()
 }
 
 /// Reject selected stash transfers that touch an LFS path.

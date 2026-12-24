@@ -1,25 +1,27 @@
 //! Apply native configuration through owner-controlled validation, collection, and replacement scheduling.
 
 use super::command::{
-    Command, CommandFailure, CommandOutcome, ConfigurationChange, ConfigurationOutcome,
+    Command, CommandError, CommandOutcome, ConfigurationChange, ConfigurationOutcome,
     ContextCompactionOutcome, InputId, InvocationDisposition, PermissionChange,
 };
 use super::compaction::{CompactionEvent, CompactionProgress, ContextCompactionRun};
-use super::failure::OperationFailure;
-use super::queue::QueuedCommand;
-use super::services::{ExecutionServices, GenerationGuard};
+use super::failure::OperationError;
+use super::command_queue::QueuedCommand;
+use super::provider::ProviderReadGuard;
+use super::services::SessionServices;
 use super::settings::{SettingsEvent, SettingsProgress, SettingsRun};
-use super::transition::{
-    ExchangeStop, RetainedTransition, StopIntent, TransitionEvent, TransitionFailure,
-    TransitionOutcome, TransitionProgress, TurnStatus,
+use super::exchange_stop::{
+    ExchangeStop, StoppedWork, StopIntent, StopEvent, StopError,
+    StopOutcome, StopProgress, TurnStatus,
 };
 use crate::session::provider::ExchangeId;
-use crate::session::receipts::ExecutionPermit;
-use crate::session::state::{
-    SessionState, TurnTransaction,
-    publication::{SessionUpdate, SessionUpdateStream},
+use crate::session::provider_slot::ProviderPermit;
+use crate::session::{
+    Session, ForegroundTurn,
+    updates::{SessionUpdate, SessionUpdateStream},
 };
 use forge_protocol::message::SessionEvent;
+use std::collections::HashSet;
 
 /// Retain one configuration command through validation, collection, commit, and replacement scheduling.
 pub(super) struct NativeCommandRun {
@@ -27,7 +29,7 @@ pub(super) struct NativeCommandRun {
     pub(super) command: QueuedCommand,
     /// A submit admitted before replacement dispatch and still preparing its draft.
     pub(super) handoff_input: Option<super::input_command::InputCommandRun>,
-    transition: Option<ExchangeStop>,
+    stop: Option<ExchangeStop>,
     write_scope_change: bool,
     /// The change applies on the existing native process, so checks keep running.
     settled_change: bool,
@@ -37,9 +39,9 @@ pub(super) struct NativeCommandRun {
     steering_replacement: Option<SteeringReplacement>,
     selected: Option<ExchangeId>,
     /// Execution policy observed when a permission change resolved, before its commit.
-    policy_baseline: Option<crate::session::state::PolicyBaseline>,
-    execution: Option<ExecutionPermit>,
-    generation: Option<GenerationGuard>,
+    policy_baseline: Option<crate::session::PolicyBaseline>,
+    provider_permit: Option<ProviderPermit>,
+    provider_guard: Option<ProviderReadGuard>,
     control: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: Option<tokio::time::Instant>,
 }
@@ -61,14 +63,14 @@ impl NativeCommandRun {
             None
         }
     }
-    /// Allow explicit Stop to supersede a transition before it applies the new setting.
+    /// Allow Stop before the session applies the new setting.
     pub(super) fn can_stop(&self) -> bool {
         (matches!(self.work, NativeWork::SteeringInterrupt { .. }) && self.handoff_input.is_none())
             || matches!(
                 self.stage,
                 NativeCommandStage::DrainingWriteScope | NativeCommandStage::Collecting
             )
-            || self.write_scope_change && self.transition.is_some()
+            || self.write_scope_change && self.stop.is_some()
     }
 
     /// Identify the last point at which an ordered submit can join the replacement turn.
@@ -82,8 +84,8 @@ impl NativeCommandRun {
         matches!(self.work, NativeWork::SteeringInterrupt { .. })
             && matches!(
                 event,
-                NativeCommandEvent::Transition(TransitionEvent::Acquired(
-                    super::transition::Acquisition::Ready(_)
+                NativeCommandEvent::Stop(StopEvent::Acquired(
+                    super::exchange_stop::Acquisition::Ready(_)
                 ))
             )
     }
@@ -95,7 +97,7 @@ impl NativeCommandRun {
     }
 
     /// Fail the committed change's replay if its foreground ended without accepting input.
-    pub(super) fn dispatch_lost(&mut self, work: uuid::Uuid) {
+    pub(super) fn command_not_started(&mut self, work: uuid::Uuid) {
         if matches!(&self.stage, NativeCommandStage::AwaitingReplay { work: expected, acceptance }
             if *expected == work && !*acceptance.borrow())
         {
@@ -105,14 +107,14 @@ impl NativeCommandRun {
     /// Transfer collection decisions to the owner-held foreground in source order.
     pub(super) fn take_collection_signal(
         &mut self,
-    ) -> Option<crate::session::state::ForegroundSignal> {
-        self.transition
+    ) -> Option<crate::session::ForegroundSignal> {
+        self.stop
             .as_mut()
             .and_then(ExchangeStop::take_collection_signal)
     }
     /// Keep new tool effects closed while this command owns native collection or replacement.
     pub(super) fn closes_tool_admission(&self) -> bool {
-        self.transition.is_some()
+        self.stop.is_some()
     }
 
     /// Keep independently owned check processes running through a provider turn restart.
@@ -124,10 +126,10 @@ impl NativeCommandRun {
             || matches!(self.work, NativeWork::SteeringInterrupt { .. })
     }
     /// Preserve an already-yielded collection result when its owner cannot certify storage.
-    pub(super) fn retain_transition_event(&mut self, event: TransitionEvent) {
-        self.transition
+    pub(super) fn retain_stop_event(&mut self, event: StopEvent) {
+        self.stop
             .as_mut()
-            .expect("native collection retains its transition")
+            .expect("the provider command is waiting for Stop")
             .retain_uncommitted(event);
     }
     /// Retire yielded acquisition handles before fallible owner checks can transfer the command to cleanup.
@@ -135,8 +137,8 @@ impl NativeCommandRun {
         if matches!(
             event,
             NativeCommandEvent::Control(_)
-                | NativeCommandEvent::Observation(_)
-                | NativeCommandEvent::Execution(_)
+                | NativeCommandEvent::ProviderRead(_)
+                | NativeCommandEvent::ProviderSlot(_)
                 | NativeCommandEvent::ReplacementAuthorized { .. }
         ) {
             self.stage = NativeCommandStage::Consumed;
@@ -148,9 +150,9 @@ impl NativeCommandRun {
         matches!(&self.work, NativeWork::Compaction(run) if run.awaiting_start())
     }
 
-    /// Acquire compatibility control before generation observation and any configuration effect.
-    pub(super) fn start(command: QueuedCommand, services: &ExecutionServices) -> Self {
-        let (work, native_authority) = match &command.record.request.command {
+    /// Acquire exclusive control before locking the provider for settings changes.
+    pub(super) fn start(command: QueuedCommand, services: &SessionServices) -> Self {
+        let (work, requires_control) = match &command.request.command {
             Command::CancelExchange(request) if !request.steering.is_empty() => (
                 NativeWork::SteeringInterrupt {
                     inputs: request.steering.clone(),
@@ -159,11 +161,11 @@ impl NativeCommandRun {
             ),
             Command::ConfigureSession(ConfigurationChange::Settings(patch)) => (
                 NativeWork::Settings(Box::new(SettingsRun::new(
-                    command.record.request.id.clone(),
+                    command.request.id.clone(),
                     patch.as_ref().clone(),
                     command.admitted_at,
                 ))),
-                patch.requires_native_authority(),
+                patch.requires_provider_control(),
             ),
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::ExecutionPolicy { .. },
@@ -182,32 +184,29 @@ impl NativeCommandRun {
             | Command::Rollback(_)
             | Command::Task(_)
             | Command::CancelExchange(_)
-            | Command::Input(_) => unreachable!(
+            | Command::Input { .. } => unreachable!(
                 "native lifecycle owns only settings, execution policy, and compaction"
             ),
         };
         let stage = if matches!(work, NativeWork::SteeringInterrupt { .. }) {
-            let provider = services.provider.clone();
-            NativeCommandStage::AcquiringObservation(tokio::spawn(async move {
-                Ok(GenerationGuard::observe(&provider).await)
-            }))
-        } else if native_authority {
+            NativeCommandStage::ReadingProvider(services.provider.start_read())
+        } else if requires_control {
             let control = services.control.clone();
             NativeCommandStage::AcquiringControl(tokio::spawn(async move {
                 control
                     .acquire_owned()
                     .await
-                    .map_err(|_| CommandFailure::OwnershipUnavailable)
+                    .map_err(|_| CommandError::ProviderBusy)
             }))
         } else {
             NativeCommandStage::Work
         };
-        let deadline = matches!(command.record.request.command, Command::ConfigureSession(_))
+        let deadline = matches!(command.request.command, Command::ConfigureSession(_))
             .then_some(command.admitted_at + std::time::Duration::from_secs(30));
         Self {
             command,
             handoff_input: None,
-            transition: None,
+            stop: None,
             write_scope_change: false,
             settled_change: false,
             write_drain: None,
@@ -216,8 +215,8 @@ impl NativeCommandRun {
             steering_replacement: None,
             selected: None,
             policy_baseline: None,
-            execution: None,
-            generation: None,
+            provider_permit: None,
+            provider_guard: None,
             control: None,
             deadline,
         }
@@ -246,11 +245,10 @@ impl NativeCommandRun {
         match &mut self.stage {
             NativeCommandStage::AcquiringControl(task) => NativeCommandEvent::Control(
                 task.await
-                    .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
+                    .unwrap_or(Err(CommandError::ProviderBusy)),
             ),
-            NativeCommandStage::AcquiringObservation(task) => NativeCommandEvent::Observation(
-                task.await
-                    .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
+            NativeCommandStage::ReadingProvider(task) => NativeCommandEvent::ProviderRead(
+                task.await.map_err(|_| CommandError::ProviderBusy),
             ),
             NativeCommandStage::Work => match &mut self.work {
                 NativeWork::Settings(run) => NativeCommandEvent::Settings(run.next().await),
@@ -261,10 +259,10 @@ impl NativeCommandRun {
                     unreachable!("permission intent resolves before its native work stage")
                 }
             },
-            NativeCommandStage::Collecting => NativeCommandEvent::Transition(
-                self.transition
+            NativeCommandStage::Collecting => NativeCommandEvent::Stop(
+                self.stop
                     .as_mut()
-                    .expect("collection retains its transition")
+                    .expect("the provider command is waiting for Stop")
                     .next(foreground.clone())
                     .await,
             ),
@@ -276,9 +274,9 @@ impl NativeCommandRun {
                 };
                 NativeCommandEvent::WriteScopeDrained(result)
             }
-            NativeCommandStage::AcquiringExecution(task) => NativeCommandEvent::Execution(
+            NativeCommandStage::AcquiringProviderSlot(task) => NativeCommandEvent::ProviderSlot(
                 task.await
-                    .unwrap_or(Err(CommandFailure::OwnershipUnavailable)),
+                    .unwrap_or(Err(CommandError::ProviderBusy)),
             ),
             NativeCommandStage::AuthorizingReplacement { task, prompt } => {
                 NativeCommandEvent::ReplacementAuthorized {
@@ -308,43 +306,39 @@ impl NativeCommandRun {
         event: NativeCommandEvent,
         foreground: TurnStatus,
         running: Option<(uuid::Uuid, &super::Exchange)>,
-        session_state: &mut SessionState,
-        services: &ExecutionServices,
-        can_commit: bool,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
+        live: &mut Session,
+        services: &SessionServices,
+        storage_available: bool,
+    ) -> Result<NativeCommandProgress, OperationError> {
         let event = match event {
-            NativeCommandEvent::Transition(event) if !can_commit => {
-                self.retain_transition_event(event);
-                return Err(OperationFailure::StorageUncommitted);
+            NativeCommandEvent::Stop(event) if !storage_available => {
+                self.retain_stop_event(event);
+                return Err(OperationError::StorageUncommitted);
             }
             event => event,
         };
         self.consume_completed_worker(&event);
         match event {
             NativeCommandEvent::Deadline => {
-                if let Some(transition) = self.transition.as_mut() {
-                    transition.report_collection_timeout(session_state)?;
+                if let Some(stop) = self.stop.as_mut() {
+                    stop.report_collection_timeout(live)?;
                 }
-                Err(OperationFailure::JobDeadline)
+                Err(OperationError::JobDeadline)
             }
             NativeCommandEvent::Control(result) => {
                 self.control = Some(result.map_err(|error| {
-                    OperationFailure::Transition(TransitionFailure::Rejected(error))
+                    OperationError::Stop(StopError::Rejected(error))
                 })?);
-                // Legacy retirement acquires control before its provider write permit.
-                // Preserve that order until those writers have moved into this owner.
-                let provider = services.provider.clone();
-                self.stage = NativeCommandStage::AcquiringObservation(tokio::spawn(async move {
-                    Ok(GenerationGuard::observe(&provider).await)
-                }));
+                // Writers take these locks in the same order.
+                self.stage = NativeCommandStage::ReadingProvider(services.provider.start_read());
                 Ok(NativeCommandProgress::Waiting {
                     events: Vec::new(),
                     updates: Vec::new(),
                 })
             }
-            NativeCommandEvent::Observation(result) => {
-                self.generation = Some(result.map_err(|error| {
-                    OperationFailure::Transition(TransitionFailure::Rejected(error))
+            NativeCommandEvent::ProviderRead(result) => {
+                self.provider_guard = Some(result.map_err(|error| {
+                    OperationError::Stop(StopError::Rejected(error))
                 })?);
                 if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
                     if matches!(foreground, TurnStatus::Blocked) {
@@ -360,7 +354,7 @@ impl NativeCommandRun {
                     self.settled_change = true;
                     return self.begin_collection(
                         StopIntent::Reconfigure {
-                            checks: super::transition::CheckCollectionPolicy::Preserve,
+                            checks: super::exchange_stop::CheckCollectionPolicy::Preserve,
                         },
                         foreground,
                         services,
@@ -369,18 +363,18 @@ impl NativeCommandRun {
                 if matches!(self.work, NativeWork::Permission) {
                     let Command::ConfigureSession(ConfigurationChange::Permission(
                         PermissionChange::ExecutionPolicy { change },
-                    )) = &self.command.record.request.command
+                    )) = &self.command.request.command
                     else {
                         unreachable!(
                             "only permission intent requires execution-time settings resolution"
                         )
                     };
-                    let patch = session_state
-                        .owner_permission_patch(*change)
-                        .map_err(OperationFailure::Validation)?;
-                    self.policy_baseline = Some(session_state.owner_policy_baseline());
+                    let patch = live
+                        .permission_settings_patch(*change)
+                        .map_err(OperationError::Validation)?;
+                    self.policy_baseline = Some(live.permission_baseline());
                     self.work = NativeWork::Settings(Box::new(SettingsRun::new(
-                        self.command.record.request.id.clone(),
+                        self.command.request.id.clone(),
                         patch,
                         self.command.admitted_at,
                     )));
@@ -395,14 +389,14 @@ impl NativeCommandRun {
                 let NativeWork::Settings(settings) = &mut self.work else {
                     unreachable!("settings facts belong to the active settings work")
                 };
-                match settings.update(event, session_state, can_commit)? {
+                match settings.update(event, live, storage_available)? {
                     SettingsProgress::Waiting => Ok(NativeCommandProgress::Waiting {
                         events: Vec::new(),
                         updates: Vec::new(),
                     }),
                     SettingsProgress::Collect(checks) => {
                         self.settled_change =
-                            matches!(checks, super::transition::CheckCollectionPolicy::Preserve);
+                            matches!(checks, super::exchange_stop::CheckCollectionPolicy::Preserve);
                         self.begin_collection(
                             StopIntent::Reconfigure { checks },
                             foreground,
@@ -412,23 +406,23 @@ impl NativeCommandRun {
                     SettingsProgress::WriteScope => {
                         self.write_scope_change = true;
                         self.policy_baseline
-                            .get_or_insert_with(|| session_state.owner_policy_baseline());
+                            .get_or_insert_with(|| live.permission_baseline());
                         self.begin_write_scope(foreground, services)
                     }
                     SettingsProgress::Committed { updates } => {
-                        self.prepare_completion(session_state, updates)
+                        self.finish_settings_change(live, updates)
                     }
                 }
             }
             NativeCommandEvent::WriteScopeDrained(result) => {
-                result.map_err(OperationFailure::Domain)?;
+                result.map_err(OperationError::Domain)?;
                 self.begin_write_scope(foreground, services)
             }
             NativeCommandEvent::Compaction(event) => {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
                     unreachable!("compaction facts belong to the active compaction work")
                 };
-                match compaction.update(event, session_state, can_commit, self.selected.as_ref())? {
+                match compaction.update(event, live, storage_available, self.selected.as_ref())? {
                     CompactionProgress::Collect(checks) => self.begin_collection(
                         StopIntent::Reconfigure { checks },
                         foreground,
@@ -438,18 +432,15 @@ impl NativeCommandRun {
                         events: Vec::new(),
                         updates,
                     }),
-                    CompactionProgress::Committed { updates }
-                    | CompactionProgress::Unsuccessful { updates } => {
-                        self.prepare_completion(session_state, updates)
-                    }
+                    CompactionProgress::Settled => self.finish_settings_change(live, Vec::new()),
                 }
             }
-            NativeCommandEvent::Transition(event) => {
-                let mut observed = Vec::new();
+            NativeCommandEvent::Stop(event) => {
+                let mut pending_events = Vec::new();
                 if let NativeWork::SteeringInterrupt { inputs } = &self.work
                     && matches!(
                         &event,
-                        TransitionEvent::Acquired(super::transition::Acquisition::Ready(_))
+                        StopEvent::Acquired(super::exchange_stop::Acquisition::Ready(_))
                     )
                 {
                     let (Some((foreground_id, exchange)), TurnStatus::Running(scope)) =
@@ -459,50 +450,50 @@ impl NativeCommandRun {
                     };
                     // This acquisition task has already yielded. Retain its result on any
                     // fallible preparation so cleanup never tries to await that task twice.
-                    let (pending, events) = match session_state.pending_restart_steering(
+                    let (pending, events) = match live.pending_restart_steering(
                         scope,
                         exchange,
-                        &services.input,
+                        &services.observer.input,
                         inputs,
                     ) {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            self.retain_transition_event(event);
-                            return Err(OperationFailure::Domain(error));
+                            self.retain_stop_event(event);
+                            return Err(OperationError::Domain(error));
                         }
                     };
-                    observed = events;
+                    pending_events = events;
                     if !pending {
                         self.stage = NativeCommandStage::Ready(InvocationDisposition::COMMITTED);
                         return Ok(NativeCommandProgress::Waiting {
-                            events: observed,
+                            events: pending_events,
                             updates: Vec::new(),
                         });
                     }
-                    self.command.stop_target = Some(super::queue::CapturedTurn {
+                    self.command.stop_target = Some(super::command_queue::CapturedTurn {
                         foreground: foreground_id,
                         invocation: Some(scope.clone()),
                     });
                 }
                 match self
-                    .transition
+                    .stop
                     .as_mut()
-                    .expect("collection facts belong to the active transition")
-                    .update(event, foreground, session_state, services)?
+                    .expect("the command is stopping an exchange")
+                    .update(event, foreground, live, services)?
                 {
-                    TransitionProgress::Waiting { events, input } => {
-                        observed.extend(events);
+                    StopProgress::Waiting { events, input } => {
+                        pending_events.extend(events);
                         debug_assert!(
                             input.is_none(),
                             "internal reconfiguration does not suspend caller input"
                         );
                         Ok(NativeCommandProgress::Waiting {
-                            events: observed,
+                            events: pending_events,
                             updates: Vec::new(),
                         })
                     }
-                    TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Reconfigured { exchange },
+                    StopProgress::Finished {
+                        outcome: StopOutcome::Reconfigured { exchange },
                         events,
                     } => {
                         if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
@@ -517,21 +508,21 @@ impl NativeCommandRun {
                         } else {
                             self.selected = exchange;
                         }
-                        let execution = services.execution.clone();
+                        let slot = services.provider_slot.clone();
                         self.stage =
-                            NativeCommandStage::AcquiringExecution(tokio::spawn(async move {
-                                execution
-                                    .acquire_owned()
+                            NativeCommandStage::AcquiringProviderSlot(tokio::spawn(async move {
+                                slot
+                                    .acquire()
                                     .await
-                                    .map_err(|_| CommandFailure::OwnershipUnavailable)
+                                    .map_err(|_| CommandError::ProviderBusy)
                             }));
                         Ok(NativeCommandProgress::Waiting {
                             events,
                             updates: Vec::new(),
                         })
                     }
-                    TransitionProgress::Finished {
-                        outcome: TransitionOutcome::Cancelled,
+                    StopProgress::Finished {
+                        outcome: StopOutcome::Cancelled,
                         ..
                     } => {
                         unreachable!(
@@ -540,8 +531,8 @@ impl NativeCommandRun {
                     }
                 }
             }
-            NativeCommandEvent::Execution(result) => {
-                self.execution = Some(result.map_err(|_| OperationFailure::ExecutionUnavailable)?);
+            NativeCommandEvent::ProviderSlot(result) => {
+                self.provider_permit = Some(result.map_err(|_| OperationError::ProviderUnavailable)?);
                 match &mut self.work {
                     NativeWork::SteeringInterrupt { .. } => {
                         let scope = self
@@ -551,15 +542,15 @@ impl NativeCommandRun {
                             .and_then(|target| target.invocation.as_ref())
                             .expect("collected steering has a scope");
                         let prompt = "Continue the interrupted response from the recorded work. Apply any steering included with this request. Do not repeat completed actions.".to_owned();
-                        let transition = self
-                            .transition
+                        let stop = self
+                            .stop
                             .as_ref()
                             .expect("steering collected before continuation");
-                        self.stage = match transition.authorize_replacement(&scope.exchange_id)? {
+                        self.stage = match stop.authorize_replacement(&scope.exchange_id)? {
                             Some(task) => {
                                 NativeCommandStage::AuthorizingReplacement { task, prompt }
                             }
-                            None => return Err(TransitionFailure::Uncertain.into()),
+                            None => return Err(StopError::Uncertain.into()),
                         };
                         return Ok(NativeCommandProgress::Waiting {
                             events: Vec::new(),
@@ -568,13 +559,13 @@ impl NativeCommandRun {
                     }
                     NativeWork::Settings(run) => run.collected(),
                     NativeWork::CheckEditing(enabled) => {
-                        if !can_commit {
-                            return Err(OperationFailure::StorageUncommitted);
+                        if !storage_available {
+                            return Err(OperationError::StorageUncommitted);
                         }
-                        session_state
+                        live
                             .set_check_editing(*enabled)
-                            .map_err(OperationFailure::Domain)?;
-                        return self.prepare_completion(session_state, Vec::new());
+                            .map_err(OperationError::Domain)?;
+                        return self.finish_settings_change(live, Vec::new());
                     }
                     NativeWork::Compaction(run) => run.collected(),
                     NativeWork::Permission => {
@@ -612,27 +603,26 @@ impl NativeCommandRun {
                     if let Some(replacement) = self.steering_replacement.take()
                         && let Ok(record) = replacement.submission.record()
                         && matches!(
-                            record.delivery,
-                            crate::session::provider::submission::SendAttemptState::Prepared
-                                | crate::session::provider::submission::SendAttemptState::Cancelled
+                            record.send_state,
+                            crate::session::provider::submission::SubmissionStatus::Prepared
+                                | crate::session::provider::submission::SubmissionStatus::Cancelled
                         )
                     {
-                        let cause = record.error.unwrap_or_else(|| {
-                            "the replacement ended before provider dispatch".into()
-                        });
-                        return self.steering_preparation_failed(
+                        let cause = record.error.as_deref()
+                            .unwrap_or("the replacement ended before provider dispatch");
+                        return self.restore_steering_after_error(
                             services,
                             &replacement.drafts,
-                            crate::error::HarnessError::Rejected((cause).to_string()),
+                            crate::error::HarnessError::Rejected(cause.to_owned()),
                         );
                     }
-                    return Err(OperationFailure::SteeringAcceptanceUnconfirmed);
+                    return Err(OperationError::SteeringAcceptanceUnconfirmed);
                 }
                 Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
             }
             NativeCommandEvent::Ready => {
-                if !can_commit {
-                    return Err(OperationFailure::StorageUncommitted);
+                if !storage_available {
+                    return Err(OperationError::StorageUncommitted);
                 }
                 if matches!(self.stage, NativeCommandStage::Scheduled { .. }) {
                     if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
@@ -647,9 +637,9 @@ impl NativeCommandRun {
                     NativeCommandStage::PreparingReplacement { prompt } => {
                         let drafts = if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
                             services
-                                .input
+                                .observer.input
                                 .snapshot()
-                                .map_err(OperationFailure::Domain)?
+                                .map_err(OperationError::Domain)?
                                 .messages
                                 .into_iter()
                                 .filter(crate::session::input::InputMessage::is_pending_steering)
@@ -668,13 +658,13 @@ impl NativeCommandRun {
                             self.selected.as_ref()
                         };
                         let eligible = match selected
-                            .map(|selected| session_state.owner_resume_selected(selected))
+                            .map(|selected| live.can_resume_exchange(selected))
                         {
                             Some(Ok(eligible)) => eligible,
                             Some(Err(error))
                                 if matches!(self.work, NativeWork::SteeringInterrupt { .. }) =>
                             {
-                                return self.steering_preparation_failed(services, &drafts, error);
+                                return self.restore_steering_after_error(services, &drafts, error);
                             }
                             Some(Err(error)) => {
                                 return self.replacement_failed(error);
@@ -698,33 +688,32 @@ impl NativeCommandRun {
                                     .as_ref()
                                     .and_then(|target| target.invocation.as_ref())
                                     .expect("collected steering has a scope");
-                                let mut seen: std::collections::HashSet<_> =
-                                    inputs.iter().map(|id| id.as_str().to_owned()).collect();
-                                for message in &drafts {
-                                    if seen.insert(message.id.clone()) {
-                                        inputs.push(InputId::new(message.id.clone()).map_err(
-                                            |error| OperationFailure::Domain(error.into()),
-                                        )?);
-                                    }
-                                }
-                                events = match session_state.adopt_restart_steering(
+                                let mut seen: HashSet<_> = inputs.iter().collect();
+                                let new_inputs: Vec<_> = drafts
+                                    .iter()
+                                    .map(|message| &message.id)
+                                    .filter(|id| seen.insert(*id))
+                                    .cloned()
+                                    .collect();
+                                inputs.extend(new_inputs);
+                                events = match live.adopt_restart_steering(
                                     scope,
-                                    &services.input,
-                                    &self.command.record.request.id,
+                                    &services.observer.input,
+                                    &self.command.request.id,
                                     inputs,
                                 ) {
                                     Ok(events) => events,
                                     Err(error) => {
                                         return self
-                                            .steering_preparation_failed(services, &drafts, error);
+                                            .restore_steering_after_error(services, &drafts, error);
                                     }
                                 };
                                 Some(inputs.as_slice())
                             } else {
                                 None
                             };
-                        let (publication, updates) = crate::session::state::publication::channel();
-                        let transaction = session_state.begin_selected_continuation_dispatch(
+                        let (publication, updates) = crate::session::updates::channel();
+                        let transaction = live.begin_continuation(
                             selected.expect("eligible continuation retains its selected exchange"),
                             prompt,
                             steering,
@@ -733,7 +722,7 @@ impl NativeCommandRun {
                         let transaction = match transaction {
                             Ok(Some(transaction)) => transaction,
                             Ok(None) if steering.is_some() => {
-                                return self.steering_preparation_failed(
+                                return self.restore_steering_after_error(
                                     services,
                                     &drafts,
                                     crate::error::HarnessError::Rejected(
@@ -746,7 +735,7 @@ impl NativeCommandRun {
                                 return Ok(self.finish_replay(InvocationDisposition::COMMITTED));
                             }
                             Err(error) if steering.is_some() => {
-                                return self.steering_preparation_failed(services, &drafts, error);
+                                return self.restore_steering_after_error(services, &drafts, error);
                             }
                             Err(error) => return self.replacement_failed(error),
                         };
@@ -771,13 +760,13 @@ impl NativeCommandRun {
                         Ok(NativeCommandProgress::Replacement(NativeCommandReplacement {
                             id: work, transaction, updates,
                             events,
-                            execution: self.execution.take().expect("collected policy changes acquired exclusive execution before commit"),
+            provider_permit: self.provider_permit.take().expect("policy changes hold the provider slot"),
                         }))
                     }
 
                     NativeCommandStage::Ready(outcome) => {
                         self.stage = NativeCommandStage::Ready(outcome.clone());
-                        let outcome = match &self.command.record.request.command {
+                        let outcome = match &self.command.request.command {
                             Command::CancelExchange(_) => return Ok(no_steering_work()),
                             Command::ConfigureSession(ConfigurationChange::Settings(patch)) => {
                                 CommandOutcome::Configured(ConfigurationOutcome::Settings {
@@ -823,20 +812,20 @@ impl NativeCommandRun {
                             | Command::ContinueWorkflow(_)
                             | Command::Rollback(_)
                             | Command::Task(_)
-                            | Command::Input(_) => unreachable!(
+                            | Command::Input { .. } => unreachable!(
                                 "native configuration completion matches its immutable command"
                             ),
                         };
                         Ok(NativeCommandProgress::Finished(outcome))
                     }
                     NativeCommandStage::AcquiringControl(_)
-                    | NativeCommandStage::AcquiringObservation(_)
+                    | NativeCommandStage::ReadingProvider(_)
                     | NativeCommandStage::Work
                     | NativeCommandStage::Collecting
                     | NativeCommandStage::DrainingWriteScope
                     | NativeCommandStage::AwaitingReplay { .. }
                     | NativeCommandStage::ReplayFailed
-                    | NativeCommandStage::AcquiringExecution(_)
+                    | NativeCommandStage::AcquiringProviderSlot(_)
                     | NativeCommandStage::AuthorizingReplacement { .. }
                     | NativeCommandStage::Scheduled { .. }
                     | NativeCommandStage::Consumed => {
@@ -856,29 +845,29 @@ impl NativeCommandRun {
     }
 
     /// Return drafts that could not have reached either invocation to the explicit input queue.
-    fn steering_preparation_failed(
+    fn restore_steering_after_error(
         &self,
-        services: &ExecutionServices,
+        services: &SessionServices,
         unsent: &[crate::session::input::InputMessage],
         error: crate::error::HarnessError,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
+    ) -> Result<NativeCommandProgress, OperationError> {
         if !super::failure::storage_failure(&error) {
             services
-                .input
+                .observer.input
                 .restore_unsent_steering(unsent, &format!("{error:#}"))
-                .map_err(OperationFailure::Domain)?;
-            return Err(OperationFailure::SteeringUnsent(error));
+                .map_err(OperationError::Domain)?;
+            return Err(OperationError::SteeringUnsent(error));
         }
-        Err(OperationFailure::Domain(error))
+        Err(OperationError::Domain(error))
     }
 
     /// Keep a restart failure separate from the settings already committed.
     fn replacement_failed(
         &mut self,
         error: crate::error::HarnessError,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
+    ) -> Result<NativeCommandProgress, OperationError> {
         if !self.settings_committed_before_replacement() {
-            return Err(OperationFailure::Domain(error));
+            return Err(OperationError::Domain(error));
         }
         Ok(self.finish_replay(InvocationDisposition::RESUME_FAILED))
     }
@@ -895,8 +884,8 @@ impl NativeCommandRun {
     fn begin_write_scope(
         &mut self,
         foreground: TurnStatus,
-        services: &ExecutionServices,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
+        services: &SessionServices,
+    ) -> Result<NativeCommandProgress, OperationError> {
         let wait = match &foreground {
             TurnStatus::Running(scope) => {
                 if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
@@ -904,12 +893,12 @@ impl NativeCommandRun {
                         .observer
                         .session_events()
                         .tool_admission(scope)
-                        .map_err(|error| OperationFailure::Domain(error.into()))?
-                        .ok_or(OperationFailure::ExecutionUnavailable)?;
+                        .map_err(|error| OperationError::Domain(error.into()))?
+                        .ok_or(OperationError::ProviderUnavailable)?;
                     self.write_drain = Some(
                         tool_admission
                             .drain_write_scope()
-                            .map_err(OperationFailure::Domain)?,
+                            .map_err(OperationError::Domain)?,
                     );
                     true
                 } else {
@@ -940,28 +929,28 @@ impl NativeCommandRun {
         })
     }
 
-    /// Authorize one collection scope while retaining existing generation and control capabilities.
+    /// Hold the provider and control locks while the session stops the current turn.
     fn begin_collection(
         &mut self,
         intent: StopIntent,
         foreground: TurnStatus,
-        services: &ExecutionServices,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
-        if self.generation.is_none()
+        services: &SessionServices,
+    ) -> Result<NativeCommandProgress, OperationError> {
+        if self.provider_guard.is_none()
             || self.control.is_none() && !matches!(intent, StopIntent::SteeringInterrupt)
         {
-            return Err(OperationFailure::ExecutionUnavailable);
+            return Err(OperationError::ProviderUnavailable);
         }
         if matches!(foreground, TurnStatus::Blocked) {
-            return Err(OperationFailure::Transition(TransitionFailure::Rejected(
-                CommandFailure::StopFailed,
+            return Err(OperationError::Stop(StopError::Rejected(
+                CommandError::StopFailed,
             )));
         }
-        self.transition = Some(ExchangeStop::start_at(
-            self.command.record.request.id.clone(),
+        self.stop = Some(ExchangeStop::start_at(
+            self.command.request.id.clone(),
             intent,
             services,
-            self.generation.clone(),
+            self.provider_guard.clone(),
             self.control.take(),
             if matches!(intent, StopIntent::WriteScope) {
                 tokio::time::Instant::now()
@@ -977,27 +966,27 @@ impl NativeCommandRun {
     }
 
     /// Publish committed operation state and let the owner select any surviving exchange continuation.
-    fn prepare_completion(
+    fn finish_settings_change(
         &mut self,
-        session_state: &mut SessionState,
+        live: &mut Session,
         mut updates: Vec<SessionUpdate>,
-    ) -> Result<NativeCommandProgress, OperationFailure> {
-        let completed = session_state
-            .owner_finish_configuration(
-                Some(&self.command.record.request.id),
+    ) -> Result<NativeCommandProgress, OperationError> {
+        let completed = live
+            .finish_configuration(
+                Some(&self.command.request.id),
                 self.selected.as_ref(),
                 self.policy_baseline.as_ref(),
             )
-            .map_err(OperationFailure::Domain)?;
+            .map_err(OperationError::Domain)?;
         self.write_drain.take();
-        updates.extend(completed.delivery.into_updates());
+        updates.extend(completed.updates.into_updates());
         self.stage = match (
             completed.resume,
             self.selected.as_ref(),
-            self.transition.as_ref(),
+            self.stop.as_ref(),
         ) {
-            (Some(prompt), Some(selected), Some(transition)) => {
-                match transition.authorize_replacement(selected) {
+            (Some(prompt), Some(selected), Some(stop)) => {
+                match stop.authorize_replacement(selected) {
                     Ok(Some(task)) => NativeCommandStage::AuthorizingReplacement { task, prompt },
                     Ok(None) => NativeCommandStage::PreparingReplacement {
                         prompt: Some(prompt),
@@ -1015,18 +1004,18 @@ impl NativeCommandRun {
     }
 
     /// Transfer uncertain collection while the caller's durable failure is committed separately.
-    pub(super) fn into_retained(self) -> (QueuedCommand, RetainedTransition) {
-        let mut transition = self
-            .transition
+    pub(super) fn into_retained(self) -> (QueuedCommand, StoppedWork) {
+        let mut work = self
+            .stop
             .map(ExchangeStop::into_retained)
-            .unwrap_or_else(|| RetainedTransition::configuration(self.control));
-        transition.retain_generation(self.generation);
+            .unwrap_or_else(|| StoppedWork::configuration(self.control));
+        work.retain_provider(self.provider_guard);
         match self.stage {
-            NativeCommandStage::AcquiringControl(task) => transition.retain_worker(task),
-            NativeCommandStage::AcquiringObservation(task) => transition.retain_worker(task),
-            NativeCommandStage::AcquiringExecution(task) => transition.retain_worker(task),
+            NativeCommandStage::AcquiringControl(task) => work.retain_worker(task),
+            NativeCommandStage::ReadingProvider(task) => work.retain_worker(task),
+            NativeCommandStage::AcquiringProviderSlot(task) => work.retain_worker(task),
             NativeCommandStage::AuthorizingReplacement { task, .. } => {
-                transition.retain_job(task);
+                work.retain_job(task);
             }
             NativeCommandStage::Work
             | NativeCommandStage::Collecting
@@ -1041,15 +1030,15 @@ impl NativeCommandRun {
         match self.work {
             NativeWork::Settings(run) => {
                 if let Some(job) = (*run).into_collection_job() {
-                    transition.retain_job(job);
+                    work.retain_job(job);
                 }
             }
-            NativeWork::Compaction(run) => run.retain(&mut transition),
+            NativeWork::Compaction(run) => run.retain(&mut work),
             NativeWork::Permission
             | NativeWork::CheckEditing(_)
             | NativeWork::SteeringInterrupt { .. } => {}
         }
-        (self.command, transition)
+        (self.command, work)
     }
 }
 
@@ -1057,15 +1046,15 @@ impl NativeCommandRun {
 pub(super) enum NativeCommandEvent {
     /// End command observation while every stage retains its native or host worker.
     Deadline,
-    Control(Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>),
-    Observation(Result<GenerationGuard, CommandFailure>),
+    Control(Result<tokio::sync::OwnedSemaphorePermit, CommandError>),
+    ProviderRead(Result<ProviderReadGuard, CommandError>),
     Settings(SettingsEvent),
     WriteScopeDrained(crate::error::Result<()>),
     ReplayAccepted,
     ReplayFailed,
     Compaction(CompactionEvent),
-    Transition(TransitionEvent),
-    Execution(Result<ExecutionPermit, CommandFailure>),
+    Stop(StopEvent),
+    ProviderSlot(Result<ProviderPermit, CommandError>),
     ReplacementAuthorized {
         result: Result<(), crate::session::provider::ProviderError>,
         prompt: String,
@@ -1079,14 +1068,14 @@ impl NativeCommandEvent {
         match self {
             Self::Deadline => "configuration_deadline",
             Self::Control(_) => "configuration_control_acquired",
-            Self::Observation(_) => "configuration_observation_acquired",
+            Self::ProviderRead(_) => "configuration_observation_acquired",
             Self::Settings(event) => event.name(),
             Self::WriteScopeDrained(_) => "write_scope_drained",
             Self::ReplayAccepted => "write_scope_replay_accepted",
             Self::ReplayFailed => "write_scope_replay_failed",
             Self::Compaction(event) => event.name(),
-            Self::Transition(event) => event.name(),
-            Self::Execution(_) => "execution_acquired",
+            Self::Stop(event) => event.name(),
+            Self::ProviderSlot(_) => "execution_acquired",
             Self::ReplacementAuthorized { .. } => "configuration_replacement_authorized",
             Self::Ready => "configuration_ready",
         }
@@ -1103,27 +1092,27 @@ pub(super) enum NativeCommandProgress {
     Finished(CommandOutcome),
     /// The provider answered a compaction without compacting; any stopped turn was handed
     /// back first, and the command now fails with the provider's reason.
-    CompactionUnsuccessful(super::compaction::UnsuccessfulCompaction),
+    CompactionUnsuccessful(super::compaction::CompactionAttemptError),
 }
 
 /// Transfer replacement resources into foreground ownership before confirming command completion.
 pub(super) struct NativeCommandReplacement {
     pub(super) id: uuid::Uuid,
     pub(super) events: Vec<SessionEvent>,
-    pub(super) transaction: TurnTransaction,
+    pub(super) transaction: ForegroundTurn,
     pub(super) updates: SessionUpdateStream,
-    pub(super) execution: ExecutionPermit,
+    pub(super) provider_permit: ProviderPermit,
 }
 
 enum NativeCommandStage {
     AcquiringControl(
-        tokio::task::JoinHandle<Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>>,
+        tokio::task::JoinHandle<Result<tokio::sync::OwnedSemaphorePermit, CommandError>>,
     ),
-    AcquiringObservation(tokio::task::JoinHandle<Result<GenerationGuard, CommandFailure>>),
+    ReadingProvider(tokio::task::JoinHandle<ProviderReadGuard>),
     Work,
     DrainingWriteScope,
     Collecting,
-    AcquiringExecution(tokio::task::JoinHandle<Result<ExecutionPermit, CommandFailure>>),
+    AcquiringProviderSlot(tokio::task::JoinHandle<Result<ProviderPermit, CommandError>>),
     AuthorizingReplacement {
         task: tokio::task::JoinHandle<Result<(), crate::session::provider::ProviderError>>,
         prompt: String,

@@ -127,7 +127,7 @@ function Sequence.new()
 end
 
 ---@param entries {id: string, entry: ForgeSequenceEntry, boundary?: table}[]
----@param checkpoint? fun() Cooperative preparation boundary called after each 64 nodes.
+---@param checkpoint? fun() Yield point called after each 64 nodes.
 ---@param compact_runs? boolean Defer bounded subtrees of unexpanded, one-row Status headers.
 ---@return ForgeBlockSequence
 function Sequence.from(entries, checkpoint, compact_runs)
@@ -414,7 +414,7 @@ function Sequence:base_reader()
   end
 end
 
-function Sequence:commit()
+function Sequence:keep_changes()
   assert(self.undo, "no block transaction")
   self.undo = nil
 end

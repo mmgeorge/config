@@ -48,8 +48,8 @@ end
 ---@field sequence integer
 ---@field active boolean
 ---@field document string
----@field effect table<string, boolean>
----@field document_folds boolean Whether this view owns projected document presentation.
+---@field applied_actions table<string, boolean>
+---@field document_folds boolean Whether this view controls document folds.
 ---@field margin integer Number of fixed leading display cells.
 ---@field scrolloff? integer Minimum context rows around the cursor.
 ---@field fold_markers boolean Whether the status column displays window-local timeline markers.
@@ -102,7 +102,7 @@ function M.open(session, window, options)
   window_baseline[window] = nil
   if window_view[window] then release_window(window_view[window]) end
   local view = { id = options and options.view_id or "view:" .. vim.uv.hrtime() .. ":" .. next_view, document = session.document,
-    window = window, sequence = 0, active = true, effect = {}, document_folds = not (options and options.exact_source),
+    window = window, sequence = 0, active = true, applied_actions = {}, document_folds = not (options and options.exact_source),
     session = session, baseline = baseline, margin = margin, columns = columns,
     scrolloff = options and options.scrolloff,
     fold_markers = options and options.fold_markers or false,
@@ -137,17 +137,17 @@ function M.capture(session, view, action, location)
   view.sequence = view.sequence + 1
   view.cursor = cursor
   view.changedtick = vim.api.nvim_buf_get_changedtick(session.buffer)
-  view.effect = {}
+  view.applied_actions = {}
   return { document = session.document, revision = session.revision, view = view.id, sequence = view.sequence,
     action = action, block = location.block,
     position = session.locate and location.position
-      or require("forge.node_projection").source_position(session, location.block, location.position), target = location.target }
+      or require("forge.block_view").source_position(session, location.block, location.position), target = location.target }
 end
 
 ---@param view ForgeInputView
 function M.close(view)
   view.active = false
-  view.effect = {}
+  view.applied_actions = {}
   if window_view[view.window] == view then
     release_window(view)
     window_view[view.window] = nil

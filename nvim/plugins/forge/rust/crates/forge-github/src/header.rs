@@ -145,13 +145,13 @@ impl HeaderEdit {
 
     /// Merge captured membership deltas into a fresh observation and reject divergent scalar edits.
     /// An empty result confirms every captured change, including a lost response.
-    pub fn pending(&self, observed: &HeaderValues) -> Result<Self> {
+    pub fn pending(&self, remote_fields: &HeaderValues) -> Result<Self> {
         let mut result = Self {
             node_id: self.node_id.clone(),
             changes: Vec::new(),
         };
         for change in &self.changes {
-            let current = observed.value(change.field);
+            let current = remote_fields.value(change.field);
             let desired = match change.field {
                 Field::Assignees | Field::Labels => {
                     let parse = if change.field == Field::Assignees {

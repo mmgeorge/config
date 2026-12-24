@@ -65,7 +65,7 @@ impl ProviderCatalog {
         let entry = self.lookup(launch.kind.as_str()).ok_or_else(|| {
             crate::ProviderError::failure(
                 crate::ProviderOperation::ThreadOpen,
-                crate::ProviderFailureKind::Initialization,
+                crate::ProviderErrorKind::Initialization,
             )
         })?;
         let instance = match constructor {

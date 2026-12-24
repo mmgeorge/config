@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct ProviderCompactionRequest<Request> {
     /// Timeline operation identity shared by RPC results and native notifications.
     pub id: String,
-    /// Provider session configuration and conversation identity.
+    /// Provider session configuration and thread identity.
     pub request: Request,
 }
 
@@ -13,7 +13,7 @@ pub struct ProviderCompactionRequest<Request> {
 #[serde(rename_all = "snake_case")]
 /// Distinguishes active compaction from provider-confirmed terminal outcomes.
 pub enum CompactionState {
-    /// The provider has begun replacing conversation context.
+    /// The provider has begun replacing thread context.
     Running,
     /// The provider has completed context replacement.
     Completed,
@@ -80,8 +80,9 @@ pub struct CompactionContext {
     pub token_limit: Option<u64>,
     /// Retained message count.
     pub messages_length: Option<u64>,
-    /// Tokens belonging to conversation messages.
-    pub conversation_tokens: Option<u64>,
+    /// Tokens belonging to thread messages.
+    #[serde(rename = "conversation_tokens")]
+    pub message_tokens: Option<u64>,
     /// Tokens belonging to system instructions.
     pub system_tokens: Option<u64>,
     /// Tokens belonging to tool definitions.
@@ -105,10 +106,10 @@ pub struct CompactionResult {
     /// Generated context summary, distinct from the complete retained model context.
     pub summary_content: Option<String>,
     /// Normalized failure information; native diagnostics remain inside the adapter.
-    pub error: Option<crate::ProviderFailure>,
-    /// Conversation tokens before context replacement.
+    pub error: Option<crate::ProviderOperationError>,
+    /// Message tokens before context replacement.
     pub pre_compaction_tokens: Option<u64>,
-    /// Conversation tokens after context replacement.
+    /// Message tokens after context replacement.
     pub post_compaction_tokens: Option<u64>,
     /// Tokens removed by context replacement.
     pub tokens_removed: Option<u64>,
@@ -120,8 +121,9 @@ pub struct CompactionResult {
     pub compaction_tokens_used: Option<CompactionUsage>,
     /// Provider-reported context composition after manual compaction.
     pub context_window: Option<CompactionContext>,
-    /// Conversation tokens after automatic compaction.
-    pub conversation_tokens: Option<u64>,
+    /// Message tokens after automatic compaction.
+    #[serde(rename = "conversation_tokens")]
+    pub message_tokens: Option<u64>,
     /// System instruction tokens after automatic compaction.
     pub system_tokens: Option<u64>,
     /// Tool definition tokens after automatic compaction.
@@ -137,7 +139,7 @@ pub struct CompactionResult {
 pub struct Compaction {
     /// Provider operation identity, shared by start and completion.
     pub id: String,
-    /// Provider conversation whose context changed.
+    /// Provider thread whose context changed.
     pub thread_id: String,
     /// Current provider-confirmed lifecycle state.
     pub state: CompactionState,
@@ -209,7 +211,7 @@ impl Compaction {
     }
 
     /// Initialize timing from the first accepted notification.
-    pub fn observed(mut self, now_ms: i64) -> Self {
+    pub fn with_event_time(mut self, now_ms: i64) -> Self {
         if self.state == CompactionState::Running {
             self.started_at_ms.get_or_insert(now_ms);
         } else {
@@ -233,14 +235,14 @@ impl CompactionContext {
             current_tokens,
             token_limit,
             messages_length,
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
         } = update;
         fill_missing(&mut self.current_tokens, current_tokens);
         fill_missing(&mut self.token_limit, token_limit);
         fill_missing(&mut self.messages_length, messages_length);
-        fill_missing(&mut self.conversation_tokens, conversation_tokens);
+        fill_missing(&mut self.message_tokens, message_tokens);
         fill_missing(&mut self.system_tokens, system_tokens);
         fill_missing(&mut self.tool_definitions_tokens, tool_definitions_tokens);
     }
@@ -286,7 +288,7 @@ impl CompactionResult {
             messages_removed,
             compaction_tokens_used,
             context_window,
-            conversation_tokens,
+            message_tokens,
             system_tokens,
             tool_definitions_tokens,
             provider_explanation,
@@ -322,7 +324,7 @@ impl CompactionResult {
                 .get_or_insert_default()
                 .retain_missing(value);
         }
-        fill_missing(&mut self.conversation_tokens, conversation_tokens);
+        fill_missing(&mut self.message_tokens, message_tokens);
         fill_missing(&mut self.system_tokens, system_tokens);
         fill_missing(&mut self.tool_definitions_tokens, tool_definitions_tokens);
         fill_missing(&mut self.provider_explanation, provider_explanation);

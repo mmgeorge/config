@@ -377,27 +377,28 @@ end
 
 ---@param buf integer?
 ---@param repo? string
-function M.enable_user_completion(buf, repo)
+function M.enable_user_suggestions(buf, repo)
   buf = buf or vim.api.nvim_get_current_buf()
   if repo and repo ~= "" then vim.b[buf].github_repo = repo end
-  vim.b[buf].github_user_completion = true
-  vim.b[buf].forge_pr_reviewer_completion = true
+  vim.b[buf].github_user_suggestions = true
+  vim.b[buf].forge_pr_reviewer_suggestions = true
 end
 
 ---@param buf integer?
 ---@return boolean
-function M.user_completion_enabled(buf)
+function M.user_suggestions_enabled(buf)
   buf = buf or vim.api.nvim_get_current_buf()
   local ok, enabled = pcall(function()
-    return vim.b[buf].github_user_completion or vim.b[buf].forge_pr_reviewer_completion
+    return vim.b[buf].github_user_suggestions or vim.b[buf].forge_pr_reviewer_suggestions
   end)
   return ok and enabled == true
 end
 
+---Resolve the buffer's repository, falling back to the working directory.
 ---@param buf integer?
 ---@param cwd? string
 ---@return string?
-function M.completion_repo(buf, cwd)
+function M.active_repo(buf, cwd)
   return M.buffer_repo(buf) or M.repo_for_cwd(cwd or vim.fn.getcwd())
 end
 

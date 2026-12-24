@@ -16,7 +16,7 @@ local active_host
 local active_tab
 local build_spec
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return integer, integer
 function M.count(state)
   local pending, required = 0, 0
@@ -34,7 +34,7 @@ end
 local applying_answer_reply = false
 
 ---Refresh the owning question picker, closing completed answering sessions.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 local function refresh_picker(state, question_id)
   if not picker.is_open("questions") or active_state ~= state then return end
   if M.count(state) == 0 and not state.question_show_history then
@@ -51,7 +51,7 @@ local function refresh_picker(state, question_id)
 end
 
 ---Apply the host's reply to the user's own answer, which may close the picker.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param result ForgeQuestionView
 local function apply_answer_reply(state, result)
   applying_answer_reply = true
@@ -94,7 +94,7 @@ end
 ---A model that asked a question waits inside its question tool, and a steer cannot reach it
 ---until that tool returns. A prompt sent from the composer while the question waited therefore
 ---sat unread, so the composer's message answers the pending questions and returns the tool.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param text string
 ---@param attachments ForgeAttachmentSelection[]
 ---@param completed fun(failure?: string)
@@ -131,7 +131,7 @@ end
 ---@field failure? string
 
 ---Keep one session's unsent decisions separate from authoritative resolutions.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return ForgeQuestionAnswerState
 local function answer_state(state)
   state.question_answer_state = state.question_answer_state or { answers = {} }
@@ -313,7 +313,7 @@ build_spec = function(state, host)
   }
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param host table
 function M.open(state, host, question_id)
   if M.count(state) == 0 and not state.question_show_history then return end
@@ -380,7 +380,7 @@ function M.open_saved(host, saved)
   })
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param snapshot ForgeQuestionView
 ---@return boolean content_changed
 function M.receive(state, snapshot)

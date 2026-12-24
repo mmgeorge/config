@@ -1,21 +1,21 @@
 //! Preserve one resolved adapter and the exact identity of each native generation.
 use crate::{
     operation::OperationRegistry,
-    ownership::{NativeBindingStatus, ObservedAgentAssociation, OwnershipRegistry},
+    ownership::{NativeBindingStatus, ChildAgentBinding, OwnershipRegistry},
 };
 use forge_provider_api::{
     BindingId, ProviderError, ProviderEvent, ProviderOperation,
     provider::Provider as NativeProvider,
 };
-use forge_thread_identity::{ScopeOwner, ThreadOwner};
+use forge_thread_identity::{ThreadScope, ThreadIdentity};
 use std::{collections::HashMap, sync::Arc};
 
 /// Retain ambiguous native generations until provider-wide collection proves all resources closed.
 pub struct BindingCollection {
     lease: forge_provider_api::registry::ProviderLease,
-    retired_bindings: std::sync::Mutex<HashMap<ThreadOwner, BindingId>>,
+    retired_bindings: std::sync::Mutex<HashMap<ThreadIdentity, BindingId>>,
     ownership: std::sync::Mutex<HashMap<BindingId, Arc<std::sync::Mutex<OwnershipRegistry>>>>,
-    owner_admission: std::sync::Mutex<HashMap<ThreadOwner, Arc<tokio::sync::RwLock<()>>>>,
+    owner_admission: std::sync::Mutex<HashMap<ThreadIdentity, Arc<tokio::sync::RwLock<()>>>>,
 
     fence: Arc<std::sync::atomic::AtomicBool>,
 
@@ -75,7 +75,7 @@ impl BindingCollection {
     }
 
     /// Forget an old close receipt when a new host session takes ownership.
-    pub fn begin_owner(&self, owner: &ThreadOwner) {
+    pub fn begin_owner(&self, owner: &ThreadIdentity) {
         self.retired_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -83,7 +83,7 @@ impl BindingCollection {
     }
 
     /// Retain the last collection result for repeated close requests.
-    pub fn record_retired(&self, owner: &ThreadOwner, binding: BindingId) {
+    pub fn record_retired(&self, owner: &ThreadIdentity, binding: BindingId) {
         self.retired_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -91,7 +91,7 @@ impl BindingCollection {
     }
 
     /// Get the generation whose close was already collected.
-    pub fn retired_binding(&self, owner: &ThreadOwner) -> Option<BindingId> {
+    pub fn retired_binding(&self, owner: &ThreadIdentity) -> Option<BindingId> {
         self.retired_bindings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -103,7 +103,7 @@ impl BindingCollection {
     pub fn register(
         &self,
         binding: &BindingId,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
         operations: Arc<OperationRegistry>,
     ) -> Option<Arc<std::sync::Mutex<OwnershipRegistry>>> {
         let ownership = Arc::new(std::sync::Mutex::new(OwnershipRegistry::new(
@@ -144,7 +144,7 @@ impl BindingCollection {
             .get(binding)
             .cloned()
             .ok_or_else(|| {
-                ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict())
+                ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
             })
     }
 
@@ -165,7 +165,7 @@ impl BindingCollection {
     }
 
     /// Get the owner's admission lock, forgetting locks that nobody holds or awaits.
-    pub fn owner_lock(&self, owner: &ThreadOwner) -> Arc<tokio::sync::RwLock<()>> {
+    pub fn owner_lock(&self, owner: &ThreadIdentity) -> Arc<tokio::sync::RwLock<()>> {
         let mut locks = self
             .owner_admission
             .lock()
@@ -179,7 +179,7 @@ impl BindingCollection {
     pub fn binding_source_status(
         &self,
         binding: &BindingId,
-        owner: &ThreadOwner,
+        owner: &ThreadIdentity,
         thread: Option<&forge_provider_api::ThreadId>,
     ) -> Result<NativeBindingStatus, ProviderError> {
         let ownership = self.registry(binding)?;
@@ -196,13 +196,12 @@ impl BindingCollection {
         )
     }
     /// Resolve host publications only to an exact previously registered native child scope.
-    pub fn observed_scope(
+    pub fn child_scope(
         &self,
         scope: &forge_provider_api::InvocationScope,
-    ) -> Result<ObservedAgentAssociation, ProviderError> {
+    ) -> Result<ChildAgentBinding, ProviderError> {
         let rejected =
-            || ProviderError::Execution(forge_provider_api::ExecutionFault::ownership_conflict());
-        let turn = scope.turn_id().map_err(|_| rejected())?;
+            || ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
         let registrations = self
             .ownership
             .lock()
@@ -215,7 +214,7 @@ impl BindingCollection {
             let proof = registration
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .observed_child(&scope.owner().thread_id(), &turn);
+                .child_binding(scope.thread_id(), &scope.turn_id);
             if let Ok(proof) = proof
                 && proof.turn() == scope
             {
@@ -273,7 +272,7 @@ impl BindingCollection {
 }
 
 /// Identify child traffic outside this binding's independent invocation authority.
-pub fn is_native_child_observation(owner: &ThreadOwner, event: &ProviderEvent) -> bool {
+pub fn is_native_child_observation(owner: &ThreadIdentity, event: &ProviderEvent) -> bool {
     let thread = match event {
         ProviderEvent::Agent {
             event: forge_provider_api::AgentEvent::Interaction(interaction),
@@ -295,6 +294,6 @@ pub fn is_native_child_observation(owner: &ThreadOwner, event: &ProviderEvent) -
         },
         ProviderEvent::Provider { .. } => return false,
     };
-    ThreadOwner::from_thread_id(thread)
+    ThreadIdentity::from_thread_id(thread)
         .is_ok_and(|candidate| candidate.session_id() == owner.session_id() && candidate != *owner)
 }

@@ -1,15 +1,8 @@
-//! Native provider observations and preferences, plus saved agent identities.
-mod identity;
+//! Track child agents reported by the provider and their saved display preferences.
+pub(crate) mod agent;
 mod measurements;
-pub(crate) mod observed;
 pub(crate) mod preferences;
-pub(crate) mod summary;
 
-pub use forge_exchange::agent::{
-    AgentMessage, AgentSelection, AgentSource, MessageDelivery, MessageOutcome,
-};
-pub use identity::{Agent, AgentState};
-pub(crate) use observed::ObservedAgentError;
-pub use observed::{
-    ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
-};
+pub use agent::{Agent, AgentAvailability, AgentKey, AgentState};
+pub(crate) use forge_exchange::agent::ChildHistoryKey;
+pub use forge_history::timeline::children::AgentDestination;

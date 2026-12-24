@@ -3,11 +3,11 @@
 //! Each case reaches a submitted plan through the mock planner, then exercises one review
 //! decision, revision outcome, or cleanup boundary that the editor relies on.
 
-use super::super::{SessionControl, SessionFixture};
+use super::super::{SessionHandle, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
 use crate::error::{Context, Result};
-use crate::history::SqliteStore;
+use crate::history::HistoryStore;
 use forge_protocol::message::{Message, Request, Response};
 use forge_tools::plan::Complete;
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use std::time::Duration;
 struct ReviewFixture {
     root: tempfile::TempDir,
     service: SessionFixture,
-    controller: Arc<SessionControl>,
+    handle: Arc<SessionHandle>,
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
     frame_list: Arc<Mutex<Vec<Message>>>,
@@ -34,7 +34,7 @@ impl ReviewFixture {
             crate::error::bail!("expected implementation task");
         };
         let files = crate::session::planning::PlanFileStore::new(
-            &self.controller.data_root,
+            &self.handle.services.observer.data_root,
             self.root.path(),
         )?;
         let directory = files.report_directory(&self.session_id, &execution.record.id);
@@ -44,14 +44,14 @@ impl ReviewFixture {
 
     /// Reopen the frozen comparison through the same document and viewed actions as PlanReview.
     async fn review_report(&self, exchange_id: &str) -> Result<()> {
-        use crate::session::presentation::session::PresentationRequest;
+        use crate::session::timeline::ViewRequest;
         use forge_buffer::identity::{DocumentId, ViewId};
         let plan_id = format!("execution-report-{exchange_id}");
         #[derive(serde::Serialize)]
         struct GetPlan {
             plan_id: String,
         }
-        self.dispatch(
+        self.handle_request(
             81,
             "session.plan.get",
             GetPlan {
@@ -77,7 +77,7 @@ impl ReviewFixture {
                 .service
                 .document(
                     Some(self.session_id.clone()),
-                    PresentationRequest::PlanOpen {
+                    ViewRequest::PlanOpen {
                         document: DocumentId(name.into()),
                         view: ViewId("report".into()),
                         plan_id: plan_id.clone(),
@@ -120,7 +120,7 @@ impl ReviewFixture {
                 .unwrap();
             assert_eq!(index > viewed, action == "unviewed");
             if action == "viewed" {
-                let feedback = PresentationRequest::PlanSaveAnnotations {
+                let feedback = ViewRequest::PlanSaveAnnotations {
                     document: DocumentId(name.into()),
                     saved_source_digest: digest.into(),
                     annotation: vec![crate::session::planning::ReviewAnnotation {
@@ -160,7 +160,7 @@ impl ReviewFixture {
             self.service
                 .document(
                     Some(self.session_id.clone()),
-                    PresentationRequest::PlanAction {
+                    ViewRequest::PlanAction {
                         input,
                         selected_blocks: None,
                     },
@@ -188,13 +188,13 @@ impl ReviewFixture {
                 .into_iter()
                 .find(|target| target.block_id == heading.id)
                 .with_context(|| format!("missing saved {label} target"))?;
-            let crate::history::SavedTranscriptDetail::Ok { block, target, .. } =
+            let forge_transcript::history::SavedTranscriptDetail::Ok { block, expansions, .. } =
                 store.saved_transcript_detail(&self.session_id, &width, display, selected)?
             else {
                 crate::error::bail!("could not open saved {label} fold");
             };
             blocks = block;
-            targets = target;
+            targets = expansions;
         }
         let mut rows = blocks.iter().flat_map(|block| block.text.rows());
         assert!(rows.any(|row| row.contains("seasonal_total")));
@@ -202,7 +202,7 @@ impl ReviewFixture {
     }
 
     /// Check for refusal as well as successful completion while awaiting a requested close.
-    fn completion_committed(&self) -> Result<bool> {
+    fn implementation_finished(&self) -> Result<bool> {
         if let Some(error) = self
             .frame_list
             .lock()
@@ -213,7 +213,7 @@ impl ReviewFixture {
         {
             crate::error::bail!("implementation completion was refused: {error:?}");
         }
-        Ok(self.controller.task_controller.current()?.is_none())
+        Ok(self.handle.services.tasks.current()?.is_none())
     }
 
     /// Open a mock session, optionally without project checks so planning starts with setup.
@@ -227,17 +227,17 @@ impl ReviewFixture {
         service.open_session(1, request).await?;
         let registry = service.registry().await?;
         let session_id = registry.initial_session_id().to_owned();
-        let controller = registry.resolve(&session_id).await?;
+        let handle = registry.resolve(&session_id).await?;
         let (sink, output) = forge_protocol::outbound::channel();
         let Output {
             frames: frame_list,
             reader,
         } = Output::start(output);
-        controller.attach_input(&sink).await?;
+        handle.attach_input(&sink).await?;
         Ok(Self {
             root,
             service,
-            controller,
+            handle,
             session_id,
             sink,
             frame_list,
@@ -245,9 +245,9 @@ impl ReviewFixture {
         })
     }
 
-    async fn dispatch(&self, id: u64, method: &str, params: impl serde::Serialize) -> Result<()> {
+    async fn handle_request(&self, id: u64, method: &str, params: impl serde::Serialize) -> Result<()> {
         self.service
-            .dispatch(
+            .handle_request(
                 Some(self.session_id.clone()),
                 Request::new(id, method, params)?,
                 &self.sink,
@@ -261,7 +261,7 @@ impl ReviewFixture {
         enum Start<'a> {
             Plan { operation_id: String, text: &'a str },
         }
-        self.dispatch(
+        self.handle_request(
             id,
             "session.active.command.apply",
             Start::Plan {
@@ -297,8 +297,8 @@ impl ReviewFixture {
 
     fn plan(&self) -> Result<Option<crate::session::planning::PlanRecord>> {
         Ok(self
-            .controller
-            .task_controller
+            .handle
+            .services.tasks
             .current()?
             .and_then(|task| match &task.workflow {
                 crate::session::tasks::WorkflowSnapshot::Plan { plan } => {
@@ -312,7 +312,7 @@ impl ReviewFixture {
     async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                if self.controller.execution.available_permits() == 1 && condition(self)? {
+                if self.handle.services.provider_slot.available_permits() == 1 && condition(self)? {
                     break Ok::<(), crate::error::HarnessError>(());
                 }
                 tokio::task::yield_now().await;
@@ -329,18 +329,18 @@ impl ReviewFixture {
             .store()
             .ok()
             .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
-        let task = self.controller.task_controller.current().ok().flatten();
-        let queue = self.controller.input.snapshot().ok().map(|snapshot| {
+        let task = self.handle.services.tasks.current().ok().flatten();
+        let queue = self.handle.services.observer.input.snapshot().ok().map(|snapshot| {
             snapshot
                 .messages
                 .iter()
-                .map(|message| (message.text.clone(), message.delivery()))
+                .map(|message| (message.text.clone(), message.status()))
                 .collect::<Vec<_>>()
         });
         format!(
             "{what} never settled: queue {queue:?}; task turn {:?} budget {:?}; plan {:?} revision {:?}, latest exchange {:?} {:?}",
             task.as_ref()
-                .map(|task| (&task.turn, &task.observed_turn, task.status())),
+                .map(|task| (&task.turn, &task.last_recorded_turn, task.status())),
             plan.as_ref().map(|plan| &plan.generation),
             plan.as_ref().map(|plan| plan.state),
             plan.as_ref().map(|plan| plan.model_revision),
@@ -363,8 +363,8 @@ impl ReviewFixture {
     }
 
     fn task(&self) -> Result<crate::session::tasks::Task> {
-        self.controller
-            .task_controller
+        self.handle
+            .services.tasks
             .current()?
             .context("the task disappeared")
     }
@@ -377,7 +377,7 @@ impl ReviewFixture {
             .list_session_event(&self.session_id)?
             .into_iter()
             .filter_map(|event| match event.detail {
-                crate::session::updates::SessionEventKind::TaskAdvancement { message }
+                crate::session::timeline::SessionEventKind::TaskAdvancement { message }
                     if message.starts_with("Execution did not start") =>
                 {
                     Some(message)
@@ -411,7 +411,7 @@ impl ReviewFixture {
             digest: Option<String>,
             approval_mode: crate::session::ApprovalMode,
         }
-        self.dispatch(
+        self.handle_request(
             id,
             "session.active.plan.accept",
             AcceptPlan {
@@ -436,12 +436,12 @@ impl ReviewFixture {
         Ok(())
     }
 
-    fn store(&self) -> Result<SqliteStore> {
-        SqliteStore::open(&self.controller.data_root)
+    fn store(&self) -> Result<HistoryStore> {
+        HistoryStore::open(&self.handle.services.observer.data_root)
     }
 
     async fn finish(self) -> Result<()> {
-        self.controller.finish_exchange_owner().await?;
+        self.handle.finish_session_task().await?;
         self.reader.abort();
         let result = self.reader.await;
         assert!(result.is_ok() || result.is_err_and(|error| error.is_cancelled()));
@@ -454,7 +454,7 @@ impl ReviewFixture {
     /// Read the typed input of every turn the session submitted, in submission order.
     fn submitted_turns(&self) -> Result<Vec<forge_provider_api::forge::TurnInput>> {
         Ok(self
-            .controller
+            .handle
             .provider_handle()
             .mock_response_control()
             .context("mock control")?
@@ -474,18 +474,18 @@ fn provider_error(frame: &Message) -> Option<super::output::Diagnostic> {
 
 /// Commit a plan and its reported deviations together when the exchange closes.
 #[tokio::test]
-async fn implementation_completion_commits_with_exchange_close() -> Result<()> {
-    implementation_completion_case(false).await
+async fn implementation_finishes_when_the_exchange_closes() -> Result<()> {
+    finish_implementation_case(false).await
 }
 
 /// Feed a close-time completion refusal into the next implementation exchange.
 #[tokio::test]
-async fn implementation_completion_refusal_reaches_the_successor() -> Result<()> {
-    implementation_completion_case(true).await
+async fn refused_implementation_report_reaches_the_next_turn() -> Result<()> {
+    finish_implementation_case(true).await
 }
 
 /// Exercise a completion request whose source stays current or changes before close.
-async fn implementation_completion_case(change_source: bool) -> Result<()> {
+async fn finish_implementation_case(change_source: bool) -> Result<()> {
     use crate::session::provider::mock_response::MockResponseCommand;
     use forge_provider_api::testing::{
         TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
@@ -522,7 +522,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     crate::session::checks::ConfigSnapshot::load(fixture.root.path())?;
     let plan = fixture.plan_in_review().await?;
     fixture
-        .dispatch(
+        .handle_request(
             10,
             "session.active.plan.check.update",
             crate::protocol::plan::UpdatePlanChecks {
@@ -540,12 +540,12 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     let edit = fixture.response(10).await?;
     assert!(edit.error().is_none(), "{edit:?}");
     let control = fixture
-        .controller
+        .handle
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
     control
-        .dispatch(
+        .apply_command(
             &fixture.session_id,
             MockResponseCommand::Script {
                 script: TestPromptScript {
@@ -566,7 +566,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .await?;
     fixture.accept_implementation(20).await?;
     control
-        .dispatch(
+        .apply_command(
             &fixture.session_id,
             MockResponseCommand::Wait {
                 id: "write-report".into(),
@@ -592,7 +592,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         "pub fn requested_change() {}\npub fn seasonal_total() {}\n",
     )?;
     control
-        .dispatch(
+        .apply_command(
             &fixture.session_id,
             MockResponseCommand::Release {
                 id: "write-report".into(),
@@ -601,7 +601,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .await?;
     tokio::time::timeout(
         Duration::from_secs(2),
-        control.dispatch(
+        control.apply_command(
             &fixture.session_id,
             MockResponseCommand::Wait {
                 id: "before-settlement".into(),
@@ -631,7 +631,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
             "pub fn requested_change() { let _changed = (); }\n",
         )?;
         control
-            .dispatch(
+            .apply_command(
                 &fixture.session_id,
                 MockResponseCommand::Script {
                     script: TestPromptScript {
@@ -646,7 +646,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
             .await?;
     }
     control
-        .dispatch(
+        .apply_command(
             &fixture.session_id,
             MockResponseCommand::Release {
                 id: "before-settlement".into(),
@@ -656,7 +656,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     if change_source {
         tokio::time::timeout(
             Duration::from_secs(2),
-            control.dispatch(
+            control.apply_command(
                 &fixture.session_id,
                 MockResponseCommand::Wait {
                     id: "after-completion-refusal".into(),
@@ -667,7 +667,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         let turns = fixture.submitted_turns()?;
         assert_eq!(turns.len(), 3, "{turns:#?}");
         let reason = turns[2]
-            .plan_completion_refusal()
+            .plan_rejection()
             .context("successor did not carry the completion refusal")?;
         assert!(reason.contains("Workspace changed"), "{reason}");
         let execution = fixture.store()?.list_plan_execution(&fixture.session_id)?;
@@ -679,7 +679,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         return fixture.finish().await;
     }
     fixture
-        .settled("plan completion", ReviewFixture::completion_committed)
+        .settled("plan completion", ReviewFixture::implementation_finished)
         .await?;
     let after = fixture.store()?.list_plan_execution(&fixture.session_id)?;
     assert_eq!(after.len(), 1);
@@ -742,13 +742,12 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
 #[tokio::test]
 async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
     use crate::session::planning::review_document::ReadOnlyPlanReview;
-    use crate::session::planning::review_files::ReviewFiles;
-    use crate::session::presentation::session::PresentationRequest;
+    use crate::session::timeline::ViewRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
 
     let fixture = ReviewFixture::open(true).await?;
     let files = crate::session::planning::PlanFileStore::new(
-        &fixture.controller.data_root,
+        &fixture.handle.services.observer.data_root,
         fixture.root.path(),
     )?;
     let path = "tests/editor_ui_test.rs";
@@ -778,11 +777,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         let mut source =
             files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
         source.filter = filter;
-        source.files = Some(ReviewFiles::new(
-            source.document.design.as_ref().unwrap(),
-            &source.rendered,
-            &Default::default(),
-        )?);
+        source.open_files(&Default::default())?;
         let saved_source_digest = source.saved_digest.clone();
         let document = DocumentId(format!("review-{}", filter.index()));
         let review = ReadOnlyPlanReview::new(
@@ -790,7 +785,6 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
             ViewId("plan".into()),
             source,
             Default::default(),
-            None,
         )?;
         let import_heading = format!(
             "plan:design:file:{}",
@@ -824,13 +818,13 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 .any(|block| block.id.0 == "plan:section:tests"),
             filter.show_tests
         );
-        let store = &fixture.controller.plan_review;
+        let store = &fixture.handle.plan_review;
         store.insert(review, store.admit(document.clone())?)?;
         let mixed = fixture
             .service
             .document(
                 Some(fixture.session_id.clone()),
-                PresentationRequest::PlanBody {
+                ViewRequest::PlanBody {
                     document: document.clone(),
                     saved_source_digest: saved_source_digest.clone(),
                     file: format!(
@@ -861,7 +855,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 .service
                 .document(
                     Some(fixture.session_id.clone()),
-                    PresentationRequest::PlanBody {
+                    ViewRequest::PlanBody {
                         document: document.clone(),
                         saved_source_digest: saved_source_digest.clone(),
                         file: import_heading,
@@ -886,7 +880,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
             .service
             .document(
                 Some(fixture.session_id.clone()),
-                PresentationRequest::PlanBody {
+                ViewRequest::PlanBody {
                     document,
                     saved_source_digest,
                     file: test_heading,

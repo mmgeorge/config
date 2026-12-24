@@ -33,7 +33,7 @@
 --- PUBLIC LUA API  (require("forge"))
 --- ===========================================================================
 ---   setup(opts)                 Merge config, register highlights + per-view
----                               controllers. Call once (the plugin spec does).
+---                               views. Call once (the plugin spec does).
 ---   open()                      Open the :ForgeStatus working-tree review buffer.
 ---   open_branch_diff(rev, opts) Branch diff; opts.file scopes it to one file.
 ---   open_file_revision(f, rev)  Read-only view of file `f` at revision `rev`.

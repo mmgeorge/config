@@ -1,42 +1,42 @@
 //! Share typed operation failure classes across caller commands and internal input work.
 
-use super::{command::ContextCompactionFailure, transition::TransitionFailure};
+use super::{command::ContextCompactionError, exchange_stop::StopError};
 
 /// Preserve typed collection/dispatch uncertainty separately from a legacy session state commit cause.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum OperationFailure {
+pub(super) enum OperationError {
     /// The live send lost its observation or admission authority.
     #[error("input send observation failed")]
     InputObservation(#[source] crate::session::provider::ProviderError),
     #[error("context compaction failed: {failure}")]
     Compaction {
-        failure: ContextCompactionFailure,
+        failure: ContextCompactionError,
         #[source]
         cause: crate::session::provider::ProviderError,
     },
     #[error(transparent)]
-    Transition(#[from] TransitionFailure),
-    #[error("owner operation state could not be committed")]
+    Stop(#[from] StopError),
+    #[error("could not save the session change")]
     Domain(#[source] crate::error::HarnessError),
-    #[error("the provider worker ended before it confirmed the dispatch")]
-    DispatchLost,
+    #[error("the provider stopped before confirming the send")]
+    SendUnconfirmed,
     /// The turn carrying the input failed before its handoff began, so the provider never saw it.
     #[error("the turn failed before its input was sent: {0}")]
-    DispatchRefused(String),
+    InputSendRefused(String),
     #[error("the replacement did not confirm steering acceptance")]
     SteeringAcceptanceUnconfirmed,
-    #[error("replacement failed before dispatch")]
+    #[error("replacement failed before sending input")]
     SteeringUnsent(#[source] crate::error::HarnessError),
-    #[error("owner operation cannot start another effect after storage certification failed")]
+    #[error("session storage is unavailable for the next write")]
     StorageUncommitted,
-    #[error("owner operation exceeded its observation deadline")]
+    #[error("the session operation timed out")]
     JobDeadline,
-    #[error("owner operation worker observation was lost")]
-    JobObservationLost(#[source] tokio::task::JoinError),
-    #[error("owner operation was rejected before execution was changed")]
+    #[error("the session worker stopped before returning a result")]
+    WorkerFailed(#[source] tokio::task::JoinError),
+    #[error("the session rejected the requested change")]
     Validation(#[source] crate::error::HarnessError),
-    #[error("execution admission became unavailable after collection")]
-    ExecutionUnavailable,
+    #[error("the provider is unavailable after stopping the turn")]
+    ProviderUnavailable,
     #[error("provider settings reconciliation failed")]
     Reconciliation(#[source] crate::session::provider::ProviderError),
 }
@@ -44,48 +44,45 @@ pub(super) enum OperationFailure {
 /// Describe how a command whose work had to be stopped finishes.
 pub(super) enum StoppedCommand {
     /// The command finishes with this typed failure.
-    Failed(super::command::CommandFailure),
-    /// Owner storage could not commit the command's outcome.
+    Failed(super::command::CommandError),
+    /// Session storage could not commit the command's outcome.
     Uncommitted,
 }
 
-/// Mark a domain step that could not run because owner storage already failed.
+/// Mark a domain step that could not run because session storage already failed.
 #[derive(Debug, thiserror::Error)]
-#[error("owner storage is unavailable")]
-pub(super) struct OwnerStorageUnavailable;
+#[error("session storage is unavailable")]
+pub(super) struct SessionStorageError;
 
-/// Report whether a failure says the provider may hold an effect the host did not commit.
+/// Report whether a failure says the provider may have applied a change the session has not recorded.
 fn mutation_unconfirmed(error: &crate::error::HarnessError) -> bool {
     matches!(error.kind(), crate::error::HarnessError::ProviderError(error)
         if matches!(error.as_ref(), crate::session::provider::ProviderError::MutationUnconfirmed))
 }
 
-/// Report whether a domain error came from owner storage rather than from domain validation.
+/// Distinguish a failed storage operation from a rejected command.
 ///
 /// A file read outside the store and a stale receipt say nothing about commit health.
 pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
     error.chain().any(|cause| {
-        cause.is::<rusqlite::Error>()
-            || cause.is::<forge_history::StorageError>()
-            || cause.is::<crate::history::database::DatabaseError>()
-            || cause.is::<crate::history::writer::HistoryWriteFailure>()
-            || cause.is::<super::journal::CommandJournalError>()
+        forge_history::is_storage_error(cause)
+            || cause.is::<super::command_records::CommandRecordError>()
             || cause
-                .downcast_ref::<super::input_receipts::InputReceiptError>()
-                .is_some_and(super::input_receipts::InputReceiptError::fences_execution)
-            || cause.is::<OwnerStorageUnavailable>()
+                .downcast_ref::<super::input::submissions::InputSubmissionError>()
+                .is_some_and(super::input::submissions::InputSubmissionError::blocks_provider_work)
+            || cause.is::<SessionStorageError>()
             || cause
-                .downcast_ref::<super::command::TaskCommandFailure>()
+                .downcast_ref::<super::command::TaskCommandError>()
                 .is_some_and(|failure| {
                     matches!(
                         failure,
-                        super::command::TaskCommandFailure::StateUnavailable
+                        super::command::TaskCommandError::StateUnavailable
                     )
                 })
     })
 }
 
-impl OperationFailure {
+impl OperationError {
     /// Classify the outcome of a command that failed while its work was stopped.
     ///
     /// A lost deadline reports a timeout, contention that rolled the outcome back reports a
@@ -94,54 +91,54 @@ impl OperationFailure {
     /// the operation and its cause, and every other cause means the stop could not prove the provider
     /// idle.
     pub(super) fn into_stopped_command(self, operation: &str) -> StoppedCommand {
-        use super::command::CommandFailure;
+        use super::command::CommandError;
         match self {
             // Contentious writes roll back and can be retried. If a provider mutation may
             // have taken effect, the command stays uncommitted so its caller can settle it.
-            Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
+            Self::Domain(error) | Self::Stop(StopError::Domain(error))
                 if matches!(error.kind(), crate::error::HarnessError::Sqlite(_))
                     && crate::history::database::storage_busy(&error)
                     && !mutation_unconfirmed(&error) =>
             {
-                StoppedCommand::Failed(CommandFailure::StorageBusy)
+                StoppedCommand::Failed(CommandError::StorageBusy)
             }
-            Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error))
+            Self::Domain(error) | Self::Stop(StopError::Domain(error))
                 if !storage_failure(&error) =>
             {
-                StoppedCommand::Failed(CommandFailure::OperationRejected {
+                StoppedCommand::Failed(CommandError::OperationRejected {
                     operation: operation.into(),
-                    reason: crate::session::provider::lifecycle_error::display(&error),
+                    reason: format!("{error:#}"),
                 })
             }
             Self::Domain(_)
             | Self::StorageUncommitted
-            | Self::Transition(TransitionFailure::Domain(_)) => StoppedCommand::Uncommitted,
-            Self::Transition(TransitionFailure::Rejected(failure)) => {
+            | Self::Stop(StopError::Domain(_)) => StoppedCommand::Uncommitted,
+            Self::Stop(StopError::Rejected(failure)) => {
                 StoppedCommand::Failed(failure)
             }
-            Self::JobDeadline | Self::Transition(TransitionFailure::Overdue) => {
-                StoppedCommand::Failed(CommandFailure::StopTimedOut)
+            Self::JobDeadline | Self::Stop(StopError::Overdue) => {
+                StoppedCommand::Failed(CommandError::StopTimedOut)
             }
             Self::InputObservation(_)
             | Self::Compaction { .. }
-            | Self::DispatchLost
-            | Self::DispatchRefused(_)
+            | Self::SendUnconfirmed
+            | Self::InputSendRefused(_)
             | Self::SteeringAcceptanceUnconfirmed
             | Self::SteeringUnsent(_)
-            | Self::JobObservationLost(_)
+            | Self::WorkerFailed(_)
             | Self::Validation(_)
-            | Self::ExecutionUnavailable
+            | Self::ProviderUnavailable
             | Self::Reconciliation(_)
-            | Self::Transition(
-                TransitionFailure::Uncertain | TransitionFailure::UncertainProvider(_),
-            ) => StoppedCommand::Failed(CommandFailure::StopFailed),
+            | Self::Stop(
+                StopError::Uncertain | StopError::UncertainProvider(_),
+            ) => StoppedCommand::Failed(CommandError::StopFailed),
         }
     }
 
     /// Get the SQLite or filesystem cause of a storage failure as a stable code.
     pub(super) fn storage_cause(&self) -> Option<&'static str> {
         match self {
-            Self::Domain(error) | Self::Transition(TransitionFailure::Domain(error)) => {
+            Self::Domain(error) | Self::Stop(StopError::Domain(error)) => {
                 crate::history::database::storage_cause(error)
             }
             _ => None,
@@ -153,36 +150,36 @@ impl OperationFailure {
         match self {
             Self::InputObservation(_) => "input_send_observation_failed",
             Self::Compaction { failure, .. } => failure.code(),
-            Self::Transition(TransitionFailure::Rejected(failure)) => failure.code(),
-            Self::Transition(TransitionFailure::Overdue) => "execution_collection_timeout",
-            Self::Transition(
-                TransitionFailure::Uncertain | TransitionFailure::UncertainProvider(_),
+            Self::Stop(StopError::Rejected(failure)) => failure.code(),
+            Self::Stop(StopError::Overdue) => "execution_collection_timeout",
+            Self::Stop(
+                StopError::Uncertain | StopError::UncertainProvider(_),
             ) => "execution_collection_uncertain",
-            Self::Transition(TransitionFailure::Domain(_)) | Self::Domain(_) => {
+            Self::Stop(StopError::Domain(_)) | Self::Domain(_) => {
                 "operation_state_commit_failed"
             }
-            Self::DispatchLost => "provider_dispatch_unconfirmed",
-            Self::DispatchRefused(_) => "provider_dispatch_refused",
+            Self::SendUnconfirmed => "provider_dispatch_unconfirmed",
+            Self::InputSendRefused(_) => "provider_dispatch_refused",
             Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
             Self::SteeringUnsent(_) => "steering_replacement_failed",
             Self::StorageUncommitted => "operation_state_uncommitted",
             Self::JobDeadline => "operation_timeout",
-            Self::JobObservationLost(_) => "operation_observation_lost",
+            Self::WorkerFailed(_) => "operation_observation_lost",
             Self::Validation(source) => {
                 if let Some(reason) = source.chain().find_map(|cause| {
-                    cause.downcast_ref::<super::command::ConfigurationRejection>()
+                    cause.downcast_ref::<super::command::ConfigurationError>()
                 }) {
                     reason.code()
                 } else if let Some(reason) = source
                     .chain()
-                    .find_map(|cause| cause.downcast_ref::<super::command::CommandFailure>())
+                    .find_map(|cause| cause.downcast_ref::<super::command::CommandError>())
                 {
                     reason.code()
                 } else {
                     "operation_rejected"
                 }
             }
-            Self::ExecutionUnavailable => "session_ownership_unavailable",
+            Self::ProviderUnavailable => "session_ownership_unavailable",
             Self::Reconciliation(_) => "configuration_reconciliation_failed",
         }
     }
@@ -193,12 +190,12 @@ impl OperationFailure {
             Self::InputObservation(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
                 if let Some(reason) = source.chain().find_map(|cause| {
-                    cause.downcast_ref::<super::command::ConfigurationRejection>()
+                    cause.downcast_ref::<super::command::ConfigurationError>()
                 }) {
                     reason.to_string()
                 } else if let Some(reason) = source
                     .chain()
-                    .find_map(|cause| cause.downcast_ref::<super::command::CommandFailure>())
+                    .find_map(|cause| cause.downcast_ref::<super::command::CommandError>())
                 {
                     reason.to_string()
                 } else {
@@ -206,25 +203,25 @@ impl OperationFailure {
                 }
             }
             Self::Reconciliation(error) => format!("Provider settings application failed: {error}"),
-            Self::Transition(TransitionFailure::Domain(_)) => {
+            Self::Stop(StopError::Domain(_)) => {
                 "Owner collection state could not be committed".into()
             }
             Self::Compaction { .. }
-            | Self::Transition(
-                TransitionFailure::Rejected(_)
-                | TransitionFailure::Overdue
-                | TransitionFailure::Uncertain
-                | TransitionFailure::UncertainProvider(_),
+            | Self::Stop(
+                StopError::Rejected(_)
+                | StopError::Overdue
+                | StopError::Uncertain
+                | StopError::UncertainProvider(_),
             )
             | Self::Domain(_)
-            | Self::DispatchLost
-            | Self::DispatchRefused(_)
+            | Self::SendUnconfirmed
+            | Self::InputSendRefused(_)
             | Self::SteeringAcceptanceUnconfirmed
             | Self::SteeringUnsent(_)
             | Self::StorageUncommitted
             | Self::JobDeadline
-            | Self::JobObservationLost(_)
-            | Self::ExecutionUnavailable => self.to_string(),
+            | Self::WorkerFailed(_)
+            | Self::ProviderUnavailable => self.to_string(),
         };
         format!("{reason} ({})", self.code())
     }
@@ -244,18 +241,18 @@ mod tests {
 
     /// Only a confirmed rollback makes a busy write safe to retry.
     #[test]
-    fn storage_failures_distinguish_retryable_contention_from_uncertain_delivery() {
+    fn storage_failures_distinguish_busy_from_unconfirmed_send() {
         assert!(matches!(
-            OperationFailure::Domain(busy()).into_stopped_command("task"),
-            StoppedCommand::Failed(super::super::command::CommandFailure::StorageBusy)
+            OperationError::Domain(busy()).into_stopped_command("task"),
+            StoppedCommand::Failed(super::super::command::CommandError::StorageBusy)
         ));
         assert_eq!(
-            OperationFailure::Domain(busy()).storage_cause(),
+            OperationError::Domain(busy()).storage_cause(),
             Some("sqlite_busy")
         );
         let error = busy().context(crate::session::provider::ProviderError::MutationUnconfirmed);
         assert!(matches!(
-            OperationFailure::Domain(error).into_stopped_command("task"),
+            OperationError::Domain(error).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
         let corrupt: crate::error::HarnessError = rusqlite::Error::SqliteFailure(
@@ -264,27 +261,27 @@ mod tests {
         )
         .into();
         assert!(matches!(
-            OperationFailure::Domain(corrupt).into_stopped_command("task"),
+            OperationError::Domain(corrupt).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
     }
 
     #[test]
     fn rejected_input_and_file_read_do_not_disable_history() {
-        use super::super::input_receipts::InputReceiptError;
+        use super::super::input::submissions::InputSubmissionError;
         for error in [
-            InputReceiptError::StaleInput.into(),
+            InputSubmissionError::StaleInput.into(),
             std::io::Error::from(std::io::ErrorKind::NotFound).into(),
         ] {
             assert!(matches!(
-                OperationFailure::Domain(error).into_stopped_command("task"),
+                OperationError::Domain(error).into_stopped_command("task"),
                 StoppedCommand::Failed(
-                    super::super::command::CommandFailure::OperationRejected { .. }
+                    super::super::command::CommandError::OperationRejected { .. }
                 )
             ));
         }
         assert!(matches!(
-            OperationFailure::Domain(InputReceiptError::Queue(busy()).into())
+            OperationError::Domain(InputSubmissionError::Queue(busy()).into())
                 .into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));

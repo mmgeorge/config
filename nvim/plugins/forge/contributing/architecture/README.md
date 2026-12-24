@@ -14,7 +14,9 @@ The [editor](../../lua/forge/init.lua) connects to the [host](../../rust/crates/
 
 Harness coordinates conversations, permissions and tools. Providers own native delegation. Harness links child observations to the parent exchange and reports [main-only tool isolation](child-agents.md#provider-boundaries) separately from spawning. Tree-sitter supplies syntax for captured source, while Neovim's language servers answer semantic questions about a live project.
 
-The connection owns request tasks and sends each admitted operation to its service. The Harness service provides the same entry point to the connection and embedded clients. Harness sends registry operations to the registry and selects a session owner for live operations. A session runner coordinates live work, records it through history and publishes it through the timeline. The exchange, history, transcript and timeline crates serve saved reads and rendering independently of the session runner. [Connection](../../rust/crates/forge-host/src/connection.rs) · [Harness service](../../rust/crates/forge-harness-service/src/lib.rs) · [Session runner](../../rust/crates/forge-harness/src/session/runner.rs)
+The host server owns request tasks and runs one editor connection. Transport and embedded clients reach Harness through the same service. Harness looks up the selected session in its registry and sends live work to that session's queue. [Server](../../rust/crates/forge-host/src/server.rs) · [Harness service](../../rust/crates/forge-harness-service/src/lib.rs)
+
+Each open session runs one `Session::run` loop. It schedules input, advances provider turns and collects their results. Exchange records hold the conversation data, and history loads and commits them. The transcript borrows live records and renders saved rows and detail pages into a revisioned document. Saved previews read history without opening a live session. [Harness](harness.md#process-and-session-ownership) · [Timeline](timeline.md)
 
 ## Subsystem documents
 

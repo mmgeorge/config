@@ -151,7 +151,7 @@ pub fn interpret(fences: &[SuggestionFence], target: &SuggestionTarget) -> Sugge
 pub struct RenderedSuggestion {
     /// Activation target covering every preview row.
     pub target: TargetId,
-    /// Rendered rows the preview occupies after projection.
+    /// Rendered rows the preview occupies.
     pub rows: Range<usize>,
     /// Verified replacement the editor applies after confirmation.
     pub edit: SuggestionEdit,
@@ -160,10 +160,10 @@ pub struct RenderedSuggestion {
 /// Replace a valid suggestion fence's rows with removed and added preview rows,
 /// or append a short explanation under a rejected fence. Call this on a
 /// completed reply only, before excerpt insertion and layout.
-pub fn project(
+pub fn embed_preview(
     rendered: &mut RenderedMarkdown,
     target: &SuggestionTarget,
-    project_edit: impl FnOnce(
+    render_edit: impl FnOnce(
         &SuggestionEdit,
         &TargetId,
     ) -> Result<Vec<forge_buffer::block::BufferBlock>, ContractError>,
@@ -210,7 +210,7 @@ pub fn project(
         .to_owned();
     let id = target_id(&rendered.block.id);
     let mut region = forge_buffer::region::EmbeddedRegion::default();
-    for block in project_edit(&edit, &id)? {
+    for block in render_edit(&edit, &id)? {
         region.append(block, fence.rows.start, &prefix);
     }
     let (rows, metadata) = region.into_parts();
@@ -295,7 +295,7 @@ pub fn replace_rows(
     Ok(())
 }
 
-/// Keep the authored coordinates of surviving rows when projecting a compacted fence.
+/// Keep the authored coordinates of surviving rows when rendering a compacted fence.
 pub fn remap_rows(
     rendered: &mut RenderedMarkdown,
     rows: BufferText,
@@ -307,7 +307,7 @@ pub fn remap_rows(
         range.start.row = map(range.start.row);
         range.end.row = map(range.end.row);
     };
-    // Fence-local byte columns no longer name the text in the projected region.
+    // Fence-local byte columns no longer name the text in the rendered region.
     metadata
         .markdown_segment
         .retain(|item| !removed(item.display.start.row));

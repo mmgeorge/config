@@ -13,7 +13,7 @@ pub(super) fn input(
         input.push(ContentBlock::from(&attachment.context));
         if attachment.media_type.starts_with("image/") && !supports_images {
             return Err(ProviderError::Unsupported(
-                forge_provider_api::capability::UnsupportedCapability(
+                forge_provider_api::capability::UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::ImageInput,
                 ),
             ));

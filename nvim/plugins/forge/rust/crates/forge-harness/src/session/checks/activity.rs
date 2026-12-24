@@ -1,9 +1,10 @@
+use forge_buffer::check_display::FILE_LABEL;
+pub use forge_transcript::status::CheckCommandActivity;
 use serde::Serialize;
 
 use super::explicit::{CaseAddress, Selector};
-use super::model::{CheckCommand, CommandCheck, PreparedCheckRun};
+use super::model::{CheckCommand, CommandCheck, LiveCheckRun};
 use super::{CheckRun, CheckState};
-use crate::session::presentation::check_display::FILE_LABEL;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 /// Progress of one check run with its selected command rows.
@@ -63,7 +64,7 @@ impl CheckActivity {
     }
 
     /// Display the frozen selection before an owner can start it.
-    pub(crate) fn queued(run: &PreparedCheckRun) -> Self {
+    pub(crate) fn queued(run: &LiveCheckRun) -> Self {
         let (_, total_count, mut command_list) = command_activity(&run.commands, Some);
         for command in &mut command_list {
             command.state = CheckState::Pending;
@@ -78,14 +79,6 @@ impl CheckActivity {
             total_count,
             command_list,
         }
-    }
-
-    /// Advance the current execution interval while retaining accumulated work.
-    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> u64 {
-        self.duration_ms.saturating_add(
-            self.started_at_ms
-                .map_or(0, |started| now_ms.saturating_sub(started).max(0) as u64),
-        )
     }
 }
 
@@ -242,43 +235,5 @@ impl From<CheckActivity> for CheckStatus {
             running: vec![run],
             queued: Vec::new(),
         }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-/// One selected command within the current check run.
-pub struct CheckCommandActivity {
-    /// Configured check name with a non-filter selector label, or normalized command text.
-    pub title: String,
-    /// Explicit filter selector, displayed separately so status can clip it first.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filter: Option<String>,
-    /// Count of explicitly selected items when several were requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<String>,
-    /// Full path of an explicit file selector, for width-aware display.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    /// Command execution interval used by the status timer.
-    pub started_at_ms: Option<i64>,
-    /// Terminal execution boundary, which freezes the displayed duration.
-    pub completed_at_ms: Option<i64>,
-    /// Recorded lifecycle, including queued, completed, and unsuccessful commands.
-    pub state: CheckState,
-    /// Latest message with terminal escapes, diagnostic borders, and source excerpts removed.
-    pub output_line: Option<String>,
-    /// Structured progress from the active adapter contract.
-    pub progress: Option<super::adapter::AdapterProgress>,
-}
-
-impl CheckCommandActivity {
-    /// Return elapsed execution time when the command has started.
-    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
-        self.started_at_ms.map(|started| {
-            self.completed_at_ms
-                .unwrap_or(now_ms)
-                .saturating_sub(started)
-                .max(0) as u64
-        })
     }
 }

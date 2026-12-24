@@ -1,5 +1,5 @@
 //! Load instruction and skill reads under their original turn.
-use super::ExchangeOwner;
+use super::ExchangeKey;
 use crate::Result;
 use crate::identity::{read_id, row_id};
 use forge_exchange::{ExchangeNode, SkillRead};
@@ -58,11 +58,11 @@ pub fn context_reads(connection: &Connection, session_id: &str) -> Result<Vec<Co
     for id in statement.query_map([session_id], |row| read_id(row, 0))? {
         let exchange_id = id?;
         let exchange_ordinal = exchange_id.parse()?;
-        let owner = ExchangeOwner {
+        let exchange_key = ExchangeKey {
             session_id,
             exchange_id: &exchange_id,
         };
-        for row in visible_rows(connection, owner)? {
+        for row in visible_rows(connection, exchange_key)? {
             let (kind, label, path) = row.context_source();
             let key = (kind, path.clone());
             let position = (row.display_at_ms, row.id);
@@ -93,8 +93,8 @@ pub fn context_reads(connection: &Connection, session_id: &str) -> Result<Vec<Co
 }
 
 /// Read the instruction and selected-skill rows owned by this exchange.
-pub fn visible_rows(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<Vec<SourceRow>> {
-    let exchange_id = row_id(owner.exchange_id)?;
+pub fn visible_rows(connection: &Connection, exchange_key: ExchangeKey<'_>) -> Result<Vec<SourceRow>> {
+    let exchange_id = row_id(exchange_key.exchange_id)?;
     let mut statement = connection.prepare_cached(
         "SELECT read.id, read.turn_id, read.display_at_ms, read.path, read.file_name AS label,
                 NULL AS resource_id, NULL AS tool_id

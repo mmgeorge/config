@@ -45,9 +45,9 @@ operation_identity!(
     EmptyOperation
 );
 operation_identity!(
-    DeliveryAttemptId,
-    "Identify one host-issued delivery attempt scoped to a logical submission; a safe retry allocates a new attempt.",
-    EmptyDeliveryAttempt
+    SendAttemptId,
+    "Identify one host-issued send attempt scoped to a logical submission; a safe retry allocates a new attempt.",
+    EmptySendAttempt
 );
 
 /// Identify one published position in a binding's monotonically ordered event stream.
@@ -132,7 +132,7 @@ pub enum InterruptInput {
 pub struct TurnInterruptResult {
     /// Identify the retained interruption operation.
     pub operation_id: OperationId,
-    /// Identify the original host conversation.
+    /// Identify the original host thread.
     pub thread_id: crate::ThreadId,
     /// Identify the original host response cycle.
     pub turn_id: crate::TurnId,
@@ -172,7 +172,7 @@ pub struct InputRetractRequest {
     /// Identify the sole history input eligible for removal.
     pub submission_id: SubmissionId,
     /// Identify the delivery attempt whose evidence established the boundary.
-    pub attempt_id: DeliveryAttemptId,
+    pub attempt_id: SendAttemptId,
     /// Require this exact native history position, never the newest item by default.
     pub boundary: CheckpointId,
     /// Carry explicit host authorization; cancellation alone does not authorize removal.
@@ -198,7 +198,7 @@ pub enum InputRetractOutcome {
 /// Discard every settled native turn after one provider-issued checkpoint.
 ///
 /// `after` names the checkpoint a completed turn reported, the same identity native fork uses.
-/// `None` discards the whole conversation. The request is idempotent: when nothing follows the
+/// `None` discards the whole thread. The request is idempotent: when nothing follows the
 /// checkpoint, the adapter succeeds without mutation, so the host may repeat an uncertain rewind
 /// with the same request. Rewind never restores files or other tool effects.
 #[derive(Clone, Debug, Eq, PartialEq)]

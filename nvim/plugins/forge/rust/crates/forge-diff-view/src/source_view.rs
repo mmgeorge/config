@@ -31,7 +31,7 @@ pub struct DeclarationSignature {
     pub(crate) field_comment_changed: bool,
 }
 
-/// Bounded detail delivery for an entire comparison or one selected semantic declaration.
+/// Paged detail for an entire comparison or one selected semantic declaration.
 /// Creating a cursor formats no body rows and never reparses or reacquires sources.
 #[derive(Clone)]
 pub struct SourceViewCursor {
@@ -61,7 +61,7 @@ impl SourceViewCursor {
         self.visibility = visibility;
         Ok(self)
     }
-    /// Preserve ordinary Full/All delivery without preparing semantic analysis.
+    /// Preserve ordinary Full/All paging without preparing semantic analysis.
     pub fn full(
         diff: AnalysisHandle,
         old: Option<&HighlightedSource>,
@@ -136,7 +136,7 @@ impl SourceViewCursor {
         })
     }
 
-    /// Deliver raw rows with no unique changed declaration. Unsupported sources and
+    /// Page raw rows with no unique changed declaration. Unsupported sources and
     /// ambiguous same-line declarations remain accessible through this cursor.
     /// Unchanged context cannot create a fallback section without an unclassified edit.
     pub fn unclassified(

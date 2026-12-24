@@ -115,7 +115,7 @@ pub(super) fn order_files<'path>(
     let packages = discover_packages(source);
     let workspaces = discover_workspaces(source);
     let package_workspace = assign_workspaces(&packages, &workspaces);
-    let owner = assign_owners(source, &packages);
+    let package_by_file = packages_by_file(source, &packages);
     let mut edge = HashMap::<String, Vec<Edge>>::new();
     for (&path, &text) in source {
         let mut outgoing = Vec::new();
@@ -123,10 +123,10 @@ pub(super) fn order_files<'path>(
             "rs" | "ts" | "tsx" | "mts" | "cts" | "lua" => {
                 if let Ok(index) = super::analysis::index(path, text) {
                     match extension(path) {
-                        "rs" => rust_edges(path, &index, source, &packages, &owner, &mut outgoing),
+                        "rs" => rust_edges(path, &index, source, &packages, &package_by_file, &mut outgoing),
                         "lua" => lua_edges(path, &index, source, &mut outgoing),
                         _ => {
-                            typescript_edges(path, &index, source, &packages, &owner, &mut outgoing)
+                            typescript_edges(path, &index, source, &packages, &package_by_file, &mut outgoing)
                         }
                     }
                 }
@@ -145,7 +145,7 @@ pub(super) fn order_files<'path>(
         edge.insert(path.to_owned(), outgoing);
     }
 
-    let package_edge = package_edges(&packages, &owner, &edge, source);
+    let package_edge = package_edges(&packages, &package_by_file, &edge, source);
     let package_order = topological_groups(
         &packages.keys().cloned().collect::<Vec<_>>(),
         &package_edge,
@@ -157,7 +157,7 @@ pub(super) fn order_files<'path>(
         .keys()
         .copied()
         .filter(|path| {
-            !owner.contains_key(*path) && parent(path).is_empty() && is_configuration(path)
+            !package_by_file.contains_key(*path) && parent(path).is_empty() && is_configuration(path)
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -174,7 +174,7 @@ pub(super) fn order_files<'path>(
     for package_group in package_order {
         for package_id in package_group {
             let package = &packages[&package_id];
-            let mut files = owner
+            let mut files = package_by_file
                 .iter()
                 .filter(|(_, identity)| **identity == package_id)
                 .map(|(path, _)| path.clone())
@@ -192,7 +192,7 @@ pub(super) fn order_files<'path>(
     let loose = source
         .keys()
         .copied()
-        .filter(|path| !owner.contains_key(*path))
+        .filter(|path| !package_by_file.contains_key(*path))
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let loose_roots = loose
@@ -599,7 +599,7 @@ fn collect_package_roots(
     }
 }
 
-fn assign_owners(
+fn packages_by_file(
     source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
 ) -> HashMap<String, String> {
@@ -615,29 +615,25 @@ fn assign_owners(
             }
             _ => None,
         };
-        if language.is_none() {
+        let Some(language) = language else {
             continue;
-        }
-        let candidates = packages
-            .iter()
-            .filter(|(_, package)| {
-                language == Some(package.language)
-                    && (package.directory.is_empty()
-                        || path.starts_with(&format!("{}/", package.directory)))
-            })
-            .collect::<Vec<_>>();
-        if let Some(longest) = candidates
-            .iter()
-            .map(|(_, package)| package.directory.len())
-            .max()
+        };
+        let candidates = packages.iter().filter(|(_, package)| {
+            package.language == language
+                && (package.directory.is_empty()
+                    || path
+                        .strip_prefix(package.directory.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/')))
+        });
+        let Some(longest) = candidates.clone().map(|(_, package)| package.directory.len()).max()
+        else {
+            continue;
+        };
+        let mut nearest = candidates.filter(|(_, package)| package.directory.len() == longest);
+        if let Some((package, _)) = nearest.next()
+            && nearest.next().is_none()
         {
-            let owners = candidates
-                .into_iter()
-                .filter(|(_, package)| package.directory.len() == longest)
-                .collect::<Vec<_>>();
-            if owners.len() == 1 {
-                result.insert(path.to_owned(), owners[0].0.clone());
-            }
+            result.insert(path.to_owned(), package.clone());
         }
     }
     for (identity, package) in packages {
@@ -651,7 +647,7 @@ fn rust_edges(
     index: &DeclarationIndex,
     source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
-    owner: &HashMap<String, String>,
+    package_by_file: &HashMap<String, String>,
     result: &mut Vec<Edge>,
 ) {
     let directory = parent(path);
@@ -696,7 +692,7 @@ fn rust_edges(
             }
         }
     }
-    let Some(package_id) = owner.get(path) else {
+    let Some(package_id) = package_by_file.get(path) else {
         return;
     };
     let package = &packages[package_id];
@@ -769,7 +765,7 @@ fn typescript_edges(
     index: &DeclarationIndex,
     source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
-    owner: &HashMap<String, String>,
+    package_by_file: &HashMap<String, String>,
     result: &mut Vec<Edge>,
 ) {
     for import in &index.import {
@@ -780,7 +776,7 @@ fn typescript_edges(
             resolve_typescript(&join(&parent(path), origin), source)
         } else {
             resolve_typescript_alias(origin, path, source)
-                .or_else(|| resolve_package_import(origin, path, source, packages, owner))
+                .or_else(|| resolve_package_import(origin, path, source, packages, package_by_file))
         };
         if let Some(destination) = destination {
             result.push(Edge {
@@ -840,9 +836,9 @@ fn resolve_package_import(
     path: &str,
     source: &SourceText<'_>,
     packages: &BTreeMap<String, Package>,
-    owner: &HashMap<String, String>,
+    package_by_file: &HashMap<String, String>,
 ) -> Option<String> {
-    let current = owner.get(path);
+    let current = package_by_file.get(path);
     for (identity, package) in packages {
         if package.language != Language::Typescript || current == Some(identity) {
             continue;
@@ -1005,17 +1001,17 @@ struct NodeDependencies {
 
 fn package_edges(
     packages: &BTreeMap<String, Package>,
-    owner: &HashMap<String, String>,
+    package_by_file: &HashMap<String, String>,
     edge: &HashMap<String, Vec<Edge>>,
     source: &SourceText<'_>,
 ) -> HashMap<String, Vec<String>> {
     let mut result = HashMap::<String, Vec<String>>::new();
     for (path, outgoing) in edge {
-        let Some(origin) = owner.get(path) else {
+        let Some(origin) = package_by_file.get(path) else {
             continue;
         };
         for item in outgoing {
-            if let Some(destination) = owner.get(&item.destination)
+            if let Some(destination) = package_by_file.get(&item.destination)
                 && origin != destination
             {
                 result

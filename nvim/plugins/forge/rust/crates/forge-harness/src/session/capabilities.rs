@@ -164,7 +164,7 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             Provider,
             "Remove a cancelled prompt from history if it produced no output.",
         ),
-        CapabilityId::NativeConversationRewind => provider_row(
+        CapabilityId::NativeThreadRewind => provider_row(
             "History",
             "Rewind",
             Provider,

@@ -5,9 +5,9 @@ use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::pull_request::PullRequestTarget;
-use crate::queue::{RemoteCompletion, RemoteIntent, RemoteResource, RemoteScope};
+use crate::queue::{RemoteIntent, RemoteResource, RemoteScope};
 use crate::remote::GithubRemote;
-use crate::remote::RemoteFailure;
+use crate::remote::RemoteError;
 use crate::service::GithubService;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -57,8 +57,8 @@ pub struct ConversationCommentCreation {
 #[derive(Debug)]
 pub enum CommentMutationOutcome {
     Confirmed(Option<CommentState>),
-    Rejected(RemoteFailure),
-    Uncertain(RemoteFailure),
+    Rejected(RemoteError),
+    Uncertain(RemoteError),
 }
 
 #[derive(Debug, Serialize)]
@@ -79,7 +79,7 @@ pub trait GithubCommentRemote: Send + Sync {
     fn read_comment(
         &self,
         target: CommentTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteError>> + Send + '_>>;
     fn mutate_comment(
         &self,
         target: CommentTarget,
@@ -205,7 +205,7 @@ impl GithubService {
                     Err(failure) => Err(failure.into()),
                 };
                 if let Err(failure) = preflight {
-                    operation.complete(RemoteCompletion::Unchanged)?;
+                    operation.finish_known();
                     return Ok(CommentResult::Rejected {
                         message: failure.to_string(),
                     });
@@ -215,23 +215,23 @@ impl GithubService {
                     CommentMutationOutcome::Confirmed(Some(state))
                         if request.validate_state(&state).is_ok() =>
                     {
-                        operation.complete(RemoteCompletion::Confirmed)?;
+                        operation.finish_known();
                         Ok(CommentResult::Confirmed { state: Some(state) })
                     }
                     CommentMutationOutcome::Rejected(failure) => {
-                        operation.complete(RemoteCompletion::Confirmed)?;
+                        operation.finish_known();
                         Ok(CommentResult::Rejected {
                             message: failure.to_string(),
                         })
                     }
                     CommentMutationOutcome::Uncertain(failure) => {
-                        operation.complete(RemoteCompletion::Uncertain)?;
+                        operation.finish_uncertain()?;
                         Ok(CommentResult::OutcomeUnknown {
                             message: failure.to_string(),
                         })
                     }
                     _ => {
-                        operation.complete(RemoteCompletion::Uncertain)?;
+                        operation.finish_uncertain()?;
                         Ok(CommentResult::OutcomeUnknown {
                             message: "creation confirmation does not match its submission".into(),
                         })
@@ -271,28 +271,28 @@ impl GithubService {
             intent,
             retained_bytes,
             move |mut operation| async move {
-                let observed = remote.read_comment(target.clone()).await?;
-                if let Some(state) = &observed {
+                let remote_comment = remote.read_comment(target.clone()).await?;
+                if let Some(state) = &remote_comment {
                     state.validate(&target)?;
                 }
                 if matches!(request, CommentOperation::Reconcile) {
-                    operation.complete(RemoteCompletion::Reconciled)?;
-                    return Ok(CommentResult::Reconciled { state: observed });
+                    operation.reconcile()?;
+                    return Ok(CommentResult::Reconciled { state: remote_comment });
                 }
-                let Some(state) = observed else {
-                    operation.complete(RemoteCompletion::Unchanged)?;
+                let Some(state) = remote_comment else {
+                    operation.finish_known();
                     return Ok(CommentResult::Rejected {
                         message: "comment no longer exists".into(),
                     });
                 };
                 if !state.viewer_did_author {
-                    operation.complete(RemoteCompletion::Unchanged)?;
+                    operation.finish_known();
                     return Ok(CommentResult::Rejected {
                         message: "comment is not viewer authored".into(),
                     });
                 }
                 if matches!(&request, CommentOperation::Edit { body, .. } if *body == state.body) {
-                    operation.complete(RemoteCompletion::Confirmed)?;
+                    operation.finish_known();
                     return Ok(CommentResult::Confirmed { state: Some(state) });
                 }
                 operation.begin_mutation()?;
@@ -308,23 +308,23 @@ impl GithubService {
                             _ => false,
                         };
                         if !valid {
-                            operation.complete(RemoteCompletion::Uncertain)?;
+                            operation.finish_uncertain()?;
                             return Ok(CommentResult::OutcomeUnknown {
                                 message: "comment confirmation does not match its submission"
                                     .into(),
                             });
                         }
-                        operation.complete(RemoteCompletion::Confirmed)?;
+                        operation.finish_known();
                         Ok(CommentResult::Confirmed { state })
                     }
                     CommentMutationOutcome::Rejected(failure) => {
-                        operation.complete(RemoteCompletion::Confirmed)?;
+                        operation.finish_known();
                         Ok(CommentResult::Rejected {
                             message: failure.to_string(),
                         })
                     }
                     CommentMutationOutcome::Uncertain(failure) => {
-                        operation.complete(RemoteCompletion::Uncertain)?;
+                        operation.finish_uncertain()?;
                         Ok(CommentResult::OutcomeUnknown {
                             message: failure.to_string(),
                         })

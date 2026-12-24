@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use forge_exchange::Exchange;
 
 use super::{
-    exchange::hydrate,
+    exchange,
     identity::{read_id, row_id},
 };
 
@@ -22,7 +22,7 @@ pub fn exchanges(
          ORDER BY opened_at_ms, id",
     )?;
     for id in statement.query_map([session], |row| read_id(row, 0))? {
-        let exchange = hydrate::load(connection, &id?, Some(root), true)?
+        let exchange = exchange::load(connection, &id?, Some(root), true)?
             .context("visible saved exchange is missing")?;
         visit(&exchange)?;
     }
@@ -39,7 +39,7 @@ pub fn exchange(
     if !owned(connection, session, exchange)? {
         return Ok(None);
     }
-    hydrate::load(connection, exchange, Some(root), true)
+    exchange::load(connection, exchange, Some(root), true)
 }
 
 fn owned(connection: &Connection, session: &str, exchange: &str) -> Result<bool> {

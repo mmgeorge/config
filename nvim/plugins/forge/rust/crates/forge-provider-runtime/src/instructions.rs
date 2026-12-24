@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{
-    AdapterActivity, InstructionRead, ItemCompletion, ItemEvent, ItemId, ItemStart, ThreadId,
+    AdapterActivity, InstructionRead, FinishedItem, ItemEvent, ItemId, ItemStart, ThreadId,
     ToolDescriptor, ToolItemEvent, ToolOutcome, TurnAddress, TurnId, TurnMetadataEvent,
 };
 use forge_shell::command::{CommandInvocation, normalize_command_in};
@@ -17,7 +17,7 @@ pub struct InstructionTracker {
     initialized: bool,
     initial: Option<Vec<String>>,
     known: HashSet<String>,
-    observed: HashSet<(ThreadId, TurnId, String)>,
+    reported_tools: HashSet<(ThreadId, TurnId, String)>,
     pending: HashMap<ItemId, Vec<String>>,
 }
 
@@ -73,7 +73,7 @@ impl InstructionTracker {
         let key = path_key(&path);
         self.known.insert(key.clone());
         if !self
-            .observed
+            .reported_tools
             .insert((thread_id.clone(), turn_id.clone(), key))
         {
             return None;
@@ -104,8 +104,8 @@ impl InstructionTracker {
                 event: ToolItemEvent::DescriptorUpdated(descriptor),
             } => Some(descriptor),
             ItemEvent::Completed(
-                ItemCompletion::CommandExecution(completion) | ItemCompletion::ToolCall(completion),
-            ) => completion.descriptor.as_ref(),
+                FinishedItem::CommandExecution(snapshot) | FinishedItem::ToolCall(snapshot),
+            ) => snapshot.descriptor.as_ref(),
             _ => None,
         };
         if let Some(descriptor) = descriptor {
@@ -113,13 +113,13 @@ impl InstructionTracker {
                 .insert(item_id.clone(), read_paths(descriptor, workspace));
         }
         let ItemEvent::Completed(
-            ItemCompletion::CommandExecution(completion) | ItemCompletion::ToolCall(completion),
+            FinishedItem::CommandExecution(snapshot) | FinishedItem::ToolCall(snapshot),
         ) = event
         else {
             return Vec::new();
         };
         let paths = self.pending.remove(item_id).unwrap_or_default();
-        if completion.outcome != ToolOutcome::Succeeded {
+        if snapshot.outcome != ToolOutcome::Succeeded {
             return Vec::new();
         }
         paths

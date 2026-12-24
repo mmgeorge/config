@@ -17,9 +17,9 @@ pub mod prelude {
 use crate::provider::MockProvider;
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
-use forge_harness::history::SqliteStore;
+use forge_harness::history::HistoryStore;
 use forge_harness::session::Exchange;
-use forge_harness::session::state::InitializeRequest;
+use forge_harness::session::InitializeRequest;
 use forge_harness_service::HarnessService;
 use std::sync::Arc;
 
@@ -87,7 +87,7 @@ pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
 }
 
 /// Wait for the expected exchanges to settle in durable history.
-pub async fn settled(store: &SqliteStore, session: &str, count: usize) -> Result<Vec<Exchange>> {
+pub async fn settled(store: &HistoryStore, session: &str, count: usize) -> Result<Vec<Exchange>> {
     loop {
         let exchanges = store.list_exchange(session)?;
         forge_harness::ensure!(

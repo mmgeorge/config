@@ -9,7 +9,7 @@ local M = {}
 ---@field plan string?
 ---@field session_usage ForgeSessionUsageAmount[]
 ---@field source "queried"|"observed"|"cached"
----@field observed_at integer?
+---@field ["observed_at"] integer?
 ---@field groups ForgeUsageGroup[]
 ---@field earned_resets ForgeEarnedResets?
 
@@ -26,7 +26,7 @@ local M = {}
 ---@field amount string
 ---@field unit "credits"|"ai_credits"|"usd"|"premium_requests"
 ---@field estimated boolean
----@field observed_at integer?
+---@field ["observed_at"] integer?
 
 ---@class ForgeUsageGroup
 ---@field label string?
@@ -42,7 +42,7 @@ local M = {}
 ---@field status "available"|"near_limit"|"exhausted"|"disabled"|"unlimited"?
 ---@field resets_at integer?
 ---@field reset_estimated boolean
----@field observed_at integer?
+---@field ["observed_at"] integer?
 ---@field additional_usage ForgeAdditionalUsage?
 
 ---@class ForgeUsageBalance
@@ -105,10 +105,10 @@ local function reset_date(timestamp, now)
   return calendar_date(timestamp, now) .. " at " .. time .. (zone ~= "" and (" " .. zone) or "")
 end
 
-local function observation_age(timestamp, now)
+local function report_age(timestamp, now)
   if not timestamp then return nil end
   local age = now - timestamp
-  return age < 60 and "Observed just now" or ("Observed " .. duration(age) .. " ago")
+  return age < 60 and "Reported just now" or ("Reported " .. duration(age) .. " ago")
 end
 
 ---@param amount string
@@ -209,15 +209,15 @@ end
 
 ---@param rows table[]
 ---@param window ForgeUsageWindow
-local function append_window(rows, window, copilot, observed_at, now, section)
+local function append_window(rows, window, copilot, reported_at, now, section)
   local unlimited = window.status == "unlimited"
   if copilot and unlimited then
     local balance = window.balance
     local value = "Unlimited"
     if balance and reported_spend(balance) then value = value .. " · " .. balance_fields(balance)[1] end
     rows[#rows + 1] = row(window.label, value, nil, section)
-    if window.observed_at and window.observed_at ~= observed_at then
-      rows[#rows + 1] = row("", observation_age(window.observed_at, now))
+    if window["observed_at"] and window["observed_at"] ~= reported_at then
+      rows[#rows + 1] = row("", report_age(window["observed_at"], now))
     end
     local additional = window.additional_usage and window.additional_usage.balance
     if additional and reported_spend(additional) then
@@ -236,8 +236,8 @@ local function append_window(rows, window, copilot, observed_at, now, section)
   if remaining == "" then remaining, status = status or "", nil end
   rows[#rows + 1] = row(window.label, remaining, reset, section)
   if date or status then rows[#rows + 1] = row("", status, date) end
-  if window.observed_at and window.observed_at ~= observed_at then
-    rows[#rows + 1] = row("", observation_age(window.observed_at, now))
+  if window["observed_at"] and window["observed_at"] ~= reported_at then
+    rows[#rows + 1] = row("", report_age(window["observed_at"], now))
   end
   for _, value in ipairs(window.balance and balance_fields(window.balance) or {}) do
     rows[#rows + 1] = row("", value)
@@ -442,8 +442,8 @@ local function append_provider_session(rows, reading, now, breakdown)
       local unit = session_unit[amount.unit]
       local text = amount_text(display_amount(amount.amount, unit), unit) .. " used"
       if amount.estimated then text = text .. " · Provider estimate" end
-      if reading.source == "observed" and amount.observed_at then
-        text = text .. " · " .. observation_age(amount.observed_at, now)
+      if reading.source == "observed" and amount["observed_at"] then
+        text = text .. " · " .. report_age(amount["observed_at"], now)
       end
       rows[#rows + 1] = row(#rows < first and "Provider session" or "", text, nil, #rows < first and first > 1 and "" or nil)
     end
@@ -468,7 +468,7 @@ local function overview_rows(reading, provider_status, provider, now)
   end
   local copilot = provider == "copilot"
   if reading.source ~= "queried" then
-    local age = observation_age(reading.observed_at, now)
+    local age = report_age(reading["observed_at"], now)
     rows[#rows + 1] = notice(reading.source == "cached" and ("Cached reading" .. (age and " · " .. age or ""))
       or age or "Latest provider observation", section)
     section = nil
@@ -482,7 +482,7 @@ local function overview_rows(reading, provider_status, provider, now)
         section = nil
       end
       for _, window in ipairs(ordered_windows(group, provider)) do
-        append_window(rows, window, copilot, reading.observed_at, now, section)
+        append_window(rows, window, copilot, reading["observed_at"], now, section)
         section = nil
       end
       for _, window in ipairs(group.windows) do
@@ -534,7 +534,7 @@ local function session_rows(spend, token_status, reading, provider_status, now, 
 end
 
 ---@class ForgeUsageLiveBinding
----@field state ForgeHarnessPresentationState
+---@field state ForgeHarnessViewState
 
 ---@param target { id: string, provider: string, provider_label?: string }
 ---@param host table
@@ -704,7 +704,7 @@ local function open_usage(target, host, valid, live, saved)
   return panel
 end
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param host table
 function M.open(state, host)
   local target = state.session

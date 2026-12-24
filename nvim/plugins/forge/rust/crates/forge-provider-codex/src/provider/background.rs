@@ -2,9 +2,9 @@
 
 use super::session::{BackgroundReader, CodexBinding};
 use super::turn::publish_event;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
-use forge_provider_api::{ProviderError, ProviderFailure};
+use forge_provider_api::{ProviderError, ProviderOperationError};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 pub(super) async fn invalidate_background_observer(
     session: &CodexBinding,
     error: ProviderError,
-    observation: forge_provider_api::ExecutionFault,
+    observation: forge_provider_api::ExecutionError,
 ) -> ProviderError {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
@@ -25,7 +25,7 @@ pub(super) async fn invalidate_background_observer(
     drop(cause);
     let failure = match &error {
         ProviderError::Failure { failure, .. } => *failure,
-        _ => ProviderFailure::new(
+        _ => ProviderOperationError::new(
             ProviderOperation::TurnStart,
             observation.provider_kind(),
         )
@@ -87,20 +87,20 @@ pub(super) async fn start_background_reader(
                     let socket_lost = retained.rpc.lock().await.transport_lost();
                     let observation = match &error {
                         ProviderError::Execution(observation)
-                        | ProviderError::Delivery(events::EventDeliveryError::Execution(
+                        | ProviderError::EventSend(events::EventSendError::Execution(
                             observation,
                         )) => observation.clone(),
                         ProviderError::Failure { failure: cause, .. }
-                            if cause.kind() == ProviderFailureKind::Transport =>
+                            if cause.kind() == ProviderErrorKind::Transport =>
                         {
-                            forge_provider_api::ExecutionFault::new(forge_provider_api::ExecutionFaultKind::TransportDisconnected)
+                            forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected)
                         }
                         ProviderError::Failure { failure: cause, .. }
-                            if cause.kind() == ProviderFailureKind::Protocol =>
+                            if cause.kind() == ProviderErrorKind::Protocol =>
                         {
-                            forge_provider_api::ExecutionFault::InvalidRequiredEvent
+                            forge_provider_api::ExecutionError::InvalidRequiredEvent
                         }
-                        _ => forge_provider_api::ExecutionFault::CompletionUnconfirmed,
+                        _ => forge_provider_api::ExecutionError::ResultUnconfirmed,
                     };
                     let error = invalidate_background_observer(&retained, error, observation).await;
                     return if socket_lost { Ok(()) } else { Err(error) };
@@ -121,16 +121,9 @@ pub(super) async fn start_background_reader(
             }
             let normalized = {
                 let mut normalization = retained.normalization.lock().await;
-                match normalization
-                    .normalize_background(&message, &retained.workspace)
-                    .await
-                {
+                match normalization.normalize_background(&message, &retained.workspace) {
                     Ok(Some(events)) => Ok(Some(events)),
-                    Ok(None) => {
-                        normalization
-                            .normalize_retained(&message, &retained.workspace)
-                            .await
-                    }
+                    Ok(None) => normalization.normalize_retained(&message, &retained.workspace),
                     Err(error) => Err(error),
                 }
             };
@@ -141,7 +134,7 @@ pub(super) async fn start_background_reader(
                             return Err(invalidate_background_observer(
                                 &retained,
                                 error,
-                                forge_provider_api::ExecutionFault::CompletionUnconfirmed,
+                                forge_provider_api::ExecutionError::ResultUnconfirmed,
                             )
                             .await);
                         }
@@ -150,7 +143,7 @@ pub(super) async fn start_background_reader(
                 Ok(None) => {}
                 Err(error) => {
                     let error = crate::events::normalization::decode_failure(error);
-                    let observation = forge_provider_api::ExecutionFault::InvalidRequiredEvent
+                    let observation = forge_provider_api::ExecutionError::InvalidRequiredEvent
                         .with_cause("Codex idle event normalization", error.clone());
                     return Err(invalidate_background_observer(
                         &retained,

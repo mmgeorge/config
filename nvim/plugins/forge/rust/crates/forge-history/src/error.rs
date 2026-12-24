@@ -5,7 +5,7 @@ use std::error::Error;
 pub enum StorageError {
     /// A persisted state code has no matching domain value.
     #[error("{0}")]
-    UnknownState(#[from] crate::state_code::UnknownStateCode),
+    UnknownState(#[from] crate::state_code::UnknownStateCodeError),
     #[error("{0}")]
     FromSql(#[from] rusqlite::types::FromSqlError),
     #[error("{0}")]
@@ -28,15 +28,15 @@ pub enum StorageError {
     Persist(#[from] tempfile::PersistError),
     #[error("{0}")]
     Value(#[from] serde::de::value::Error),
-    /// The application failed to attach its state to a writer or reader.
+    /// A backend operation failed and retained its original error.
     #[error("{0}")]
-    Owner(#[source] Box<dyn Error + Send + Sync>),
+    Backend(#[source] Box<dyn Error + Send + Sync>),
     /// A descendant still owns work that must settle before rollback.
     #[error(transparent)]
-    DescendantUnsettled(#[from] crate::exchange::rollback::DescendantUnsettled),
+    UnsettledChildError(#[from] crate::exchange::rollback::UnsettledChildError),
     /// Another operation already owns compaction.
     #[error(transparent)]
-    ExistingCompactionOwner(#[from] crate::compaction::ExistingCompactionOwner),
+    CompactionConflictError(#[from] crate::compaction::CompactionConflictError),
     /// A storage invariant or stored value was invalid.
     #[error("{0}")]
     InvalidState(String),
@@ -49,7 +49,7 @@ pub enum StorageError {
     },
     /// Share one batch failure across every command waiting on that batch.
     #[error(transparent)]
-    Shared(SharedStorageFailure),
+    Shared(SharedStorageError),
     /// Add operation context while preserving the underlying storage error type.
     #[error("{message}: {source}")]
     Context {
@@ -89,7 +89,7 @@ pub enum StorageError {
     },
     /// A previously unconfirmed write prevents retrying this scope.
     #[error(transparent)]
-    HistoryWriteFailure(#[from] crate::writer::HistoryWriteFailure),
+    HistoryWriteError(#[from] crate::writer::HistoryWriteError),
 }
 
 /// Render independent batch failures without losing their typed values.
@@ -98,15 +98,15 @@ pub struct BatchSecondary(pub Vec<StorageError>);
 
 /// Expose a shared failure's original type as its standard error source.
 #[derive(Clone, Debug)]
-pub struct SharedStorageFailure(pub std::sync::Arc<StorageError>);
+pub struct SharedStorageError(pub std::sync::Arc<StorageError>);
 
-impl std::fmt::Display for SharedStorageFailure {
+impl std::fmt::Display for SharedStorageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self.0.as_ref(), formatter)
     }
 }
 
-impl Error for SharedStorageFailure {
+impl Error for SharedStorageError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.0.as_ref())
     }
@@ -114,7 +114,7 @@ impl Error for SharedStorageFailure {
 
 impl From<std::sync::Arc<StorageError>> for StorageError {
     fn from(source: std::sync::Arc<StorageError>) -> Self {
-        Self::Shared(SharedStorageFailure(source))
+        Self::Shared(SharedStorageError(source))
     }
 }
 

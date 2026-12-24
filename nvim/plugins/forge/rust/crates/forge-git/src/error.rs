@@ -34,7 +34,7 @@ pub enum GitError {
     #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
-    SourceUnavailable(#[from] crate::content::SourceUnavailable),
+    SourceUnavailableError(#[from] crate::content::SourceUnavailableError),
     #[error("{0}")]
     Open(#[source] Box<gix::open::Error>),
     #[error("{0}")]
@@ -135,7 +135,7 @@ pub enum GitError {
     Edit(#[from] forge_diff::edit::EditError),
     /// Changes could not be merged without a conflict.
     #[error("{0}")]
-    MergeConflict(#[from] crate::revision::comparison::MergeConflict),
+    MergeConflictError(#[from] crate::revision::comparison::MergeConflictError),
     /// A single revision could not be resolved.
     #[error("{0}")]
     ParseRevision(#[source] Box<gix::revision::spec::parse::single::Error>),
@@ -204,7 +204,7 @@ pub enum GitError {
     /// The selected status provider changed between observation scans.
     #[error("status provider changed during observation")]
     StatusProviderChangedDuringObservation,
-    /// The observed changed paths changed between status scans.
+    /// The list of changed paths differed between status scans.
     #[error("status changed during observation")]
     StatusChangedDuringObservation,
     /// A worktree path's metadata changed during observation.

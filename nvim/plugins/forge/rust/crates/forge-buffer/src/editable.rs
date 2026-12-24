@@ -26,7 +26,7 @@ pub struct EditAcknowledgement {
 }
 
 #[derive(Debug, Clone)]
-/// Committed text and its acknowledgement after exclusive preparation succeeds.
+/// Committed text and its acknowledgement after the document accepts an edit.
 pub struct AcceptedLocalEdit {
     pub acknowledgement: EditAcknowledgement,
     pub patch: BufferPatch,

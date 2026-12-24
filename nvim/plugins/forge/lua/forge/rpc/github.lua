@@ -518,7 +518,7 @@ local M = {}
 ---@field recovery? ForgeGithubRecoveryRecord
 ---@field fresh_required boolean
 
----@class ForgeGithubIssueEffect : ForgeDocumentInput
+---@class ForgeGithubIssueBrowserRequest : ForgeDocumentInput
 ---@field id string
 ---@field kind string
 ---@field url string
@@ -535,7 +535,7 @@ local M = {}
 ---| ForgeGithubIssueReply
 ---| ForgeGithubIssueUpdate
 ---| ForgeGithubBufferPatch
----| ForgeGithubIssueEffect
+---| ForgeGithubIssueBrowserRequest
 ---| { collected: boolean }
 
 -- Notifications
@@ -1063,9 +1063,9 @@ local M = {}
 ---@field source_us integer
 ---@field diff_us integer
 ---@field syntax_us integer
----@field projection_us integer
+---@field ["projection_us"] integer
 
----@class ForgeGithubReviewActionEffect : ForgeDocumentInput
+---@class ForgeGithubReviewEditorAction : ForgeDocumentInput
 ---@field id string
 ---@field kind string
 ---@field url? string
@@ -1080,12 +1080,12 @@ local M = {}
 ---@field label string
 ---@field value string
 
----@class ForgeGithubReviewActionDelivery
+---@class ForgeGithubReviewActionReply
 ---@field timing? ForgeGithubReviewDiffTiming
 ---@field diff_view? ForgeGithubDiffViewOptions
 ---@field patch ForgeGithubBufferPatch[]
 ---@field inline_anchor? table<string, ForgeGithubCommentAnchor>
----@field effect? ForgeGithubReviewActionEffect
+---@field effect? ForgeGithubReviewEditorAction
 ---@field diagnostic? string
 ---@field refresh boolean
 ---@field comment? ForgeGithubReviewCommentSnapshot
@@ -1204,7 +1204,7 @@ local M = {}
 ---@field syntax_diagnostic? string
 ---@field more boolean
 
----@class ForgeGithubReviewFileDelivery : ForgeGithubReviewFileAnalysis
+---@class ForgeGithubReviewFileReply : ForgeGithubReviewFileAnalysis
 ---@field timing? ForgeGithubReviewDiffTiming
 ---@field patch? ForgeGithubBufferPatch
 
@@ -1224,7 +1224,7 @@ local M = {}
 ---@field total_comments integer
 ---@field next_cursor? string
 
----@class ForgeGithubReviewThreadDelivery
+---@class ForgeGithubReviewThreadReply
 ---@field thread ForgeGithubThreadSummary
 ---@field patch? ForgeGithubBufferPatch
 
@@ -1277,7 +1277,7 @@ local M = {}
 ---@field state ForgeGithubPullRequestLifecycle
 ---@field is_draft boolean
 
----@class ForgeGithubReviewLifecycleDelivery
+---@class ForgeGithubReviewLifecycleReply
 ---@field lifecycle? ForgeGithubReviewLifecycle
 ---@field recovery? ForgeGithubRecoveryRecord
 ---@field fresh_required boolean
@@ -1293,7 +1293,7 @@ local M = {}
 ---| 'overview'
 ---| 'batched'
 
----@class ForgeGithubReviewBatchedDelivery
+---@class ForgeGithubReviewBatchedReply
 ---@field snapshot ForgeGithubReviewSnapshot
 ---@field mode ForgeGithubReviewMode
 ---@field viewed_file string[]
@@ -1318,7 +1318,7 @@ local M = {}
 ---| 'conflict'
 ---| 'frozen'
 
----@class ForgeGithubReviewDraftApplyDelivery
+---@class ForgeGithubReviewDraftApplyReply
 ---@field outcome ForgeGithubReviewDraftApplyOutcome
 ---@field draft ForgeGithubReviewDraftState
 ---@field comment? integer
@@ -1339,7 +1339,7 @@ local M = {}
 ---| { reason: 'fresh_observation_required' }
 ---| { reason: 'no_inline_draft' }
 
----@class ForgeGithubReviewBatchedSubmissionDelivery
+---@class ForgeGithubReviewBatchedSubmissionReply
 ---@field snapshot ForgeGithubReviewSnapshot
 ---@field mode ForgeGithubReviewMode
 ---@field viewed_file string[]
@@ -1354,8 +1354,8 @@ local M = {}
 ---@field operation_id string
 ---@field resolution ForgeGithubRecoveryResolution
 
----@class ForgeGithubReviewBatchedRecoveryDelivery
----@field submission ForgeGithubReviewBatchedSubmissionDelivery
+---@class ForgeGithubReviewBatchedRecoveryReply
+---@field submission ForgeGithubReviewBatchedSubmissionReply
 ---@field fresh_required boolean
 
 -- Walkthroughs
@@ -1374,7 +1374,7 @@ local M = {}
 ---@field head string
 ---@field text string
 
----@class ForgeGithubReviewWalkthroughDelivery
+---@class ForgeGithubReviewWalkthroughReply
 ---@field walkthrough? ForgeGithubWalkthroughPresentation
 ---@field patch ForgeGithubBufferPatch[]
 ---@field inline_anchor? table<string, ForgeGithubCommentAnchor>
@@ -1460,19 +1460,19 @@ M.review_document_render = bind('github.review.document.render')
 ---@type fun(params:ForgeGithubReviewViewParams, callback:fun(result:ForgeGithubReviewMaterialization?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_view_set = bind('github.review.document.view.set')
 
----@type fun(params:ForgeGithubReviewInputParams, callback:fun(result:ForgeGithubReviewActionDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewInputParams, callback:fun(result:ForgeGithubReviewActionReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_input_apply = bind('github.review.document.input.apply')
 
 ---@type fun(params:ForgeGithubReviewSectionParams, callback:fun(result:ForgeGithubReviewSectionState?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_section_get = bind('github.review.document.section.get')
 
----@type fun(params:ForgeGithubReviewFileParams, callback:fun(result:ForgeGithubReviewFileDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewFileParams, callback:fun(result:ForgeGithubReviewFileReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_file_get = bind('github.review.document.file.get')
 
----@type fun(params:ForgeGithubReviewFilePageParams, callback:fun(result:ForgeGithubReviewFileDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewFilePageParams, callback:fun(result:ForgeGithubReviewFileReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_file_page_get = bind('github.review.document.file.page.get')
 
----@type fun(params:ForgeGithubReviewThreadParams, callback:fun(result:ForgeGithubReviewThreadDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewThreadParams, callback:fun(result:ForgeGithubReviewThreadReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_thread_get = bind('github.review.document.thread.get')
 
 ---@type fun(params:ForgeGithubReviewCommentParams, callback:fun(result:ForgeGithubReviewCommentResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
@@ -1487,37 +1487,37 @@ M.review_document_reconcile = bind('github.review.document.reconcile')
 ---@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubClosed?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_close = bind('github.review.document.close')
 
----@type fun(params:ForgeGithubReviewTransitionParams, callback:fun(result:ForgeGithubReviewLifecycleDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewTransitionParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_transition = bind('github.review.document.transition')
 
----@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewLifecycleDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_lifecycle_reconcile = bind('github.review.document.lifecycle.reconcile')
 
----@type fun(params:ForgeGithubReviewLifecycleResolveParams, callback:fun(result:ForgeGithubReviewLifecycleDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewLifecycleResolveParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_lifecycle_resolve = bind('github.review.document.lifecycle.resolve')
 
----@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewBatchedDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewBatchedReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_begin = bind('github.review.document.batch.begin')
 
----@type fun(params:ForgeGithubReviewSetViewedParams, callback:fun(result:ForgeGithubReviewBatchedDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewSetViewedParams, callback:fun(result:ForgeGithubReviewBatchedReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_file_viewed_set = bind('github.review.document.file.viewed.set')
 
----@type fun(params:ForgeGithubReviewDraftApplyParams, callback:fun(result:ForgeGithubReviewDraftApplyDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewDraftApplyParams, callback:fun(result:ForgeGithubReviewDraftApplyReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_draft_apply = bind('github.review.document.batch.draft.apply')
 
----@type fun(params:ForgeGithubReviewBatchSubmitParams, callback:fun(result:ForgeGithubReviewBatchedSubmissionDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewBatchSubmitParams, callback:fun(result:ForgeGithubReviewBatchedSubmissionReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_submit = bind('github.review.document.batch.submit')
 
----@type fun(params:ForgeGithubReviewBatchRecoverParams, callback:fun(result:ForgeGithubReviewBatchedRecoveryDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewBatchRecoverParams, callback:fun(result:ForgeGithubReviewBatchedRecoveryReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_recover = bind('github.review.document.batch.recover')
 
 ---@type fun(params:ForgeGithubReviewWalkthroughPromptParams, callback:fun(result:ForgeGithubWalkthroughPrompt?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_walkthrough_prompt = bind('github.review.document.walkthrough.prompt')
 
----@type fun(params:ForgeGithubReviewWalkthroughSetParams, callback:fun(result:ForgeGithubReviewWalkthroughDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewWalkthroughSetParams, callback:fun(result:ForgeGithubReviewWalkthroughReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_walkthrough_set = bind('github.review.document.walkthrough.set')
 
----@type fun(params:ForgeGithubReviewWalkthroughRevealParams, callback:fun(result:ForgeGithubReviewWalkthroughDelivery?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewWalkthroughRevealParams, callback:fun(result:ForgeGithubReviewWalkthroughReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_walkthrough_reveal = bind('github.review.document.walkthrough.reveal')
 
 return M

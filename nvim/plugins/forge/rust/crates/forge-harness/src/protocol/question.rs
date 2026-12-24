@@ -1,6 +1,6 @@
 //! Editor operations for durable decisions and workflow continuation.
 pub use crate::session::planning::question_answer::{
-    AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionOwner, PlanQuestionTarget,
+    AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionSource, PlanQuestionTarget,
 };
 pub use crate::session::questions::batch::{AnswerBatch, DecisionAction, QuestionDecision};
 use crate::session::questions::{QuestionAction, QuestionCommand};

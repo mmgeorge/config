@@ -1,10 +1,12 @@
 pub mod artifact;
 pub mod document;
 pub mod flows;
-pub mod source_edit;
+pub(crate) mod source_edit;
 pub mod test_selection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
+use forge_syntax::source::SourceSide;
 
 use super::design_document::DesignDocument;
 use crate::error::{Context, Result, ensure};
@@ -41,7 +43,7 @@ enum CheckSelection {
 /// Identify captured workspace evidence that submission can refresh before a retry.
 #[derive(Debug, thiserror::Error)]
 #[error("{}: {origin} changed since extraction.", paths.join(", "))]
-pub struct CapturedSourceChanged {
+pub struct SourceChangedError {
     pub paths: Vec<String>,
     origin: String,
 }
@@ -70,7 +72,7 @@ impl PlanSourceDrift {
             occupied,
         } = self;
         if !changed.is_empty() {
-            return Err(CapturedSourceChanged {
+            return Err(SourceChangedError {
                 paths: changed,
                 origin: origin.into(),
             }
@@ -114,7 +116,7 @@ impl DeclarationFile {
 
 /// Borrow the original and proposed paths while owning the computed change list.
 #[derive(Serialize)]
-pub struct DesignFileInventory<'a> {
+pub struct DesignFiles<'a> {
     paths: BTreeSet<&'a String>,
     changed_paths: Vec<String>,
 }
@@ -146,7 +148,7 @@ fn review_check(
         depends_on: Vec::new(),
         runner: if category == forge_checks::CheckCategory::Custom {
             CheckRunner::Command(forge_checks::CheckOperation {
-                prepare: false,
+                edits_sources: false,
                 command: "unused".into(),
                 args: Some(Vec::new()),
                 inputs: None,
@@ -287,7 +289,7 @@ impl DeclarationDelta {
         after: &str,
     ) -> Option<Self> {
         use forge_syntax::syntax::ReviewDeclarationInventory;
-        let inventory =
+        let declarations =
             |path: &str, text: Option<&str>, bodies: Option<&Vec<super::FunctionBody>>| {
                 let Some(text) = text else {
                     return Some(ReviewDeclarationInventory::default());
@@ -305,12 +307,12 @@ impl DeclarationDelta {
                     .collect();
                 ReviewDeclarationInventory::parse(path, text, behaviors)
             };
-        let counts = inventory(
+        let counts = declarations(
             before,
             design.baseline.get(before).map(|file| file.text.as_str()),
             design.baseline_calls.get(before),
         )
-        .zip(inventory(
+        .zip(declarations(
             after,
             parsed.proposed.get(after).map(String::as_str),
             parsed.proposed_calls.get(after),
@@ -369,17 +371,15 @@ impl ValidatedDesign {
             .validation = Some(self.report);
         self.design
     }
-}
-
-impl ValidatedDesign {
     /// Borrow the validated proposal for workspace check selection.
     pub fn design(&self) -> &DeclarationDesign {
         &self.design
     }
-    /// Bind the owner’s preview to the selected inputs.
-    pub fn install_preview(&mut self, preview: Vec<forge_checks::CheckPreview>) -> Result<()> {
+    /// Store the check preview and the fingerprint of its inputs.
+    pub fn set_check_preview(&mut self, preview: Vec<forge_checks::CheckPreview>) -> Result<()> {
+        let fingerprint = self.design.check_preview_fingerprint()?;
         self.design.check_preview = preview;
-        self.design.check_preview_source = self.design.check_preview_fingerprint()?;
+        self.design.check_preview_source = fingerprint;
         Ok(())
     }
 }
@@ -391,7 +391,7 @@ impl DeclarationDesign {
         &self,
         workspace: &Path,
     ) -> Result<Vec<crate::declaration::DeclarationDiagnostic>> {
-        let index = super::references::PlanReferenceIndex::design(self, workspace)?;
+        let index = super::references::PlanReferenceIndex::from_design(self, workspace, false)?;
         let mut authored = super::comment_lint::diagnostics(self)?;
         authored.extend(super::documentation::diagnostics(self, &index)?);
         Ok(authored)
@@ -410,7 +410,7 @@ impl DeclarationDesign {
         let (parsed, structure) = design.derive_parsed()?;
         design.parsed = Some(parsed);
         let configuration = load()?;
-        let artifacts = super::design_artifact::parse_authored_with_checks(
+        let artifacts = super::design_artifact::parse(
             title,
             &design,
             &configuration.config,
@@ -477,7 +477,8 @@ impl DeclarationDesign {
                 }
             }
         }
-        design.validate()?;
+        design.validate_document()?;
+        design.validate_parsed()?;
         let mut resolver =
             crate::declaration::DeclarationResolver::planned(workspace, &design, false)?;
         authored.extend(super::calls::validate_behaviors(&design)?);
@@ -533,7 +534,7 @@ impl DeclarationDesign {
         ))?)
     }
 
-    /// Projects plan choices independently of repository defaults and trigger applicability.
+    /// List the check choices for the plan review.
     pub fn check_options(&self) -> Result<Vec<CheckOption>> {
         if let Some(snapshot) = &self.check_configuration
             && let Some(definitions) = &snapshot.explicit
@@ -654,13 +655,7 @@ impl DeclarationDesign {
 
     /// Validate every proposed overview before exposing a persisted revision.
     pub fn validate(&self) -> Result<()> {
-        self.document.validate()?;
-        if let Some(configuration) = &self.check_configuration {
-            DesignDocument::validate_test_scopes(
-                &configuration.config,
-                &self.document.test_scopes,
-            )?;
-        }
+        self.validate_document()?;
         for (path, text) in &self.cargo_lock {
             validate_relative_path(path)?;
             ensure!(
@@ -695,6 +690,21 @@ impl DeclarationDesign {
                 "invalid declaration move {from} → {to}"
             );
         }
+        self.validate_parsed()
+    }
+
+    fn validate_document(&self) -> Result<()> {
+        self.document.validate()?;
+        if let Some(configuration) = &self.check_configuration {
+            DesignDocument::validate_test_scopes(
+                &configuration.config,
+                &self.document.test_scopes,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_parsed(&self) -> Result<()> {
         if let Some(parsed) = &self.parsed {
             ensure!(
                 parsed.source_fingerprint == self.source_fingerprint()?,
@@ -717,6 +727,24 @@ impl DeclarationDesign {
             }
         }
         Ok(())
+    }
+
+    /// Format a captured declaration and its call text for a review or saved session.
+    pub fn declaration(
+        &self,
+        path: &str,
+        side: SourceSide,
+    ) -> Result<Option<Arc<crate::calls::CallPresentation>>> {
+        let (text, calls) = match side {
+            SourceSide::Old => (self.baseline.get(path).map(|file| &file.text), &self.baseline_calls),
+            SourceSide::New => {
+                let parsed = self.parsed()?;
+                (parsed.proposed.get(path), &parsed.proposed_calls)
+            }
+        };
+        text.map(|text| {
+            crate::calls::present(path, text, calls.get(path).map(Vec::as_slice).unwrap_or_default())
+        }).transpose()
     }
 
     /// Get the structure the last submission parsed from the proposed source.
@@ -911,13 +939,13 @@ impl DeclarationDesign {
     }
 
     /// List project files represented by the plan without exposing internal metadata paths.
-    pub fn file_inventory(&self) -> DesignFileInventory<'_> {
+    pub fn files(&self) -> DesignFiles<'_> {
         let paths = self
             .baseline
             .keys()
             .chain(self.proposed_source.keys())
             .collect::<BTreeSet<_>>();
-        DesignFileInventory {
+        DesignFiles {
             paths,
             changed_paths: self.changed_paths(),
         }

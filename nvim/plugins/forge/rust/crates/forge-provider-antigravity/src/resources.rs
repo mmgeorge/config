@@ -4,7 +4,7 @@ use agent_client_protocol::v1::schema::{
 use forge_provider_antigravity_definition::mcp_launch_incompatibility;
 use forge_provider_api::{
     ProviderError,
-    capability::UnsupportedCapability,
+    capability::UnsupportedCapabilityError,
     session::{McpTransport, ResourceOverrides},
 };
 
@@ -24,11 +24,11 @@ pub(super) fn mcp_launches(
             {
                 return Err(ProviderError::failure(
                     operation,
-                    forge_provider_api::ProviderFailureKind::Rejected,
+                    forge_provider_api::ProviderErrorKind::Rejected,
                 ));
             }
             if mcp_launch_incompatibility(launch).is_some() {
-                return Err(UnsupportedCapability(
+                return Err(UnsupportedCapabilityError(
                     forge_provider_api::capability::ProviderFeature::McpLaunchRequirements,
                 )
                 .into());

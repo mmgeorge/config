@@ -1,9 +1,9 @@
-//! Decode local policy requests once and observe the command owner's typed completion.
+//! Decode workspace policy requests and return the session's command results.
 
 use super::*;
 use crate::session::command::{
     CheckPreferencesUpdate, Command, CommandId, CommandOutcome, CommandRequest,
-    ConfigurationChange, InputControl, PermissionChange,
+    ConfigurationChange, PermissionChange,
 };
 
 /// Select a supported transport spelling before entering the typed configuration path.
@@ -16,7 +16,7 @@ pub(super) enum ConfigurationRoute {
 }
 
 impl ConfigurationRoute {
-    /// Decode external method spelling without exposing it to the owner.
+    /// Identify the configuration operation requested by the editor.
     pub(super) fn decode(request: &Request) -> Option<Self> {
         match request.method.as_str() {
             "session.active.check.override" => Some(Self::CheckOverrides),
@@ -44,7 +44,7 @@ impl ConfigurationRoute {
 
 /// Normalize a local policy patch, execute it in FIFO order, and translate only at the RPC boundary.
 pub(super) async fn apply(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     request: &Request,
     route: ConfigurationRoute,
     messages: &MessageSender,
@@ -99,9 +99,9 @@ pub(super) async fn apply(
                 &request.params,
             )?
             .patch;
-            if let Some(previous) = controller.executor.command_status(id.clone()).await? {
+            if let Some(previous) = handle.sender.command_status(id.clone()).await? {
                 let Command::ConfigureSession(ConfigurationChange::CheckPreferences(patch)) =
-                    previous.request.command
+                    &previous.request.command
                 else {
                     crate::error::bail!(
                         "command identity was reused for a different configuration"
@@ -113,12 +113,12 @@ pub(super) async fn apply(
                         .is_some_and(|selection| selection.values() == &values),
                     "command identity was reused for different check preferences"
                 );
-                ConfigurationChange::CheckPreferences(patch)
+                ConfigurationChange::CheckPreferences(patch.clone())
             } else {
-                let snapshot = controller.observer.snapshot()?;
+                let snapshot = handle.services.observer.snapshot()?;
                 let configuration = crate::session::checks::load_effective(
                     std::path::Path::new(&snapshot.session.workspace),
-                    &controller.data_root,
+                    &handle.services.observer.data_root,
                 )?;
                 ConfigurationChange::CheckPreferences(CheckPreferencesUpdate::capture_overrides(
                     snapshot.session.active_task.as_ref(),
@@ -129,12 +129,11 @@ pub(super) async fn apply(
         }
     };
     let command = Command::ConfigureSession(change);
-    let result = controller
+    let result = handle
         .execute_command(
             CommandRequest {
                 id,
                 command: command.clone(),
-                input_control: InputControl::default(),
             },
             messages,
         )
@@ -146,7 +145,7 @@ pub(super) async fn apply(
             CommandOutcome::CONFIGURATION_RESUME_FAILURE,
         ),
         Ok(result) => {
-            Response::success(request.id, controller.command_response(&command, &result)?)?
+            Response::success(request.id, handle.command_response(&command, &result)?)?
         }
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };

@@ -147,7 +147,7 @@ fn apply(providers: ProviderCatalog, request: SettingsRequest) -> Result<Setting
 }
 
 /// Read effective or save scoped utility model preferences.
-pub async fn dispatch(
+pub async fn apply_async(
     providers: ProviderCatalog,
     request: SettingsRequest,
 ) -> Result<SettingsSnapshot> {

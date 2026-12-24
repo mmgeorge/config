@@ -96,7 +96,7 @@ async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
 
 #[tokio::test]
 async fn native_advisories_surface_their_category_and_detail() {
-    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderFailureKind, ProviderNoticeSeverity, ProviderWarningKind};
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderErrorKind, ProviderNoticeSeverity, ProviderWarningKind};
     let events = observe_pond_turn(Reply::pond_advisories()).await;
     let warnings = events.iter().filter_map(|event| match event {
         ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => Some(warning),
@@ -107,7 +107,7 @@ async fn native_advisories_surface_their_category_and_detail() {
             && warning.message.as_str().contains(text)), "missing notice containing {text}");
     }
     assert!(warnings.iter().any(|warning| matches!(warning.kind,
-        ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Authorization })));
+        ProviderWarningKind::NativeNotice { category: ProviderErrorKind::Authorization })));
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn native_child_rejects_ambiguous_result_metadata() {
 
 /// Foreground delegation exposes Agent and preserves ordinary prompt delivery.
 #[tokio::test]
-async fn native_agents_allow_foreground_prompt_delivery() {
+async fn native_agents_allow_the_foreground_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
     let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
@@ -375,7 +375,7 @@ async fn prompt_streams_text_and_completes_with_a_response() {
     assert_eq!(
         completed.result().outcome(),
         forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal
         }
     );
     assert!(receipt.state.lock().unwrap().accepted);
@@ -465,7 +465,7 @@ async fn context_inspection_preserves_claude_attribution() -> Result<()> {
         .unwrap()
         .unwrap();
     assert_eq!((report.usage.used, report.usage.size), (174, 1000));
-    assert_eq!(report.categories[0].section, ContextSection::Conversation);
+    assert_eq!(report.categories[0].section, ContextSection::ThreadMessages);
     let instructions = &report.categories[1];
     assert_eq!(instructions.section, ContextSection::CustomInstructions);
     assert_eq!(instructions.entries[0].presence, ContextPresence::Loaded);

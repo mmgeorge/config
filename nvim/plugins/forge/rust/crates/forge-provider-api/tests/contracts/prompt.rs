@@ -568,7 +568,7 @@ fn session_messages_name_their_sender() {
     assert_eq!(message("").user_input(), None);
 }
 
-/// Legacy child metadata must never inject instructions into a native conversation.
+/// Legacy child metadata must never inject instructions into a native thread.
 #[test]
 fn legacy_child_context_does_not_change_either_prompt_channel() {
     let original = context();

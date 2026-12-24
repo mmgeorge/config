@@ -4,8 +4,8 @@ use crate::SessionFixture;
 use forge_harness::session::Exchange;
 use forge_harness::{ensure, error::Result};
 use forge_history::{
-    check::{CheckOwner, record},
-    exchange::ExchangeOwner,
+    check::{CheckKey, record},
+    exchange::ExchangeKey,
 };
 
 impl SessionFixture {
@@ -22,13 +22,13 @@ impl SessionFixture {
         Ok(())
     }
 
-    /// Model an unfinished check row with no resident execution.
+    /// Model an unfinished check row with no cached execution.
     pub fn seed_running_check(&self, exchange: &Exchange, name: &str) -> Result<()> {
         ensure!(exchange.session_id == self.session, "foreign check owner");
         let mut database = archive(&self.state.path().join("data"))?;
         let id = uuid::Uuid::new_v4().to_string();
-        let owner = CheckOwner {
-            exchange: ExchangeOwner {
+        let owner = CheckKey {
+            exchange: ExchangeKey {
                 session_id: &self.session,
                 exchange_id: &exchange.id,
             },

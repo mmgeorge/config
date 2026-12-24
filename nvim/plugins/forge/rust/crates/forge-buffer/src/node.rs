@@ -55,7 +55,7 @@ pub struct NodeState {
     pub id: FoldId,
     /// Immediate enclosing node, if any.
     pub parent: Option<FoldId>,
-    /// Source category used by the renderer and action dispatcher.
+    /// Source category used by rendering and actions.
     pub kind: NodeKind,
     /// Sibling position in source order.
     pub order: usize,
@@ -80,7 +80,7 @@ pub struct NodeState {
 }
 
 impl NodeState {
-    /// Creates source metadata before the presentation owner assigns its incarnation.
+    /// Creates source metadata before the view assigns its incarnation.
     pub fn new(id: FoldId, kind: NodeKind, display: NodeDisplay) -> Self {
         Self {
             id,

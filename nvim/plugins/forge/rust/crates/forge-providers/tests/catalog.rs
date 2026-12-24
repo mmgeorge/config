@@ -227,7 +227,7 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
 /// Compatible purposes share one construction, even when requested by concurrent callers.
 #[test]
 fn compatible_purposes_share_one_start_and_failed_starts_retry() {
-    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
     let starts = Arc::new(AtomicUsize::new(0));
     let registry = ProviderInstanceRegistry::new(ProviderSource::new(catalog(), {
         let starts = starts.clone();
@@ -235,7 +235,7 @@ fn compatible_purposes_share_one_start_and_failed_starts_retry() {
             if starts.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err(ProviderError::failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
+                    ProviderErrorKind::Initialization,
                 ));
             }
             let definition = &forge_provider_mock::REGISTRATION;

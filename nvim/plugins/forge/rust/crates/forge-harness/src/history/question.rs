@@ -1,8 +1,180 @@
+//! Save questions and recheck plan answers in the transaction that applies them.
+use crate::clock::{Clock as _, SystemClock};
 use crate::error::{Context, Result};
-use rusqlite::{Connection, TransactionBehavior};
-
-use super::SqliteStore;
+use forge_history::question::QuestionTransaction;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use super::HistoryStore;
 use crate::session::planning::PlanElicitation;
+
+use forge_history::question as stored;
+pub(crate) use forge_history::question::{display, interaction, retire_for_exchange};
+
+impl HistoryStore {
+    /// Read a retry record and its questions from one snapshot.
+    pub(crate) fn read_questions<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> forge_history::Result<QuestionTransaction<'a>> {
+        Ok(QuestionTransaction::new(self.connection.unchecked_transaction()?, session_id))
+    }
+
+    /// Serialize a question edit with task changes and other writes to this session.
+    pub(crate) fn edit_questions<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> forge_history::Result<QuestionTransaction<'a>> {
+        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok(QuestionTransaction::new(transaction, session_id))
+    }
+
+    /// Load the selected exchange and its task together if it is still the latest exchange.
+    pub(crate) fn question_continuation(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Result<Option<(forge_exchange::Exchange, Option<crate::session::tasks::Task>)>> {
+        let read = self.connection.unchecked_transaction()?;
+        if stored::latest_exchange(&read, session_id)?.as_deref() != Some(exchange_id) {
+            return Ok(None);
+        }
+        let Some(exchange) = forge_history::exchange::load(&read, exchange_id, None, false)? else {
+            return Ok(None);
+        };
+        let task = forge_history::session::task_payload(&read, session_id)?;
+        Ok(Some((exchange, task.as_deref().map(serde_json::from_str).transpose()?)))
+    }
+}
+
+impl From<rusqlite::Error> for crate::session::planning::PlanQuestionAnswerError {
+    /// Preserve the SQL cause while keeping the public storage failure category stable.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::State(error.into())
+    }
+}
+
+/// Commit a decision, its attached Plan workflow, and the original response in one transaction.
+pub(in crate::history) fn answer_plan(
+    connection: &Connection,
+    files: &crate::session::planning::PlanFileStore,
+    session_id: &str,
+    request: &crate::session::planning::PlanQuestionAnswerRequest,
+    prepare: &crate::history::question::PreparePlanAnswer<'_>,
+) -> std::result::Result<
+    crate::session::planning::SavedPlanAnswer,
+    crate::session::planning::PlanQuestionAnswerError,
+> {
+    use crate::session::planning::{
+        SavedPlanAnswer, PlanQuestionAnswerError, PlanQuestionSource, PlanState,
+    };
+    use crate::session::tasks::{Task, WorkflowSnapshot};
+
+    stored::require_transaction(connection)
+        .map_err(crate::HarnessError::from)
+        .map_err(PlanQuestionAnswerError::State)?;
+    let operation = request.operation_id();
+    let original = request.answer();
+    let previous = stored::plan_answer_receipt(connection, session_id, operation)
+        .map_err(crate::HarnessError::from)
+        .map_err(PlanQuestionAnswerError::State)?;
+    if let Some((previous_request, result)) = previous {
+        let previous = crate::codec::from_str::<
+            crate::session::planning::question_answer::AnswerPlanQuestion,
+        >(&previous_request)
+        .map_err(PlanQuestionAnswerError::ReceiptCodec)?;
+        if &previous != original {
+            return Err(PlanQuestionAnswerError::IdentityConflict);
+        }
+        return SavedPlanAnswer::recover(request, &result);
+    }
+    let rendered;
+    let request = if request.has_attachments_or_skill() {
+        let (workspace, provider) = stored::prompt_context(connection, session_id)
+            .map_err(crate::HarnessError::from)
+            .map_err(PlanQuestionAnswerError::State)?;
+        let mut answer = request.clone();
+        prepare(&mut answer, &workspace, &provider)?;
+        rendered = answer;
+        &rendered
+    } else {
+        request
+    };
+    let target = &request.answer().target;
+    if matches!(target.source, PlanQuestionSource::Interaction) {
+        let (_, mut elicitation) = interaction::active(connection, session_id, &target.id)
+            .map_err(crate::HarnessError::from)
+            .map_err(PlanQuestionAnswerError::State)?
+            .ok_or(PlanQuestionAnswerError::TargetMissing)?;
+        request.apply_to(&mut elicitation)?;
+        let now = SystemClock.now_ms();
+        interaction::save(
+            connection,
+            session_id,
+            &target.id,
+            &elicitation,
+            now,
+        )
+        .map_err(crate::HarnessError::from)
+        .map_err(PlanQuestionAnswerError::State)?;
+        let result = SavedPlanAnswer::new(request, elicitation)?;
+        stored::retain_plan_answer(connection, session_id, operation, original, &result)
+            .map_err(crate::HarnessError::from)
+            .map_err(PlanQuestionAnswerError::State)?;
+        return Ok(result);
+    }
+
+    let current = forge_history::session::task_payload(connection, session_id)
+        .optional()?
+        .flatten();
+    let mut task: Option<Task> = current.as_deref().map(serde_json::from_str).transpose()?;
+    let mut plan =
+        crate::history::HistoryStore::read_plan(connection, files, &target.id)
+            .map_err(PlanQuestionAnswerError::State)?
+            .filter(|plan| plan.session_id == session_id)
+            .ok_or(PlanQuestionAnswerError::TargetMissing)?;
+    let attached = task.as_ref().is_some_and(|task| matches!(
+        &task.workflow, WorkflowSnapshot::Plan { plan: current } if current.artifact.id == plan.id
+    ));
+    if matches!(target.source, PlanQuestionSource::Plan) && !attached {
+        return Err(PlanQuestionAnswerError::TargetMissing);
+    }
+    let elicitation = match target.source {
+        PlanQuestionSource::Plan if plan.state == PlanState::AwaitingInput => {
+            plan.elicitation.as_mut()
+        }
+        PlanQuestionSource::PlanReview if plan.state == PlanState::AwaitingReview => {
+            plan.review.as_mut().map(|review| &mut review.elicitation)
+        }
+        _ => None,
+    }
+    .ok_or(PlanQuestionAnswerError::TargetMissing)?;
+    if matches!(target.source, PlanQuestionSource::PlanReview) {
+        elicitation.require_review_confirmation();
+    }
+    request.apply_to(elicitation)?;
+    let now = SystemClock.now_ms();
+    interaction::plan_answer_display(
+        connection,
+        session_id,
+        &target.id,
+        elicitation,
+        now,
+    )
+    .map_err(crate::HarnessError::from)
+    .map_err(PlanQuestionAnswerError::State)?;
+    let result = SavedPlanAnswer::new(request, elicitation.clone())?;
+    let plan = crate::history::HistoryStore::write_plan(connection, files, &plan, &[])
+        .map_err(PlanQuestionAnswerError::State)?;
+    if let Some(task) = task.as_mut().filter(|_| attached) {
+        task.apply_plan_answer(plan)
+            .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+        super::session::set_task(connection, session_id, Some(task), now)
+            .map_err(PlanQuestionAnswerError::State)?;
+    }
+    stored::retain_plan_answer(connection, session_id, operation, original, &result)
+        .map_err(crate::HarnessError::from)
+        .map_err(PlanQuestionAnswerError::State)?;
+    Ok(result)
+}
 
 /// Prepare an authored reply against the destination captured by the transaction.
 pub(crate) type PreparePlanAnswer<'a> = dyn Fn(
@@ -19,17 +191,17 @@ pub(in crate::history) struct RetiredTaskQuestions {
     pub(in crate::history) interactions: std::collections::BTreeSet<String>,
 }
 
-impl SqliteStore {
+impl HistoryStore {
     /// Read only the waiting question fields used by an execution snapshot.
     pub(crate) fn latest_exchange_elicitation(
         &self,
         session: &str,
     ) -> Result<Option<(String, PlanElicitation)>> {
-        let Some(admission) = self.resident_admission(session)? else {
+        let Some(cache) = self.existing_session_cache(session)? else {
             return Ok(None);
         };
         self.read_snapshot(|| {
-            for id in admission.open_exchange_ids()? {
+            for id in cache.open_exchange_ids()? {
                 if let Some((_, elicitation)) =
                     forge_history::question::interaction::active(&self.connection, session, &id)?
                 {
@@ -50,15 +222,15 @@ impl SqliteStore {
         let elicitation = exchange
             .elicitation()
             .context("interaction has no decision set")?;
-        let committed = crate::session::questions::prepare_interaction_questions(
-            &self.data_root,
+        let committed = super::question_cache::prepare_interaction_questions(
+            &self.session_caches,
             &exchange.session_id,
             [(exchange.id.as_str(), Some(elicitation.clone()))],
         )?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::event_questions::interaction::save(
+        self::interaction::save(
             &transaction,
             &exchange.session_id,
             &exchange.id,
@@ -69,7 +241,7 @@ impl SqliteStore {
         if let Some(committed) = committed {
             committed.publish();
         }
-        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(true))
+        self.publish_interaction_question(&exchange.session_id, &exchange.id, true)
     }
 
     /// Persist withdrawal or continuation at the owning interaction's question boundary.
@@ -80,8 +252,8 @@ impl SqliteStore {
         now: i64,
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
-        let committed = crate::session::questions::prepare_interaction_questions(
-            &self.data_root,
+        let committed = super::question_cache::prepare_interaction_questions(
+            &self.session_caches,
             &exchange.session_id,
             [(exchange.id.as_str(), None)],
         )?;
@@ -89,7 +261,7 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(reason) = withdrawal {
-            super::event_questions::interaction::retire(
+            self::interaction::retire(
                 &transaction,
                 &exchange.session_id,
                 &exchange.id,
@@ -98,7 +270,7 @@ impl SqliteStore {
             )?;
         } else {
             crate::error::ensure!(
-                super::event_questions::interaction::consume(
+                self::interaction::consume(
                     &transaction,
                     &exchange.session_id,
                     &exchange.id,
@@ -112,7 +284,7 @@ impl SqliteStore {
         if let Some(committed) = committed {
             committed.publish();
         }
-        self.publish_admission_exchange(&exchange.session_id, &exchange.id, Some(false))
+        self.publish_interaction_question(&exchange.session_id, &exchange.id, false)
     }
 
     /// Verify the detached answer and its current task against the prepared native input.
@@ -120,11 +292,11 @@ impl SqliteStore {
         connection: &Connection,
         session_id: &str,
         exchange_id: &str,
-        expected: &crate::session::questions::QuestionRecord,
+        expected: &forge_exchange::question::QuestionRecord,
         submission: &crate::session::provider::submission::SubmissionRecord,
     ) -> Result<()> {
-        use crate::session::questions::{
-            QuestionDelivery, QuestionMessageKind, QuestionRequirement, QuestionResolution,
+        use forge_exchange::question::{
+            AnswerRoute, QuestionMessageKind, QuestionRequirement, QuestionResolution,
         };
         use crate::session::tasks::{Task, TaskStatus};
         use forge_provider_api::{QuestionReplyResponse, forge::TurnKind};
@@ -133,7 +305,7 @@ impl SqliteStore {
             !connection.is_autocommit(),
             "required answer validation requires an admission transaction"
         );
-        let current = super::event_questions::record(connection, session_id, &expected.id)?
+        let current = stored::record(connection, session_id, &expected.id)?
             .context("required answer is missing from its originating session")?;
         let QuestionResolution::Answered { message_id, .. } = &current.resolution else {
             crate::error::bail!("required answer is no longer resolved");
@@ -163,7 +335,7 @@ impl SqliteStore {
                 && current.exchange_id == expected.exchange_id
                 && current.task_id == expected.task_id
                 && current.requirement == QuestionRequirement::Required
-                && current.delivery == QuestionDelivery::ToolResult
+                && current.answer_route == AnswerRoute::ToolResult
                 && current.content.revision == expected.content.revision
                 && message_id == expected_message
                 && reply.question_id == current.id.as_str()
@@ -176,7 +348,7 @@ impl SqliteStore {
         let cancelled =
             forge_history::question::exchange_stopped(connection, session_id, exchange_id)?;
         crate::error::ensure!(!cancelled, "required answer's exchange was cancelled");
-        let task: Option<Task> = Self::event_task_payload(connection, session_id)?
+        let task: Option<Task> = Self::read_task_payload(connection, session_id)?
             .as_deref()
             .map(crate::codec::from_str)
             .transpose()?;
@@ -189,22 +361,22 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Commit a validated decision only from its session owner's event boundary.
+    /// Commit a validated decision only from the session queue.
     pub(crate) fn commit_question_answer(
         &mut self,
         permit: &crate::session::QuestionUpdatePermit<'_>,
         request: &crate::session::planning::PlanQuestionAnswerRequest,
         prepare: &PreparePlanAnswer<'_>,
     ) -> std::result::Result<
-        crate::session::planning::PlanQuestionAnswerCommit,
+        crate::session::planning::SavedPlanAnswer,
         crate::session::planning::PlanQuestionAnswerError,
     > {
         use crate::session::planning::PlanQuestionAnswerError;
         let session_id = permit.session();
-        let admission = self
-            .session_admission(session_id)
+        let cache = self
+            .session_cache(session_id)
             .map_err(PlanQuestionAnswerError::State)?;
-        admission
+        cache
             .with_task_mutation(|| {
                 Ok(self.commit_question_answer_locked(session_id, request, prepare))
             })
@@ -218,7 +390,7 @@ impl SqliteStore {
         request: &crate::session::planning::PlanQuestionAnswerRequest,
         prepare: &PreparePlanAnswer<'_>,
     ) -> std::result::Result<
-        crate::session::planning::PlanQuestionAnswerCommit,
+        crate::session::planning::SavedPlanAnswer,
         crate::session::planning::PlanQuestionAnswerError,
     > {
         use crate::session::planning::PlanQuestionAnswerError;
@@ -231,7 +403,7 @@ impl SqliteStore {
                 std::path::PathBuf::new(),
             )
             .map_err(PlanQuestionAnswerError::State)?;
-            let result = super::event_questions::answer_plan(
+            let result = self::answer_plan(
                 &transaction,
                 &files,
                 session_id,
@@ -241,8 +413,8 @@ impl SqliteStore {
             let committed = result
                 .committed_interaction()
                 .map(|(exchange, elicitation)| {
-                    crate::session::questions::prepare_interaction_questions(
-                        &self.data_root,
+                    super::question_cache::prepare_interaction_questions(
+                        &self.session_caches,
                         session_id,
                         [(exchange, Some(elicitation.clone()))],
                     )
@@ -254,19 +426,19 @@ impl SqliteStore {
             if let Some(committed) = committed {
                 committed.publish();
             }
-            self.publish_admission(session_id)
+            self.refresh_session_cache(session_id)
                 .map_err(PlanQuestionAnswerError::State)?;
             Ok(result)
         }
     }
 
-    /// Submit a typed answer through the same validated transaction used by owner events.
+    /// Submit a typed answer through the same validated transaction used by the session queue.
     #[cfg(test)]
     pub(crate) fn answer_question_command(
         &mut self,
         session_id: &str,
         request: &crate::session::planning::question_answer::AnswerPlanQuestion,
-    ) -> Result<crate::session::planning::PlanQuestionAnswerCommit> {
+    ) -> Result<crate::session::planning::SavedPlanAnswer> {
         let request =
             crate::session::planning::PlanQuestionAnswerRequest::try_from(request.clone())?;
         let permit = crate::session::QuestionUpdatePermit::for_test(session_id);
@@ -285,58 +457,26 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn apply_plan_response(
-    elicitation: &mut PlanElicitation,
-    request: &crate::session::planning::PlanQuestionAnswerRequest,
-) -> std::result::Result<(), crate::session::planning::PlanQuestionAnswerError> {
-    use crate::session::planning::PlanQuestionAnswerError;
-    if elicitation.question_set.id != request.set_id() || elicitation.revision != request.revision()
-    {
-        return Err(PlanQuestionAnswerError::Changed);
-    }
-    let question_id = request.question_id();
-    let order = request.answer_order();
-    if order.is_some_and(|(writer, sequence)| {
-        elicitation
-            .answer_order
-            .get(question_id)
-            .is_some_and(|(previous_writer, previous)| {
-                previous_writer == writer && previous >= sequence
-            })
-    }) {
-        return Ok(());
-    }
-    elicitation
-        .answer(question_id, request.response().clone())
-        .map_err(|error| PlanQuestionAnswerError::InvalidAnswer(error.into()))?;
-    if let Some(order) = order {
-        elicitation
-            .answer_order
-            .insert(question_id.into(), order.clone());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::planning::{
-        PlanQuestion, PlanQuestionOption, PlanQuestionOwner, PlanQuestionResponse, PlanQuestionSet,
+        PlanQuestion, PlanQuestionOption, PlanQuestionSource, PlanQuestionResponse, PlanQuestionSet,
         question_answer::{AnswerPlanQuestion, PlanQuestionTarget},
     };
 
     #[test]
     fn answer_receipt_is_atomic_and_preserves_newer_answers() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut store = SqliteStore::open(root.path())?;
+        let mut store = HistoryStore::open(root.path())?;
         store.save_session(&super::super::test::session("session", "workspace"))?;
         let questions =
-            crate::session::questions::QuestionController::open(root.path(), "session")?;
+            crate::session::questions::SessionQuestions::open(root.path(), "session")?;
         assert!(questions.latest_interaction().is_none());
 
         let mut exchange = super::super::test::running_exchange("1");
         {
-            store.save_event_exchange_opening(&exchange)?;
+            store.save_exchange_opening(&exchange)?;
         }
         exchange.set_awaiting_input(true);
         exchange.set_elicitation(Some(PlanElicitation::new(PlanQuestionSet {
@@ -359,12 +499,12 @@ mod tests {
         assert_eq!(questions.latest_interaction().unwrap().0, exchange.id);
         exchange.finish(crate::session::ExchangeOutcome::Complete, 32)?;
         {
-            store.save_event_exchange_close(&exchange)?;
+            store.save_exchange_close(&exchange, &[])?;
         }
         let request = AnswerPlanQuestion {
             operation_id: "answer".into(),
             target: PlanQuestionTarget {
-                owner: PlanQuestionOwner::Interaction,
+                source: PlanQuestionSource::Interaction,
                 id: "1".into(),
                 set_id: "set".into(),
                 revision: 1,
@@ -386,7 +526,7 @@ mod tests {
             .err()
             .context("receipt trigger did not fire")?;
         assert!(
-            crate::history::distinct_cause_message(&failure).contains("receipt failed"),
+            format!("{failure:#}").contains("receipt failed"),
             "{failure}"
         );
         assert!(
@@ -427,16 +567,20 @@ mod tests {
             .committed_interaction()
             .context("missing current interaction")?;
         assert_eq!(latest.answer[0].response, newer.response);
+        let live = questions
+            .interaction(&exchange.id)
+            .context("committed answer did not reach the live question cache")?;
+        assert_eq!(live.answer[0].response, newer.response);
         {
             let failure = store.save_interaction_question(&exchange, 33).unwrap_err();
             assert!(
-                crate::history::distinct_cause_message(&failure)
+                format!("{failure:#}")
                     .contains("interaction question revision changed")
             );
         }
         let retained = store
             .load_exchange("1")?
-            .context("answer lost its original owner")?;
+            .context("answer lost its originating exchange")?;
         let answers = &retained
             .elicitation()
             .context("answer lost its decision set")?
@@ -446,7 +590,7 @@ mod tests {
             &answers[0].response, crate::session::planning::PlanQuestionResponse::Other { text }
             if text == "Newer answer"
         ));
-        let mut reopened = SqliteStore::open(root.path())?;
+        let mut reopened = HistoryStore::open(root.path())?;
         assert_eq!(
             reopened
                 .answer_question_command("session", &request)?

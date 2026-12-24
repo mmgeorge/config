@@ -2,20 +2,19 @@ local rpc = require("forge.rpc")
 local M = {}
 
 local client = require("forge.client")
-local completion = require("forge.completion")
+local candidates = require("forge.branch_suggestions")
 local REFRESH_MS = 10000
 
----@type CompletionCache?
+---@type ForgeBranchCandidateCache?
 local cache
 local workspace = ""
 local preparing = false
 local refresh_at = 0
 local retry_at = 0
-local truncated_notice = false
 
 ---@param message string
 local function notify(message)
-  vim.notify("Forge revision completion: " .. message, vim.log.levels.ERROR)
+  vim.notify("Forge revision suggestions: " .. message, vim.log.levels.ERROR)
 end
 
 ---@param value any
@@ -27,10 +26,10 @@ end
 
 ---@param identity string
 ---@param generation string
----@param done ForgeCompletionDone
+---@param done ForgeBranchCandidatesReceiver
 local function request_candidates(identity, generation, done)
   refresh_at = vim.uv.now() + REFRESH_MS
-  local chunks, offset, revision, total_bytes, count, truncated = {}, 0, nil, nil, nil, nil
+  local chunks, offset, revision, total_bytes, count = {}, 0, nil, nil, nil
   local repository, reference_digest
   local function request_page()
     if not client._client or tostring(client._client.generation) ~= generation then
@@ -59,7 +58,7 @@ local function request_candidates(identity, generation, done)
         return
       end
       repository, reference_digest = page.repository, page.reference_digest
-      revision, total_bytes, count, truncated = page.revision, page.total_bytes, page.count, false
+      revision, total_bytes, count = page.revision, page.total_bytes, page.count
       chunks[#chunks + 1] = decoded
       offset = page.next_offset
       if offset < total_bytes then request_page() return end
@@ -75,11 +74,7 @@ local function request_candidates(identity, generation, done)
         start = boundary + 1
       end
       if #values ~= count then done(nil, "revision snapshot candidate count differs") return end
-      if truncated and not truncated_notice then
-        vim.notify("Revision completion is truncated. You can still enter a revision manually.", vim.log.levels.WARN)
-      end
-      truncated_notice = truncated
-      done({ identity = identity, generation = generation, revision = revision, values = values, truncated = truncated }, nil)
+      done({ identity = identity, generation = generation, revision = revision, values = values }, nil)
     end)
   end
   request_page()
@@ -100,18 +95,17 @@ local function prepare()
       if identity ~= workspace then return end
       local generation = tostring(host.generation)
       if not cache or cache.identity ~= identity or cache.generation ~= generation then
-        cache = completion.new(identity, generation, request_candidates)
-        truncated_notice = false
+        cache = candidates.new(identity, generation, request_candidates)
       end
-      completion.refresh(cache)
+      candidates.refresh(cache)
     end)
   end)
 end
 
----Captures command context outside the synchronous completion callback.
+---Captures command context outside the synchronous suggestion callback.
 function M.setup()
   workspace = vim.fn.getcwd()
-  local group = vim.api.nvim_create_augroup("ForgeRevisionCompletion", { clear = true })
+  local group = vim.api.nvim_create_augroup("ForgeRevisionSuggestions", { clear = true })
   vim.api.nvim_create_autocmd({ "CmdlineEnter", "DirChanged" }, {
     group = group,
     callback = function()
@@ -134,8 +128,8 @@ function M.values(prefix)
     prepare()
     return {}
   end
-  if vim.uv.now() >= refresh_at and not cache.pending then completion.invalidate(cache) end
-  return completion.values(cache, prefix)
+  if vim.uv.now() >= refresh_at and not cache.pending then candidates.invalidate(cache) end
+  return candidates.values(cache, prefix)
 end
 
 return M

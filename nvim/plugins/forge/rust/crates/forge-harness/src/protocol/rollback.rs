@@ -115,7 +115,7 @@ pub struct RestoreResult {
 #[serde(tag = "action", rename = "undo")]
 pub struct Undo {
     operation_id: String,
-    rollback: Conversation,
+    rollback: ThreadRollback,
 }
 
 impl Undo {
@@ -123,7 +123,7 @@ impl Undo {
     pub fn new(operation_id: impl Into<String>, selected: &str, latest: &str) -> Self {
         Self {
             operation_id: operation_id.into(),
-            rollback: Conversation {
+            rollback: ThreadRollback {
                 exchange_id: selected.to_owned(),
                 latest_exchange_id: latest.to_owned(),
             },
@@ -138,7 +138,7 @@ impl RpcRequest for Undo {
 
 #[derive(Serialize)]
 #[serde(tag = "scope", rename = "conversation")]
-struct Conversation {
+struct ThreadRollback {
     exchange_id: String,
     latest_exchange_id: String,
 }

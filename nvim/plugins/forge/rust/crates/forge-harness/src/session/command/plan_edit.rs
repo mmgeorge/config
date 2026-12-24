@@ -1,6 +1,6 @@
 //! Capture direct plan-document edits without confusing them with source-file edits.
 
-use super::{PlanId, PlanSelection, TaskCommandFailure, TaskSelection};
+use super::{PlanId, PlanSelection, TaskCommandError, TaskSelection};
 use crate::session::planning::PlanRecord;
 use crate::session::tasks::Task;
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub(crate) struct PlanEditRequest {
 
 /// Bind a direct edit to its saved source and observed task authority.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredPlanEdit", into = "StoredPlanEdit")]
+#[serde(try_from = "StoredPlanEdit")]
 pub(crate) struct PlanEdit {
     source: PlanSelection,
     prior: Option<TaskSelection>,
@@ -68,7 +68,7 @@ impl PlanEdit {
         plan: &PlanRecord,
         current: Option<&Task>,
         request: PlanEditRequest,
-    ) -> Result<Self, TaskCommandFailure> {
+    ) -> Result<Self, TaskCommandError> {
         Self::try_from(StoredPlanEdit {
             source: PlanSelection::capture(plan)?,
             prior: current.map(TaskSelection::capture),
@@ -88,17 +88,13 @@ impl PlanEdit {
         &self.request
     }
     /// Reject changed task authority without applying the edit to a newly attached task.
-    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandFailure> {
-        match &self.prior {
-            Some(target) => target.validate(current),
-            None if current.is_none() => Ok(()),
-            None => Err(TaskCommandFailure::Changed),
-        }
+    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
+        TaskSelection::validate_prior(self.prior.as_ref(), current)
     }
 }
 
 impl TryFrom<StoredPlanEdit> for PlanEdit {
-    type Error = TaskCommandFailure;
+    type Error = TaskCommandError;
     /// Validate every serialized edit and require its explicit guards to match the captured source.
     fn try_from(stored: StoredPlanEdit) -> Result<Self, Self::Error> {
         let StoredPlanEdit {
@@ -115,7 +111,7 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
                 .as_deref()
                 .is_some_and(|digest| source.review_digest() != Some(digest))
         {
-            return Err(TaskCommandFailure::PlanChanged);
+            return Err(TaskCommandError::PlanChanged);
         }
         source.validate_edit()?;
         let tests = match &request.change {
@@ -125,21 +121,21 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
                     | PlanEntitySelection::AddedEntity(identity) => identity,
                 };
                 if identity.trim().is_empty() || name.trim().is_empty() {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 if matches!(target, PlanEntitySelection::Symbol(_))
                     && request.expected_version.is_none()
                 {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 &[][..]
             }
             PlanEditChange::DeleteTests { tests } => {
                 if request.expected_version.is_none() || request.digest.is_none() {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 if tests.is_empty() {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 tests.as_slice()
             }
@@ -150,17 +146,17 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
                 tests,
             } => {
                 if invocations.is_some() && (!enabled.is_empty() || !test_scopes.is_empty()) {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 if request.expected_version.is_none() || request.digest.is_none() {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 if enabled
                     .keys()
                     .chain(test_scopes.keys())
                     .any(|id| id.trim().is_empty())
                 {
-                    return Err(TaskCommandFailure::InvalidPlanSelection);
+                    return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 tests.as_slice()
             }
@@ -169,7 +165,7 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
             .iter()
             .any(|test| test.file.trim().is_empty() || test.name.trim().is_empty())
         {
-            return Err(TaskCommandFailure::InvalidPlanSelection);
+            return Err(TaskCommandError::InvalidPlanSelection);
         }
         Ok(Self {
             source,
@@ -179,23 +175,7 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
     }
 }
 
-impl From<PlanEdit> for StoredPlanEdit {
-    /// Preserve captured authority alongside the original caller guards.
-    fn from(edit: PlanEdit) -> Self {
-        let PlanEdit {
-            source,
-            prior,
-            request,
-        } = edit;
-        Self {
-            source,
-            prior,
-            request,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPlanEdit {
     source: PlanSelection,

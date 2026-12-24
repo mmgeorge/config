@@ -43,6 +43,17 @@ local function run_before(left, right)
   return tostring(left.id or "") < tostring(right.id or "")
 end
 
+--- Read the legacy run and native child lists from one host snapshot.
+---@param snapshot table
+---@return table[]
+function AgentCatalog.runs(snapshot)
+  local managed = snapshot.run or {}
+  local children = snapshot["observed"]
+  if not children or #children == 0 then return managed end
+  if #managed == 0 then return children end
+  return vim.list_extend(vim.list_extend({}, managed), children)
+end
+
 ---@param state table
 ---@param active boolean
 ---@return table[]
@@ -74,12 +85,10 @@ function AgentCatalog.replace(state, agent)
     and current.runtime_epoch == agent.runtime_epoch and agent.revision < current.revision then
     return false
   end
-  state.agent = vim.deepcopy(agent)
-  if state.agent.observed then
-    state.agent.run = state.agent.run or {}
-    vim.list_extend(state.agent.run, state.agent.observed)
-    state.agent.observed = nil
-  end
+  local snapshot = vim.deepcopy(agent)
+  snapshot.run = AgentCatalog.runs(snapshot)
+  snapshot["observed"] = nil
+  state.agent = snapshot
   return true
 end
 

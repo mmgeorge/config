@@ -4,20 +4,20 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::session::presentation::session::PresentationRequest;
-use forge_harness::{history::SqliteStore, session::ExchangeState};
+use forge_harness::session::timeline::ViewRequest;
+use forge_harness::{history::HistoryStore, session::ExchangeState};
 use forge_test::SessionFixture;
 use std::time::Duration;
 
 mod branches;
 mod configuration;
-mod delivery;
 mod planning;
 mod questions;
 mod recovery;
 mod review;
 mod streaming;
 mod tasks;
+mod tool_retries;
 
 async fn open_transcript(test: &SessionFixture) -> Result<DocumentId> {
     let document = DocumentId("transcript".into());
@@ -25,7 +25,7 @@ async fn open_transcript(test: &SessionFixture) -> Result<DocumentId> {
         .service
         .document(
             Some(test.session.clone()),
-            PresentationRequest::Open {
+            ViewRequest::Open {
                 document: document.clone(),
                 view: ViewId("transcript".into()),
                 width: WidthProfile::default(),
@@ -44,7 +44,7 @@ async fn transcript_snapshot(
         .service
         .document(
             Some(test.session.clone()),
-            PresentationRequest::Snapshot {
+            ViewRequest::Snapshot {
                 document: document.clone(),
             },
         )

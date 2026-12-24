@@ -9,7 +9,7 @@ T["submit_leaves_insert_mode"] = function()
   state.capability = {}
   state.composer_win = vim.api.nvim_get_current_win()
   state.composer_buf = vim.api.nvim_get_current_buf()
-  state.presentation = { capture_prompt = function()
+  state.transcript_view = { capture_prompt = function()
     return { buffer = state.composer_buf, document = "composer", is_current = function() return true end }
   end }
   require("forge.views.harness.winbar").refresh = function() end

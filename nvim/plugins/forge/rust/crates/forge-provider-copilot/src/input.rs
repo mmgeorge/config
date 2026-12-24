@@ -1,8 +1,8 @@
 use super::error::native_failure;
-use copilot_sdk::types::{Attachment, MessageOptions};
+use copilot_sdk::types::{Attachment, DeliveryMode as SendMode, MessageOptions};
 use forge_provider_api::input::FileAttachment;
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -32,8 +32,8 @@ pub fn message<'attachment>(
 pub async fn send(
     session: &copilot_sdk::session::Session,
     message: MessageOptions,
-    dispatch: Option<&forge_provider_api::submission::DispatchReporter>,
-    authority: super::turn::NativeSendAuthority<'_>,
+    send: Option<&forge_provider_api::submission::SendReporter>,
+    turn: &super::turn::TurnLedger,
     operation: ProviderOperation,
 ) -> Result<String, forge_provider_api::ProviderError> {
     use std::future::Future;
@@ -47,9 +47,9 @@ pub async fn send(
         #[serde(skip_serializing_if = "Option::is_none")]
         attachments: Option<Vec<Attachment>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        mode: Option<copilot_sdk::types::DeliveryMode>,
+        mode: Option<SendMode>,
     }
-    // Reject an unencodable attachment before committing native dispatch.
+    // Reject an unencodable attachment before starting a native send.
     let params = serde_json::to_value(SendMessage {
         session_id: session.id().as_ref(),
         prompt: message.prompt,
@@ -60,34 +60,29 @@ pub async fn send(
     .map_err(|_| ProviderError::InputNotConsumed(None))?;
     let sending = session.client().call("session.send", Some(params));
     tokio::pin!(sending);
-    // Client::call commits its writer-actor frame before its first yield. Poll it
-    // once before confirming dispatch; response latency cannot block cancellation.
+    // The first poll hands the frame to the SDK writer. Release the turn lock
+    // before waiting for its reply so the provider can still interrupt the turn.
     let immediate = std::future::poll_fn(|context| {
-        Poll::Ready(
-            authority
-                .commit(|| {
-                    super::operation::dispatch()?;
-                    tracing::trace!(
-                        target: "forge::record",
-                        event_name = "provider.request",
-                        provider = "copilot",
-                        direction = "outgoing",
-                        method = "session.send",
-                        thread_id = %session.id(),
-                    );
-                    Ok(match sending.as_mut().poll(context) {
-                        Poll::Ready(result) => Some(result),
-                        Poll::Pending => None,
-                    })
-                })
-                .and_then(|result| result),
-        )
+        Poll::Ready(turn.send_to_writer(|| {
+            tracing::trace!(
+                target: "forge::record",
+                event_name = "provider.request",
+                provider = "copilot",
+                direction = "outgoing",
+                method = "session.send",
+                thread_id = %session.id(),
+            );
+            match sending.as_mut().poll(context) {
+                Poll::Ready(result) => Some(result),
+                Poll::Pending => None,
+            }
+        }))
     })
     .await?;
     if immediate.as_ref().is_none_or(Result::is_ok)
-        && let Some(dispatch) = dispatch
+        && let Some(send) = send
     {
-        dispatch.confirm();
+        send.confirm();
     }
     let reply = match immediate {
         Some(result) => result,
@@ -120,22 +115,22 @@ fn acknowledgement(
     use copilot_sdk::{ErrorKind, ProtocolErrorKind, SessionErrorKind};
     let reply = reply.map_err(|error| {
         let kind = match error.kind() {
-            ErrorKind::Rpc { .. } => ProviderFailureKind::Rejected,
+            ErrorKind::Rpc { .. } => ProviderErrorKind::Rejected,
             ErrorKind::Protocol(ProtocolErrorKind::UncorrelatedRejection { .. }) => {
-                ProviderFailureKind::Protocol
+                ProviderErrorKind::Protocol
             }
             ErrorKind::Protocol(ProtocolErrorKind::RequestCancelled) => {
-                ProviderFailureKind::Cancelled
+                ProviderErrorKind::Cancelled
             }
-            ErrorKind::Session(SessionErrorKind::Timeout(_)) => ProviderFailureKind::Timeout,
+            ErrorKind::Session(SessionErrorKind::Timeout(_)) => ProviderErrorKind::Timeout,
             ErrorKind::Session(SessionErrorKind::NotFound(_)) => {
-                ProviderFailureKind::SessionMissing
+                ProviderErrorKind::SessionMissing
             }
-            ErrorKind::Session(SessionErrorKind::EventLoopClosed) => ProviderFailureKind::Transport,
-            ErrorKind::Protocol(_) | ErrorKind::Json => ProviderFailureKind::Protocol,
-            ErrorKind::Io => ProviderFailureKind::Transport,
-            ErrorKind::GitHubTokenProvider => ProviderFailureKind::Authentication,
-            _ => ProviderFailureKind::Unknown,
+            ErrorKind::Session(SessionErrorKind::EventLoopClosed) => ProviderErrorKind::Transport,
+            ErrorKind::Protocol(_) | ErrorKind::Json => ProviderErrorKind::Protocol,
+            ErrorKind::Io => ProviderErrorKind::Transport,
+            ErrorKind::GitHubTokenProvider => ProviderErrorKind::Authentication,
+            _ => ProviderErrorKind::Unknown,
         };
         acknowledgement_failure(operation, kind, super::error::sdk_message(&error))
     })?;
@@ -143,16 +138,16 @@ fn acknowledgement(
         .ok()
         .map(|reply| reply.message_id)
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| acknowledgement_failure(operation, ProviderFailureKind::Protocol, None))
+        .ok_or_else(|| acknowledgement_failure(operation, ProviderErrorKind::Protocol, None))
 }
 
 fn acknowledgement_failure(
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
     message: Option<&str>,
 ) -> ProviderError {
     ProviderError::from_failure(
-        forge_provider_api::ProviderFailure::new(operation, kind).at_phase(
+        forge_provider_api::ProviderOperationError::new(operation, kind).at_phase(
             forge_provider_api::ProviderPhase::Observation,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
@@ -166,7 +161,7 @@ enum NativeRecoveryEvidence {
     Sending {
         version: u8,
         submission_id: forge_provider_api::SubmissionId,
-        attempt_id: forge_provider_api::DeliveryAttemptId,
+        attempt_id: forge_provider_api::SendAttemptId,
         owner: forge_provider_api::ThreadId,
         workspace: String,
         session_id: String,
@@ -177,7 +172,7 @@ enum NativeRecoveryEvidence {
     Accepted {
         version: u8,
         submission_id: forge_provider_api::SubmissionId,
-        attempt_id: forge_provider_api::DeliveryAttemptId,
+        attempt_id: forge_provider_api::SendAttemptId,
         owner: forge_provider_api::ThreadId,
         session_id: String,
         message_id: String,
@@ -185,7 +180,7 @@ enum NativeRecoveryEvidence {
 }
 
 /// Bind the volatile cursor and durable anchor to the native history that supplied both.
-pub(super) struct NativeDeliveryBoundary {
+pub(super) struct NativeHistoryBoundary {
     pub session_id: String,
     pub cursor: String,
     pub anchor: Option<String>,
@@ -195,7 +190,7 @@ pub(super) struct NativeDeliveryBoundary {
 pub(super) async fn record_sending(
     receipt: &Arc<dyn InputReceipt>,
     scope: &forge_provider_api::InvocationScope,
-    boundary: NativeDeliveryBoundary,
+    boundary: NativeHistoryBoundary,
     workspace: &str,
     prompt: &str,
 ) -> Result<(), ProviderError> {
@@ -235,18 +230,18 @@ fn recovery_token(
     evidence: NativeRecoveryEvidence,
 ) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
     let bytes = serde_json::to_vec(&evidence)
-        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?;
     forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        .map_err(|_| native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Preserve delivery errors without exposing native response payloads.
+    /// Preserve send errors without exposing native response payloads.
     #[tokio::test]
-    async fn delivery_failures_preserve_error_classification_without_native_payloads() {
+    async fn send_failures_preserve_error_classification_without_native_payloads() {
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Probe<'a> {
             fixture: &'a str,
@@ -298,9 +293,9 @@ mod tests {
                 );
                 assert!(!error.to_string().contains("private-data"));
                 let kind = if case == "rpc" {
-                    ProviderFailureKind::Rejected
+                    ProviderErrorKind::Rejected
                 } else {
-                    ProviderFailureKind::Protocol
+                    ProviderErrorKind::Protocol
                 };
                 assert!(matches!(
                     result,

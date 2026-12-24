@@ -154,7 +154,7 @@ function M.capture(buffer)
   return { text = table.concat(chunks), attachments = attachments, placement = #placement > 0 and placement or nil }
 end
 
----Keep label positions when a command or leading blank lines are removed before delivery.
+---Keep label positions when a command or leading blank lines are removed before sending.
 ---@param draft ForgePromptDraft
 ---@param text string
 ---@return ForgeAttachmentPlacement[]?
@@ -549,13 +549,13 @@ end
 ---@param buffer integer
 ---@return fun(): "none"|"paste"|"edited"
 function M.observe_changes(buffer)
-  local observed_tick = vim.api.nvim_buf_get_changedtick(buffer)
+  local starting_tick = vim.api.nvim_buf_get_changedtick(buffer)
   return function()
     if not vim.api.nvim_buf_is_valid(buffer) then return "edited" end
     local current_tick = vim.api.nvim_buf_get_changedtick(buffer)
-    if current_tick == observed_tick then return "none" end
+    if current_tick == starting_tick then return "none" end
     local owner = owner_by_buffer[buffer]
-    if owner and owner.paste_start_tick == observed_tick and owner.paste_end_tick == current_tick then
+    if owner and owner.paste_start_tick == starting_tick and owner.paste_end_tick == current_tick then
       return "paste"
     end
     return "edited"

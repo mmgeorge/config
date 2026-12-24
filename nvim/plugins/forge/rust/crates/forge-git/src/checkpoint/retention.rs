@@ -28,8 +28,8 @@ pub fn retain<'a>(
     for blob in blobs {
         needed.insert(gix::ObjectId::from_hex(blob.as_bytes())?);
     }
-    // A linked pack can contain a tree without its dependencies. Only a completion marker
-    // proves that every subtree and blob of this root was retained.
+    // A linked pack can contain a tree without its dependencies. The marker confirms that
+    // every subtree and blob of this root was retained.
     let marker = tree
         .map(|tree| -> Result<_> {
             let oid = gix::ObjectId::from_hex(tree.as_bytes())?;

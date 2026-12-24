@@ -140,7 +140,7 @@ struct Player {
             .into(),
         )]))
         .expect("design");
-        let index = PlanReferenceIndex::design(&design, workspace.path()).expect("index");
+        let index = PlanReferenceIndex::from_design(&design, workspace.path(), false).expect("index");
         let mut reported = diagnostics(&design, &index)
             .expect("documentation")
             .into_iter()

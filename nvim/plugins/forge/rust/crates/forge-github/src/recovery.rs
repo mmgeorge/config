@@ -223,6 +223,18 @@ impl RecoveryStore {
         })
     }
 
+    /// Hold the matching operation while checking or writing its draft, then retire its record.
+    pub(crate) fn acknowledge(
+        &self,
+        resource: &RecoveryResource,
+        operation_id: &str,
+        settle_draft: impl FnOnce(&RecoveryRecord) -> Result<()>,
+    ) -> Result<()> {
+        let lease = self.resume(resource, operation_id)?;
+        settle_draft(lease.record())?;
+        lease.acknowledge(operation_id)
+    }
+
     fn path(&self, resource: &RecoveryResource) -> PathBuf {
         let kind = resource.kind.label();
         self.directory
@@ -325,7 +337,7 @@ impl RecoveryLease {
         &self.record
     }
 
-    /// Release operation ownership and transfer the record without changing the saved journal.
+    /// Release the lease and transfer the record without changing its saved copy.
     pub(crate) fn into_record(self) -> RecoveryRecord {
         self.record
     }

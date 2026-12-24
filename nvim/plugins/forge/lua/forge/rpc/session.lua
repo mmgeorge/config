@@ -1,4 +1,4 @@
----Session creation, saved history and conversation metadata.
+---Session creation, saved history and session metadata.
 local bind = require("forge.rpc.bind")
 local M = {}
 

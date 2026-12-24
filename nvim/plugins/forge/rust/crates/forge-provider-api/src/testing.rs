@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{ExecutionMode, ProviderError, ThreadId, error::ProviderFailureKind};
+use crate::{ExecutionMode, ProviderError, ThreadId, error::ProviderErrorKind};
 
 /// Identify one response barrier without exposing the mock provider's queue state.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -84,11 +84,11 @@ pub enum TestControlCommand {
     /// Never answer a later steer of the selected owner's turn, as a native side that answers a
     /// steer only when its turn ends does; only forced termination then ends the request.
     HoldSteer,
-    /// Hold the selected owner's next native conversation rewind, as a slow native rewind does.
+    /// Hold the selected owner's next native thread rewind, as a slow native rewind does.
     /// The result names the hold, which `Wait` and `Release` then address like a response hold.
     HoldRewind,
     /// Answer the selected owner's next native compaction without compacting, in the given
-    /// words, as a native side that finds too little conversation to compact does.
+    /// words, as a native side that finds too little history to compact does.
     DeclineCompaction { explanation: String },
 }
 
@@ -124,7 +124,8 @@ pub enum TestPromptStep {
     MessageDelta { item: String, text: String },
     /// Classify a streamed message and freeze its accumulated text, as a final native
     /// snapshot does.
-    MessageCompletion {
+    #[serde(rename = "message_completion")]
+    MessageSnapshot {
         item: String,
         content: TestMessageContent,
     },
@@ -205,14 +206,14 @@ pub enum TestToolEvent {
 pub enum TestPromptTerminal {
     Completed,
     Cancelled,
-    Failed(ProviderFailureKind),
+    Failed(ProviderErrorKind),
     /// Fail the accepted prompt with a provider-supplied explanation.
     FailedWithMessage {
-        kind: ProviderFailureKind,
+        kind: ProviderErrorKind,
         message: String,
     },
-    ExecutionFailed(crate::lifecycle::ExecutionFault),
-    RejectedBeforeDispatch(ProviderFailureKind),
+    ExecutionFailed(crate::lifecycle::ExecutionError),
+    RejectedBeforeDispatch(ProviderErrorKind),
     AcknowledgementDisconnected,
 }
 
@@ -243,7 +244,7 @@ pub enum TestInputAcceptance {
 pub struct PendingTestResponse {
     /// Identify the hold that owns this response.
     pub id: TestHoldId,
-    /// Identify the normalized conversation that reached the barrier.
+    /// Identify the normalized thread that reached the barrier.
     pub thread_id: ThreadId,
     /// Preserve the prompt's normalized execution mode.
     pub mode: ExecutionMode,
@@ -270,7 +271,7 @@ pub trait ProviderTestControl: Send + Sync {
     /// Read the inputs received by the selected mock provider thread.
     fn submitted_inputs(&self, thread_id: &ThreadId) -> Vec<TestSubmittedInput>;
     /// Arm, observe, release, or cancel one barrier owned by the selected test session.
-    async fn dispatch(
+    async fn apply_command(
         &self,
         thread_id: &ThreadId,
         command: TestControlCommand,

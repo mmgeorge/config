@@ -1,4 +1,4 @@
-//! Decode retained diagnostics into the public session inspection projection.
+//! Decode retained diagnostics into the public session inspection view.
 use crate::policy::{DIAGNOSTIC_TEXT, diagnostic_field};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

@@ -1,173 +1,175 @@
-use crate::ensure;
-use crate::{Context, Result};
-use forge_provider_api::{
-    ItemId, ProviderChangeSet, ToolDescriptor, ToolOutcome, tool::ToolSemantics,
+use crate::{Result, ensure};
+use forge_exchange::{
+    Exchange,
+    turn::{ToolCall, ToolExecution, ToolKind, native_outcome_line},
 };
-use rusqlite::{Connection, OptionalExtension, params};
-
-use forge_exchange::turn::ToolKind;
+use forge_provider_api::{ToolDescriptor, ToolOutcome, tool::ToolSemantics};
+use rusqlite::{Connection, params};
 
 use super::{
-    activity::{self, write as display_write},
+    activity::{self, write::TurnRowIds},
     identity::row_id,
     state_code::StateCode,
-    turn::{InterruptionCause, TurnOwner},
+    turn::{InterruptionCause, TurnKey},
 };
-
-/// Capture the display facts committed with a tool's lifecycle update.
-#[derive(Clone, Copy, Debug)]
-pub struct ToolDisplay {
-    pub outcome: fn(&ToolOutcome) -> Option<String>,
-    pub changes: fn(&ProviderChangeSet) -> Result<changes::ChangeFacts>,
-}
 
 pub mod changes;
 pub mod entity;
 pub mod runtime;
 pub mod timeout;
 
-/// Describe a tool at its fixed introduction in the exchange history.
-pub struct ToolOpening {
-    pub native_item_id: ItemId,
-    pub kind: ToolKind,
-    pub descriptor: ToolDescriptor,
-    pub runtime: Option<runtime::Snapshot>,
-}
-
-/// Preserve the operation result and the last measured execution time.
-#[derive(Debug)]
-pub struct ToolFinish {
-    pub outcome: ToolOutcome,
-    pub observed_duration_ms: Option<u64>,
-    pub cause: Option<InterruptionCause>,
-}
-
 /// Find updates through their original tool opening even after its turn settles.
 #[derive(Clone, Copy, Debug)]
-pub struct ToolOwner<'tool> {
-    pub display: ToolDisplay,
-    pub turn: TurnOwner<'tool>,
+pub struct ToolKey<'tool> {
+    pub turn: TurnKey<'tool>,
     pub item_id: &'tool str,
 }
 
-impl ToolOwner<'_> {
-    /// Place one tool under the original admitted turn.
-    pub fn open(
+impl ToolKey<'_> {
+    /// Save a tool in its original position inside the exchange's settlement transaction.
+    ///
+    /// A later save can supply the result and details while preserving the row ID and position.
+    pub fn save(
         self,
         connection: &Connection,
-        occurred_at_ms: i64,
-        opening: &ToolOpening,
+        tool: &ToolCall,
+        execution: &ToolExecution,
+        exchange: &Exchange,
+        display_at_ms: i64,
+        now_ms: i64,
     ) -> Result<i64> {
         self.ensure_write(connection)?;
-        let owner = self.display_owner()?;
-        let runtime = opening.runtime.as_ref();
-        let execution = runtime.map(forge_protocol::codec::to_string).transpose()?;
-        let tool = runtime.map(|runtime| &runtime.tool);
-        let background =
-            runtime.is_some_and(|runtime| runtime.execution.is_running_background(&runtime.tool));
-        ensure!(
-            self.item_id == opening.native_item_id.as_str(),
-            "tool admission changed its item ID"
-        );
-        Ok(connection.query_row(
+        let turn_rows = self.turn_rows()?;
+        let snapshot = runtime::Snapshot::new(tool, execution);
+        let execution_json = forge_protocol::codec::to_string(&snapshot)?;
+        let native_outcome = execution.outcome.as_ref();
+        let native_outcome_json = native_outcome
+            .map(forge_protocol::codec::to_string)
+            .transpose()?;
+        let outcome = native_outcome.map(stored_outcome).map(StateCode);
+        let diagnostic = native_outcome.and_then(native_outcome_line);
+        let duration_ms = tool
+            .elapsed_ms(exchange.tool_clock().instant(now_ms))
+            .map(i64::try_from)
+            .transpose()?;
+        let cause = (matches!(
+            native_outcome,
+            Some(ToolOutcome::Interrupted | ToolOutcome::Cancelled)
+        ) && exchange.cancellation_requested)
+            .then_some(entity::interruption_cause(InterruptionCause::Stopped));
+        let background = execution.is_running_background(tool);
+        let id = connection.query_row(
             "INSERT INTO tool_call (
-                 session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title, command_shell,
-                 execution_json, started_at_ms, started_active_ms, completed_active_ms, background
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title,
+                 command_shell, execution_json, native_outcome_json, started_at_ms,
+                 started_active_ms, completed_active_ms, completed_at_ms, outcome,
+                 outcome_diagnostic, duration_ms, interruption_cause, background
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(turn_id, item_id) DO UPDATE SET
+                 title = excluded.title,
+                 command_shell = COALESCE(excluded.command_shell, tool_call.command_shell),
+                 execution_json = excluded.execution_json,
+                 native_outcome_json = COALESCE(excluded.native_outcome_json, tool_call.native_outcome_json),
+                 started_at_ms = COALESCE(tool_call.started_at_ms, excluded.started_at_ms),
+                 started_active_ms = COALESCE(tool_call.started_active_ms, excluded.started_active_ms),
+                 completed_active_ms = COALESCE(excluded.completed_active_ms, tool_call.completed_active_ms),
+                 completed_at_ms = COALESCE(excluded.completed_at_ms, tool_call.completed_at_ms),
+                 outcome = COALESCE(excluded.outcome, tool_call.outcome),
+                 outcome_diagnostic = COALESCE(excluded.outcome_diagnostic, tool_call.outcome_diagnostic),
+                 duration_ms = COALESCE(excluded.duration_ms, tool_call.duration_ms),
+                 interruption_cause = COALESCE(tool_call.interruption_cause, excluded.interruption_cause),
+                 background = excluded.background
              RETURNING id",
             params![
                 self.turn.session_id,
-                owner.exchange_id,
-                owner.turn_id,
+                turn_rows.exchange_id,
+                turn_rows.turn_id,
                 self.item_id,
-                occurred_at_ms,
-                StateCode(opening.kind),
-                opening.descriptor.title,
-                descriptor_shell(&opening.descriptor),
-                execution,
-                tool.and_then(|tool| tool.started_at_ms),
-                tool.and_then(|tool| tool.started_active_ms),
-                tool.and_then(|tool| tool.completed_active_ms),
+                display_at_ms,
+                StateCode(tool_kind(tool)),
+                tool.title,
+                descriptor_shell(&execution.descriptor),
+                execution_json,
+                native_outcome_json,
+                tool.started_at_ms,
+                tool.started_active_ms,
+                tool.completed_active_ms,
+                tool.completed_at_ms,
+                outcome,
+                diagnostic,
+                duration_ms,
+                cause,
                 background,
             ],
             |row| row.get(0),
-        )?)
+        )?;
+        runtime::retain_final_details(connection, self, tool, execution)?;
+        Ok(id)
     }
 
-    /// Record the native file observations under their original operation.
-    pub fn changes(
+    /// Save a child's tool and its details. Replace its saved lifecycle with the latest provider state.
+    pub(crate) fn save_child(
         self,
         connection: &Connection,
-        occurred_at_ms: i64,
-        changes: &ProviderChangeSet,
-    ) -> Result<i64> {
-        self.ensure_write(connection)?;
-        changes::record(connection, self, occurred_at_ms, changes)
+        tool: &ToolCall,
+        execution: &ToolExecution,
+        exchange: &Exchange,
+        display_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<()> {
+        let turn_rows = self.turn_rows()?;
+        connection.execute(
+            "INSERT INTO tool_call(session_id,exchange_id,turn_id,item_id,display_at_ms,kind,title,
+                  started_at_ms,completed_at_ms,execution_json,native_outcome_json,completed_active_ms,
+                  outcome,outcome_diagnostic,duration_ms,started_active_ms,background)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+             ON CONFLICT(turn_id,item_id) DO UPDATE SET title=excluded.title,completed_at_ms=excluded.completed_at_ms,
+                  execution_json=excluded.execution_json,native_outcome_json=excluded.native_outcome_json,
+                  completed_active_ms=excluded.completed_active_ms,outcome=excluded.outcome,
+                  outcome_diagnostic=excluded.outcome_diagnostic,duration_ms=excluded.duration_ms,
+                  started_active_ms=excluded.started_active_ms,background=excluded.background",
+            params![
+                self.turn.session_id,
+                turn_rows.exchange_id,
+                turn_rows.turn_id,
+                self.item_id,
+                display_at_ms,
+                StateCode(tool_kind(tool)),
+                tool.title,
+                tool.started_at_ms,
+                tool.completed_at_ms,
+                forge_protocol::codec::to_string(&runtime::Snapshot::new(tool, execution))?,
+                execution
+                    .outcome
+                    .as_ref()
+                    .map(forge_protocol::codec::to_string)
+                    .transpose()?,
+                tool.completed_active_ms,
+                execution.outcome.as_ref().map(stored_outcome).map(StateCode),
+                execution.outcome.as_ref().and_then(native_outcome_line),
+                tool.elapsed_ms(exchange.tool_clock().instant(now_ms)),
+                tool.started_active_ms,
+                execution.is_running_background(tool),
+            ],
+        )?;
+        runtime::retain_final_details(connection, self, tool, execution)
     }
 
     /// Retain the host's explanation under the original tool.
     pub fn retain_diagnostic(self, connection: &Connection, diagnostic: &str) -> Result<()> {
         self.ensure_write(connection)?;
-        let owner = self.display_owner()?;
+        let turn_rows = self.turn_rows()?;
         let changed = connection.execute(
             "UPDATE tool_call SET outcome_diagnostic = ?4
              WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
-            params![owner.exchange_id, owner.turn_id, self.item_id, diagnostic],
+            params![turn_rows.exchange_id, turn_rows.turn_id, self.item_id, diagnostic],
         )?;
         ensure!(changed == 1, "tool diagnostic has no admitted owner");
         Ok(())
     }
 
-    /// Freeze the execution outcome under the original tool.
-    pub fn finish(
-        self,
-        connection: &Connection,
-        occurred_at_ms: i64,
-        finish: &ToolFinish,
-    ) -> Result<i64> {
-        ensure!(
-            finish.cause.is_none()
-                || matches!(
-                    finish.outcome,
-                    ToolOutcome::Interrupted | ToolOutcome::Cancelled
-                ),
-            "tool interruption cause requires an interrupted or cancelled outcome"
-        );
-        self.ensure_write(connection)?;
-        let owner = self.display_owner()?;
-        let outcome = StateCode(stored_outcome(&finish.outcome));
-        let diagnostic = (self.display.outcome)(&finish.outcome);
-        let cause = finish.cause.map(entity::interruption_cause);
-        connection
-            .query_row(
-                "UPDATE tool_call SET outcome = coalesce(outcome, ?4),
-               outcome_diagnostic = coalesce(outcome_diagnostic, ?5),
-               duration_ms = coalesce(?6, duration_ms), native_outcome_json = ?9,
-               completed_at_ms = coalesce(completed_at_ms, ?7), interruption_cause = ?8
-             WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3
-               AND (outcome IS NULL OR (native_outcome_json = ?9
-                                        AND duration_ms IS coalesce(?6, duration_ms)
-                                        AND interruption_cause IS ?8))
-             RETURNING id",
-                params![
-                    owner.exchange_id,
-                    owner.turn_id,
-                    self.item_id,
-                    outcome,
-                    diagnostic,
-                    finish.observed_duration_ms,
-                    occurred_at_ms,
-                    cause,
-                    forge_protocol::codec::to_string(&finish.outcome)?,
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .with_context(|| format!("tool {} has no matching admitted state", self.item_id))
-    }
-
-    fn display_owner(self) -> Result<display_write::TurnOwner> {
-        Ok(display_write::TurnOwner {
+    fn turn_rows(self) -> Result<TurnRowIds> {
+        Ok(TurnRowIds {
             exchange_id: row_id(self.turn.exchange_id)?,
             turn_id: row_id(self.turn.turn_id)?,
         })
@@ -183,6 +185,14 @@ impl ToolOwner<'_> {
             "tool item identity is empty"
         );
         Ok(())
+    }
+}
+
+fn tool_kind(tool: &ToolCall) -> ToolKind {
+    match tool.kind.as_str() {
+        "command" => ToolKind::CommandExecution,
+        "file_change" => ToolKind::FileChange,
+        _ => ToolKind::ToolCall,
     }
 }
 
@@ -202,69 +212,5 @@ pub fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
         ToolOutcome::Cancelled => activity::ToolOutcome::Cancelled,
         ToolOutcome::Interrupted => activity::ToolOutcome::Interrupted,
         ToolOutcome::Unknown => activity::ToolOutcome::Unknown,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use forge_provider_api::InspectableArguments;
-
-    use super::*;
-
-    #[test]
-    fn repeated_finish_keeps_the_original_tool_placement() -> Result<()> {
-        let mut connection = crate::tests::history_database()?;
-        let transaction = connection.transaction()?;
-        transaction.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', 0, 'codex', '{}', 0, 1, 1);
-             SAVEPOINT fixture_exchange;
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
-             VALUES (1, 'source', 1, 1, 0, '/workspace');
-             INSERT INTO exchange_summary (exchange_id) VALUES (1);
-             RELEASE fixture_exchange;
-             INSERT INTO turn (id, exchange_id, state, provider, requested_at_ms) VALUES (1, 1, 1, 'codex', 1);",
-        )?;
-        let turn = TurnOwner {
-            session_id: "source",
-            exchange_id: "1",
-            turn_id: "1",
-        };
-        let tool = ToolOwner {
-            display: ToolDisplay {
-                outcome: |_| None,
-                changes: |_| unreachable!(),
-            },
-            turn,
-            item_id: "native-tool",
-        };
-        let descriptor = ToolDescriptor {
-            name: "read".to_owned(),
-            title: "Read".to_owned(),
-            semantics: Default::default(),
-            arguments: InspectableArguments::absent(),
-        };
-        let opening = ToolOpening {
-            native_item_id: ItemId::new("native-tool")?,
-            kind: ToolKind::ToolCall,
-            descriptor: descriptor.clone(),
-            runtime: None,
-        };
-        let opening_id = tool.open(&transaction, 2, &opening)?;
-        let finish = ToolFinish {
-            outcome: ToolOutcome::Succeeded,
-            observed_duration_ms: Some(3),
-            cause: None,
-        };
-        assert_eq!(tool.finish(&transaction, 6, &finish)?, opening_id);
-        assert_eq!(tool.finish(&transaction, 7, &finish)?, opening_id);
-        let (display_at_ms, completed_at_ms) = transaction.query_row(
-            "SELECT display_at_ms, completed_at_ms FROM tool_call WHERE id = ?1",
-            [opening_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        assert_eq!(display_at_ms, 2);
-        assert_eq!(completed_at_ms, 6);
-        Ok(())
     }
 }

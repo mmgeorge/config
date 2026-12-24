@@ -47,7 +47,7 @@ pub fn follow_up_check_setup(
                     .get::<_, StateCode<forge_exchange::HistoryDisposition>>(2)?
                     .0;
                 let opened_at_ms = row.get(3)?;
-                let setup = super::hydrate::read_check_setup(row, 4)?;
+                let setup = super::read_check_setup(row, 4)?;
                 if state == forge_exchange::ExchangeState::Cancelled
                     || disposition != forge_exchange::HistoryDisposition::Current
                 {

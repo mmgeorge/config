@@ -27,7 +27,7 @@ impl forge_provider_api::TextValidator for TextGeneration {
         TextGeneration::validate(*self, text).map_err(|_| {
             forge_provider_api::ProviderError::failure(
                 forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderFailureKind::Rejected,
+                forge_provider_api::ProviderErrorKind::Rejected,
             )
         })
     }
@@ -128,7 +128,7 @@ impl TextGeneration {
 
 /// Read only the saved exchanges needed for a recap.
 pub(crate) fn indexed_recap(
-    store: &crate::history::SqliteStore,
+    store: &crate::history::HistoryStore,
     session_id: &str,
 ) -> Result<String> {
     let parts = store.indexed_recap_lines(session_id)?;

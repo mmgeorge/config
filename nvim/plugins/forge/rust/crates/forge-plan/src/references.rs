@@ -67,39 +67,31 @@ impl PlanReferenceIndex {
             .design
             .as_ref()
             .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
-        Self::extract(
-            design,
-            false,
-            DeclarationResolver::planned(workspace, design, false)?,
-        )
+        Self::from_design(design, workspace, false)
     }
 
-    /// Index proposed usages and introduced identities without consulting uncaptured callers.
-    pub fn design(design: &super::DeclarationDesign, workspace: &std::path::Path) -> Result<Self> {
-        Self::extract(
-            design,
-            false,
-            DeclarationResolver::planned(workspace, design, false)?,
-        )
-    }
-
-    pub fn extract(
+    /// Index one saved side of a design without consulting uncaptured callers.
+    pub fn from_design(
         design: &super::DeclarationDesign,
+        workspace: &std::path::Path,
         baseline: bool,
-        mut resolver: DeclarationResolver,
     ) -> Result<Self> {
-        let (files, calls): (BTreeMap<String, String>, _) = if baseline {
+        let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
+        let (files, calls): (BTreeMap<&String, &str>, _) = if baseline {
             (
                 design
                     .baseline
                     .iter()
-                    .map(|(path, file)| (path.clone(), file.text.clone()))
+                    .map(|(path, file)| (path, file.text.as_str()))
                     .collect(),
                 &design.baseline_calls,
             )
         } else {
             let parsed = design.parsed()?;
-            (parsed.proposed.clone(), &parsed.proposed_calls)
+            (
+                parsed.proposed.iter().map(|(path, text)| (path, text.as_str())).collect(),
+                &parsed.proposed_calls,
+            )
         };
         let side = if baseline { "baseline" } else { "proposed" };
         let mut output = Self::default();
@@ -117,7 +109,7 @@ impl PlanReferenceIndex {
                 }
             }
         }
-        for (path, text) in files.iter().filter(|(path, _)| path.ends_with(".lua")) {
+        for (&path, &text) in files.iter().filter(|(path, _)| path.ends_with(".lua")) {
             let index = super::analysis::index(path, text)?;
             for symbol in &index.symbol {
                 lua_function.insert(
@@ -136,7 +128,7 @@ impl PlanReferenceIndex {
             }
             lua_index.insert(path.clone(), index);
         }
-        for (path, text) in &files {
+        for (&path, &text) in &files {
             crate::resolution_deadline::ResolutionDeadline::check()?;
             if forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some() {
                 continue;
@@ -475,7 +467,7 @@ impl PlanReferenceIndex {
     /// exist yet, so these sites would otherwise keep a renamed declaration's old name.
     fn resolve_planned_module_imports(
         &mut self,
-        files: &BTreeMap<String, String>,
+        files: &BTreeMap<&String, &str>,
         side: &str,
         imports: Vec<(String, forge_syntax::syntax::DeclarationImport)>,
     ) {
@@ -709,10 +701,8 @@ impl PlanReferenceIndex {
                 continue;
             };
             let source = behavior.text_mut();
-            *source = super::source_edit::SourceRevision::new(source)
-                .prepare_tokens(positions, &symbol.name, name)
-                .map_err(|error| error.context("Behavior rename token changed"))?
-                .apply();
+            *source = super::source_edit::replace_tokens(source, positions, &symbol.name, name)
+                .map_err(|error| error.context("Behavior rename token changed"))?;
         }
         ensure!(
             !names_in_scope(
@@ -774,9 +764,7 @@ impl PlanReferenceIndex {
             let Some(positions) = edits.remove(path) else {
                 continue;
             };
-            *text = super::source_edit::SourceRevision::new(text)
-                .prepare_tokens(positions, &symbol.name, name)?
-                .apply();
+            *text = super::source_edit::replace_tokens(text, positions, &symbol.name, name)?;
         }
         ensure!(
             edits.is_empty(),
@@ -994,11 +982,11 @@ fn sync_walkthrough_symbols(
     if names.peek().is_none() {
         return Ok(());
     }
-    let inventory = |text| {
+    let symbols = |text| {
         forge_syntax::syntax::DeclarationOverview::review_symbols(path, text)
             .context("walkthrough declarations are unavailable for rename")
     };
-    let (before, after) = (inventory(before)?, inventory(after)?);
+    let (before, after) = (symbols(before)?, symbols(after)?);
     ensure!(
         before.len() == after.len(),
         "rename changed walkthrough declaration structure"
@@ -1021,7 +1009,7 @@ fn sync_walkthrough_symbols(
 /// Find the planned file a relative module path names from `importer`, trying the extensions a
 /// TypeScript or JavaScript import may leave out or spell as `.js`.
 fn planned_module(
-    files: &BTreeMap<String, String>,
+    files: &BTreeMap<&String, &str>,
     importer: &str,
     source: &str,
 ) -> Option<String> {

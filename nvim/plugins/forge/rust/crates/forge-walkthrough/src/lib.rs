@@ -1,6 +1,6 @@
 //! Local walkthrough documents and source excerpts.
 
-pub mod inventory;
+mod change_counts;
 pub mod walkthrough;
 
 pub mod error;

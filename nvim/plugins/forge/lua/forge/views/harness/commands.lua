@@ -37,10 +37,10 @@ local M = {}
 local function close()
   local state = session.harness
   queue_editor.remember(state, composer_draft.trimmed_text(state.composer_buf))
-  local workspace = require("forge.views.harness.workspace")
-  local closed, failure = workspace.detach(state)
+  local pane_lock = require("forge.views.harness.pane_lock")
+  local closed, failure = pane_lock.detach(state)
   if not closed then
-    workspace.attach(state)
+    pane_lock.attach(state)
     if failure then error(failure, 0) end
     return
   end
@@ -85,10 +85,10 @@ local function view_commands()
   register("ask", M.quote_selection, nil, "transcript")
   register("visual_line_with_gutter", function()
     local state = session.harness
-    local presentation = state.presentation
-    if vim.api.nvim_get_current_buf() ~= state.transcript_buf or not presentation
-      or not presentation.ready or presentation.closed or presentation.failure then return end
-    presentation.selection.start()
+    local transcript_view = state.transcript_view
+    if vim.api.nvim_get_current_buf() ~= state.transcript_buf or not transcript_view
+      or not transcript_view.ready or transcript_view.closed or transcript_view.failure then return end
+    transcript_view.selection.start()
   end, nil, "transcript")
   -- Composer keys wait for paste callbacks queued before them. Capture the queue control at the
   -- key so a later Stop reservation cannot change which pause a deferred submission follows.
@@ -157,8 +157,8 @@ local function view_commands()
   register("previous_prompt", function() timeline_actions.jump_prompt(-1) end)
   register("next_prompt", function() timeline_actions.jump_prompt(1) end)
   register("toggle_activity", function()
-    local presentation = session.harness.presentation
-    if presentation and presentation.expand_gap("toggle") then return end
+    local transcript_view = session.harness.transcript_view
+    if transcript_view and transcript_view.expand_gap("toggle") then return end
     timeline_actions.toggle_activity()
   end)
   register("open_active", function()
@@ -203,8 +203,8 @@ local function view_commands()
     if open_view.admit_composer_input(state) and prompt_submission.admit_execution(state) then task_commands.compact() end
   end, nil, "transcript")
   register("status_details", function()
-    local presentation = session.harness.presentation
-    if presentation then presentation.status_view:open_details() end
+    local transcript_view = session.harness.transcript_view
+    if transcript_view then transcript_view.status_view:open_details() end
   end)
   register("agent", function() timeline_actions.open_agent_picker() end)
   register("rename_session", session_actions.open_rename_session)
@@ -213,15 +213,15 @@ local function view_commands()
   register("info", function() session_actions.open_info_picker() end)
   register("background", session_actions.open_background_picker)
   register("open_timeline", function(context)
-    local presentation = session.harness.presentation
-    if context and context.primary and presentation and presentation.expand_gap("open") then return end
+    local transcript_view = session.harness.transcript_view
+    if context and context.primary and transcript_view and transcript_view.expand_gap("open") then return end
     timeline_actions.open_timeline_entry()
   end, nil, "transcript")
   register("timeline_back", function()
     local jump = require("forge.infra.jump")
     if jump.back(vim.api.nvim_get_current_win()) then return end
     local state = session.harness
-    local target = state.presentation and state.presentation.timeline_back_target()
+    local target = state.transcript_view and state.transcript_view.timeline_back_target()
     if target then
       timeline_actions.select_agent(target, "back")
     else
@@ -230,8 +230,8 @@ local function view_commands()
   end, nil, "transcript")
   for _, action in ipairs({ "toggle_visibility", "toggle_presentation", "toggle_context" }) do
     register(action, function()
-      local presentation = session.harness.presentation
-      if presentation then presentation.toggle_diff(action) end
+      local transcript_view = session.harness.transcript_view
+      if transcript_view then transcript_view.toggle_diff(action) end
     end, nil, "transcript")
   end
   register("reopen_question", function() session_sync.reopen_question() end)
@@ -240,10 +240,10 @@ local function view_commands()
   register("effort_up", function() model_settings.change_effort(1) end)
   register("close", close)
   command_set.register(composer, "history_previous", function()
-    if not composer_draft.navigate_completion("select_prev") then prompt_history.previous() end
+    if not composer_draft.navigate_suggestions("select_prev") then prompt_history.previous() end
   end)
   command_set.register(composer, "history_next", function()
-    if not composer_draft.navigate_completion("select_next") then prompt_history.next() end
+    if not composer_draft.navigate_suggestions("select_next") then prompt_history.next() end
   end)
   return all, transcript, composer
 end
@@ -328,7 +328,7 @@ function M.prompt_controls()
 end
 
 ---Install session mappings once for the live transcript and composer.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.bind(state)
   local all, transcript, composer = view_commands()
   state.command_set = all
@@ -337,7 +337,7 @@ function M.bind(state)
 end
 
 ---Install the composer mappings for a view that has no session yet.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.bind_pending_composer(state)
   local _, _, set = view_commands()
   command_set.register(set, "delete_completed_path", require("forge.shared.prompt").delete_path_or_character)
@@ -392,9 +392,9 @@ local recorded_commands = {
   ["/config"] = function() session_actions.open_config() end,
 }
 
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param parsed ForgeHarnessSlashCommand
-local function dispatch_slash_command(state, parsed)
+local function run_slash_command(state, parsed)
   local text = assert(parsed.label)
   if text == "/detach" then
     local composer = state.composer_buf
@@ -500,7 +500,7 @@ local function dispatch_slash_command(state, parsed)
   end
   if parsed.name == "/worktree" then
     if state.selected_agent_run_id then
-      notifications.warn("Run /worktree in the main conversation.", "ForgeHarness")
+      notifications.warn("Run /worktree in the main session.", "ForgeHarness")
       return
     end
     local draft = attachment.capture(state.composer_buf)
@@ -553,7 +553,7 @@ local function submit_to_queue(state, draft, text, config, prompt, compact)
 end
 
 ---Resolve typed model syntax before consuming the draft or leaving Insert mode.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param draft ForgePromptDraft
 ---@param argument string
 ---@param queued boolean
@@ -608,7 +608,7 @@ end
 local function submit_composer(intent)
   local state = session.harness
   local composer = state.composer_buf
-  composer_draft.dismiss_completion(composer)
+  composer_draft.dismiss_suggestions(composer)
   local draft = attachment.capture(composer)
   local text = vim.trim(draft.text)
 
@@ -665,7 +665,7 @@ local function submit_composer(intent)
   end
   if parsed.report then
     if state.selected_agent_run_id then
-      notifications.warn("Run /report in the main Harness conversation.", "ForgeHarness")
+      notifications.warn("Run /report in the main Harness session.", "ForgeHarness")
       return
     end
     if not prompt_submission.admit_execution(state) then return end
@@ -716,7 +716,7 @@ local function submit_composer(intent)
   if command == "/compact" and not prompt_submission.admit_execution(state) then return end
   prompt_submission.leave_composer_insert(state)
   if queued then submit_to_queue(state, draft, text, nil, nil, true)
-  else dispatch_slash_command(state, parsed) end
+  else run_slash_command(state, parsed) end
 end
 
 ---Send a composer message as the answer to the questions the running turn waits on.
@@ -724,7 +724,7 @@ end
 ---The model waits inside its question tool, so a steer or prompt would stay unread until the
 ---question is answered; the message answers it instead, and the model reads it at once. The
 ---composer empties at once and gets the draft back if the host refuses the answer.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param draft table captured composer draft
 ---@param text string trimmed message text
 function M.answer_questions_from_composer(state, draft, text)
@@ -765,7 +765,7 @@ function M.edit_queued(direction)
   end
   winbar.refresh()
   session_sync.report_recovered_edit(recovered)
-  if state.presentation then state.presentation.follow_tail() end
+  if state.transcript_view then state.transcript_view.follow_tail() end
 end
 
 function M.quote_selection()
@@ -777,7 +777,7 @@ function M.quote_selection()
     return
   end
   local ok, lines = pcall(require("forge.document_selection").selection_lines,
-    state.presentation and state.presentation.transcript)
+    state.transcript_view and state.transcript_view.transcript)
   if not ok then notifications.error(tostring(lines), "ForgeHarness") return end
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
   vim.api.nvim_set_current_win(window)

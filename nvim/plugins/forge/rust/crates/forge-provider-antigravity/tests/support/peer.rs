@@ -1,4 +1,4 @@
-//! Serve one independent JSON-RPC conversation per connection.
+//! Serve one independent JSON-RPC request stream per connection.
 
 use crate::AcpStreams;
 use forge_provider_runtime::error::LockUnpoisoned;

@@ -81,9 +81,7 @@ pub enum HostError {
     #[error("{0}")]
     SourceView(#[source] Box<forge_source_view::SourceViewError>),
     #[error("{0}")]
-    Issue(#[source] Box<forge_github_documents::issues::error::IssueDocumentError>),
-    #[error("{0}")]
-    Review(#[source] Box<forge_github_documents::error::ReviewDocumentError>),
+    GithubView(#[source] Box<forge_github_view::error::GithubViewError>),
     #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
 }
@@ -97,8 +95,8 @@ fn additional_failures(errors: &[HostError]) -> String {
     message
 }
 
-impl From<forge_github::remote::RemoteFailure> for HostError {
-    fn from(source: forge_github::remote::RemoteFailure) -> Self {
+impl From<forge_github::remote::RemoteError> for HostError {
+    fn from(source: forge_github::remote::RemoteError) -> Self {
         forge_github::error::GithubError::from(source).into()
     }
 }
@@ -133,15 +131,9 @@ impl From<forge_source_view::SourceViewError> for HostError {
     }
 }
 
-impl From<forge_github_documents::issues::error::IssueDocumentError> for HostError {
-    fn from(source: forge_github_documents::issues::error::IssueDocumentError) -> Self {
-        Self::Issue(Box::new(source))
-    }
-}
-
-impl From<forge_github_documents::error::ReviewDocumentError> for HostError {
-    fn from(source: forge_github_documents::error::ReviewDocumentError) -> Self {
-        Self::Review(Box::new(source))
+impl From<forge_github_view::error::GithubViewError> for HostError {
+    fn from(source: forge_github_view::error::GithubViewError) -> Self {
+        Self::GithubView(Box::new(source))
     }
 }
 
@@ -301,21 +293,21 @@ mod tests {
 
     #[derive(Debug, thiserror::Error)]
     #[error("primary cause")]
-    struct PrimaryCause;
+    struct PrimaryError;
 
     #[derive(Debug, thiserror::Error)]
     #[error("cleanup cause")]
-    struct CleanupCause;
+    struct CleanupError;
 
     #[test]
     fn combined_failure_retains_typed_primary_and_secondary_causes() {
         let primary = HostError::External {
             operation: "render",
-            source: Box::new(PrimaryCause),
+            source: Box::new(PrimaryError),
         };
         let cleanup = HostError::External {
             operation: "close renderer",
-            source: Box::new(CleanupCause),
+            source: Box::new(CleanupError),
         };
         let combined = HostError::combine(primary, cleanup);
 
@@ -326,10 +318,10 @@ mod tests {
             unreachable!();
         };
         assert!(
-            matches!(primary.as_ref(), HostError::External { source, .. } if source.is::<PrimaryCause>())
+            matches!(primary.as_ref(), HostError::External { source, .. } if source.is::<PrimaryError>())
         );
         assert!(
-            matches!(&secondary[..], [HostError::External { source, .. }] if source.is::<CleanupCause>())
+            matches!(&secondary[..], [HostError::External { source, .. }] if source.is::<CleanupError>())
         );
     }
 

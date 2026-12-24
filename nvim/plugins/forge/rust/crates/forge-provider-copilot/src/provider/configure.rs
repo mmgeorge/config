@@ -2,11 +2,11 @@
 
 use super::callbacks::NativeCallbackRouter;
 use super::{BindingState, CopilotProvider};
-use crate::sessions::{PreparedSession, SessionReuse, SessionSelection};
-use forge_provider_api::generation::ReasoningSelection;
+use crate::thread_registry::{ThreadOpenResources, ThreadReuse, ThreadSelection};
+use forge_provider_api::ReasoningSelection;
 use forge_provider_api::session::{BindingId, ModelSelection};
 use forge_provider_api::{
-    ConfiguredSession, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ConfiguredSession, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
     SessionConfiguration, SessionHistory,
 };
 use forge_provider_runtime::error::failure;
@@ -34,13 +34,13 @@ impl CopilotProvider {
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::BindingClosed,
+                ProviderErrorKind::BindingClosed,
             ));
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::BindingInvalidated,
+                ProviderErrorKind::BindingInvalidated,
             ));
         }
         state
@@ -56,7 +56,7 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         self.descriptor()
@@ -65,10 +65,10 @@ impl CopilotProvider {
             .map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 )
             })?;
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         if !requires_session_refresh(&next_request.configuration, &configuration) {
             return self
                 .configure_live(&state, &session, next_request, configuration)
@@ -82,14 +82,14 @@ impl CopilotProvider {
     async fn refresh_session(
         &self,
         state: &BindingState,
-        session: &crate::handle::CopilotSession,
+        session: &crate::thread::CopilotThread,
         mut next_request: forge_provider_api::SessionRequest,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
         let terminals = session.terminal_snapshot().await.map_err(|cause| {
             crate::error::configuration_failure(
                 ProviderError::from(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::ThreadConfigure,
                         crate::error::trace_failure_kind(&cause),
                     )
@@ -108,25 +108,25 @@ impl CopilotProvider {
         if !terminals.terminal.is_empty() || helper_has_terminals {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         if let Some(shell) = state.callbacks.shell()
             && shell.started().await
             && !self
-                .sessions
+                .threads
                 .retains_identity_on_refresh(&state.owner)
                 .await
         {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::ResourceConflict,
+                ProviderErrorKind::ResourceConflict,
             ));
         }
         state.turn.reset().map_err(|_| {
             failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             )
         })?;
 
@@ -134,16 +134,16 @@ impl CopilotProvider {
             next_request.history = SessionHistory::Durable {
                 resume: Some(
                     state
-                        .session
+                        .thread
                         .read()
                         .await
-                        .id()
+                        .native_session_id()
                         .to_owned()
                         .try_into()
                         .map_err(|_| {
                             failure(
                                 ProviderOperation::ThreadConfigure,
-                                ProviderFailureKind::Protocol,
+                                ProviderErrorKind::Protocol,
                             )
                         })?,
                 ),
@@ -164,10 +164,10 @@ impl CopilotProvider {
             Ok((client, reasoning))
         };
         let options = super::profile::options(&next_request, state.callbacks.clone());
-        let selection = SessionSelection {
+        let selection = ThreadSelection {
             execution_owner: next_request.thread_id.clone(),
             correlation_id: next_request.thread_id.to_string(),
-            session_id: next_request
+            native_session_id: next_request
                 .history
                 .resume_id()
                 .as_ref()
@@ -175,14 +175,14 @@ impl CopilotProvider {
             model: next_request.configuration.model.model.clone(),
             context_tier: next_request.configuration.model.context_window.clone(),
             tools: Some(options.tools.clone()),
-            reuse: SessionReuse::Refresh,
+            reuse: ThreadReuse::Refresh,
         };
         let acquired = self
-            .sessions
+            .threads
             .acquire(
                 client,
                 selection,
-                move || async move { Ok(PreparedSession { options, lease }) },
+                move || async move { Ok(ThreadOpenResources { options, lease }) },
                 |_| Ok(()),
             )
             .await;
@@ -192,11 +192,11 @@ impl CopilotProvider {
                 let cause = error.into_provider().unwrap_or_else(|error| {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadConfigure,
-                        ProviderFailureKind::Runtime,
+                        ProviderErrorKind::Runtime,
                         error,
                     )
                 });
-                if crate::operation::current().is_some_and(|operation| !operation.dispatched()) {
+                if crate::operation::mutation_started() == Some(false) {
                     return Err(cause);
                 }
                 state.closing.store(true, Ordering::Release);
@@ -209,7 +209,7 @@ impl CopilotProvider {
                 drop(close_failure);
                 return Err(crate::error::configuration_failure(
                     ProviderError::from(
-                        ProviderFailure::new(
+                        ProviderOperationError::new(
                             ProviderOperation::ThreadConfigure,
                             crate::error::trace_failure_kind(&cause),
                         )
@@ -224,22 +224,22 @@ impl CopilotProvider {
         };
         state.callbacks.retire_all(&state.binding.id).await?;
         state.callbacks.register_mcp_tools(&session).await;
-        let native_id = forge_provider_api::ProviderSessionId::try_from(session.id().to_owned())
+        let native_id = forge_provider_api::ProviderSessionId::try_from(session.native_session_id())
             .map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
             })?;
-        let identity_changed = state.session.read().await.id() != native_id.as_str();
-        *state.session.write().await = session;
+        let identity_changed = state.thread.read().await.native_session_id() != native_id.as_str();
+        *state.thread.write().await = session;
         *state.terminals.lock().await = crate::terminal::TerminalRegistry::default();
         if matches!(next_request.history, SessionHistory::Durable { .. }) {
             next_request.history = SessionHistory::Durable {
                 resume: Some(native_id.clone()),
             };
         }
-        self.sessions
+        self.threads
             .observe_terminals(crate::terminal::TerminalPublication {
                 owner: state.owner.clone(),
                 sink: state.sink.clone(),
@@ -250,7 +250,7 @@ impl CopilotProvider {
             .map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Runtime,
+                    ProviderErrorKind::Runtime,
                 )
             })?;
         *state.request.lock().await = next_request;
@@ -266,7 +266,7 @@ impl CopilotProvider {
                 .await
         {
             let cause = ProviderError::from(error);
-            let primary = state.invalidate_configuration(ProviderFailureKind::Transport);
+            let primary = state.invalidate_configuration(ProviderErrorKind::Transport);
             return Err(ProviderError::Combined {
                 primary: Box::new(primary),
                 secondary: vec![cause],
@@ -282,7 +282,7 @@ impl CopilotProvider {
             .await
         {
             let cause = ProviderError::from(error);
-            let primary = state.invalidate_configuration(ProviderFailureKind::Transport);
+            let primary = state.invalidate_configuration(ProviderErrorKind::Transport);
             return Err(ProviderError::Combined {
                 primary: Box::new(primary),
                 secondary: vec![cause],
@@ -302,7 +302,7 @@ impl CopilotProvider {
     async fn configure_live(
         &self,
         state: &BindingState,
-        session: &crate::handle::CopilotSession,
+        session: &crate::thread::CopilotThread,
         mut request: forge_provider_api::SessionRequest,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
@@ -318,7 +318,7 @@ impl CopilotProvider {
             state.turn.reset().map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Protocol,
+                    ProviderErrorKind::Protocol,
                 )
             })?;
             Some(model)
@@ -330,7 +330,7 @@ impl CopilotProvider {
         let delegation = super::profile::delegation_enabled(&request);
         let applied = async {
             if let Some((model, reasoning)) = model {
-                crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+                crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
                 session
                     .set_model_confirmed(
                         model.as_deref().unwrap_or("auto"),
@@ -351,7 +351,7 @@ impl CopilotProvider {
         }
         .await;
         if let Err(cause) = applied {
-            if crate::operation::current().is_some_and(|operation| !operation.dispatched()) {
+            if crate::operation::mutation_started() == Some(false) {
                 return Err(cause);
             }
             let primary = state.invalidate_configuration(crate::error::trace_failure_kind(&cause));
@@ -362,7 +362,7 @@ impl CopilotProvider {
             && let Err(error) = state.sink.capabilities_changed(capabilities.clone()).await
         {
             return Err(ProviderError::Combined {
-                primary: Box::new(state.invalidate_configuration(ProviderFailureKind::Transport)),
+                primary: Box::new(state.invalidate_configuration(ProviderErrorKind::Transport)),
                 secondary: vec![ProviderError::from(error)],
             });
         }
@@ -396,7 +396,7 @@ fn requires_session_refresh(before: &SessionConfiguration, after: &SessionConfig
 }
 
 async fn apply_live_resources(
-    session: &crate::handle::CopilotSession,
+    session: &crate::thread::CopilotThread,
     state: &BindingState,
     request: &forge_provider_api::SessionRequest,
     previous: &SessionConfiguration,
@@ -406,15 +406,15 @@ async fn apply_live_resources(
     let before = &previous.resources;
     let after = &request.configuration.resources;
     if prior_delegation != delegation || before.skill_overrides != after.skill_overrides {
-        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
         let tools =
-            (prior_delegation != delegation).then(|| crate::session::excluded_tools(delegation));
+            (prior_delegation != delegation).then(|| crate::thread_open::excluded_tools(delegation));
         let skills =
             (before.skill_overrides != after.skill_overrides).then_some(&after.skill_overrides);
         update_options(session, tools, skills).await?;
     }
     if delegation && (!prior_delegation || before.agent_overrides != after.agent_overrides) {
-        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
         session
             .apply_agents(&after.agent_overrides, ProviderOperation::ThreadConfigure)
             .await?;
@@ -434,7 +434,7 @@ async fn apply_live_resources(
             .map(|(name, enabled)| (name.clone(), *enabled))
             .collect::<std::collections::BTreeMap<_, _>>();
         if !overrides.is_empty() {
-            crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+            crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
             crate::mcp::apply_overrides(session, &overrides, false)
                 .await
                 .map_err(resource_error)?;
@@ -442,7 +442,7 @@ async fn apply_live_resources(
         }
     }
     if before.copilot_instruction_exclusions != after.copilot_instruction_exclusions {
-        crate::operation::dispatch_for(ProviderOperation::ThreadConfigure)?;
+        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
         session
             .change_instruction_exclusions(
                 request.workspace.as_ref(),
@@ -454,7 +454,7 @@ async fn apply_live_resources(
 }
 
 async fn update_options(
-    session: &crate::handle::CopilotSession,
+    session: &crate::thread::CopilotThread,
     exclude_tools: Option<Vec<String>>,
     skills: Option<&std::collections::BTreeMap<String, bool>>,
 ) -> Result<(), ProviderError> {
@@ -467,25 +467,25 @@ async fn update_options(
             ..Default::default()
         }),
         skills: skills.map(|skills| SessionUpdateSkillOptions {
-            disabled_skills: Some(crate::session::excluded(skills).unwrap_or_default()),
+            disabled_skills: Some(crate::thread_open::excluded(skills).unwrap_or_default()),
             ..Default::default()
         }),
         ..Default::default()
     };
-    let rpc = session.inner.rpc();
+    let rpc = session.sdk_session.rpc();
     let confirmed = crate::operation::wait(rpc.options().update(patch))
         .await?
         .map_err(|cause| {
             crate::error::sdk_failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
                 cause,
             )
         })?;
     if !confirmed.success {
         return Err(failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ));
     }
     if let Some(skills) = skills {
@@ -501,7 +501,7 @@ fn resource_error(error: crate::CopilotError) -> ProviderError {
     error.into_provider().unwrap_or_else(|cause| {
         crate::error::contextual_failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Runtime,
+            ProviderErrorKind::Runtime,
             cause,
         )
     })
@@ -515,7 +515,7 @@ pub(super) fn resolve_model_selection(
     selection.service_tier.validate(capability).map_err(|_| {
         failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         )
     })?;
     let model = match selection.model.as_deref() {
@@ -525,11 +525,11 @@ pub(super) fn resolve_model_selection(
             .ok_or_else(|| {
                 failure(
                     ProviderOperation::ThreadConfigure,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 )
             })?,
         None => models.iter().find(|model| model.is_default).ok_or(
-            forge_provider_api::capability::UnsupportedCapability(
+            forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::ModelDefaultReset,
             ),
         )?,
@@ -539,7 +539,7 @@ pub(super) fn resolve_model_selection(
     {
         return Err(failure(
             ProviderOperation::ThreadConfigure,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ));
     }
     let reasoning = match &selection.reasoning {
@@ -553,7 +553,7 @@ pub(super) fn resolve_model_selection(
         ReasoningSelection::Level(_) => {
             return Err(failure(
                 ProviderOperation::ThreadConfigure,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
     };
@@ -563,7 +563,7 @@ pub(super) fn resolve_model_selection(
             .iter()
             .any(|window| window.id == *selected)
     }) {
-        return Err(forge_provider_api::capability::UnsupportedCapability(
+        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
             forge_provider_api::capability::ProviderFeature::ContextWindowSelection,
         )
         .into());

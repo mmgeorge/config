@@ -30,24 +30,26 @@ pub(crate) fn interrupt_candidates(
     let intake = admitted
         .iter()
         .filter(|prompt| prompt.can_steer)
-        .map(|prompt| prompt.id.as_str());
+        .map(|prompt| &prompt.id);
     let mut seen = HashSet::new();
+    let mut selected = unread(exchange)
+        .filter(|id| seen.insert(*id))
+        .map(InputId::new)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     // Keep the selection stable across receipt acknowledgement. Execution still requires
     // the exchange to own an accepted steer before it can restart with that input.
     let candidates = queue
         .messages
         .iter()
         .filter(|message| message.is_pending_steering() || message.is_accepted_user_steer())
-        .map(|message| message.id.as_str());
-    unread(exchange)
-        .chain(
-            candidates
-                .chain(intake)
-                .filter(|id| available(exchange, id)),
-        )
-        .filter(|id| seen.insert(*id))
-        .map(|id| Ok(InputId::new(id)?))
-        .collect()
+        .map(|message| &message.id);
+    selected.extend(
+        candidates
+            .chain(intake)
+            .filter(|&id| available(exchange, id.as_str()) && seen.insert(id.as_str()))
+            .cloned(),
+    );
+    Ok(selected)
 }
 
 /// Recheck document availability after a live patch changes consumption or acceptance.

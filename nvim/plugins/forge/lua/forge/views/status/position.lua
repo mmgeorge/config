@@ -6,10 +6,10 @@ local gutter = require("forge.gutter")
 -- Hold immutable addresses from the last paint. The thread owner can remove
 -- its annotation before the renderer starts replacing the old physical rows.
 ---@param session ForgeStatusReplica
----@param projection ForgeDraftCommentProjection
-function M.cards(session, projection)
+---@param layout ForgeCommentLayout
+function M.cards(session, layout)
   local cards = { rows = {}, threads = {} }
-  for _, range in ipairs(projection.range_list) do
+  for _, range in ipairs(layout.range_list) do
     local annotation = range.annotation
     local thread = { header = range.first_row, folded = range.folded, messages = {} }
     cards.threads[annotation.id] = thread
@@ -26,7 +26,7 @@ function M.cards(session, projection)
         parts[message.target or "answer"] = item
       end
       for row = first, last do
-        cards.rows[row] = { id = annotation.id, source = projection.source_row_by_line[annotation.source_line],
+        cards.rows[row] = { id = annotation.id, source = layout.source_row_by_line[annotation.source_line],
           address = address, message = message, offset = row - first }
       end
     end
@@ -183,7 +183,7 @@ function M.prepare(session, change)
     if update.document == session.document and update.delta.next > session.revision then
       local delta = update.delta
       for _, id in ipairs(delta.removed or {}) do cache.removed[id], cache.affected[id] = true, true end
-      for _, delivery in ipairs(update.body or {}) do cache.affected[delivery.file] = true end
+      for _, body_page in ipairs(update.body or {}) do cache.affected[body_page.file] = true end
       for _, file in ipairs(delta.file or {}) do
         cache.affected[file.id] = true
         local section = file.section == "untracked" and "unstaged" or file.section
@@ -217,7 +217,7 @@ local function command_address(session, location, cache)
     if row then return rows.capture(session, row, cache) end
   end
   if location.kind ~= "body" then return end
-  local offset = require("forge.node_projection").visible_position(session.projection.mapping,
+  local offset = require("forge.block_view").visible_position(session.block_view.mapping,
     location.block, location.position.row)
   local row = rows.physical(session, location.block, offset or location.position.row)
   if row then return rows.capture(session, row, cache) end

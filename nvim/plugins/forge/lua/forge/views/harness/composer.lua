@@ -6,7 +6,7 @@ local shared_prompt = require("forge.shared.prompt")
 local M = {}
 
 ---The composer always belongs to Main. Child timelines are read-only.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param set ForgeViewCommandSet
 function M.attach(state, set)
   local buffer = state.composer_buf
@@ -114,10 +114,10 @@ end
 ---@param buffer integer
 ---@return fun(): boolean composer_free
 function M.observe(buffer)
-  local observed_tick = vim.api.nvim_buf_get_changedtick(buffer)
+  local starting_tick = vim.api.nvim_buf_get_changedtick(buffer)
   return function()
     if not vim.api.nvim_buf_is_valid(buffer) then return false end
-    if vim.api.nvim_buf_get_changedtick(buffer) == observed_tick then return true end
+    if vim.api.nvim_buf_get_changedtick(buffer) == starting_tick then return true end
     local lines = vim.api.nvim_buf_get_lines(buffer, 0, -1, false)
     return #lines == 1 and lines[1] == "" and #attachment.capture(buffer).attachments == 0
   end
@@ -170,17 +170,17 @@ function M.attachments_ready(buffer)
 end
 
 ---@param buf integer
-function M.dismiss_completion(buf)
-  local completion = package.loaded["blink.cmp"]
-  if completion and vim.api.nvim_get_current_buf() == buf then completion.hide() end
+function M.dismiss_suggestions(buf)
+  local blink = package.loaded["blink.cmp"]
+  if blink and vim.api.nvim_get_current_buf() == buf then blink.hide() end
 end
 
 ---@param direction "select_prev"|"select_next"
 ---@return boolean handled
-function M.navigate_completion(direction)
-  local completion = package.loaded["blink.cmp"]
-  if not (completion and completion.is_menu_visible()) then return false end
-  completion[direction]()
+function M.navigate_suggestions(direction)
+  local blink = package.loaded["blink.cmp"]
+  if not (blink and blink.is_menu_visible()) then return false end
+  blink[direction]()
   return true
 end
 
@@ -188,7 +188,7 @@ end
 ---@param text string
 function M.set_text(buf, text, attachments, placement)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
-  M.dismiss_completion(buf)
+  M.dismiss_suggestions(buf)
   vim.bo[buf].modifiable = true
   local last_row = vim.api.nvim_buf_line_count(buf) - 1
   local last = vim.api.nvim_buf_get_lines(buf, last_row, last_row + 1, false)[1]

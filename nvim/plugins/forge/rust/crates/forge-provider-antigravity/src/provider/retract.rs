@@ -2,10 +2,10 @@ use super::AcpProvider;
 use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderFailureKind, ProviderOperation,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure};
+use forge_provider_runtime::error::failure;
 
 impl AcpProvider {
     async fn retract_input(
@@ -13,60 +13,24 @@ impl AcpProvider {
         binding: &BindingId,
         request: forge_provider_api::InputRetractRequest,
     ) -> Result<forge_provider_api::InputRetractOutcome, ProviderError> {
-        let session = self.binding(binding, ProviderOperation::InputRetract)?;
-        session
-            .state
+        let thread = self.binding(binding, ProviderOperation::InputRetract)?;
+        thread
+            .native
+            .callbacks()
             .ensure_admission(ProviderOperation::InputRetract)?;
-        if session.has_active_prompt() {
+        if thread.has_active_prompt() {
             return Err(failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::ExecutionActive,
+                ProviderErrorKind::ExecutionActive,
             ));
         }
-        if request.scope.thread_id != session.owner {
+        if request.scope.thread_id != thread.binding.thread_id {
             return Err(failure(
                 ProviderOperation::InputRetract,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
-        let record = session
-            .settlements
-            .lock_unpoisoned()
-            .get(&request.scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::InputRetract,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?;
-        let settlement = record.result.lock().await.clone();
-        if settlement.is_some()
-            && session
-                .rejected_inputs
-                .lock()
-                .await
-                .iter()
-                .any(|(scope, submission, attempt)| {
-                    scope == &request.scope
-                        && submission == &request.submission_id
-                        && attempt == &request.attempt_id
-                })
-        {
-            return Ok(forge_provider_api::InputRetractOutcome::NeverConsumed);
-        }
-        if !settlement.as_ref().is_some_and(|result| {
-            result.as_ref().is_ok_and(|completed| {
-                completed.result().outcome() == forge_provider_api::turn::TurnOutcome::Interrupted
-            })
-        }) {
-            return Ok(forge_provider_api::InputRetractOutcome::Unavailable(
-                forge_provider_api::InputRetractUnavailable::NotCancelled,
-            ));
-        }
-        Ok(forge_provider_api::InputRetractOutcome::Unavailable(
-            forge_provider_api::InputRetractUnavailable::Unsupported,
-        ))
+        thread.settlements.retract(&request)
     }
 }
 

@@ -23,7 +23,7 @@ local M = {}
 
 ---Step through the target session's thinking levels or provider jumplist without changing focus.
 ---@param direction integer
----@param state? ForgeHarnessPresentationState Defaults to the current Harness presentation.
+---@param state? ForgeHarnessViewState Defaults to the current Harness presentation.
 function M.change_effort(direction, state)
   state = state or session.harness
   if not state.session or not state.session.provider or state.switching_provider then return end
@@ -230,7 +230,7 @@ function M.select_model(on_confirm)
 end
 
 ---Get the session settings for an editor that owns this destination.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 function M.prompt_selection(state)
   local selection = model_selection.selected_settings(state)
   local options = require("forge.shared.prompt.model_options")
@@ -242,7 +242,7 @@ function M.prompt_selection(state)
   return selection
 end
 
--- A different set of fields can select another persistence target. Keep each sandbox override's completion.
+-- A different set of fields can select another persistence target. Keep each sandbox override request separate.
 local function same_configuration_fields(first, later)
   if first.sandbox_override then return false end
   for key in pairs(first) do if later[key] == nil then return false end end
@@ -251,7 +251,7 @@ local function same_configuration_fields(first, later)
 end
 
 ---Coalesce consecutive edits to the same settings while a previous request is in flight.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@param session_id string
 ---@param generation integer
 function M.send_configuration_batch(state, session_id, generation)

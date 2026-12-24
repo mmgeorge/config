@@ -1,9 +1,8 @@
 //! Route the provider contract to ACP operations and own live binding state.
 
 use crate::AcpKind;
-use crate::conversation::AcpConversation;
 use crate::runtime::AcpRuntime;
-use crate::session::AcpSessionState;
+use crate::thread::AcpThread;
 use async_trait::async_trait;
 use forge_provider_api::events::ProviderEventSink;
 use forge_provider_api::session::{
@@ -11,20 +10,19 @@ use forge_provider_api::session::{
 };
 use forge_provider_api::usage::ProviderUsage;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderFailure,
-    ProviderFailureKind, ProviderOperation, ProviderPhase, ThreadId,
+    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderOperationError,
+    ProviderErrorKind, ProviderOperation, ProviderPhase, ThreadId,
 };
-use forge_provider_runtime::error::{
-    LockUnpoisoned, failure, operation_failure, reject_before_dispatch,
-};
+use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
+use forge_provider_runtime::operations::Operations;
 use forge_provider_runtime::pending_input::PendingInputs;
-use operation::{AcpOperations, OperationRecord};
+use forge_provider_runtime::settlement::Settlements;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock};
-use turn::ActiveExecution;
+use turn::ActiveInvocation;
 
 mod catalog;
 mod close;
@@ -33,7 +31,6 @@ mod configure;
 mod fork;
 mod interrupt;
 mod open;
-mod operation;
 mod prompt;
 mod retract;
 mod steer;
@@ -47,37 +44,17 @@ mod tests;
 struct AcpBinding {
     binding: SessionBinding,
     name: Arc<forge_provider_runtime::thread_name::ThreadName>,
-    owner: ThreadId,
-    conversation: Arc<AcpConversation>,
-    state: Arc<AcpSessionState>,
+    native: Arc<AcpThread>,
     sink: ProviderEventSink,
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
     selection: forge_provider_api::session::ResourceOverrides,
     native_model: Mutex<forge_provider_api::ModelSelection>,
     operation: Mutex<()>,
     steering: RwLock<()>,
-    covered_inputs: std::sync::Mutex<
-        HashMap<forge_provider_api::InvocationScope, Vec<forge_provider_api::CoveredInput>>,
-    >,
-    active: std::sync::Mutex<Option<ActiveExecution>>,
-    settlements: std::sync::Mutex<
-        HashMap<
-            forge_provider_api::InvocationScope,
-            Arc<OperationRecord<forge_provider_api::CompletedTurn>>,
-        >,
-    >,
-    collection_watermarks: std::sync::Mutex<
-        HashMap<forge_provider_api::InvocationScope, forge_provider_api::EventSequence>,
-    >,
+    active: std::sync::Mutex<Option<ActiveInvocation>>,
+    settlements: Settlements,
     close_task: Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>,
     history_released: AtomicBool,
-    rejected_inputs: Mutex<
-        Vec<(
-            forge_provider_api::InvocationScope,
-            forge_provider_api::SubmissionId,
-            forge_provider_api::DeliveryAttemptId,
-        )>,
-    >,
 }
 
 impl AcpBinding {
@@ -85,7 +62,7 @@ impl AcpBinding {
     fn with_active<T>(
         &self,
         scope: &forge_provider_api::InvocationScope,
-        access: impl FnOnce(&mut ActiveExecution) -> T,
+        access: impl FnOnce(&mut ActiveInvocation) -> T,
     ) -> Option<T> {
         self.active
             .lock_unpoisoned()
@@ -103,29 +80,14 @@ impl AcpBinding {
     }
 
     /// Take the steers of the active invocation `scope` whose own reply is still outstanding.
-    fn take_steer_completions(
+    fn take_steer_tasks(
         &self,
         scope: &forge_provider_api::InvocationScope,
     ) -> Vec<tokio::task::JoinHandle<()>> {
         self.with_active(scope, |active| {
-            std::mem::take(&mut active.steer_completions)
+            std::mem::take(&mut active.steer_tasks)
         })
         .unwrap_or_default()
-    }
-
-    /// Record an input that never reached the agent so a stop can return it to the user.
-    async fn note_unsent(&self, request: &PromptRequest) {
-        self.rejected_inputs.lock().await.push((
-            request.scope.clone(),
-            request.submission_id.clone(),
-            request.attempt_id.clone(),
-        ));
-    }
-
-    /// Record an unsent input so a stop can return it, and reject its receipt.
-    async fn reject_unsent(&self, request: &PromptRequest, error: ProviderError) -> ProviderError {
-        self.note_unsent(request).await;
-        reject_before_dispatch(&request.receipt, error).await
     }
 
     /// Check whether native input preparation or a prompt worker is still running.
@@ -140,26 +102,26 @@ impl AcpBinding {
             active.cancellation.stop();
         }
         // Root admission takes this same lock before installing the next publication gate.
-        self.state.close_admission();
+        self.native.callbacks().close_admission();
     }
 
     /// Derive current binding support from the native handshake and retained catalog.
     async fn capabilities(&self) -> forge_provider_api::capability::CapabilityManifest {
-        if let Some(manifest) = self.state.effective_capabilities().await {
+        if let Some(manifest) = self.native.callbacks().effective_capabilities().await {
             return manifest;
         }
         let mut descriptor = crate::REGISTRATION.registration().descriptor();
-        descriptor.capability = self.conversation.capabilities(descriptor.capability).await;
+        descriptor.capability = self.native.capabilities(descriptor.capability).await;
         let mut manifest =
             forge_provider_api::capability::CapabilityManifest::from_descriptor(descriptor.clone());
-        manifest.provider_version = self.conversation.version();
+        manifest.provider_version = self.native.version();
         manifest
     }
 
     /// Revoke new work before asynchronous transport collection begins.
     async fn invalidate(&self, cause: ProviderError) {
-        self.state.invalidate_binding(cause).await;
-        self.state.revoke_callbacks().await;
+        self.native.callbacks().invalidate_binding(cause).await;
+        self.native.callbacks().revoke_callbacks().await;
     }
 
     /// Fence post-write results after the final await against interruption and pending collection.
@@ -169,7 +131,7 @@ impl AcpBinding {
         operation: ProviderOperation,
     ) -> Result<(), ProviderError> {
         if let Err(error) = context.check_admission(operation) {
-            self.state.close_admission();
+            self.native.callbacks().close_admission();
             return Err(operation_failure(
                 operation,
                 &error,
@@ -177,7 +139,7 @@ impl AcpBinding {
                 FailureDisposition::Invalidated,
             ));
         }
-        match self.state.ensure_admission(operation) {
+        match self.native.callbacks().ensure_admission(operation) {
             Ok(()) => Ok(()),
             Err(ProviderError::Failure {
                 failure,
@@ -195,31 +157,6 @@ impl AcpBinding {
             Err(error) => Err(error),
         }
     }
-
-    /// Wait for exactly one retained invocation's collector without selecting current work.
-    async fn settlement(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::CompletedTurn, ProviderError> {
-        self.settlement_record(scope)?.wait().await
-    }
-
-    /// Get the retained collector for exactly one admitted invocation.
-    fn settlement_record(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<Arc<OperationRecord<forge_provider_api::CompletedTurn>>, ProviderError> {
-        self.settlements
-            .lock_unpoisoned()
-            .get(scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })
-    }
 }
 
 /// Preserve known durable-history ownership while an open has not produced a public binding.
@@ -230,7 +167,7 @@ struct HistoryReservation {
     cleanup: forge_provider_runtime::resource_cleanup::ResourceCleanup,
 }
 
-/// Own ACP processes, retained conversations, native event decoding, and completion.
+/// Own Antigravity's ACP processes and live thread bindings.
 #[derive(Clone)]
 pub struct AcpProvider {
     kind: AcpKind,
@@ -242,13 +179,12 @@ pub struct AcpProvider {
     runtime_root: PathBuf,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<AcpBinding>>>>,
     owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
-    preparation: Arc<Mutex<HashMap<ThreadId, Arc<Mutex<()>>>>>,
     history_admission: Arc<Mutex<()>>,
     history_reservations:
         Arc<Mutex<HashMap<forge_provider_api::ProviderSessionId, Vec<HistoryReservation>>>>,
     admission: Arc<AtomicBool>,
     shutdown_task: Arc<Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>>,
-    operations: Arc<AcpOperations>,
+    operations: Arc<Operations>,
     pending_inputs: Arc<PendingInputs>,
 }
 
@@ -264,14 +200,14 @@ impl AcpProvider {
             _ => {
                 return Err(failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
         };
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         Ok(Self::from_runtime(
@@ -305,12 +241,11 @@ impl AcpProvider {
             runtime_root,
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
             owners: Arc::new(Mutex::new(HashMap::new())),
-            preparation: Arc::new(Mutex::new(HashMap::new())),
             history_admission: Arc::new(Mutex::new(())),
             history_reservations: Arc::new(Mutex::new(HashMap::new())),
             admission: Arc::new(AtomicBool::new(true)),
             shutdown_task: Arc::new(Mutex::new(None)),
-            operations: Arc::new(AcpOperations::new()),
+            operations: Arc::new(Operations::new()),
             pending_inputs: Arc::new(PendingInputs::new()),
         }
     }
@@ -325,7 +260,7 @@ impl AcpProvider {
             .lock_unpoisoned()
             .get(id)
             .cloned()
-            .ok_or_else(|| failure(operation, ProviderFailureKind::SessionMissing))
+            .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
     }
 }
 
@@ -333,7 +268,7 @@ impl AcpProvider {
 fn wrong_invocation() -> ProviderError {
     failure(
         ProviderOperation::TurnStart,
-        ProviderFailureKind::WrongInvocation,
+        ProviderErrorKind::WrongInvocation,
     )
 }
 
@@ -343,7 +278,7 @@ fn runtime_unavailable(
     error: crate::runtime::RuntimeError,
 ) -> ProviderError {
     ProviderError::from_failure(
-        ProviderFailure::new(operation, ProviderFailureKind::Runtime),
+        ProviderOperationError::new(operation, ProviderErrorKind::Runtime),
         Some(error.to_string()),
     )
     .with_source(error)
@@ -357,12 +292,24 @@ impl forge_provider_api::provider::Provider for AcpProvider {
     ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
         let (manifest, native_agents, reports_children) = match binding {
             Some(id) => {
-                let session = self.binding(id, ProviderOperation::Inspect)?;
-                let manifest = session.state.effective_capabilities().await.ok_or_else(|| {
-                    failure(ProviderOperation::Inspect, ProviderFailureKind::Initialization)
-                })?;
-                session.state.ensure_admission(ProviderOperation::Inspect)?;
-                (manifest, session.selection.native_agents, session.conversation.reports_children())
+                let thread = self.binding(id, ProviderOperation::Inspect)?;
+                let manifest = thread
+                    .native
+                    .callbacks()
+                    .effective_capabilities()
+                    .await
+                    .ok_or_else(|| {
+                        failure(
+                            ProviderOperation::Inspect,
+                            ProviderErrorKind::Initialization,
+                        )
+                    })?;
+                thread.native.callbacks().ensure_admission(ProviderOperation::Inspect)?;
+                (
+                    manifest,
+                    thread.selection.native_agents,
+                    thread.native.reports_children(),
+                )
             }
             None => (
                 forge_provider_api::CapabilityManifest::from_descriptor(
@@ -373,24 +320,27 @@ impl forge_provider_api::provider::Provider for AcpProvider {
             ),
         };
         Ok(forge_provider_antigravity_definition::capability_report(
-            manifest, binding, native_agents, reports_children,
+            manifest,
+            binding,
+            native_agents,
+            reports_children,
         ))
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
-        let Ok(session) = self.binding(binding, ProviderOperation::ThreadConfigure) else {
+        let Ok(thread) = self.binding(binding, ProviderOperation::ThreadConfigure) else {
             return;
         };
-        let conversation = Arc::downgrade(&session.conversation);
-        session.name.request(name, move |title| async move {
-            if let Some(conversation) = conversation.upgrade() {
-                conversation.rename(title).await;
+        let native = Arc::downgrade(&thread.native);
+        thread.name.request(name, move |title| async move {
+            if let Some(native) = native.upgrade() {
+                native.rename(title).await;
             }
         });
     }
 
-    fn image_attachment_delivery(&self) -> forge_provider_api::input::ImageAttachmentDelivery {
-        forge_provider_api::input::ImageAttachmentDelivery::Inline
+    fn image_input(&self) -> forge_provider_api::input::ImageInput {
+        forge_provider_api::input::ImageInput::Inline
     }
 
     async fn thread_open(
@@ -487,7 +437,7 @@ impl forge_provider_api::provider::Provider for AcpProvider {
         &self,
         operations: forge_provider_api::provider::TemporaryGenerationOperations,
     ) -> Result<(), ProviderError> {
-        close::release_temporary_generation(self, operations).await
+        self.operations.release_utility(&operations).await
     }
 
     async fn model_list(

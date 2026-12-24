@@ -1,15 +1,17 @@
 use super::*;
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::input::SessionStatus;
-use forge_harness::session::planning::PlanState;
+use forge_harness::attachment::PromptDraft;
+use forge_harness::protocol::{SessionCommand, TaskCommandStatus};
+use forge_harness::protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget, SessionStatus};
+use forge_harness::session::planning::{PlanElicitation, PlanQuestion, PlanQuestionSet, PlanState};
 use forge_test::provider::step;
 
 use forge_provider_api::testing::TestPromptStep;
 
 use forge_harness::protocol::question::{
-    Answer, AnswerBatch, DecisionAction, QuestionAnswer, QuestionDecision, QuestionRecord,
-    QuestionResolution, QuestionSnapshot,
+    Answer, AnswerBatch, ContinueQuestion, DecisionAction, PlanQuestionSource, PlanQuestionTarget,
+    QuestionAnswer, QuestionDecision, QuestionRecord, QuestionResolution, QuestionSnapshot,
 };
+use forge_harness::session::Exchange;
 use forge_harness::session::tasks::TaskStatus;
 use serde::Serialize;
 
@@ -98,10 +100,10 @@ async fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomic
             step::barrier("revised"),
         ])
         .await?;
-    let owner = Some(test.session.as_str());
+    let session_id = Some(test.session.as_str());
     test.client
         .rpc(
-            owner,
+            session_id,
             Answer::clarify("clarify", &original, "Does this change existing purchases?"),
         )
         .await?;
@@ -118,7 +120,7 @@ async fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomic
     };
     let stale = test
         .client
-        .rpc_response(owner, Answer::resolve("stale", &original, selected))
+        .rpc_response(session_id, Answer::resolve("stale", &original, selected))
         .await?;
     assert!(stale.error().is_some(), "{stale:?}");
     let after = test.client.state(&test.session).await?;
@@ -131,7 +133,47 @@ async fn clarification_does_not_answer_and_revision_rejects_stale_choices_atomic
 }
 
 #[tokio::test]
-async fn required_goal_answer_is_delivered_once_and_replay_keeps_its_receipt() -> Result<()> {
+async fn targeted_question_clarification_keeps_available_attachments() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("rates & tiers.txt"), "Points by tier")?;
+    let mut test = SessionFixture::builder().state(root.into()).open().await?;
+    test.provider().turn([ask(false)]).await?;
+    test.chat("Discuss the point system").await?;
+    let question = pending(&mut test.client, &test.session).await?;
+    test.provider()
+        .turn([step::reply(&question, "clarify-tiers", "The rate is fixed.")])
+        .await?;
+
+    let mut input = ApplyInput::submit_draft(
+        "clarify-tiers",
+        "clarify-tiers",
+        InputIntent::Auto,
+        PromptDraft {
+            text: "Does the rate change by tier?".into(),
+            attachments: vec!["rates & tiers.txt".into(), "missing.txt".into()],
+        },
+        None,
+    )?;
+    input.target = Some(InputSubmissionTarget::Question {
+        question_id: question.id,
+        revision: question.content.revision.try_into()?,
+    });
+    test.client.rpc(Some(&test.session), input).await?;
+    let state = test.client.state(&test.session).await?;
+    let clarification = state.questions.questions[0]
+        .discussion
+        .iter()
+        .find(|message| message.id == "clarify-tiers")
+        .context("missing clarification")?;
+    let text = &clarification.text;
+    assert!(text.starts_with("Does the rate change by tier?"), "{text}");
+    assert_eq!(text.matches("rates &amp; tiers.txt").count(), 1, "{text}");
+    assert!(!text.contains("missing.txt"), "{text}");
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn required_goal_answer_reaches_the_turn_once_and_replay_keeps_its_receipt() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     test.provider().turn([ask(true)]).await?;
     start_goal(&mut test.client, &test.session).await?;
@@ -195,11 +237,11 @@ async fn plan(client: &mut Client, session: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn waiting_question_shows_the_answer_before_native_completion() -> Result<()> {
+async fn waiting_question_shows_the_answer_before_the_provider_finishes() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("answer & source.txt"), "Points policy")?;
     let mut test = SessionFixture::builder().state(root.into()).open().await?;
-    let transcript = super::super::projection::Transcript::open(&test, Default::default()).await?;
+    let transcript = super::super::transcript::Transcript::open(&test, Default::default()).await?;
     test.provider()
         .turn([
             ask(true),
@@ -272,16 +314,16 @@ async fn plan_awaiting_answer() -> Result<(SessionFixture, QuestionRecord, Strin
 #[tokio::test]
 async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<()> {
     let (mut test, _, _) = plan_awaiting_answer().await?;
-    let owner = Some(test.session.as_str());
+    let session_id = Some(test.session.as_str());
     test.client
-        .rpc(owner, SessionCommand::clear("clear-plan"))
+        .rpc(session_id, SessionCommand::clear("clear-plan"))
         .await?;
     let state = test.client.state(&test.session).await?;
     assert!(state.session.active_task.is_none());
     let preview = test
         .client
         .rpc(
-            owner,
+            session_id,
             forge_harness::protocol::session::SessionPreviewRequest::new(&test.session, 24),
         )
         .await?;
@@ -323,7 +365,7 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
     let timeline = test.store.list_session_event(&test.session)?;
     assert!(
         timeline.iter().any(|event| matches!(&event.detail,
-            forge_harness::session::updates::SessionEventKind::TaskAdvancement{message}
+            forge_harness::session::timeline::SessionEventKind::TaskAdvancement{message}
                 if message.contains("Question lost: Points") && message.contains("/task resume")
         )),
         "{timeline:?}"
@@ -342,17 +384,118 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
 }
 
 #[tokio::test]
+async fn continuing_an_unanswered_saved_question_keeps_the_exchange_waiting() -> Result<()> {
+    let mut question = PlanElicitation::new(PlanQuestionSet {
+        id: "nursery-layout".into(),
+        questions: vec![PlanQuestion {
+            id: "bed".into(),
+            header: "Planting bed".into(),
+            question: "Which bed should we use for seedlings?".into(),
+            options: Vec::new(),
+            allow_freeform: true,
+        }],
+    });
+    question.revision = 2;
+    let (mut test, exchange) = reopen_with_saved_question(&question).await?;
+    let session = Some(test.session.as_str());
+    let target = PlanQuestionTarget {
+        source: PlanQuestionSource::Interaction,
+        id: exchange.id.clone(),
+        set_id: question.question_set.id.clone(),
+        revision: question.revision,
+    };
+    let receipt = test
+        .client
+        .rpc(
+            session,
+            ContinueQuestion {
+                operation_id: Some("continue-layout".into()),
+                target: Some(target.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        matches!(receipt.state, TaskCommandStatus::Completed),
+        "{receipt:?}"
+    );
+
+    let stale = test
+        .client
+        .rpc_response(
+            session,
+            ContinueQuestion {
+                operation_id: Some("continue-stale-layout".into()),
+                target: Some(PlanQuestionTarget {
+                    revision: 1,
+                    ..target
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("continuation accepted an older question revision");
+    assert!(
+        stale.display_message().contains("selected question set changed"),
+        "{stale:#}"
+    );
+
+    let saved = test.store.list_exchange(&test.session)?;
+    let [saved] = saved.as_slice() else {
+        forge_harness::bail!("expected one saved exchange, found {}", saved.len());
+    };
+    assert_eq!(saved.id, exchange.id);
+    assert_eq!(saved.turn.len(), exchange.turn.len());
+    assert_eq!(saved.elicitation(), Some(&question));
+    test.shutdown().await
+}
+
+async fn reopen_with_saved_question(
+    question: &PlanElicitation,
+) -> Result<(SessionFixture, Exchange)> {
+    let mut test = SessionFixture::builder().open().await?;
+    test.provider().respond("Choose a planting bed.").await?;
+    let exchange = test.chat("Plan a seedling nursery").await?;
+    let state = test.state.clone();
+    let session = test.session.clone();
+    test.shutdown().await?;
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "seed a saved question while the disposable service is closed"
+        )]
+        let mut database =
+            forge_history::database::HistoryConnection::open(&state.path().join("data"))?;
+        let transaction = database.transaction()?;
+        forge_history::question::interaction::save(
+            &transaction,
+            &session,
+            &exchange.id,
+            question,
+            exchange.created_at_ms,
+        )?;
+        transaction.commit()?;
+    }
+    let test = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
+    Ok((test, exchange))
+}
+
+#[tokio::test]
 async fn a_stopped_goals_answer_skips_chat_and_follows_the_resumed_goal_once() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     test.provider()
         .turn([ask(false), step::barrier("working")])
         .await?;
-    let owner = Some(test.session.as_str());
+    let session_id = Some(test.session.as_str());
     start_goal(&mut test.client, &test.session).await?;
     test.client.wait(&test.session, "working").await?;
     let question = pending(&mut test.client, &test.session).await?;
     test.client.cancel_turn(&test.session).await?;
-    let reply = test.client.rpc(owner, answer(&question)).await?;
+    let reply = test.client.rpc(session_id, answer(&question)).await?;
     assert!(matches!(
         reply.questions[0].resolution,
         QuestionResolution::Answered { .. }
@@ -380,7 +523,7 @@ async fn a_stopped_goals_answer_skips_chat_and_follows_the_resumed_goal_once() -
     }
     let next = test.client.hold(&test.session).await?;
     test.client
-        .rpc(owner, SessionCommand::resume("resume"))
+        .rpc(session_id, SessionCommand::resume("resume"))
         .await?;
     let prompt = test.client.wait(&test.session, &next).await?;
     let text = prompt;

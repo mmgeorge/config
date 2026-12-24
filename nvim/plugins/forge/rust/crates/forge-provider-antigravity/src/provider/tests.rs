@@ -1,6 +1,5 @@
 use super::configure::resolve_native_model;
-use super::operation::OperationRecord;
-use super::turn::ActiveExecution;
+use super::turn::ActiveInvocation;
 use super::usage::{
     AntigravityUsageBucket, AntigravityUsageData, AntigravityUsageGroup, normalize_usage,
     reset_time_text,
@@ -58,19 +57,19 @@ fn usage_ignores_antigravity_epoch_reset_placeholder() {
 /// Restore the opening effort on reset and let the CLI choose effort on a model switch.
 #[test]
 fn bundled_effort_default_uses_the_opening_model() {
-    use forge_provider_api::{ModelSelection, generation::ReasoningSelection};
+    use forge_provider_api::{ModelSelection, ReasoningSelection};
 
     let initial = ModelSelection {
         model: Some("neon".to_owned()),
         reasoning: ReasoningSelection::Level("xhigh".to_owned()),
         ..Default::default()
     };
-    let catalog = crate::conversation::family_catalog(
+    let catalog = crate::models::family_catalog(
         &["neon-xhigh", "flash-low", "flash-high", "orchestrator"],
         &["neon", "flash", "orchestrator"],
         &["xhigh"],
     );
-    let models = crate::conversation::decode_model_catalog(&catalog, false);
+    let models = crate::models::decode_model_catalog(&catalog, false);
     for model in ["flash", "orchestrator"] {
         let requested = ModelSelection {
             model: Some(model.to_owned()),
@@ -100,47 +99,43 @@ fn operation_context() -> forge_provider_api::OperationContext {
 
 /// Fence a published invocation's next send before close waits for queued preparation.
 #[tokio::test]
-async fn close_stops_active_prompt_publication_before_waiting_for_queued_preparation() {
+async fn close_stops_the_active_prompt_before_waiting_for_queued_requests() {
     let (_fixture, provider, opened) = crate::support::provider_fixture("ok", "").await;
     let binding_id = &opened.binding.id;
     let binding = provider
         .binding(binding_id, ProviderOperation::ThreadClose)
         .unwrap();
-    let scope = forge_provider_api::InvocationScope::new(binding.owner.clone(), "active");
+    let scope = forge_provider_api::InvocationScope::new(binding.binding.thread_id.clone(), "active");
     let cancellation = Arc::new(crate::transport::PromptCancellation::default());
-    let settlement = Arc::new(OperationRecord::new());
-    binding
-        .settlements
-        .lock()
-        .unwrap()
-        .insert(scope.clone(), settlement.clone());
+    let settlement = binding.settlements.reserve(&scope, Vec::new()).unwrap();
     *binding.active.lock().unwrap() =
-        Some(ActiveExecution::new(scope.clone(), cancellation.clone()));
-    let queued_scope = forge_provider_api::InvocationScope::new(binding.owner.clone(), "queued");
+        Some(ActiveInvocation::new(scope.clone(), cancellation.clone()));
+    let queued_scope = forge_provider_api::InvocationScope::new(binding.binding.thread_id.clone(), "queued");
     let pending =
         provider
             .pending_inputs
             .register(binding_id, &queued_scope, operation_context().id());
 
-    let mut close = Box::pin(provider.close_session(binding_id));
+    let mut close = Box::pin(provider.close_thread(binding_id));
     assert!(futures_util::poll!(&mut close).is_pending());
     assert!(pending.is_cancelled());
     assert!(cancellation.token.is_cancelled());
-    assert!(!binding.state.is_admitting());
+    assert!(!binding.native.callbacks().is_admitting());
 
     // A force-collected transport can still leave the active prompt's delivery uncertain.
-    settlement
-        .complete(Err(ProviderError::Execution(
-            forge_provider_api::ExecutionFault::new(
-                forge_provider_api::lifecycle::ExecutionFaultKind::EventStreamClosed,
+    settlement.complete(
+        Err(ProviderError::Execution(
+            forge_provider_api::ExecutionError::new(
+                forge_provider_api::lifecycle::ExecutionErrorKind::EventStreamClosed,
             ),
-        )))
-        .await;
+        )),
+        Default::default(),
+    );
     drop(pending);
     close.await.unwrap();
     assert!(binding.history_released.load(Ordering::Acquire));
-    let error = binding
-        .settlement(&scope)
+    let error = settlement
+        .wait()
         .await
         .expect_err("the disconnected binding rejects settlement");
     let ProviderError::Execution(observation) = error else {
@@ -148,6 +143,6 @@ async fn close_stops_active_prompt_publication_before_waiting_for_queued_prepara
     };
     assert_eq!(
         observation.kind(),
-        forge_provider_api::lifecycle::ExecutionFaultKind::EventStreamClosed
+        forge_provider_api::lifecycle::ExecutionErrorKind::EventStreamClosed
     );
 }

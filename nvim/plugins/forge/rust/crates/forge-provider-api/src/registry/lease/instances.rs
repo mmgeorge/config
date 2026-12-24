@@ -1,6 +1,6 @@
 use super::{Instance, InstanceLossReporter, InstanceProcesses, ProcessScope, ProviderLease};
 use crate::{
-    OperationContext, ProviderError, ProviderFailureKind, ProviderId, ProviderLaunch,
+    OperationContext, ProviderError, ProviderErrorKind, ProviderId, ProviderLaunch,
     ProviderOperation,
     registration::{ProviderAllocation, ProviderResources},
     registry::{
@@ -140,7 +140,7 @@ impl ProviderInstanceRegistry {
             .ok_or_else(|| {
                 ProviderError::failure(
                     ProviderOperation::ThreadOpen,
-                    ProviderFailureKind::Initialization,
+                    ProviderErrorKind::Initialization,
                 )
             })?;
         let launch_key = LaunchKey {
@@ -301,7 +301,7 @@ impl From<ProviderCatalog> for ProviderInstanceRegistry {
 fn registry_closed() -> ProviderError {
     ProviderError::failure(
         ProviderOperation::ThreadOpen,
-        ProviderFailureKind::BindingClosed,
+        ProviderErrorKind::BindingClosed,
     )
 }
 

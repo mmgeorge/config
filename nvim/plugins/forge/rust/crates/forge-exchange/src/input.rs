@@ -1,4 +1,4 @@
-//! Serialized inputs, authored prompts and delivery state shared by live queues and history.
+//! Serialized inputs, authored prompts and send status shared by live queues and history.
 use serde::{Deserialize, Serialize};
 
 mod attachment;
@@ -15,12 +15,15 @@ pub use attachment::{AttachmentSelection, InputAttachment, PromptDraft};
 pub use config::{InputChoice, InputConfig};
 pub use content::{QuestionReplyContent, UserInputContent};
 pub use continuation::{ExchangeContinuationSelection, SelectedTask};
-pub use message::{ContentUndo, DeliveryUndo, InputDraft, InputMessage, InputMessageError};
+pub use message::{
+    ContentUndo, InputDraft, InputMessage, InputMessageError, InputRevision, InputStatusUndo,
+    SteeringPriority,
+};
 pub use prompt::PromptId;
 pub use provider::{ProviderInput, parse_user_input};
 pub use question::{QuestionId, QuestionMessageKind};
 pub use target::{
-    ApprovalQuestionSetId, CommandId, ContextCompactionId, EmptyIdentity, InputEditId, InputId,
+    ApprovalQuestionSetId, CommandId, ContextCompactionId, EmptyIdentityError, InputEditId, InputId,
     InputSubmissionTarget, PlanId,
 };
 
@@ -42,23 +45,24 @@ pub enum InputRoute {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum InputDelivery {
+pub enum InputStatus {
     #[default]
     Queued,
-    Delivering,
+    #[serde(rename = "delivering")]
+    Sending,
     Accepted,
     Failed,
 }
 
 /// Keeps user input independent of task selection and fences generated task input by revision.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InputPurpose {
+pub enum InputKind {
     #[default]
     User,
     /// Run compaction at this entry's position in the live input queue.
     Compact,
-    /// Deliver a collected result only to the exchange that requested its run.
+    /// Send a collected result only to the exchange that requested its run.
     CheckResult {
         exchange_id: String,
         run_id: String,
@@ -112,13 +116,14 @@ pub enum InputPurpose {
     },
 }
 
-impl InputPurpose {
+impl InputKind {
     /// Identify composer input subject to user queue ordering and Stop.
     pub fn is_composer_input(&self) -> bool {
         matches!(self, Self::User | Self::Compact)
     }
 
-    pub fn deliverable_exchange(&self) -> Option<&str> {
+    /// Get the exchange that requested a child or check result.
+    pub fn result_exchange_id(&self) -> Option<&str> {
         match self {
             Self::ChildResults { exchange_id } | Self::CheckResult { exchange_id, .. } => {
                 Some(exchange_id)

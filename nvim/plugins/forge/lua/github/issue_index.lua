@@ -429,12 +429,12 @@ function M.reload_snapshot(repo, callback, force)
     if M.snapshot_path(repo) ~= path or M.db_path(repo) ~= database then done("Snapshot load invalidated") return end
     request_storage(repo, { operation = "reconcile_snapshot", state = "open", output = path }, function(result)
       if M.snapshot_path(repo) ~= path or M.db_path(repo) ~= database then done("Snapshot load invalidated") return end
-      if not result.ok then done(result.message or "Completion snapshot reconciliation failed") return end
+      if not result.ok then done(result.message or "Issue snapshot reconciliation failed") return end
       local recovery = result.value
       if type(recovery) ~= "table" or type(recovery.ready) ~= "boolean" or type(recovery.state) ~= "table"
         or recovery.state.repo ~= repo or type(recovery.state.revision) ~= "number"
         or recovery.state.revision < 0 or recovery.state.revision > 9007199254740991 or recovery.state.revision % 1 ~= 0 then
-        done("Forge returned invalid completion snapshot recovery")
+        done("Forge returned invalid issue snapshot recovery")
         return
       end
       done(nil, recovery.state.revision, recovery.ready)
@@ -1108,7 +1108,7 @@ end
 
 function M.ensure_for_buffer(buf, repo)
   buf = buf or vim.api.nvim_get_current_buf()
-  local repo = normalize_repo(repo) or require("github.repo_cache").completion_repo(buf)
+  local repo = normalize_repo(repo) or require("github.repo_cache").active_repo(buf)
   if not repo then return end
   M.ensure_repo(vim.fn.getcwd(), repo, { manual = false })
 end

@@ -5,9 +5,9 @@ use crate::input::user_text;
 use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::session::{BindingId, SteeringRequest};
 use forge_provider_api::{
-    OperationContext, ProviderError, ProviderFailureKind, ProviderOperation, ProviderPhase,
+    OperationContext, ProviderError, ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure, reject_before_dispatch};
+use forge_provider_runtime::error::{failure, reject_before_send};
 use std::sync::Arc;
 
 impl AcpProvider {
@@ -19,37 +19,38 @@ impl AcpProvider {
         request: SteeringRequest,
     ) -> Result<forge_provider_api::session::SteeringAcceptance, ProviderError> {
         context.check_admission(ProviderOperation::TurnSteer)?;
-        let session = self.binding(binding, ProviderOperation::TurnSteer)?;
-        let _steering = session.steering.read().await;
-        session
-            .state
+        let thread = self.binding(binding, ProviderOperation::TurnSteer)?;
+        let _steering = thread.steering.read().await;
+        thread
+            .native
+            .callbacks()
             .ensure_admission(ProviderOperation::TurnSteer)?;
-        if request.scope.thread_id != session.owner {
+        if request.scope.thread_id != thread.binding.thread_id {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
-        if !session.state.execution_started().await {
+        if !thread.native.callbacks().execution_started().await {
             return Err(ProviderError::InputNotConsumed(None));
         }
-        let cancellation = session
+        let cancellation = thread
             .active_cancellation(&request.scope)
             .ok_or(ProviderError::InputNotConsumed(None))?;
         let text = user_text(&request.input);
         let mut rendered = forge_provider_api::forge::input_block(&request.input);
         rendered.push_str(&text);
-        let receipt = request.delivery.receipt().cloned();
+        let receipt = request.source.receipt().cloned();
         let prompt = match crate::attachments::input(
             rendered,
             &request.attachments,
-            session.conversation.supports_images(),
+            thread.native.supports_images(),
         ) {
             Ok(prompt) => prompt,
             Err(error) => {
                 let error = error.for_operation(ProviderOperation::TurnSteer);
                 return Err(match &receipt {
-                    Some(receipt) => reject_before_dispatch(receipt, error).await,
+                    Some(receipt) => reject_before_send(receipt, error).await,
                     None => ProviderError::InputNotConsumed(Some(Box::new(error))),
                 });
             }
@@ -63,9 +64,9 @@ impl AcpProvider {
                 ))
             })
             .transpose()?;
-        if let Some(dispatch) = &request.dispatch
+        if let Some(send) = &request.send
             && !covered.as_ref().is_some_and(|covered| {
-                dispatch.matches(
+                send.matches(
                     binding,
                     &request.scope,
                     covered.submission_id(),
@@ -75,23 +76,23 @@ impl AcpProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         // The steer's own reply can end the whole turn long after the agent accepts it, so a task
         // the turn joins owns the send. The task starts only once the turn holds its handle.
         let (admit, admitted) = tokio::sync::oneshot::channel();
         let (signal, acceptance) = tokio::sync::oneshot::channel();
-        let completion = tokio::spawn(finish_steer(
-            SteerCompletion {
-                session: session.clone(),
+        let task = tokio::spawn(finish_steer(
+            SteerSend {
+                thread: thread.clone(),
                 scope: request.scope.clone(),
                 parameters: acp::PromptRequest::new(
-                    acp::SessionId::new(session.conversation.id()),
+                    acp::SessionId::new(thread.native.session_id().as_str()),
                     prompt,
                 ),
                 receipt,
-                dispatch: request.dispatch.clone(),
+                send: request.send.clone(),
                 cancellation,
                 covered: covered.clone(),
                 text,
@@ -99,8 +100,8 @@ impl AcpProvider {
             admitted,
             signal,
         ));
-        let registered = session.with_active(&request.scope, |active| {
-            active.steer_completions.push(completion);
+        let registered = thread.with_active(&request.scope, |active| {
+            active.steer_tasks.push(task);
         });
         if registered.is_none() {
             return Err(ProviderError::InputNotConsumed(None));
@@ -111,7 +112,7 @@ impl AcpProvider {
             Ok(Err(error)) => return Err(error),
             Err(source) => {
                 return Err(
-                    failure(ProviderOperation::TurnSteer, ProviderFailureKind::Transport)
+                    failure(ProviderOperation::TurnSteer, ProviderErrorKind::Transport)
                         .with_source(source),
                 );
             }
@@ -126,12 +127,12 @@ impl AcpProvider {
 }
 
 /// A steer handed to the agent while a turn runs, and what its reply must record.
-struct SteerCompletion {
-    session: Arc<AcpBinding>,
+struct SteerSend {
+    thread: Arc<AcpBinding>,
     scope: forge_provider_api::InvocationScope,
     parameters: acp::PromptRequest,
     receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
-    dispatch: Option<forge_provider_api::submission::DispatchReporter>,
+    send: Option<forge_provider_api::submission::SendReporter>,
     cancellation: Arc<crate::transport::PromptCancellation>,
     covered: Option<forge_provider_api::CoveredInput>,
     text: String,
@@ -144,29 +145,29 @@ struct SteerCompletion {
 /// user message is placed where the agent starts answering it. Its own reply arrives when the
 /// turn ends, and the turn joins this task before reading that reply.
 async fn finish_steer(
-    steer: SteerCompletion,
+    steer: SteerSend,
     admitted: tokio::sync::oneshot::Receiver<()>,
     acceptance: crate::input::AcceptanceSignal,
 ) {
     if admitted.await.is_err() {
         return;
     }
-    let SteerCompletion {
-        session,
+    let SteerSend {
+        thread,
         scope,
         parameters,
         receipt,
-        dispatch,
+        send,
         cancellation,
         covered,
         text,
     } = steer;
     let (signal, accepted) = tokio::sync::oneshot::channel();
-    let submitted = session.conversation.submit(
+    let submitted = thread.native.submit(
         crate::input::AcpSubmission::Steer,
         parameters,
         receipt,
-        dispatch.as_ref(),
+        send.as_ref(),
         Some(&cancellation),
         Some(signal),
     );
@@ -174,14 +175,15 @@ async fn finish_steer(
         let result = accepted.await.unwrap_or_else(|_| {
             Err(failure(
                 ProviderOperation::TurnSteer,
-                ProviderFailureKind::Transport,
+                ProviderErrorKind::Transport,
             ))
         });
         if result.is_ok()
             && let Some(covered) = &covered
         {
-            session
-                .state
+            thread
+                .native
+                .callbacks()
                 .queue_steer_consumption(&scope, covered.submission_id().clone(), text.clone())
                 .await;
         }
@@ -192,19 +194,20 @@ async fn finish_steer(
         Ok(native_end) => native_end,
         Err(error) => {
             if let Some(covered) = &covered {
-                session
-                    .state
+                thread
+                    .native
+                    .callbacks()
                     .discard_steer_consumption(covered.submission_id())
                     .await;
             }
             if !matches!(error, ProviderError::InputNotConsumed(None)) {
                 cancellation.seal();
-                session.state.retain_failure(error).await;
+                thread.native.callbacks().retain_failure(error).await;
             }
             return;
         }
     };
-    session.with_active(&scope, |active| {
+    thread.with_active(&scope, |active| {
         active.steering_end = Some(
             active
                 .steering_end
@@ -215,42 +218,34 @@ async fn finish_steer(
         return;
     };
     let submission_id = covered.submission_id().clone();
-    let recorded = session
-        .covered_inputs
-        .lock_unpoisoned()
-        .get_mut(&scope)
-        .map(|inputs| inputs.push(covered))
-        .is_some();
-    let consumed = if !recorded {
-        Err(failure(
-            ProviderOperation::TurnSteer,
-            ProviderFailureKind::Protocol,
-        ))
+    let consumed = if let Err(error) = thread.settlements.cover(&scope, covered) {
+        Err(error)
     } else if matches!(
         native_end.outcome(),
         crate::transport::response::PromptOutcome::Completed(_)
     ) {
         // No reply boundary placed the steer yet, so its reply is the last point to place it.
-        session.state.consume_steer(&submission_id).await
+        thread.native.callbacks().consume_steer(&submission_id).await
     } else {
-        session
-            .state
+        thread
+            .native
+            .callbacks()
             .discard_steer_consumption(&submission_id)
             .await;
         Ok(())
     };
     if let Err(error) = consumed {
-        session.state.retain_failure(error).await;
+        thread.native.callbacks().retain_failure(error).await;
     }
 }
 
 /// Join accepted steers whose replies are in, so their reply and coverage are recorded.
-pub(super) async fn join_steer_completions(
-    session: &AcpBinding,
+pub(super) async fn join_steer_tasks(
+    thread: &AcpBinding,
     scope: &forge_provider_api::InvocationScope,
 ) {
-    for completion in session.take_steer_completions(scope) {
-        let _ = completion.await;
+    for task in thread.take_steer_tasks(scope) {
+        let _ = task.await;
     }
 }
 

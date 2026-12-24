@@ -35,10 +35,10 @@ fn consumed_revocation_supersedes_report_without_losing_discovery_limits() {
         "Only local files are visible.",
     );
     let mut report = manifest(selectable()).report(Some(&binding), "fixture", [catalog]);
-    let mut observed = manifest(selectable());
-    observed.effective_revision = 2;
-    observed.set_support(CapabilityId::EffortSelection, Support::Unsupported);
-    report.apply_observation(&observed).unwrap();
+    let mut provider_manifest = manifest(selectable());
+    provider_manifest.effective_revision = 2;
+    provider_manifest.set_support(CapabilityId::EffortSelection, Support::Unsupported);
+    report.apply_observation(&provider_manifest).unwrap();
     assert!(!report.supports(CapabilityId::EffortSelection));
     assert!(report.supports(CapabilityId::AgentCatalog));
     assert!(report.apply_observation(&manifest(selectable())).is_err());

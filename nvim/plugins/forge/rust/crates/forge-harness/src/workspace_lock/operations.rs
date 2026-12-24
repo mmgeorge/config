@@ -1,0 +1,889 @@
+use crate::history::state::StateLease;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+const VERSION: u32 = crate::history::state::VERSION;
+static QUARANTINED: Mutex<Vec<LockedOperation>> = Mutex::new(Vec::new());
+
+/// Limit an operation to reading source, or permit it to change source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RepositoryAccess {
+    Read,
+    Write,
+}
+
+/// Preserve the cause that prevents safe repository admission or journal publication.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("repository_recovery_required: journal I/O failed for {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("repository_recovery_required: invalid journal {}: {source}", path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("repository_recovery_required: invalid journal {}: {reason}", path.display())]
+    Invalid { path: PathBuf, reason: &'static str },
+    #[error("repository_recovery_required: unsupported journal version {version} at {} (expected {VERSION})", path.display())]
+    Version { path: PathBuf, version: u32 },
+    #[error("repository_busy: active repository access prevents recovery for {}", .0.display())]
+    Busy(PathBuf),
+    #[error("repository_ownership_unavailable: {0}")]
+    Unavailable(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OperationPhase {
+    Prepared,
+    Running,
+    Collecting,
+    Collected,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum PublicationState {
+    Unpublished,
+    Published,
+    Unresolved { reason: String },
+}
+
+/// Retain an operation's durable record, owner lease and process container.
+#[derive(Debug)]
+pub(super) struct RepositoryOperation {
+    directory: PathBuf,
+    path: PathBuf,
+    _lease: File,
+    record: Mutex<OperationRecord>,
+    containment: forge_process::containment::ProcessContainment,
+    admission: PathBuf,
+    _state: StateLease,
+}
+
+impl RepositoryOperation {
+    /// Reconcile collected operations and prune safe records under the caller's admission gate.
+    pub(super) fn recover(
+        version: &Path,
+        shared: &Path,
+        key: &str,
+        workspace: &Path,
+    ) -> Result<(), JournalError> {
+        let directory = operation_store(version).join(format!("{key}.operations"));
+        Self::retry_quarantined(&directory)?;
+        if !directory
+            .try_exists()
+            .map_err(|source| io(&directory, source))?
+        {
+            return Ok(());
+        }
+        let mut paths = std::fs::read_dir(&directory)
+            .map_err(|source| io(&directory, source))?
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.path())
+                    .map_err(|source| io(&directory, source))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        paths.sort();
+        let mut recovery_lock = None;
+        // Validate records before using their owner identities or changing retained files.
+        for path in paths {
+            if !is_record_entry(&path)? {
+                continue;
+            }
+            let record = read_record(&path, workspace)?;
+            if matches!(
+                record.phase,
+                OperationPhase::Running | OperationPhase::Collecting
+            ) {
+                // An interrupted record is evidence, not proof of a live process or source lock.
+                continue;
+            }
+            let lease_path = lease_path(&directory, record.owner.id);
+            let Some(lease) = lock_abandoned_lease(&lease_path, &record.owner)? else {
+                continue;
+            };
+            if record.phase != OperationPhase::Collected && recovery_lock.is_none() {
+                recovery_lock = Some(recovery_access(shared, key, workspace)?);
+            }
+            if record
+                .outcomes
+                .values()
+                .any(|outcome| matches!(outcome, PublicationState::Unresolved { .. }))
+            {
+                continue;
+            }
+            // Remove the record first: an interrupted cleanup may leave only an inert lease.
+            std::fs::remove_file(&path).map_err(|source| io(&path, source))?;
+            drop(lease);
+            std::fs::remove_file(&lease_path).map_err(|source| io(&lease_path, source))?;
+        }
+        Ok(())
+    }
+
+    /// Publish state-owned operation metadata before granting execution.
+    pub(super) fn begin(
+        state: StateLease,
+        shared: &Path,
+        key: &str,
+        workspace: &Path,
+        operation: uuid::Uuid,
+        access: RepositoryAccess,
+    ) -> Result<Self, JournalError> {
+        let admission = shared.join(format!("{key}.admission.lock"));
+        let directory = operation_store(state.directory()).join(format!("{key}.operations"));
+        let owners = directory.join("owners");
+        std::fs::create_dir_all(&owners).map_err(|source| io(&owners, source))?;
+        // Establish a unique locked identity before publishing any operation that refers to it.
+        let owner = OwnerIdentity {
+            version: VERSION,
+            id: uuid::Uuid::new_v4(),
+            pid: NonZeroU32::new(std::process::id()).expect("OS process IDs are nonzero"),
+        };
+        let lease_path = lease_path(&directory, owner.id);
+        let mut lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lease_path)
+            .map_err(|source| io(&lease_path, source))?;
+        lease.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                invalid(&lease_path, "new owner identity is already locked")
+            }
+            std::fs::TryLockError::Error(source) => io(&lease_path, source),
+        })?;
+        let encoded = serde_json::to_vec(&owner).map_err(|source| json(&lease_path, source))?;
+        lease
+            .write_all(&encoded)
+            .map_err(|source| io(&lease_path, source))?;
+        lease.sync_all().map_err(|source| io(&lease_path, source))?;
+        // Publish preparation before returning authority to execute.
+        let path = directory.join(format!("{operation}.json"));
+        let containment_id = uuid::Uuid::new_v4();
+        let containment =
+            forge_process::containment::ProcessContainment::create(&containment_id.to_string())
+                .map_err(|source| io(&path, source))?;
+        let record = OperationRecord {
+            version: VERSION,
+            repository: workspace.to_owned(),
+            operation,
+            owner,
+            access,
+            phase: OperationPhase::Prepared,
+            borrowers: Vec::new(),
+            containment: containment_id,
+            outcomes: BTreeMap::new(),
+        };
+        write_record(&path, &record)?;
+        Ok(Self {
+            directory,
+            path,
+            _lease: lease,
+            record: Mutex::new(record),
+            containment,
+            admission,
+            _state: state,
+        })
+    }
+
+    /// Get the container whose identity is already durable before launch.
+    pub(super) fn containment(&self) -> &forge_process::containment::ProcessContainment {
+        &self.containment
+    }
+
+    /// Publish only the named owner's result; a child cannot discharge its parent's obligation.
+    pub(super) fn published_for(&self, operation: uuid::Uuid) -> Result<(), JournalError> {
+        self.publication(operation, PublicationState::Published)
+    }
+
+    /// Retain the actual storage failure before allowing collected work to release access.
+    pub(super) fn unresolved(
+        &self,
+        operation: uuid::Uuid,
+        reason: String,
+    ) -> Result<(), JournalError> {
+        self.publication(operation, PublicationState::Unresolved { reason })
+    }
+
+    /// Record a new descendant before publishing its runtime capability.
+    pub(super) fn borrowed(&self, borrowers: Vec<BorrowedOperation>) -> Result<(), JournalError> {
+        self.update(|next| {
+            next.borrowers = borrowers;
+            next.validate(&self.path, &next.repository)
+        })
+    }
+
+    /// Record possible execution before a caller can perform its first side effect.
+    pub(super) fn started(
+        &self,
+        operation: uuid::Uuid,
+        borrowers: Vec<BorrowedOperation>,
+    ) -> Result<(), JournalError> {
+        self.update(|next| {
+            next.phase = OperationPhase::Running;
+            next.borrowers = borrowers;
+            next.outcomes
+                .insert(operation, PublicationState::Unpublished);
+            next.validate(&self.path, &next.repository)
+        })
+    }
+
+    /// Persist owner revocation without implying that surviving descendants have exited.
+    pub(super) fn collecting(&self) -> Result<(), JournalError> {
+        if self
+            .record
+            .lock()
+            .map_err(|_| JournalError::Unavailable("repository journal lock poisoned"))?
+            .phase
+            == OperationPhase::Prepared
+        {
+            return Ok(());
+        }
+        self.update(|next| {
+            next.phase = OperationPhase::Collecting;
+            next.validate(&self.path, &next.repository)
+        })
+    }
+
+    /// Persist a complete publication transition before changing the accepted record.
+    fn publication(
+        &self,
+        operation: uuid::Uuid,
+        outcome: PublicationState,
+    ) -> Result<(), JournalError> {
+        self.update(|next| {
+            next.outcomes.insert(operation, outcome);
+            Ok(())
+        })
+    }
+
+    /// Publish a replacement only after its complete contents are durable.
+    fn update(
+        &self,
+        change: impl FnOnce(&mut OperationRecord) -> Result<(), JournalError>,
+    ) -> Result<(), JournalError> {
+        let _gate = self.admission_gate()?;
+        let mut record = self
+            .record
+            .lock()
+            .map_err(|_| JournalError::Unavailable("repository journal lock poisoned"))?;
+        self.replace_record(&mut record, change)
+    }
+
+    /// Confirm collection after the last runtime owner and execution guard have gone.
+    fn finish(&self) -> Result<(), JournalError> {
+        let _gate = self.admission_gate()?;
+        self.finish_under_gate()
+    }
+
+    /// Complete quarantine recovery without reacquiring its caller's admission gate.
+    fn finish_under_gate(&self) -> Result<(), JournalError> {
+        if !self
+            .containment
+            .collected()
+            .map_err(|source| io(&self.path, source))?
+        {
+            return Err(JournalError::Unavailable(
+                "repository process collection is incomplete",
+            ));
+        }
+        let mut record = self
+            .record
+            .lock()
+            .map_err(|_| JournalError::Unavailable("repository journal lock poisoned"))?;
+        if record
+            .outcomes
+            .values()
+            .any(|outcome| matches!(outcome, PublicationState::Unpublished))
+        {
+            self.replace_record(&mut record, |next| {
+                for outcome in next.outcomes.values_mut() {
+                    if matches!(outcome, PublicationState::Unpublished) {
+                        *outcome = PublicationState::Unresolved {
+                            reason: "operation ended without durable result publication".into(),
+                        };
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        self.replace_record(&mut record, |next| {
+            next.phase = OperationPhase::Collected;
+            next.borrowers.clear();
+            next.validate(&self.path, &next.repository)
+        })
+    }
+
+    /// Keep the previous record unless the transition and durable write succeed.
+    fn replace_record(
+        &self,
+        record: &mut OperationRecord,
+        change: impl FnOnce(&mut OperationRecord) -> Result<(), JournalError>,
+    ) -> Result<(), JournalError> {
+        let mut next = record.clone();
+        change(&mut next)?;
+        write_record(&self.path, &next)?;
+        *record = next;
+        Ok(())
+    }
+
+    /// Serialize journal writes with admission; admission itself never waits for source access.
+    fn admission_gate(&self) -> Result<File, JournalError> {
+        let gate = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.admission)
+            .map_err(|source| io(&self.admission, source))?;
+        gate.lock().map_err(|source| io(&self.admission, source))?;
+        Ok(gate)
+    }
+
+    /// Retry only this repository's retained publication failures before normal recovery.
+    fn retry_quarantined(directory: &Path) -> Result<(), JournalError> {
+        let mut operations = QUARANTINED
+            .lock()
+            .map_err(|_| JournalError::Unavailable("repository quarantine lock poisoned"))?;
+        let mut index = 0;
+        while index < operations.len() {
+            if operations[index].operation.directory == directory {
+                operations[index].operation.finish_under_gate()?;
+                operations.swap_remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Persist an admitted descendant's identity and the parent whose slot it borrows.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BorrowedOperation {
+    operation: uuid::Uuid,
+    parent: uuid::Uuid,
+    access: RepositoryAccess,
+}
+
+impl BorrowedOperation {
+    /// Create one link in the host-authenticated ownership chain.
+    pub(super) fn new(operation: uuid::Uuid, parent: uuid::Uuid, access: RepositoryAccess) -> Self {
+        Self {
+            operation,
+            parent,
+            access,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerIdentity {
+    version: u32,
+    id: uuid::Uuid,
+    pid: NonZeroU32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OperationRecord {
+    version: u32,
+    repository: PathBuf,
+    operation: uuid::Uuid,
+    owner: OwnerIdentity,
+    access: RepositoryAccess,
+    phase: OperationPhase,
+    borrowers: Vec<BorrowedOperation>,
+    containment: uuid::Uuid,
+    outcomes: BTreeMap<uuid::Uuid, PublicationState>,
+}
+
+impl OperationRecord {
+    /// Reject missing or contradictory ownership before it can influence admission.
+    fn validate(&self, path: &Path, workspace: &Path) -> Result<(), JournalError> {
+        if self.version != VERSION {
+            return Err(JournalError::Version {
+                path: path.to_owned(),
+                version: self.version,
+            });
+        }
+        if self.owner.version != VERSION
+            || self.owner.id.is_nil()
+            || self.operation.is_nil()
+            || self.containment.is_nil()
+        {
+            return Err(invalid(path, "invalid owner identity"));
+        }
+        if self.repository != workspace {
+            return Err(invalid(path, "record belongs to another repository"));
+        }
+        if path
+            .file_stem()
+            .is_none_or(|name| name.to_string_lossy() != self.operation.to_string())
+        {
+            return Err(invalid(
+                path,
+                "operation identity does not match its filename",
+            ));
+        }
+        let mut parent = self.operation;
+        let mut access = self.access;
+        let mut seen = HashSet::from([parent]);
+        for borrower in &self.borrowers {
+            if borrower.operation.is_nil()
+                || borrower.parent != parent
+                || !seen.insert(borrower.operation)
+            {
+                return Err(invalid(path, "invalid borrowed ownership chain"));
+            }
+            if access == RepositoryAccess::Read && borrower.access == RepositoryAccess::Write {
+                return Err(invalid(
+                    path,
+                    "borrowed ownership upgrades read-only access",
+                ));
+            }
+            parent = borrower.operation;
+            access = borrower.access;
+        }
+        if self.phase == OperationPhase::Collected && !self.borrowers.is_empty() {
+            return Err(invalid(path, "collected operation retains borrowers"));
+        }
+        Ok(())
+    }
+}
+
+/// Retain source exclusion and the operation lease as one unit.
+#[derive(Debug)]
+pub(super) struct LockedOperation {
+    /// Versioned record, owner lease and process container.
+    pub(super) operation: RepositoryOperation,
+    _source: File,
+}
+
+impl LockedOperation {
+    /// Bind the held source lock to its operation record and owner lease.
+    pub(super) fn new(operation: RepositoryOperation, source: File) -> Self {
+        Self {
+            operation,
+            _source: source,
+        }
+    }
+
+    /// Keep both kernel locks if collection cannot be recorded.
+    pub(super) fn finish_or_retain(self) {
+        if self.operation.finish().is_ok() {
+            return;
+        }
+        match QUARANTINED.lock() {
+            Ok(mut operations) => operations.push(self),
+            Err(_) => {
+                // Keep uncertain ownership if the quarantine cannot retain it.
+                std::mem::forget(self);
+            }
+        }
+    }
+}
+
+/// Locate the operation storage for one state version.
+pub(super) fn operation_store(version: &Path) -> PathBuf {
+    version.join("repository-operations")
+}
+
+/// Remove a retired operation directory after confirming no live owner holds a lease.
+pub(super) fn remove_retired_operations(directory: &Path) -> crate::error::Result<()> {
+    use crate::error::Context;
+    check_owner_leases(directory)?;
+    std::fs::remove_dir_all(directory).with_context(|| {
+        format!(
+            "remove collected retired repository operations {}",
+            directory.display()
+        )
+    })
+}
+
+/// Refuse to remove operation storage while a live owner holds a lease.
+pub(super) fn check_owner_leases(directory: &Path) -> crate::error::Result<()> {
+    use crate::error::Context;
+    let mut leases = Vec::new();
+    let owners = directory.join("owners");
+    if !owners.try_exists()? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(&owners)? {
+        let path = entry?.path();
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        file.try_lock()
+            .with_context(|| format!("live retired repository owner: {}", path.display()))?;
+        leases.push(file);
+    }
+    Ok(())
+}
+
+/// Distinguish an operation record from retained leases and temporary replacements.
+fn is_record_entry(path: &Path) -> Result<bool, JournalError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| io(path, source))?;
+    let name = path.file_name();
+    if metadata.is_dir() && name.is_some_and(|name| name == "owners") {
+        return Ok(false);
+    }
+    if metadata.is_file() && name.is_some_and(|name| name.to_string_lossy().starts_with(".pending-"))
+    {
+        return Ok(false);
+    }
+    if !metadata.is_file() || path.extension().is_none_or(|extension| extension != "json") {
+        return Err(invalid(path, "unexpected journal entry"));
+    }
+    Ok(true)
+}
+
+/// Get the exclusive lease for an abandoned record after checking its persisted identity.
+fn lock_abandoned_lease(path: &Path, owner: &OwnerIdentity) -> Result<Option<File>, JournalError> {
+    let mut lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| io(path, source))?;
+    match lease.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(source)) => return Err(io(path, source)),
+    }
+    // Windows range locks forbid reading another live owner's locked handle.
+    let mut bytes = Vec::new();
+    lease
+        .read_to_end(&mut bytes)
+        .map_err(|source| io(path, source))?;
+    let identity: OwnerIdentity =
+        serde_json::from_slice(&bytes).map_err(|source| json(path, source))?;
+    if identity != *owner {
+        return Err(invalid(
+            path,
+            "owner lease identity does not match its journal",
+        ));
+    }
+    Ok(Some(lease))
+}
+
+/// Require exclusive source access before reconciling an abandoned operation.
+fn recovery_access(directory: &Path, key: &str, workspace: &Path) -> Result<File, JournalError> {
+    let path = directory.join(format!("{key}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|source| io(&path, source))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy(workspace.to_owned())),
+        Err(std::fs::TryLockError::Error(source)) => Err(io(&path, source)),
+    }
+}
+
+/// Read a version before interpreting fields from that version's ownership contract.
+fn read_record(path: &Path, workspace: &Path) -> Result<OperationRecord, JournalError> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u32,
+    }
+    let bytes = read_bytes(path)?;
+    let header: Header = serde_json::from_slice(&bytes).map_err(|source| json(path, source))?;
+    if header.version != VERSION {
+        return Err(JournalError::Version {
+            path: path.to_owned(),
+            version: header.version,
+        });
+    }
+    let record: OperationRecord =
+        serde_json::from_slice(&bytes).map_err(|source| json(path, source))?;
+    record.validate(path, workspace)?;
+    Ok(record)
+}
+
+/// Read the complete durable record without truncating valid ownership data.
+fn read_bytes(path: &Path) -> Result<Vec<u8>, JournalError> {
+    let mut file = File::open(path).map_err(|source| io(path, source))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|source| io(path, source))?;
+    Ok(bytes)
+}
+
+/// Atomically replace one operation record after flushing its complete encoded form.
+fn write_record(path: &Path, record: &OperationRecord) -> Result<(), JournalError> {
+    let bytes = serde_json::to_vec(record).map_err(|source| json(path, source))?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| invalid(path, "journal has no parent"))?;
+    let mut pending = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempfile_in(directory)
+        .map_err(|source| io(directory, source))?;
+    pending
+        .write_all(&bytes)
+        .map_err(|source| io(path, source))?;
+    pending
+        .as_file()
+        .sync_all()
+        .map_err(|source| io(path, source))?;
+    pending
+        .persist(path)
+        .map_err(|error| io(path, error.error))?;
+    Ok(())
+}
+
+/// Derive the unique lease path without accepting paths from serialized input.
+fn lease_path(directory: &Path, owner: uuid::Uuid) -> PathBuf {
+    directory.join("owners").join(format!("{owner}.lock"))
+}
+
+/// Preserve a filesystem error and the exact object needed for recovery.
+fn io(path: &Path, source: std::io::Error) -> JournalError {
+    JournalError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Preserve malformed JSON as the cause of rejected admission.
+fn json(path: &Path, source: serde_json::Error) -> JournalError {
+    JournalError::Json {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Identify a structural ownership error without modifying the rejected record.
+fn invalid(path: &Path, reason: &'static str) -> JournalError {
+    JournalError::Invalid {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A completed borrowed operation cannot erase its enclosing writer's missing result.
+    #[test]
+    fn child_publication_preserves_unresolved_parent()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
+        let parent = journal.record.lock().unwrap().operation;
+        let child = uuid::Uuid::new_v4();
+        journal.started(parent, Vec::new())?;
+        journal.started(
+            child,
+            vec![BorrowedOperation::new(child, parent, RepositoryAccess::Read)],
+        )?;
+        journal.published_for(child)?;
+        journal.unresolved(parent, "write result: access denied".into())?;
+        journal.finish()?;
+        let path = journal.path.clone();
+        drop(journal);
+        recover(directory.path(), workspace.path())?;
+        let record = read_record(&path, workspace.path())?;
+        assert!(matches!(
+            record.outcomes.get(&parent),
+            Some(PublicationState::Unresolved { reason }) if reason == "write result: access denied"
+        ));
+        assert!(matches!(
+            record.outcomes.get(&child),
+            Some(PublicationState::Published)
+        ));
+        Ok(())
+    }
+
+    /// Recovery retires abandoned preparation and confirmed publication, retaining started work.
+    #[test]
+    fn recovery_retires_only_safe_journals_after_owner_exit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (started, published) in [(false, false), (true, false), (true, true)] {
+            let directory = tempfile::tempdir()?;
+            let workspace = tempfile::tempdir()?;
+            let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
+            let path = journal.path.clone();
+            let (operation, owner) = {
+                let record = journal.record.lock().unwrap();
+                (record.operation, record.owner.id)
+            };
+            let lease = lease_path(&journal.directory, owner);
+            if started {
+                journal.started(operation, Vec::new())?;
+            }
+            if published {
+                journal.published_for(operation)?;
+                journal.finish()?;
+            }
+            let before = std::fs::read(&path)?;
+            recover(directory.path(), workspace.path())?;
+            assert_eq!(std::fs::read(&path)?, before);
+            drop(journal);
+            for _ in 0..2 {
+                recover(directory.path(), workspace.path())?;
+                if started && !published {
+                    assert_eq!(std::fs::read(&path)?, before);
+                } else {
+                    assert!(!path.exists());
+                    assert!(!lease.exists());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Construct a real journal and lease without launching any external process.
+    fn fixture(directory: &Path, workspace: &Path, access: RepositoryAccess) -> RepositoryOperation {
+        let state = StateLease::open(&directory.join("harness")).unwrap();
+        RepositoryOperation::begin(
+            state,
+            directory,
+            "repository",
+            workspace,
+            uuid::Uuid::new_v4(),
+            access,
+        )
+        .unwrap()
+    }
+
+    fn recover(directory: &Path, workspace: &Path) -> Result<(), JournalError> {
+        let version = crate::history::state::directory(&directory.join("harness"));
+        RepositoryOperation::recover(&version, directory, "repository", workspace)
+    }
+
+    /// Unknown versions and incomplete current records fail before even a live lease is accepted.
+    #[test]
+    fn invalid_records_preserve_their_bytes_and_causes() -> crate::error::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
+        let original = std::fs::read(&journal.path)?;
+        let mut value: OperationRecord = serde_json::from_slice(&original)?;
+        value.version = VERSION + 1;
+        std::fs::write(&journal.path, serde_json::to_vec(&value)?)?;
+        assert!(matches!(
+            recover(directory.path(), workspace.path()),
+            Err(JournalError::Version { .. })
+        ));
+        assert_eq!(std::fs::read(&journal.path)?, serde_json::to_vec(&value)?);
+        #[derive(Serialize)]
+        struct IncompleteRecord<'a> {
+            version: u32,
+            repository: &'a Path,
+            operation: uuid::Uuid,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            owner: Option<&'a OwnerIdentity>,
+            access: &'a RepositoryAccess,
+            phase: &'a OperationPhase,
+            borrowers: &'a [BorrowedOperation],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            containment: Option<uuid::Uuid>,
+            outcomes: &'a BTreeMap<uuid::Uuid, PublicationState>,
+        }
+        for (owner, containment) in [(None, Some(value.containment)), (Some(&value.owner), None)] {
+            let bytes = serde_json::to_vec(&IncompleteRecord {
+                version: VERSION,
+                repository: &value.repository,
+                operation: value.operation,
+                owner,
+                access: &value.access,
+                phase: &value.phase,
+                borrowers: &value.borrowers,
+                containment,
+                outcomes: &value.outcomes,
+            })?;
+            std::fs::write(&journal.path, &bytes)?;
+            assert!(matches!(
+                recover(directory.path(), workspace.path()),
+                Err(JournalError::Json { .. })
+            ));
+            assert_eq!(std::fs::read(&journal.path)?, bytes);
+        }
+        std::fs::write(&journal.path, b"{broken")?;
+        assert!(matches!(
+            recover(directory.path(), workspace.path()),
+            Err(JournalError::Json { .. })
+        ));
+        assert_eq!(std::fs::read(&journal.path)?, b"{broken");
+        std::fs::write(&journal.path, &original)?;
+        let lease = lease_path(&journal.directory, journal.record.lock().unwrap().owner.id);
+        let path = journal.path.clone();
+        drop(journal);
+        let original = std::fs::read(&lease)?;
+        let mut identity: OwnerIdentity = serde_json::from_slice(&original)?;
+        identity.id = uuid::Uuid::new_v4();
+        std::fs::write(&lease, serde_json::to_vec(&identity)?)?;
+        assert!(matches!(
+            recover(directory.path(), workspace.path()),
+            Err(JournalError::Invalid { .. })
+        ));
+        std::fs::remove_file(&lease)?;
+        assert!(matches!(
+            recover(directory.path(), workspace.path()),
+            Err(JournalError::Io { .. })
+        ));
+        assert!(path.exists());
+        Ok(())
+    }
+
+    /// Validate ancestry and access restrictions before replacing a previously valid record.
+    #[test]
+    fn borrowed_ownership_rejects_upgrades_and_foreign_parents()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
+        let operation = journal.record.lock().unwrap().operation;
+        let original = std::fs::read(&journal.path)?;
+        let child = uuid::Uuid::new_v4();
+        assert!(
+            journal
+                .borrowed(vec![BorrowedOperation::new(
+                    child,
+                    operation,
+                    RepositoryAccess::Write
+                )])
+                .is_err()
+        );
+        assert!(
+            journal
+                .borrowed(vec![BorrowedOperation::new(
+                    child,
+                    uuid::Uuid::new_v4(),
+                    RepositoryAccess::Read
+                )])
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&journal.path)?, original);
+        journal.borrowed(vec![BorrowedOperation::new(
+            child,
+            operation,
+            RepositoryAccess::Read,
+        )])?;
+        let record = read_record(&journal.path, workspace.path())?;
+        assert_eq!(record.borrowers.len(), 1);
+        assert_eq!(record.borrowers[0].operation, child);
+        Ok(())
+    }
+}

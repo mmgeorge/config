@@ -1,7 +1,7 @@
 use crate::error::{Context, Result};
 pub use forge_plan::audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use forge_plan::calls::{CallKind, FunctionBehavior, FunctionBody};
-pub use forge_plan::design::{CapturedSourceChanged, PlanSourceDrift};
+pub use forge_plan::design::{SourceChangedError, PlanSourceDrift};
 pub use forge_plan::design::{DeclarationDesign, DeclarationFile, ParsedDeclarations};
 pub use forge_plan::design_artifact::{PlanArtifact, authored_text as design_artifact_text};
 pub use forge_plan::design_document::DesignWalkthroughComment;
@@ -23,22 +23,20 @@ pub use forge_plan::{
     PlanNavigationAnchor, PlanQuestion, PlanQuestionAnswer, PlanQuestionLedger, PlanQuestionOption,
     PlanQuestionResolution, PlanQuestionResolutionKind, PlanQuestionResponse, PlanQuestionSet,
     PlanQuestionWithdrawal, PlanReviewReferenceKind, PlanReviewTarget, PlanSection,
-    ReviewDiffExcerpt, SubmissionWarnings, VerificationReport, VerificationStatus, calls,
+    ReviewDiffExcerpt, SubmissionWarnings, VerificationReport, VerificationStatus,
     conformance, design, design_artifact, digest, document, references, resolution_deadline,
     test_selection,
 };
 pub use forge_plan::{PlanTestChange, PlanTestFile, PlanTestSelection, validate_plan_tests};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 pub use workspace_design::{validate_workspace_references, workspace_source};
 
 use forge_plan_review::review_annotation::AnnotationSession;
-pub(crate) use forge_plan_review::{design_review, review_cache, review_files, revision};
+pub(crate) use forge_plan_review::{design_review, review_cache, revision};
 pub(crate) use workspace_design::WorkspaceDesign;
 mod workspace_design;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use crate::session::{ApprovalMode, continuation::ContinuationBudget};
 
 pub(crate) mod analysis;
 pub use analysis::PlanCacheCounts;
@@ -46,7 +44,7 @@ mod artifact_recovery;
 pub(crate) use artifact_recovery::remove_unreachable_submitted_revision;
 mod authoring;
 pub(crate) mod capture_store;
-pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label};
+pub(crate) use authoring::PlanAuthoringScope;
 pub(crate) mod comparison;
 pub(crate) mod implementation_report;
 use crate::codec;
@@ -55,24 +53,21 @@ use implementation_report::ReportStore;
 mod entry;
 pub(crate) mod question_answer;
 pub(crate) use question_answer::{
-    PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionOwner,
+    SavedPlanAnswer, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionSource,
 };
-pub(crate) mod event;
 mod prompt;
 mod review_annotation;
-pub(crate) mod review_delivery;
+pub(crate) mod review_comments;
 pub(crate) use review_cache::PlanReviewRevision;
 mod review_feedback;
 pub(crate) use review_annotation::resolve_annotations;
 pub use review_annotation::{ReviewAnnotation, ReviewAnnotationAnchor};
-pub(crate) use review_feedback::render as render_review_feedback;
 pub(crate) use review_feedback::{
     prepare_annotations as prepare_review_annotations, prepare_body as prepare_review_body,
 };
-pub(crate) mod execution;
 pub(crate) mod review_document;
 pub(crate) mod review_source;
-pub use execution::{
+pub use forge_plan::{
     PlanExecutionLifecycleEvent, PlanExecutionLifecycleRecord, PlanExecutionRecord,
     PlanExecutionState,
 };
@@ -87,339 +82,12 @@ pub(crate) use prompt::{
 };
 
 pub use forge_plan::PlanState;
-/// Represents one durable plan and the exact digest under review.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanRecord {
-    pub id: String,
-    pub session_id: String,
-    pub request: String,
-    #[serde(default)]
-    pub title: String,
-    pub state: PlanState,
-    pub working_path: String,
-    #[serde(default)]
-    pub document_version: u64,
-    pub model_revision: u32,
-    #[serde(default)]
-    pub submitted_version: Option<u64>,
-    #[serde(default)]
-    pub accepted_revision: Option<u32>,
-    pub user_revision: u32,
-    #[serde(default)]
-    /// Retains ordered edits the user applied with the review tools to the current model
-    /// revision. Every prompt to the planner while they are pending reports them, and a later
-    /// model revision retires the ones a prompt delivered.
-    pub manual_changes: Vec<forge_provider_api::forge::PlanEdit>,
-    /// Saved review comments that no prompt delivered and whose lines a later model revision no
-    /// longer has. They stay pending, without a line, until a prompt to the planner carries them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unplaced_review_comments: Vec<String>,
-    pub review_digest: Option<String>,
-    pub accepted_digest: Option<String>,
-    #[serde(default)]
-    pub elicitation: Option<PlanElicitation>,
-    /// Retain revision-scoped review evidence without creating a separate approval lifecycle.
-    #[serde(default, alias = "acceptance")]
-    pub review: Option<PlanReview>,
-    #[serde(default)]
-    pub question_ledger: PlanQuestionLedger,
-    #[serde(default)]
-    pub generation: PlanGeneration,
-    #[serde(default)]
-    pub validation_warning: Vec<PlanViolation>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-/// Build a generating plan with no submitted revision or pending review changes.
-#[cfg(test)]
-pub(crate) fn fixture_plan(id: &str, request: &str) -> PlanRecord {
-    PlanRecord {
-        id: id.into(),
-        session_id: "session".into(),
-        request: request.into(),
-        title: String::new(),
-        state: PlanState::Generating,
-        working_path: "working.json".into(),
-        document_version: 0,
-        model_revision: 0,
-        submitted_version: None,
-        accepted_revision: None,
-        user_revision: 0,
-        manual_changes: Vec::new(),
-        unplaced_review_comments: Vec::new(),
-        review_digest: None,
-        accepted_digest: None,
-        elicitation: None,
-        review: None,
-        question_ledger: Default::default(),
-        generation: Default::default(),
-        validation_warning: Vec::new(),
-        created_at_ms: 1,
-        updated_at_ms: 1,
-    }
-}
-
-/// Append review edits to a plan's manual change list, keeping check selections as the net
-/// difference from the submitted revision.
-///
-/// Review tools send only the choices that change the visible selection, and both check
-/// selection and test coverage scope are binary, so an earlier entry for the same id records the
-/// submitted value's opposite. A later entry for that id with a different value therefore
-/// restores the submitted choice, and both entries leave the list.
-pub(crate) fn record_manual_changes(
-    changes: &mut Vec<forge_provider_api::forge::PlanEdit>,
-    edits: impl IntoIterator<Item = forge_provider_api::forge::PlanEdit>,
-) {
-    use forge_provider_api::forge::PlanEdit;
-    for edit in edits {
-        let earlier = changes.iter().position(|change| match (change, &edit) {
-            (PlanEdit::SetCheck { id: earlier, .. }, PlanEdit::SetCheck { id, .. })
-            | (PlanEdit::SetTestScope { id: earlier, .. }, PlanEdit::SetTestScope { id, .. }) => {
-                earlier == id
-            }
-            _ => false,
-        });
-        match earlier {
-            Some(index) if changes[index] == edit => {}
-            Some(index) => {
-                changes.remove(index);
-            }
-            None => changes.push(edit),
-        }
-    }
-}
-
-impl PlanRecord {
-    /// Get retained user-review questions only while this plan is awaiting review.
-    /// Answered questions remain available for reopening and an explicit execute/continue action.
-    pub fn review_questions(&self) -> Option<&PlanElicitation> {
-        if self.state != PlanState::AwaitingReview {
-            return None;
-        }
-        self.review
-            .as_ref()
-            .map(|review| &review.elicitation)
-            .filter(|questions| !questions.question_set.questions.is_empty())
-    }
-}
-
-/// Tracks session state-owned planning retries and canonical document progress.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanGeneration {
-    #[serde(flatten)]
-    pub budget: ContinuationBudget,
-    pub canonical_revision: u32,
-}
-
-impl PlanGeneration {
-    /// Count one completed response and allow continuation while its progress budget remains.
-    pub fn observe(&mut self, canonical_progress: bool) -> bool {
-        self.budget.observe(canonical_progress)
-    }
-
-    /// Reset the bounded continuation budget while retaining plan and question state.
-    pub fn reset(&mut self) {
-        self.budget.reset();
-    }
-
-    /// Start a new progress interval after the user resolves pending input.
-    pub fn reset_no_progress(&mut self) {
-        self.budget.reset_no_progress();
-    }
-}
-
 pub use forge_plan::PlanElicitation;
-
-/// Retain revision-scoped reviewer evidence and questions; presence is not a lifecycle state.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(from = "StoredPlanReview")]
-pub struct PlanReview {
-    pub review_digest: String,
-    /// Identify the approval question without interpreting opaque set or question identities.
-    approval_question_id: String,
-    /// Inline feedback captured with the approved source snapshot.
-    #[serde(default)]
-    pub annotations: Vec<PlanAnnotationInput>,
-    #[serde(default)]
-    /// Retains the reviewer's optional acceptance note without changing the reviewed design.
-    pub overall_comment: Option<String>,
-    #[serde(default)]
-    pub saved_source_digest: Option<String>,
-    pub approval_mode_list: Vec<ApprovalMode>,
-    /// Preserve execution configuration selected before review questions are answered.
-    #[serde(default)]
-    pub(crate) execution_request: Option<crate::session::tasks::command::ExecuteSelection>,
-    pub elicitation: PlanElicitation,
-}
-
-impl PlanReview {
-    /// Create review questions from the normalized execution approval modes.
-    pub fn new(review_digest: String, approval_mode_list: &[ApprovalMode]) -> Result<Self> {
-        crate::error::ensure!(
-            !approval_mode_list.is_empty(),
-            "the active provider exposes no execution mode"
-        );
-        let mut question_list = Vec::new();
-        let identity = uuid::Uuid::new_v4();
-        let approval_question_id = format!("review-execution-mode:{identity}");
-        if !approval_mode_list.is_empty() {
-            question_list.push(PlanQuestion {
-                id: approval_question_id.clone(),
-                header: "Tool approval".into(),
-                question: "How should execution handle tool approval?".into(),
-                options: approval_mode_list
-                    .iter()
-                    .copied()
-                    .map(|mode| PlanQuestionOption {
-                        recommended: false,
-                        label: approval_mode_option_label(mode).into(),
-                        description: approval_mode_option_description(mode).into(),
-                    })
-                    .collect(),
-                allow_freeform: false,
-            });
-        }
-        let question_set = PlanQuestionSet {
-            id: format!("plan-review:{identity}"),
-            questions: question_list,
-        }
-        .normalize_for(ElicitationPurpose::PlanReview)?;
-        let mut elicitation = PlanElicitation::new(question_set);
-        elicitation.require_review_confirmation();
-        Ok(Self {
-            review_digest,
-            approval_question_id,
-            annotations: Vec::new(),
-            overall_comment: None,
-            saved_source_digest: None,
-            approval_mode_list: approval_mode_list.to_vec(),
-            execution_request: None,
-            elicitation,
-        })
-    }
-
-    /// Resolve execution approval from the committed answers to this review question set.
-    pub fn approval_mode(&self) -> Result<ApprovalMode> {
-        if self.approval_mode_list.len() == 1 {
-            return Ok(self.approval_mode_list[0]);
-        }
-        match selected_option(&self.elicitation, &self.approval_question_id)? {
-            "ask" => Ok(ApprovalMode::Ask),
-            "deny" => Ok(ApprovalMode::Deny),
-            "allow" => Ok(ApprovalMode::Allow),
-            option => crate::error::bail!("unsupported execution access choice {option:?}"),
-        }
-    }
-}
-
-/// Decode legacy review evidence while preserving its question identities and committed answers.
-#[derive(Deserialize)]
-struct StoredPlanReview {
-    review_digest: String,
-    #[serde(default = "legacy_approval_question_id")]
-    approval_question_id: String,
-    #[serde(default)]
-    annotations: Vec<PlanAnnotationInput>,
-    #[serde(default)]
-    overall_comment: Option<String>,
-    #[serde(default)]
-    saved_source_digest: Option<String>,
-    approval_mode_list: Vec<ApprovalMode>,
-    #[serde(default)]
-    execution_request: Option<crate::session::tasks::command::ExecuteSelection>,
-    elicitation: PlanElicitation,
-}
-
-impl From<StoredPlanReview> for PlanReview {
-    /// Normalize legacy approval data into review evidence without granting execution authority.
-    fn from(stored: StoredPlanReview) -> Self {
-        let StoredPlanReview {
-            review_digest,
-            approval_question_id,
-            annotations,
-            overall_comment,
-            saved_source_digest,
-            approval_mode_list,
-            execution_request,
-            mut elicitation,
-        } = stored;
-        elicitation.require_review_confirmation();
-        Self {
-            review_digest,
-            approval_question_id,
-            annotations,
-            overall_comment,
-            saved_source_digest,
-            approval_mode_list,
-            execution_request,
-            elicitation,
-        }
-    }
-}
-
-/// Preserve the approval question identity used by existing stored review data.
-fn legacy_approval_question_id() -> String {
-    "acceptance-execution-mode".into()
-}
-
-fn selected_option<'a>(elicitation: &'a PlanElicitation, question_id: &str) -> Result<&'a str> {
-    let answer = elicitation
-        .answer
-        .iter()
-        .find(|answer| answer.question_id == question_id)
-        .with_context(|| format!("review question {question_id:?} has no answer"))?;
-    crate::error::ensure!(
-        answer.source == crate::session::ResolutionSource::User,
-        "review approval requires an explicit user decision"
-    );
-    match &answer.response {
-        PlanQuestionResponse::Selected { option, .. } => Ok(option),
-        PlanQuestionResponse::Other { .. } | PlanQuestionResponse::Skipped => {
-            crate::error::bail!("review question {question_id:?} requires a selected option")
-        }
-    }
-}
-
-const fn approval_mode_option_label(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "ask",
-        ApprovalMode::Deny => "deny",
-        ApprovalMode::Allow => "allow",
-    }
-}
-
-const fn approval_mode_option_description(mode: ApprovalMode) -> &'static str {
-    match mode {
-        ApprovalMode::Ask => "Apply saved rules and ask for remaining requests.",
-        ApprovalMode::Deny => "Reject requests that require approval.",
-        ApprovalMode::Allow => "Approve remaining requests once, preserving explicit denies.",
-    }
-}
-
-/// Describes one plan artifact for the Harness picker and winbar.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ArtifactSummary {
-    pub id: String,
-    pub title: String,
-    pub state: PlanState,
-    pub working_path: String,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-impl From<&PlanRecord> for ArtifactSummary {
-    fn from(plan: &PlanRecord) -> Self {
-        Self {
-            id: plan.id.clone(),
-            title: plan.title.clone(),
-            state: plan.state,
-            working_path: plan.working_path.clone(),
-            created_at_ms: plan.created_at_ms,
-            updated_at_ms: plan.updated_at_ms,
-        }
-    }
-}
+mod record;
+pub use record::{ArtifactSummary, PlanGeneration, PlanRecord, PlanReview};
+pub(crate) use record::record_manual_changes;
+#[cfg(test)]
+pub(crate) use record::fixture_plan;
 
 /// Selects enabled checks and removed test declarations in one plan edit.
 pub(crate) struct PlanCheckSelection<'selection> {
@@ -430,21 +98,21 @@ pub(crate) struct PlanCheckSelection<'selection> {
 }
 
 /// The working plan changed after it was captured for an update.
-pub struct WorkingDocumentChanged;
+pub struct WorkingDocumentChangedError;
 
-impl std::fmt::Display for WorkingDocumentChanged {
+impl std::fmt::Display for WorkingDocumentChangedError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("plan document changed before write")
     }
 }
 
-impl std::fmt::Debug for WorkingDocumentChanged {
+impl std::fmt::Debug for WorkingDocumentChangedError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("WorkingDocumentChanged")
+        formatter.write_str("WorkingDocumentChangedError")
     }
 }
 
-impl std::error::Error for WorkingDocumentChanged {}
+impl std::error::Error for WorkingDocumentChangedError {}
 
 /// Owns physical plan files and immutable revision history.
 pub struct PlanFileStore {
@@ -551,7 +219,7 @@ impl WorkingDocumentGuard<'_> {
             .read_working_document(session_id, &self.expected.plan_id)?
             != *self.expected
         {
-            return Err(WorkingDocumentChanged.into());
+            return Err(WorkingDocumentChangedError.into());
         }
         commit(&WorkingDocumentCommit {
             files: self.files,
@@ -716,7 +384,7 @@ impl PlanFileStore {
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         let current = self.read_working_document(session_id, plan_id)?;
         if &current != expected {
-            return Err(WorkingDocumentChanged.into());
+            return Err(WorkingDocumentChangedError.into());
         }
         self.write_working_document_locked(session_id, plan_id, document)
     }
@@ -785,7 +453,7 @@ impl PlanFileStore {
         )
     }
 
-    /// Freeze one submitted JSON revision together with its exact rendered projection.
+    /// Freeze one submitted JSON revision with its rendered Markdown and navigation.
     pub fn submit_document_revision(
         &self,
         session_id: &str,
@@ -822,7 +490,7 @@ impl PlanFileStore {
             current,
             PlanSubmissionSource::Document(Box::new(document)),
         )?;
-        self.commit_prepared_submission(prepared)
+        self.save_submission(prepared)
     }
 
     /// Prepare a review outside the mutation gates, reusing validation from sealed snapshots.
@@ -939,8 +607,8 @@ impl PlanFileStore {
         Ok(())
     }
 
-    /// Commit a prepared submission against the exact canonical baseline it validated.
-    pub(crate) fn commit_prepared_submission(
+    /// Save a submission only if the validated plan revision is still current.
+    pub(crate) fn save_submission(
         &self,
         prepared: PreparedPlanSubmission,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
@@ -1052,14 +720,14 @@ impl PlanFileStore {
         if let Some(expected) = expected
             && self.read_working_document(session_id, plan_id)? != *expected
         {
-            return Err(WorkingDocumentChanged.into());
+            return Err(WorkingDocumentChangedError.into());
         }
         if crate::history::state::database(&self.root).exists()
             && let Some(prior) =
-                crate::history::HistoryReader::current(&self.root)?.load_plan(plan_id)?
+                crate::history::ReadStore::current(&self.root)?.load_plan(plan_id)?
         {
             self.require_reconciled_artifacts(session_id, plan_id)?;
-            self.journal_revision_locked(
+            self.replace_revision_with_recovery(
                 &prior,
                 Some(revision),
                 &review.document,
@@ -1100,7 +768,7 @@ impl PlanFileStore {
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
-            return Err(WorkingDocumentChanged.into());
+            return Err(WorkingDocumentChangedError.into());
         }
         self.persist_review_draft_locked(session_id, revision)
     }
@@ -1122,21 +790,25 @@ impl PlanFileStore {
         }
         self.require_reconciled_artifacts(session_id, &revision.document.plan_id)?;
         if crate::history::state::database(&self.root).exists()
-            && let Some(prior) = crate::history::HistoryReader::current(&self.root)?
+            && let Some(prior) = crate::history::ReadStore::current(&self.root)?
                 .load_plan(&revision.document.plan_id)?
         {
-            self.journal_revision_locked(&prior, None, &revision.document, &revision.rendered)?;
+            self.replace_revision_with_recovery(
+                &prior,
+                None,
+                &revision.document,
+                &revision.rendered,
+            )?;
             return Ok(revision.into_parts());
         }
         let plan_directory = self.plan_dir(session_id, &revision.document.plan_id);
         for image in self.authoring_review_images(session_id, &revision.document)? {
-            let (path, _, target) = image.into_parts();
             write_bytes_atomically(
                 &authoring::checked_destination(
                     &self.authoring_directory(session_id, &revision.document.plan_id),
-                    &path,
+                    &image.path,
                 )?,
-                &target,
+                &image.target,
             )?;
         }
         let document = &revision.document;
@@ -1258,7 +930,7 @@ impl PlanFileStore {
             design_artifact::revert_authored(PlanArtifact::Tests, design);
         }
         design.check_preview =
-            crate::session::checks::preview_plan(&self.workspace, design).await?;
+            crate::session::checks::preview_plan(design).await?;
         design.check_preview_source = design.check_preview_fingerprint()?;
         document.version = document
             .version
@@ -1287,7 +959,7 @@ impl PlanFileStore {
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
-            return Err(WorkingDocumentChanged.into());
+            return Err(WorkingDocumentChangedError.into());
         }
         let path = self
             .plan_dir(session_id, &revision.document.plan_id)

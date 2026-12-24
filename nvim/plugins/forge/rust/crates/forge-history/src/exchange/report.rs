@@ -1,5 +1,5 @@
 //! Resolve report placement from the notice recorded for the owning exchange.
-use super::ExchangeOwner;
+use super::ExchangeKey;
 use crate::artifact::record::{ArtifactId, artifact_get, artifact_put};
 use crate::ensure;
 use crate::identity::row_id;
@@ -12,14 +12,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// Resolve the newest source placement visible in this exchange snapshot.
 pub fn visible(
     connection: &Connection,
-    owner: ExchangeOwner<'_>,
+    exchange_key: ExchangeKey<'_>,
 ) -> Result<Option<(i64, ExchangeNode)>> {
     let row: Option<(i64, String)> = connection
         .query_row(
             "SELECT display_at_ms, detail_json FROM notice
          WHERE session_id = ?1 AND exchange_id = ?2 AND kind = 15 AND retired_at_ms IS NULL
          ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-            params![owner.session_id, row_id(owner.exchange_id)?],
+            params![exchange_key.session_id, row_id(exchange_key.exchange_id)?],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -27,7 +27,7 @@ pub fn visible(
         Ok((
             position,
             ExchangeNode::ImplementationReport {
-                id: format!("{}:implementation-report", owner.exchange_id),
+                id: format!("{}:implementation-report", exchange_key.exchange_id),
                 reference: serde_json::from_str(&details)?,
                 report: None,
             },
@@ -79,7 +79,7 @@ pub fn record(
                     turn.state(),
                     forge_exchange::turn::TurnState::Finished {
                         outcome: forge_exchange::turn::TurnOutcome::Completed {
-                            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+                            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
                         }
                     }
                 )

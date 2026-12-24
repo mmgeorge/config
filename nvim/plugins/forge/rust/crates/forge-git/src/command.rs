@@ -39,7 +39,7 @@ pub type CommandProgressSink = Arc<dyn Fn(CommandProgress) -> Result<()> + Send 
 /// Collects a command from a blocking repository worker.
 ///
 /// The caller owns admission. Multithreaded Tokio callers release their worker while
-/// collecting; current-thread runtimes must dispatch through a blocking worker.
+/// collecting; current-thread runtimes must use a blocking worker.
 /// Cancellation, timeout, and stream failures terminate the group or job before releasing it.
 pub fn read_command(
     command: &mut Command,
@@ -119,7 +119,7 @@ pub fn progress_command(
     )
 }
 
-/// Retains a bounded diagnostic tail while draining both streams to completion.
+/// Retain a bounded diagnostic tail while draining both streams to EOF.
 pub fn diagnostic_command(
     command: &mut Command,
     limits: CommandLimits,

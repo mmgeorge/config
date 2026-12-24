@@ -4,7 +4,7 @@ local markdown = require("forge.markdown_position")
 ---@class ForgeRetainedViewport
 ---@field window integer
 ---@field top? {block: string, position: {row: integer, column: integer}}
----@field view table Native winsaveview state before the projection changes.
+---@field view table Native winsaveview state before the buffer layout changes.
 
 ---@param session table
 ---@param window integer
@@ -49,9 +49,9 @@ end
 ---@field gap? {block: string, id: string, remaining: integer}
 ---@field physical? boolean Keep the editor row when the block leaves its section.
 ---@field column integer Zero-based byte column.
----@field source_column? boolean Column is canonical and requires projection on restore.
----@field projection_offset? integer Physical offset within an attached annotation.
----@field source_row? integer Row in the canonical source before projection.
+---@field source_column? boolean Source column to map back to the buffer on restore.
+---@field annotation_row_offset? integer Physical offset within an attached annotation.
+---@field source_row? integer Row in the source before layout.
 ---@field column_offset? integer Virtual screen-column offset inside a character.
 ---@field source_anchor? {owner: string, before?: integer, after?: integer} Canonical source location when its display block disappears.
 ---@field markdown_anchor? ForgeMarkdownAnchor Authored Markdown position for a reflowed block.
@@ -63,7 +63,7 @@ end
 ---@return ForgeRetainedPosition
 local function capture_position(session, cursor, retained, viewport)
   local original_row = cursor[1] - 1
-  local source = session.source_projected and session.locate and session.locate(original_row, cursor[2]) or nil
+  local source = session.source_layout and session.locate and session.locate(original_row, cursor[2]) or nil
   local node = source and session.sequence.node[source.block] or session.sequence:locate(original_row)
   if node then
     local index, start = session.sequence:position(node.id)
@@ -81,10 +81,10 @@ local function capture_position(session, cursor, retained, viewport)
         end
       end
     end
-    local projection_offset = source and session.physical_row
+    local annotation_row_offset = source and session.physical_row
       and original_row - session.physical_row(canonical_row) or nil
     local gap
-    if not viewport and (projection_offset or 0) == 0 and node.entry.metadata.gaps then
+    if not viewport and (annotation_row_offset or 0) == 0 and node.entry.metadata.gaps then
       for _, control in ipairs(node.entry.metadata.gaps) do
         if control.row == offset and control.down then
           gap = { block = node.id, id = control.id, remaining = control.remaining }
@@ -95,7 +95,7 @@ local function capture_position(session, cursor, retained, viewport)
     if displaced or (not survives and session.retain_removed_position) then
       return { physical = true, row = 0, original_row = original_row, column = cursor[2], source_anchor = source_anchor, gap = gap }
     elseif not survives then
-      projection_offset = nil
+      annotation_row_offset = nil
       block, offset = nil, 0
       local ancestor_size
       for _, record in pairs(session.fold and session.fold.record or {}) do
@@ -127,11 +127,11 @@ local function capture_position(session, cursor, retained, viewport)
         end
       end
     end
-    -- Native values may have grown beyond the last projected source column.
+    -- Native values may have grown beyond the last displayed source column.
     local native_value = vim.iter(node.entry.metadata.editable_region or {}):any(function(region)
       return region.range.start.row == offset
     end)
-    local source_column = source ~= nil and projection_offset == 0 and not native_value
+    local source_column = source ~= nil and annotation_row_offset == 0 and not native_value
     return {
       block = block, row = offset, original_row = original_row,
       gap = gap,
@@ -140,9 +140,9 @@ local function capture_position(session, cursor, retained, viewport)
         source and source.position.column or cursor[2], viewport) or nil,
       column = source_column and source.position.column or cursor[2],
       source_column = source_column,
-      projection_offset = projection_offset,
-      source_row = block and session.projection and not session.project_source
-        and require("forge.node_projection").source_position(session, block, {row=offset,column=0}).row or nil,
+      annotation_row_offset = annotation_row_offset,
+      source_row = block and session.block_view and not session.refresh_source_view
+        and require("forge.block_view").source_position(session, block, {row=offset,column=0}).row or nil,
     }
   end
   return { row = 0, original_row = original_row, column = cursor[2] }
@@ -194,18 +194,18 @@ function M.capture(session, retained, cache)
   return result
 end
 
----Keep nested patch and card writers inside the same synchronous window commit.
+---Keep nested patch and card writers inside the same synchronous buffer update.
 ---@param session table
----@param commit fun(): table
+---@param apply fun(): table
 ---@param change? table Input to the view's position policy.
 ---@return table
-function M.transaction(session, commit, change)
-  if session.view_transaction or not session.position_policy then return commit() end
+function M.transaction(session, apply, change)
+  if session.view_transaction or not session.position_policy then return apply() end
   local cache = session.position_policy.prepare(session, change)
-  if not cache then return commit() end
+  if not cache then return apply() end
   local views = M.capture(session, function() return true end, cache)
   session.view_transaction = true
-  local ok, result = pcall(commit)
+  local ok, result = pcall(apply)
   session.view_transaction = nil
   if not ok then error(result, 0) end
   if result.kind == "Applied" and (result.edits ~= 0 or result.metadata_edits ~= 0) then
@@ -298,19 +298,19 @@ local function resolve_position(session, saved, allow_eol)
       mapped = markdown.resolve(node.entry.metadata.markdown_segment, saved.markdown_anchor, saved.row)
     end
     local offset = mapped and mapped.row or source_offset or saved.row
-    if not mapped and source_offset == nil and saved.source_row and session.next_projection_mapping then
-      offset = require("forge.node_projection").visible_position(session.next_projection_mapping, saved.block, saved.source_row) or 0
+    if not mapped and source_offset == nil and saved.source_row and session.pending_row_mapping then
+      offset = require("forge.block_view").visible_position(session.pending_row_mapping, saved.block, saved.source_row) or 0
     end
     row = start + math.min(offset, node.entry.row_count - 1)
   end
   local row_count = session.row_count
   local canonical_row = row
-  if session.source_projected and session.physical_row then
+  if session.source_layout and session.physical_row then
     row_count = vim.api.nvim_buf_line_count(session.buffer)
     if saved.physical and not node then
       row = math.min(row_count - 1, saved.original_row)
     else
-      row = math.min(row_count - 1, session.physical_row(row) + (saved.projection_offset or 0))
+      row = math.min(row_count - 1, session.physical_row(row) + (saved.annotation_row_offset or 0))
     end
   end
   local column = mapped and mapped.column or saved.column

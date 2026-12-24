@@ -1,13 +1,13 @@
-//! Keep the active command's typed stage and completion ownership together.
+//! Track the active session command and its next result.
 
 use super::command::{Command, ConfigurationChange, PermissionChange};
 use super::input_command::{AttachmentAvailability, InputCommandRun};
 use super::native_command::{NativeCommandEvent, NativeCommandRun};
-use super::queue::QueuedCommand;
+use super::command_queue::QueuedCommand;
 use super::rollback_run::{RollbackEvent, RollbackRun};
-use super::services::ExecutionServices;
+use super::services::SessionServices;
 use super::task_command::{TaskCommandEvent, TaskCommandRun};
-use super::transition::TurnStatus;
+use super::exchange_stop::TurnStatus;
 
 /// Own exactly one caller command while its asynchronous stages progress.
 pub(super) enum ActiveCommand {
@@ -17,7 +17,7 @@ pub(super) enum ActiveCommand {
     Task(Box<TaskCommandRun>),
     /// Input admission/editing has a finite preparation and commit boundary.
     Input(InputCommandRun),
-    /// Local configuration has a synchronous owner commit boundary.
+    /// The session applies local settings synchronously.
     Configuration(QueuedCommand),
     /// Execution permission changes retain collection, commit, and replacement handoff stages.
     NativeCommand(Box<NativeCommandRun>),
@@ -40,10 +40,10 @@ impl ActiveCommand {
             Self::Task(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => false,
         }
     }
-    /// Transfer owner decisions without exposing the transition's writable state.
+    /// Take the next Stop signal for the running turn.
     pub(super) fn take_collection_signal(
         &mut self,
-    ) -> Option<crate::session::state::ForegroundSignal> {
+    ) -> Option<crate::session::ForegroundSignal> {
         match self {
             Self::Task(run) => run.take_collection_signal(),
             Self::NativeCommand(run) => run.take_collection_signal(),
@@ -71,16 +71,16 @@ impl ActiveCommand {
     /// Install the domain stage after the command's active revision commits.
     pub(super) fn start(
         command: QueuedCommand,
-        services: &ExecutionServices,
+        services: &SessionServices,
         has_foreground: bool,
     ) -> Self {
-        match &command.record.request.command {
+        match &command.request.command {
             Command::Rollback(_) => Self::Rollback(Box::new(RollbackRun::start(command, services))),
             Command::Task(_) | Command::ContinueWorkflow(_) => {
                 Self::Task(Box::new(TaskCommandRun::start(command, services)))
             }
-            Command::Input(_) => {
-                Self::Input(InputCommandRun::start(command, services.input.workspace()))
+            Command::Input { .. } => {
+                Self::Input(InputCommandRun::start(command, services.observer.input.workspace()))
             }
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::SetCheckEditing { enabled },
@@ -106,11 +106,11 @@ impl ActiveCommand {
             Command::CancelExchange(request) if !request.steering.is_empty() => {
                 Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))
             }
-            Command::CancelExchange(_) => unreachable!("Stop commits directly in the owner"),
+            Command::CancelExchange(_) => unreachable!("the session handles Stop directly"),
         }
     }
 
-    /// Get the current command's resolver owner for idempotent observer attachment.
+    /// Get the command so duplicate requests can share its reply.
     pub(super) fn queued_mut(&mut self) -> &mut QueuedCommand {
         match self {
             Self::Rollback(run) => &mut run.command,
@@ -128,7 +128,7 @@ impl ActiveCommand {
     ) -> &mut QueuedCommand {
         if let Self::NativeCommand(run) = self {
             if let Some(input) = run.handoff_input.as_mut()
-                && input.command.record.request.id == *id
+                && input.command.request.id == *id
             {
                 return &mut input.command;
             }
@@ -138,13 +138,13 @@ impl ActiveCommand {
     }
 
     /// Apply confirmed dispatch to the task operation awaiting its exact handoff.
-    pub(super) fn observe_dispatch(
+    pub(super) fn confirm_input_send(
         &mut self,
         work: uuid::Uuid,
-        confirmation: &forge_provider_api::submission::DispatchConfirmation,
+        confirmation: &forge_provider_api::submission::SendConfirmation,
     ) {
         match self {
-            Self::Task(run) => run.observe_dispatch(work, confirmation),
+            Self::Task(run) => run.confirm_input_send(work, confirmation),
             Self::Rollback(_)
             | Self::Input(_)
             | Self::Configuration(_)
@@ -153,19 +153,19 @@ impl ActiveCommand {
     }
 
     /// Fail the dispatch wait if its foreground ends without confirmed transport handoff.
-    pub(super) fn dispatch_lost(&mut self, work: uuid::Uuid) {
+    pub(super) fn input_send_unconfirmed(&mut self, work: uuid::Uuid) {
         match self {
-            Self::Task(run) => run.dispatch_lost(work),
-            Self::NativeCommand(run) => run.dispatch_lost(work),
+            Self::Task(run) => run.input_send_unconfirmed(work),
+            Self::NativeCommand(run) => run.command_not_started(work),
             Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
     /// Fail the dispatch wait with the turn's own cause when it ended before its handoff began.
-    pub(super) fn dispatch_refused(&mut self, work: uuid::Uuid, cause: String) {
+    pub(super) fn input_send_refused(&mut self, work: uuid::Uuid, cause: String) {
         match self {
-            Self::Task(run) => run.dispatch_refused(work, cause),
-            Self::NativeCommand(run) => run.dispatch_lost(work),
+            Self::Task(run) => run.input_send_refused(work, cause),
+            Self::NativeCommand(run) => run.command_not_started(work),
             Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
         }
     }
@@ -175,12 +175,12 @@ impl ActiveCommand {
         &mut self,
         foreground: &TurnStatus,
         collection: &TurnStatus,
-        delivery: super::task_command::TaskDeliveryGate,
+        task_send: super::task_command::TaskSendGate,
         steering_active: bool,
     ) -> CommandEvent {
         match self {
             Self::Rollback(run) => CommandEvent::Rollback(run.next(collection.clone()).await),
-            Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), delivery).await),
+            Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), task_send).await),
             Self::Input(run) => CommandEvent::Input(run.next().await),
             Self::Configuration(_) => CommandEvent::Configuration,
             Self::NativeCommand(run) => {
@@ -208,10 +208,10 @@ pub(super) enum CommandEvent {
     Rollback(RollbackEvent),
     /// Task control has a correlated collection, commit, or input scheduling fact.
     Task(TaskCommandEvent),
-    /// A local configuration command is ready for its owner-controlled commit.
+    /// The session can apply the new settings.
     Configuration,
-    /// An internal policy transition has new identified evidence.
+    /// The provider command has a new result.
     NativeCommand(NativeCommandEvent),
-    /// Prepared input evidence must be revalidated before committing input state.
+    /// Recheck attachments before accepting the input.
     Input(AttachmentAvailability),
 }

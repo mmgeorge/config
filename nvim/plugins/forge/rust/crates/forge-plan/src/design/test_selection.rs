@@ -54,7 +54,7 @@ pub struct PlanTestCase {
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-/// Identifies one inventory entry independently of its rendered row or array index.
+/// Identifies a planned test by file and name.
 pub struct PlanTestSelection {
     pub file: String,
     pub name: String,
@@ -83,24 +83,21 @@ pub fn declaration_line(
 /// Remove exactly the reviewed entries, rejecting stale or ambiguous selections before mutation.
 pub fn remove(files: &mut Vec<PlanTestFile>, selected: &[PlanTestSelection]) -> Result<()> {
     ensure!(!selected.is_empty(), "select at least one planned test");
-    let selection: BTreeSet<_> = selected.iter().collect();
+    let selection: BTreeSet<_> = selected
+        .iter()
+        .map(|test| (test.file.as_str(), test.name.as_str()))
+        .collect();
     ensure!(selection.len() == selected.len(), "duplicate selected test");
-    for test in &selection {
+    for &(path, name) in &selection {
         ensure!(
-            files.iter().any(|file| file.file == test.file
-                && file.cases.iter().any(|case| case.name == test.name)),
-            "selected test no longer exists: {}: {}",
-            test.file,
-            test.name
+            files.iter().any(|file| file.file == path
+                && file.cases.iter().any(|case| case.name == name)),
+            "selected test no longer exists: {path}: {name}"
         );
     }
     for file in files.iter_mut() {
-        file.cases.retain(|case| {
-            !selection.contains(&PlanTestSelection {
-                file: file.file.clone(),
-                name: case.name.clone(),
-            })
-        });
+        let path = file.file.as_str();
+        file.cases.retain(|case| !selection.contains(&(path, case.name.as_str())));
     }
     files.retain(|file| !file.cases.is_empty());
     Ok(())
@@ -156,7 +153,7 @@ pub fn validate(files: &[PlanTestFile]) -> Result<()> {
     Ok(())
 }
 
-/// Projects the complete inventory for section reads and revision diffs.
+/// Format the planned tests for section reads and revision diffs.
 pub fn text(files: &[PlanTestFile]) -> String {
     if files.is_empty() {
         return "None planned".into();

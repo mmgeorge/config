@@ -30,16 +30,15 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::TurnSteer);
                     Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => {
-                                cleanup
-                                    .interrupt_exact(&cleanup_binding, &cleanup_scope)
-                                    .await
-                            }
+                        if needs_cleanup {
+                            cleanup
+                                .interrupt_exact(&cleanup_binding, &cleanup_scope)
+                                .await
+                        } else {
+                            Ok(())
                         }
                     })
                 },
@@ -61,7 +60,7 @@ impl MockProvider {
             .control
             .held_steer
             .lock_unpoisoned()
-            .contains(&session.owner)
+            .contains(&session.thread_id)
         {
             let active_turn = session
                 .active
@@ -78,7 +77,7 @@ impl MockProvider {
                     if !self.bindings.lock().await.contains_key(binding) {
                         return Err(failure(
                             ProviderOperation::TurnSteer,
-                            ProviderFailureKind::BindingClosed,
+                            ProviderErrorKind::BindingClosed,
                         ));
                     }
                     if *cancelled.borrow() || settled.borrow().is_some() {
@@ -112,22 +111,22 @@ impl MockProvider {
             }) {
                 return Err(failure(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             }
         }
-        let submission_id = request.delivery.submission_id().cloned();
-        let sending = if let Some(receipt) = request.delivery.receipt() {
+        let submission_id = request.source.submission_id().cloned();
+        let sending = if let Some(receipt) = request.source.receipt() {
             let attempt = receipt.attempt_id()?;
             if session
-                .receipts
+                .accepted_inputs
                 .lock()
                 .await
                 .contains_key(&(receipt.id().clone(), attempt.clone()))
             {
                 return Err(failure(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::HistoryConflict,
+                    ProviderErrorKind::HistoryConflict,
                 ));
             }
             let history = session
@@ -144,7 +143,7 @@ impl MockProvider {
                 )
                 .into_bytes(),
             )
-            .map_err(|_| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?;
+            .map_err(|_| failure(ProviderOperation::TurnSteer, ProviderErrorKind::Protocol))?;
             receipt.clone().record_sending(Some(token)).await?;
             Some((receipt.clone(), attempt))
         } else {
@@ -171,19 +170,19 @@ impl MockProvider {
                 .ok_or_else(|| {
                     failure(
                         ProviderOperation::TurnSteer,
-                        ProviderFailureKind::WrongInvocation,
+                        ProviderErrorKind::WrongInvocation,
                     )
                 })?;
             let MockInputPhase::Receiving(pending) = &mut invocation.phase else {
                 return Err(failure(
                     ProviderOperation::TurnSteer,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 ));
             };
-            if let Err(error) = operation.dispatch(ProviderOperation::TurnSteer) {
+            if let Err(error) = operation.start(ProviderOperation::TurnSteer) {
                 drop(active);
-                return Err(match request.delivery.receipt() {
-                    Some(receipt) => reject_before_dispatch(receipt, error).await,
+                return Err(match request.source.receipt() {
+                    Some(receipt) => reject_before_send(receipt, error).await,
                     None => error,
                 });
             }
@@ -210,9 +209,9 @@ impl MockProvider {
                 )
                 .into_bytes(),
             )
-            .map_err(|_| failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol))?;
+            .map_err(|_| failure(ProviderOperation::TurnSteer, ProviderErrorKind::Protocol))?;
             session
-                .receipts
+                .accepted_inputs
                 .lock()
                 .await
                 .insert((receipt.id().clone(), attempt), history);

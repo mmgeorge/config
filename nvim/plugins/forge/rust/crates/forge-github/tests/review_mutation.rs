@@ -18,7 +18,7 @@ use forge_github::{
     recovery::{
         ConfirmedComment, RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind,
     },
-    remote::{GithubRemote, RemoteFailure},
+    remote::{GithubRemote, RemoteError},
     review_mutation::{
         GithubReviewWriteRemote, RecoveryResolution, ReviewMutation, ReviewMutationOutcome,
         ReviewMutationRequest,
@@ -52,7 +52,7 @@ impl GithubRemote for Remote {
     fn read_actor(
         &self,
         _: GithubRepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Result<RemoteActor, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteActor, RemoteError>> + Send + '_>> {
         Box::pin(async move {
             Ok(RemoteActor {
                 login: "viewer".into(),
@@ -64,7 +64,7 @@ impl GithubRemote for Remote {
         &self,
         _: PullRequestTarget,
         _: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
         unreachable!()
     }
     fn mutate_pull_request(
@@ -77,19 +77,19 @@ impl GithubRemote for Remote {
     fn read_repository_users(
         &self,
         _: GithubRepositoryId,
-    ) -> Pin<Box<dyn Future<Output = Result<RepositoryUsers, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RepositoryUsers, RemoteError>> + Send + '_>> {
         unreachable!()
     }
     fn read_issues(
         &self,
         _: IssuePageRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteError>> + Send + '_>> {
         unreachable!()
     }
     fn read_issue_detail(
         &self,
         _: IssueDetailRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>> {
         unreachable!()
     }
 }
@@ -99,7 +99,7 @@ impl GithubNotificationRemote for Remote {
         &self,
         _: GithubRepositoryId,
         number: std::num::NonZeroU64,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>> {
         assert_eq!(number.get(), 7);
         Box::pin(async { Ok(42) })
     }
@@ -107,7 +107,7 @@ impl GithubNotificationRemote for Remote {
     fn notification_page(
         &self,
         _: NotificationReadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>> {
         unreachable!()
     }
 }
@@ -116,7 +116,7 @@ impl GithubReviewWriteRemote for Remote {
     fn plan_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
         Box::pin(async move {
             if let ReviewMutation::ReviewerChange { add, remove } = request.mutation {
                 Ok(vec![
@@ -143,13 +143,13 @@ impl GithubReviewWriteRemote for Remote {
         &self,
         _: ReviewMutationRequest,
         id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteError>> + Send + '_>> {
         Box::pin(async move { Ok(ReviewReceipt::review(id, None, None)) })
     }
     fn validate_review_write(
         &self,
         request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
         Box::pin(async move {
             assert!(matches!(
                 self.store
@@ -175,7 +175,7 @@ impl GithubReviewWriteRemote for Remote {
                 assert_eq!(request.resource.number, 9_007_199_254_740_993);
                 assert_eq!(request.mutation, captured);
                 if self.uncertain {
-                    return ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                    return ReviewMutationOutcome::OutcomeUnknown(RemoteError {
                         source: None,
                         kind: RemoteFailureKind::Transport,
                         message: "unknown notification response".into(),
@@ -205,7 +205,7 @@ impl GithubReviewWriteRemote for Remote {
                     ));
                 }
             } else if matches!(captured, ReviewMutation::HeaderEdit { .. }) {
-                return ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                return ReviewMutationOutcome::OutcomeUnknown(RemoteError {
                     source: None,
                     kind: RemoteFailureKind::Transport,
                     message: "lost header reply".into(),
@@ -224,7 +224,7 @@ impl GithubReviewWriteRemote for Remote {
                 );
             }
             if self.uncertain && ((!grouped && !milestone) || call == 1) {
-                ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                ReviewMutationOutcome::OutcomeUnknown(RemoteError {
                     source: None,
                     kind: RemoteFailureKind::Transport,
                     message: "connection lost".into(),
@@ -318,7 +318,7 @@ async fn notification_uncertainty_blocks_a_second_action_on_the_same_thread() ->
     Ok(())
 }
 
-fn observed_header() -> HeaderValues {
+fn remote_header() -> HeaderValues {
     HeaderValues {
         title: "Fix documentation".into(),
         body: String::new(),
@@ -339,15 +339,15 @@ fn header_preserves_remote_members_and_quotes_literal_label_delimiters() -> Resu
         r#""docs, examples", "say ""yes""", bug, Bug"#,
     )?;
     edit.set("assignees", "@ann, @ben", "@BEN @cy")?;
-    let observed = observed_header();
+    let remote_fields = remote_header();
     let mut expected = HeaderEdit::pull_request("PR_node");
     expected.set(
         "labels",
-        &observed.labels,
+        &remote_fields.labels,
         r#""docs, examples", remote, "say ""yes""", bug"#,
     )?;
-    expected.set("assignees", &observed.assignees, "ben, dee, cy")?;
-    assert_eq!(edit.pending(&observed)?, expected);
+    expected.set("assignees", &remote_fields.assignees, "ben, dee, cy")?;
+    assert_eq!(edit.pending(&remote_fields)?, expected);
     Ok(())
 }
 
@@ -357,7 +357,7 @@ fn retargeting_a_pr_requires_the_captured_base_even_for_a_valid_rename() -> Resu
     edit.set("title", "Fix documentation", "Fix manual")?;
     edit.set("base", "release", "develop")?;
     assert!(
-        edit.pending(&observed_header())
+        edit.pending(&remote_header())
             .unwrap_err()
             .to_string()
             .contains("Base")
@@ -384,7 +384,7 @@ async fn unknown_header_recovers_exact_intent_without_resending_concurrent_chang
     let ReviewMutation::HeaderEdit { edit } = journal.capture.submitted.mutation else {
         panic!("lost header")
     };
-    assert!(edit.pending(&observed_header())?.is_empty());
+    assert!(edit.pending(&remote_header())?.is_empty());
     assert!(
         service
             .review_mutation(remote.clone(), capture)

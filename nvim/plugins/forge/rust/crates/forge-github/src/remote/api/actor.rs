@@ -1,12 +1,12 @@
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::model::GithubRepositoryId;
-use crate::remote::{RemoteActor, RemoteFailure, RemoteFailureKind};
+use crate::remote::{RemoteActor, RemoteError, RemoteFailureKind};
 
 impl GithubClient {
     pub(super) async fn read_actor_at(
         &self,
         repository: GithubRepositoryId,
-    ) -> Result<RemoteActor, RemoteFailure> {
+    ) -> Result<RemoteActor, RemoteError> {
         remote_result(
             self.send(ApiRequest::get(repository.hostname(), "user"), |response| {
                 let actor: RemoteActor = response.into_json()?;
@@ -15,7 +15,7 @@ impl GithubClient {
                     || actor.node_id.is_empty()
                     || actor.node_id.len() > 256
                 {
-                    return Err(RemoteFailure {
+                    return Err(RemoteError {
                         source: None,
                         kind: RemoteFailureKind::InvalidResponse,
                         message: "authenticated actor identity is invalid".into(),

@@ -207,7 +207,35 @@ fn mock_models() -> GetSettings {
 }
 
 #[tokio::test]
-async fn repeated_settings_reads_reuse_the_workspace_discovery_owner() -> Result<()> {
+async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    forge_test::checks::empty_config(&root)?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let mut request = initialize(&root)?;
+    request.provider.kind = forge_test::provider::catalog().select("antigravity")?;
+    request.model = "mock-model".into();
+    let opened = host.open_session(1, request).await?;
+    let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
+        .decode_result()?
+        .context("Antigravity failed to open")?;
+    let id = snapshot.session.id.as_str();
+    client
+        .rpc(Some(id), ConfigureSession::default().effort("high")?)
+        .await?;
+    assert!(
+        client
+            .rpc(Some(id), ConfigureSession::default().effort("xhigh")?)
+            .await
+            .is_err()
+    );
+    let state = client.state(id).await?;
+    assert_eq!(state.session.effort, "high");
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn repeated_settings_reads_reuse_workspace_discovery() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut starts = providers.session_controls();
     let root = tempfile::tempdir()?;

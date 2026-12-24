@@ -94,7 +94,7 @@ fn definition_list() -> ControlToolDefinition {
 fn detail() -> ControlToolDefinition {
     ControlToolDefinition {
         name: DETAIL,
-        description: "Inspect structured results and raw output held by the live check owner. Supply run_id from check_run, \
+        description: "Inspect a check's structured results and captured output. Supply run_id from check_run, \
                 optional stream (combined by default, stdout, or stderr), and optional cursor, for example \
                 {run_id:\"run-123\",stream:\"stderr\"}. Get exact executable/argv, working directory, resolved \
                 inputs, exit status, timing, reuse provenance, and a log page. Use results:true for paged test \
@@ -139,7 +139,7 @@ fn run() -> ControlToolDefinition {
                 reviewed in Ask mode. Forge rejects unsupported scopes without widening. \
                 Repeating the same workspace, check, operation and selector in this session cancels \
                 the queued or running original. Returns run_id and, on replacement, superseded_run_id. \
-                Harness delivers check_result after collection. Reserved for the main agent. \
+                Harness sends check_result after the check finishes and its processes are collected. Reserved for the main agent. \
                 Children must not call check_run because child check execution is unsupported.",
         input_schema: schemars::schema_for!(forge_checks::request::RunToolRequest),
     }
@@ -150,12 +150,11 @@ fn status() -> ControlToolDefinition {
     ControlToolDefinition {
         name: STATUS,
         description: "Inspect or wait for a run identified by check_run or check_list when status is explicitly needed, \
-                recovering delivery, or confirming cancellation. Normal completion arrives as a check_result message; \
-                do not poll routinely. Supply run_id and optional wait_ms \
-                from 0 to 60000, default 0, for example {run_id:\"run-123\",wait_ms:60000}. Waiting ends on \
-                completion or the original deadline without cancelling execution. Get compact state, exit code, \
+                recovering a missing result, or confirming cancellation. Harness sends check_result when the check finishes. \
+                Do not poll routinely. Supply run_id and optional wait_ms \
+                from 0 to 60000, default 0, for example {run_id:\"run-123\",wait_ms:60000}. Waiting ends when the check finishes or the requested wait expires without cancelling execution. Get compact state, exit code, \
                 progress, elapsed time, latest nonempty output line, failure reason, and executed/reused counts, \
-                without logs or configuration snapshots. Use check_detail after completion for exact invocation \
+                without logs or configuration snapshots. Use check_detail after the check finishes for exact invocation \
                 and full paginated logs, or check_cancel to request cancellation.",
         input_schema: strict_object_input_schema(
             vec![

@@ -18,7 +18,7 @@ pub struct VisibleDemand {
 
 #[derive(Clone, Debug)]
 struct DocumentView {
-    admission: u64,
+    opened_order: u64,
     profile: WidthProfile,
     demand: Option<VisibleDemand>,
 }
@@ -26,11 +26,11 @@ struct DocumentView {
 #[derive(Clone, Default)]
 pub struct DocumentViews {
     view: BTreeMap<ViewId, DocumentView>,
-    owner: Option<ViewId>,
-    next_admission: u64,
+    width_view: Option<ViewId>,
+    next_view_order: u64,
 }
 
-/// One validated membership or width change under the document's layout owner.
+/// One validated membership or width change under the document's width-setting view.
 pub struct DocumentViewChange {
     id: ViewId,
     profile: Option<WidthProfile>,
@@ -46,9 +46,9 @@ impl DocumentViews {
         id.validate()?;
         profile.validate()?;
         if !self.view.contains_key(&id) {
-            self.next_admission
+            self.next_view_order
                 .checked_add(1)
-                .ok_or(ContractError("view admission identity exhausted"))?;
+                .ok_or(ContractError("view order exhausted"))?;
         }
         Ok(DocumentViewChange {
             id,
@@ -56,7 +56,7 @@ impl DocumentViews {
         })
     }
 
-    /// Prepare a close without removing the current width owner.
+    /// Prepare a close without removing the current width-setting view.
     pub fn prepare_close(&self, id: &ViewId) -> DocumentViewChange {
         DocumentViewChange {
             id: id.clone(),
@@ -64,37 +64,37 @@ impl DocumentViews {
         }
     }
 
-    /// Borrow the width that would own the layout after this change.
+    /// Borrow the width the document would use after this change.
     pub fn profile_after<'view>(
         &'view self,
         change: &'view DocumentViewChange,
     ) -> Option<&'view WidthProfile> {
         match &change.profile {
-            Some(profile) if self.owner.as_ref().is_none_or(|owner| owner == &change.id) => {
+            Some(profile) if self.width_view.as_ref().is_none_or(|view| view == &change.id) => {
                 Some(profile)
             }
-            None if self.owner.as_ref() == Some(&change.id) => self
+            None if self.width_view.as_ref() == Some(&change.id) => self
                 .view
                 .iter()
                 .filter(|(id, _)| *id != &change.id)
-                .min_by_key(|(_, entry)| entry.admission)
+                .min_by_key(|(_, entry)| entry.opened_order)
                 .map(|(_, entry)| &entry.profile),
             Some(_) | None => self.profile(),
         }
     }
 
-    /// Check whether the change affects width ownership or the width owner's profile.
+    /// Check whether the change requires updating the document layout.
     pub fn changes_profile(&self, change: &DocumentViewChange) -> bool {
         match &change.profile {
-            Some(profile) if self.owner.as_ref().is_none_or(|owner| owner == &change.id) => {
+            Some(profile) if self.width_view.as_ref().is_none_or(|view| view == &change.id) => {
                 self.profile() != Some(profile)
             }
             Some(_) => false,
-            None => self.owner.as_ref() == Some(&change.id),
+            None => self.width_view.as_ref() == Some(&change.id),
         }
     }
 
-    /// Apply the change after layout preparation while still holding layout ownership.
+    /// Apply the change after updating the document layout.
     pub fn apply(&mut self, change: DocumentViewChange) -> Result<(), ContractError> {
         if let Some(profile) = change.profile {
             self.open(change.id, profile)?;
@@ -106,24 +106,24 @@ impl DocumentViews {
 
     pub fn open(&mut self, id: ViewId, profile: WidthProfile) -> Result<bool, ContractError> {
         id.validate()?;
-        profile.validate()?;
         if self.view.contains_key(&id) {
             return self.resize(&id, profile);
         }
-        let admission = self.next_admission;
-        self.next_admission = admission
+        profile.validate()?;
+        let opened_order = self.next_view_order;
+        self.next_view_order = opened_order
             .checked_add(1)
-            .ok_or(ContractError("view admission identity exhausted"))?;
+            .ok_or(ContractError("view order exhausted"))?;
         self.view.insert(
             id.clone(),
             DocumentView {
-                admission,
+                opened_order,
                 profile,
                 demand: None,
             },
         );
-        if self.owner.is_none() {
-            self.owner = Some(id);
+        if self.width_view.is_none() {
+            self.width_view = Some(id);
             return Ok(true);
         }
         Ok(false)
@@ -137,24 +137,24 @@ impl DocumentViews {
             .ok_or(ContractError("unknown document view"))?;
         let changed = view.profile != profile;
         view.profile = profile;
-        Ok(changed && self.owner.as_ref() == Some(id))
+        Ok(changed && self.width_view.as_ref() == Some(id))
     }
 
     pub fn close(&mut self, id: &ViewId) -> bool {
         self.view.remove(id);
-        if self.owner.as_ref() != Some(id) {
+        if self.width_view.as_ref() != Some(id) {
             return false;
         }
-        self.owner = self
+        self.width_view = self
             .view
             .iter()
-            .min_by_key(|(_, view)| view.admission)
+            .min_by_key(|(_, view)| view.opened_order)
             .map(|(id, _)| id.clone());
         true
     }
 
     pub fn profile(&self) -> Option<&WidthProfile> {
-        self.owner
+        self.width_view
             .as_ref()
             .and_then(|id| self.view.get(id))
             .map(|view| &view.profile)

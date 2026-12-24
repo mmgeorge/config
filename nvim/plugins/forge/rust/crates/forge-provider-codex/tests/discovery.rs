@@ -4,7 +4,7 @@
 use forge_provider_api::{
     OperationCancellation, OperationContext, OperationId, ProviderError, ProviderLaunch,
     catalog::{QueryContext, WorkspaceContext},
-    error::RuntimeLaunchFailure,
+    error::RuntimeLaunchError,
 };
 use forge_provider_codex::REGISTRATION;
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +44,7 @@ async fn catalog_launch_permission_denied_retains_cause() {
         error.outcome(),
         ProviderError::RuntimeLaunch {
             runtime,
-            failure: RuntimeLaunchFailure::PermissionDenied,
+            failure: RuntimeLaunchError::PermissionDenied,
             ..
         } if runtime == &program
     ));

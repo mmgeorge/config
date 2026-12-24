@@ -3,7 +3,7 @@ use forge_permissions::directory::DirectoryGrant;
 use forge_protocol::timeout::InputDeadline;
 use forge_provider_api::permissions::PermissionTarget;
 use forge_provider_api::{
-    ItemId, OperationId, ProviderFailure, SanitizedMessage, ThreadId, TurnId,
+    ItemId, OperationId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId,
 };
 use forge_shell::shell::{CommandHighlight, CommandShell};
 use serde::{Deserialize, Serialize};
@@ -22,12 +22,13 @@ pub struct ApprovalCommand {
     pub highlight_list: Vec<CommandHighlight>,
 }
 
-/// Distinguish managed conversation controls from independently observed native work.
+/// Distinguish session-controlled actions from provider-managed actions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ApprovalExecutionKind {
+pub enum ApprovalSource {
     Managed,
-    NativeObserved,
+    #[serde(rename = "native_observed")]
+    Provider,
 }
 
 /// Identify one host approval request independently of its native RPC.
@@ -110,7 +111,7 @@ approval_identity!(
     "Identify one concrete offered permission choice."
 );
 
-/// Identify the exact owner addressed by a permission request.
+/// Identify the item, turn, thread or operation affected by a permission request.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalScope {
     /// Authorize one identified item.
@@ -124,7 +125,7 @@ pub enum ApprovalScope {
         thread_id: ThreadId,
         turn_id: TurnId,
     },
-    /// Authorize conversation-level preparation.
+    /// Authorize an action for the entire thread.
     Thread { thread_id: ThreadId },
     /// Authorize one conversation operation.
     Operation {
@@ -207,7 +208,7 @@ pub enum ApprovalCancellationReason {
     TurnInterrupted,
     ThreadClosed,
     RequesterGone,
-    PersistenceFailed(ProviderFailure),
+    PersistenceFailed(ProviderOperationError),
 }
 /// Record a concrete validated saved rule.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -364,7 +365,7 @@ pub struct PermissionApprovalCancellation {
     pub reason: ApprovalCancellationReason,
     pub cancelled_at_ms: i64,
 }
-/// Announce a successfully persisted grant with its original ownership.
+/// Announce a successfully persisted grant under its original permission scope.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DirectoryAccessGrant {
     pub request_id: ApprovalRequestId,
@@ -381,7 +382,7 @@ pub enum PermissionApprovalEvent {
 }
 
 impl PermissionApprovalEvent {
-    /// Get the coordinator identity shared by a request and its terminal decision.
+    /// Get the ID shared by a request and its final decision.
     pub fn request_id(&self) -> &ApprovalRequestId {
         match self {
             Self::Requested(request) => &request.request_id,

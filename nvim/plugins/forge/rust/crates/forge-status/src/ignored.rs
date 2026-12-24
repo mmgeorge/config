@@ -116,7 +116,7 @@ pub(crate) fn update(
         .truncate(false)
         .open(lock_path)?;
     lock.try_lock()
-        .context("another owner is updating Forge ignored paths")?;
+        .context("Forge ignored-path update lock is held")?;
     let mut current = read(&destination, &key)?;
     for path in selected {
         ensure!(

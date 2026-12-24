@@ -114,9 +114,9 @@ async fn corrupt_body_source_remains_a_visible_terminal_failure() {
         )
         .await
         .unwrap();
-    let owner = service.get(&snapshot.document).unwrap();
+    let document_handle = service.get(&snapshot.document).unwrap();
     let (repository, object) = {
-        let document = owner.lock().await;
+        let document = document_handle.lock().await;
         let record = &document.file.values().next().unwrap().record;
         let forge_git::snapshot::PathState::Tracked { index, .. } = &record.state else {
             panic!("fixture source must be tracked");

@@ -1,11 +1,10 @@
 //! Retain host-issued provider operation identity and explicit interruption authority.
-use crate::session::provider::ScopeOwner;
+use crate::session::provider::ThreadScope;
 
 pub(crate) use forge_provider_bindings::operation::{OperationControl, OperationRegistry};
 use std::future::Future;
 
 use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
-use std::sync::Arc;
 
 /// Register an operation before awaiting its native result.
 #[tracing::instrument(
@@ -13,7 +12,7 @@ use std::sync::Arc;
     skip_all,
     fields(
         operation_id = context.id().as_str(),
-        session_id = scope.owner().session_id().as_str(),
+        session_id = scope.thread().session_id().as_str(),
         binding_id = binding.as_ref().map(|binding| binding.as_str()),
         thread_id = scope.thread_id().as_str(),
         turn_id = scope.invocation().map(|scope| scope.turn_id.as_str()),
@@ -21,7 +20,7 @@ use std::sync::Arc;
     )
 )]
 pub(crate) async fn observe<T>(
-    core: &Arc<OperationRegistry>,
+    core: &OperationRegistry,
     operation: ProviderOperation,
     context: &OperationContext,
     scope: forge_provider_api::EventScope,

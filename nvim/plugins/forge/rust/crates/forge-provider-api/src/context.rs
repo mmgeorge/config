@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Report the native context window: tokens in use, total capacity, and the fixed native
-/// overhead inside that capacity that a conversation can never reclaim.
+/// overhead inside that capacity that a thread can never reclaim.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ContextUsage {
     pub used: u64,
@@ -67,8 +67,9 @@ pub struct ContextCategory {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextSection {
-    /// Authored messages, model responses, and tool activity in conversation history.
-    Conversation,
+    /// Authored messages, model responses, and tool activity in thread history.
+    #[serde(rename = "conversation")]
+    ThreadMessages,
     /// System prompt, custom instructions, and other known system contributions.
     System,
     /// Base system prompt inside the System section.

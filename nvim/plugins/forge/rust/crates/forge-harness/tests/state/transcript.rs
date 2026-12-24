@@ -1,3 +1,10 @@
+mod checks;
+mod document;
+mod entries;
+mod review;
+mod status;
+mod steering;
+
 use std::collections::HashMap;
 
 use forge_buffer::width::WidthProfile;
@@ -7,8 +14,8 @@ use forge_exchange::{
 };
 use forge_harness::error::Result;
 use forge_harness::session::Exchange;
-use forge_harness::session::presentation::projection::{ProjectedEntry, ProjectionSource, project};
-use forge_harness::session::updates::TimelineEntry;
+use forge_transcript::render::{RenderedEntry, EntrySource, render};
+use forge_harness::session::timeline::TimelineEntry;
 
 /// Keep live output behind each tool's expansion across updates and reflow.
 #[test]
@@ -17,7 +24,7 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
     for agent in ["primary", "child"] {
         let (mut exchange, address) = live_commands(agent)?;
         let mut display =
-            forge_harness::session::presentation::identity::DisplayRegistry::default();
+            forge_transcript::identity::DisplayRegistry::default();
         let mut expansion = HashMap::new();
         for columns in [80, 24] {
             let width = WidthProfile {
@@ -25,8 +32,8 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
                 ..Default::default()
             };
             let mut render = |expansion: &HashMap<String, bool>| {
-                project(
-                    ProjectionSource::Exchange(&exchange),
+                render(
+                    EntrySource::standalone(&exchange),
                     &width,
                     2,
                     false,
@@ -67,8 +74,8 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
             },
         );
         exchange.observe_event(&update, 3)?;
-        let collapsed = project(
-            ProjectionSource::Exchange(&exchange),
+        let collapsed = render(
+            EntrySource::standalone(&exchange),
             &WidthProfile::default(),
             3,
             false,
@@ -85,8 +92,8 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
     Ok(())
 }
 
-fn transcript_text(projected: &ProjectedEntry) -> String {
-    projected
+fn transcript_text(rendered: &RenderedEntry) -> String {
+    rendered
         .entry
         .block
         .iter()
@@ -95,7 +102,7 @@ fn transcript_text(projected: &ProjectedEntry) -> String {
         .join("\n")
 }
 
-fn collapsed_tools(collapsed: ProjectedEntry) -> Result<(String, String)> {
+fn collapsed_tools(collapsed: RenderedEntry) -> Result<(String, String)> {
     use forge_buffer::node::{NodeDisplay, NodeKind};
     let nodes = || {
         collapsed
@@ -121,7 +128,7 @@ fn collapsed_tools(collapsed: ProjectedEntry) -> Result<(String, String)> {
         .find(|node| node.kind == NodeKind::ToolGroup)
         .unwrap();
     assert_eq!(group_node.display, NodeDisplay::Heading);
-    let visible = forge_harness::session::presentation::sections::preview(collapsed.entry)?;
+    let visible = forge_transcript::sections::preview(collapsed.entry)?;
     assert!(
         !visible
             .block
@@ -195,8 +202,8 @@ fn denied_file_change_counts_as_denied_in_its_edits_group() -> Result<()> {
     let updates = test_support::tool_updates(&start, ToolStatus::Denied, None, Default::default());
     test_support::tool(&mut exchange, &address, "change", start, updates, 1)?;
     exchange.rebuild_tool_counter();
-    let projected = project_exchange_at(&exchange, 6_000)?;
-    let rows = projected
+    let rendered = render_exchange_at(&exchange, 6_000)?;
+    let rows = rendered
         .entry
         .block
         .iter()
@@ -255,10 +262,10 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
             item_id: forge_provider_api::ItemId::new((outcomes.len() - 1).to_string())?,
             title: format!("Run {}", outcomes.len() - 1),
             timeout_ms: 600_000,
-            observed_at_ms: 0,
+            timed_out_at_ms: 0,
         });
-    let projected = project_exchange_at(&exchange, 2)?;
-    let markers = projected
+    let rendered = render_exchange_at(&exchange, 2)?;
+    let markers = rendered
         .entry
         .block
         .iter()
@@ -301,8 +308,8 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
                 )?),
             },
         )),
-        forge_provider_api::ItemEvent::Completed(forge_provider_api::ItemCompletion::UserMessage(
-            forge_provider_api::MessageCompletion {
+        forge_provider_api::ItemEvent::Completed(forge_provider_api::FinishedItem::UserMessage(
+            forge_provider_api::MessageSnapshot {
                 text: "What is this repo?".to_owned().into(),
                 outcome: forge_provider_api::MessageOutcome::Completed,
             },
@@ -311,8 +318,8 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
         exchange.observe_event(&test_support::item_event(&address, "native-echo", event), 1)?;
     }
     assert_eq!(exchange.turn[0].messages().len(), 1);
-    let projected = project_exchange_at(&exchange, 2)?;
-    let text = transcript_text(&projected);
+    let rendered = render_exchange_at(&exchange, 2)?;
+    let text = transcript_text(&rendered);
     assert_eq!(text.matches("What is this repo?").count(), 1, "{text}");
     Ok(())
 }
@@ -337,7 +344,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
         ),
         1,
     )?;
-    assert!(!transcript_text(&project_exchange_at(&exchange, 3)?).contains("Anchored before"));
+    assert!(!transcript_text(&render_exchange_at(&exchange, 3)?).contains("Anchored before"));
     exchange.append_acknowledged_input(
         &address.scope,
         Some("confirmed".into()),
@@ -346,7 +353,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
         "Anchored before acknowledgement".into(),
         3,
     )?;
-    let live = project_exchange_at(&exchange, 3)?;
+    let live = render_exchange_at(&exchange, 3)?;
     let confirmed = live
         .entry
         .block
@@ -359,7 +366,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
     );
 
     exchange.finish(forge_harness::session::ExchangeOutcome::Interrupted, 4)?;
-    let text = transcript_text(&project_exchange_at(&exchange, 4)?);
+    let text = transcript_text(&render_exchange_at(&exchange, 4)?);
     assert_eq!(
         text.lines()
             .filter(|row| *row == "● Anchored before acknowledgement")
@@ -393,8 +400,8 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             text,
             3,
         )?;
-        let projected = project_exchange_at(&exchange, 4)?;
-        let top = projected
+        let rendered = render_exchange_at(&exchange, 4)?;
+        let top = rendered
             .entry
             .block
             .iter()
@@ -409,7 +416,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             .collect::<Vec<_>>()
             .join("\n");
         if role == AgentMessageRole::Commentary {
-            let owner = projected
+            let parent = rendered
                 .entry
                 .block
                 .iter()
@@ -417,7 +424,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
                 .and_then(|block| block.metadata.node.as_ref())
                 .unwrap();
             for label in ["Loaded 2 instructions", "Explain update"] {
-                let row = projected
+                let row = rendered
                     .entry
                     .block
                     .iter()
@@ -425,7 +432,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
                     .unwrap();
                 assert_eq!(
                     row.metadata.node.as_ref().unwrap().parent.as_ref(),
-                    Some(&owner.id)
+                    Some(&parent.id)
                 );
                 assert_eq!(row.metadata.layout.as_ref().unwrap().indent, 4);
             }
@@ -438,7 +445,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             );
             assert!(!top.contains("Explain update"), "{top}");
             assert_eq!(
-                transcript_text(&projected)
+                transcript_text(&rendered)
                     .matches("Explain update")
                     .count(),
                 1
@@ -478,8 +485,8 @@ fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
     let updates =
         test_support::tool_updates(&start, ToolStatus::Succeeded, None, Default::default());
     test_support::tool(&mut exchange, &address, "read", start, updates, 3)?;
-    let projected = project_exchange_at(&exchange, 4)?;
-    let mut nodes = projected
+    let rendered = render_exchange_at(&exchange, 4)?;
+    let mut nodes = rendered
         .entry
         .block
         .iter()
@@ -507,7 +514,7 @@ fn consumed_steering_uses_prompt_styling() -> Result<()> {
         "Use a short title".into(),
         3,
     )?;
-    let consumed = project_exchange_at(&exchange, 3)?;
+    let consumed = render_exchange_at(&exchange, 3)?;
     let text = transcript_text(&consumed);
     assert!(text.contains("Use a short title"));
     assert!(!text.contains("Steering: Use a short title"));
@@ -548,10 +555,10 @@ fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Resul
         2,
     )?;
     assert!(
-        !transcript_text(&project_exchange_at(&exchange, 3)?).contains("Prefer the short form")
+        !transcript_text(&render_exchange_at(&exchange, 3)?).contains("Prefer the short form")
     );
     exchange.finish(forge_harness::session::ExchangeOutcome::Interrupted, 4)?;
-    let settled = project_exchange_at(&exchange, 4)?;
+    let settled = render_exchange_at(&exchange, 4)?;
     assert_eq!(
         transcript_text(&settled)
             .matches("● Prefer the short form")
@@ -622,7 +629,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
     test_support::tool(&mut exchange, &address, "read", start, updates, 2)?;
     let thought_display =
         |exchange: &Exchange| -> forge_harness::error::Result<forge_buffer::node::NodeDisplay> {
-            project_exchange_at(exchange, 3)?
+            render_exchange_at(exchange, 3)?
                 .entry
                 .block
                 .iter()
@@ -655,14 +662,14 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
 fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
     let title = "Add one Vitest case to tests/tax.test.ts that checks taxCompute with a zero                      amount, then call check_run with apply set to true for the format check";
     use forge_exchange::task::{TaskId, TaskKind, TaskOutcome, TaskOutcomeState, TaskStart};
-    use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelineOwner};
+    use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
     let event = |id: &str, detail| TimelineEntry::SessionEvent {
         id: id.into(),
         created_at_ms: 1,
         event: SessionEventRecord {
             id: id.into(),
             session_id: "session".into(),
-            owner: TimelineOwner::session("session"),
+            placement: TimelinePlacement::session("session"),
             created_at_ms: 1,
             detail,
         },
@@ -705,7 +712,7 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
             },
         ),
     ] {
-        exchange.append_projected_plan_event(
+        exchange.append_plan_event(
             forge_plan::ExchangePlanEvent {
                 id: id.into(),
                 node_count: exchange.source_node_count(),
@@ -718,7 +725,7 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
     let execution = TimelineEntry::Exchange {
         id: exchange.id.clone(),
         created_at_ms: exchange.created_at_ms,
-        exchange: Box::new(exchange),
+        exchange: exchange.into(),
         agent_summaries: Vec::new(),
     };
     for (entry, ids) in [
@@ -726,7 +733,7 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
         (&cleared, &[][..]),
         (&execution, &["complete", "failed"][..]),
     ] {
-        let projected = project(
+        let rendered = render(
             entry,
             &WidthProfile::default(),
             6_000,
@@ -735,7 +742,7 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
             &HashMap::new(),
             &mut Default::default(),
         )?;
-        let blocks = &projected.entry.block;
+        let blocks = &rendered.entry.block;
         let titles = if ids.is_empty() {
             vec![&blocks[0]]
         } else {
@@ -781,8 +788,8 @@ fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
     exchange.start_turn(address, 0)?;
     exchange.pause_for_restart(1)?;
     let rows = |exchange: &Exchange| -> forge_harness::error::Result<Vec<String>> {
-        let projected = project_exchange_at(exchange, 2)?;
-        Ok(projected
+        let rendered = render_exchange_at(exchange, 2)?;
+        Ok(rendered
             .entry
             .block
             .iter()
@@ -810,15 +817,27 @@ fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
     Ok(())
 }
 
-/// Project an exchange with the same default fold choices as a newly opened document.
-fn project_exchange_at(exchange: &Exchange, now_ms: i64) -> Result<ProjectedEntry> {
-    project(
-        ProjectionSource::Exchange(exchange),
+/// Render an exchange with the default folds used by a newly opened document.
+fn render_exchange_at(exchange: &Exchange, now_ms: i64) -> Result<RenderedEntry> {
+    Ok(render(
+        EntrySource::standalone(exchange),
         &WidthProfile::default(),
         now_ms,
         false,
         &HashMap::new(),
         &HashMap::new(),
         &mut Default::default(),
-    )
+    )?)
+}
+
+fn render_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Result<RenderedEntry> {
+    Ok(render(
+        entry,
+        width,
+        now_ms,
+        false,
+        &HashMap::new(),
+        &HashMap::new(),
+        &mut forge_transcript::identity::DisplayRegistry::default(),
+    )?)
 }

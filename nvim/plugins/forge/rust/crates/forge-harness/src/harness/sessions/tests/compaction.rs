@@ -22,8 +22,8 @@ fn a_compaction_heads_the_stopped_turn_until_it_restarts() -> Result<()> {
     // The session status says the stopped turn waits for the compaction, which tells the editor
     // a turn still owns the work.
     assert_eq!(
-        crate::session::state_machine::SessionPhase::resolve_status(None, Some(&exchange)),
-        crate::session::state_machine::SessionPhase::Compacting {
+        crate::session::phase::SessionPhase::resolve(None, Some(&exchange)),
+        crate::session::phase::SessionPhase::Compacting {
             started_at_ms: 1_000,
             turn_waiting: true,
         }
@@ -69,25 +69,25 @@ impl crate::clock::Clock for ManualClock {
 /// running turn's, with no host event between one second and the next.
 ///
 /// The heading once read `Compacting 0s` for the whole compaction while the status row counted
-/// up: a fresh projection gave the right figure, but the per-second refresh skipped every
+/// up: a fresh document render gave the right figure, but the per-second refresh skipped every
 /// exchange without a running execution clock, and a compaction stops that clock.
 fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Result<()> {
     let clock = std::sync::Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(1_000)));
-    let mut presentation = crate::session::presentation::session::SessionPresentation::with_clock(
+    let mut timeline = crate::session::timeline::SessionTimeline::with_clock(
         "session".into(),
         clock.clone(),
     );
     let heading_id = format!("{}:summary", exchange.id);
-    presentation.initialize_with_status(
-        vec![crate::session::updates::TimelineEntry::Exchange {
+    timeline.initialize_with_status(
+        vec![crate::session::timeline::TimelineEntry::Exchange {
             id: exchange.id.clone(),
             created_at_ms: exchange.created_at_ms,
             exchange: exchange.into(),
             agent_summaries: Default::default(),
         }],
-        Some(crate::session::updates::StatusState {
+        Some(crate::session::timeline::StatusState {
             id: "session:status".into(),
-            status: crate::session::state_machine::SessionPhase::Compacting {
+            status: crate::session::phase::SessionPhase::Compacting {
                 started_at_ms: 1_000,
                 turn_waiting: true,
             },
@@ -97,13 +97,12 @@ fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Res
         }),
     )?;
     let document = forge_buffer::identity::DocumentId("compaction-heading".into());
-    let opened = presentation.open(
+    let opened = timeline.open(
         document.clone(),
         forge_buffer::identity::ViewId("compaction-view".into()),
         forge_buffer::width::WidthProfile::default(),
     )?;
-    let replica = opened.transcript;
-    let heading_block = replica
+    let heading_block = opened.transcript
         .block
         .iter()
         .find(|block| block.id.0 == heading_id)
@@ -124,7 +123,7 @@ fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Res
     assert_eq!(opened.activity_due_in_ms, None);
     for now_ms in [2_000, 3_000, 6_500] {
         clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
-        let synced = presentation.sync(&document, replica.revision)?;
+        let synced = timeline.sync(&document, opened.transcript.revision)?;
         assert!(synced.snapshot.is_none());
         assert!(synced.patch.is_empty());
         assert!(synced.status.is_none());
@@ -140,7 +139,7 @@ fn root_compaction(
 ) -> crate::session::provider::Compaction {
     crate::session::provider::Compaction {
         id: "compaction".into(),
-        thread_id: crate::session::provider::ThreadOwner::root("session")
+        thread_id: crate::session::provider::ThreadIdentity::root("session")
             .thread_id()
             .to_string(),
         state,
@@ -154,16 +153,16 @@ fn root_compaction(
 
 /// Render the exchange's rows other than its compaction rows as they read at `now_ms`.
 fn heading_at(exchange: &crate::session::Exchange, now_ms: i64) -> Result<String> {
-    let projected = crate::session::presentation::projection::project(
-        crate::session::presentation::projection::ProjectionSource::Exchange(exchange),
+    let rendered = forge_transcript::render::render(
+        forge_transcript::render::EntrySource::standalone(exchange),
         &forge_buffer::width::WidthProfile::default(),
         now_ms,
         false,
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
-        &mut crate::session::presentation::identity::DisplayRegistry::default(),
+        &mut forge_transcript::identity::DisplayRegistry::default(),
     )?;
-    Ok(projected
+    Ok(rendered
         .entry
         .block
         .iter()
@@ -179,10 +178,10 @@ fn heading_at(exchange: &crate::session::Exchange, now_ms: i64) -> Result<String
 /// Render one exchange with every fold open, as a reader expanding the transcript sees it.
 pub(super) fn expanded_text(exchange: &crate::session::Exchange) -> Result<String> {
     let mut expansion = std::collections::HashMap::new();
-    let mut display = crate::session::presentation::identity::DisplayRegistry::default();
+    let mut display = forge_transcript::identity::DisplayRegistry::default();
     loop {
-        let projected = crate::session::presentation::projection::project(
-            crate::session::presentation::projection::ProjectionSource::Exchange(exchange),
+        let rendered = forge_transcript::render::render(
+            forge_transcript::render::EntrySource::standalone(exchange),
             &forge_buffer::width::WidthProfile::default(),
             exchange.created_at_ms,
             false,
@@ -190,7 +189,7 @@ pub(super) fn expanded_text(exchange: &crate::session::Exchange) -> Result<Strin
             &std::collections::HashMap::new(),
             &mut display,
         )?;
-        let folded = projected
+        let folded = rendered
             .entry
             .block
             .iter()
@@ -200,7 +199,7 @@ pub(super) fn expanded_text(exchange: &crate::session::Exchange) -> Result<Strin
             .filter(|id| !expansion.contains_key(id))
             .collect::<Vec<_>>();
         if folded.is_empty() {
-            return Ok(projected
+            return Ok(rendered
                 .entry
                 .block
                 .iter()

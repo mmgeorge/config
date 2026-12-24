@@ -32,7 +32,7 @@ use crate::runtime::CodexRuntime;
 use crate::transport::rpc::NativeRpc;
 use async_trait::async_trait;
 use forge_provider_api::catalog::{McpQuery, QueryContext};
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::provider::Provider;
 use forge_provider_api::session::{
     BindingId, InputAcceptance, PromptRequest, SessionRequest, SteeringAcceptance, SteeringRequest,
@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
-/// Own Codex app-server conversations, execution correlation, and native cleanup.
+/// Own Codex app-server threads, execution correlation, and native cleanup.
 #[derive(Clone)]
 pub struct CodexProvider {
     command: Vec<String>,
@@ -62,7 +62,7 @@ pub struct CodexProvider {
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,
     pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
-    records: Arc<crate::operation::Records>,
+    records: Arc<forge_provider_runtime::operations::Operations>,
 }
 
 /// Create an adapter for a caller-owned Codex app-server on IPv4 loopback.
@@ -88,7 +88,7 @@ impl CodexProvider {
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
-                ProviderFailureKind::Rejected,
+                ProviderErrorKind::Rejected,
             ));
         }
         let runtime = CodexRuntime::new(command.clone(), resources.model_catalog())
@@ -96,7 +96,7 @@ impl CodexProvider {
         Ok(Self::from_runtime(command, runtime))
     }
 
-    /// Retain the runtime used for discovery and subsequent conversations.
+    /// Retain the runtime used for discovery and subsequent threads.
     fn from_runtime(command: Vec<String>, runtime: CodexRuntime) -> Self {
         Self {
             runtime: Arc::new(runtime),
@@ -113,7 +113,7 @@ impl CodexProvider {
             pending: Arc::new(Mutex::new(HashMap::new())),
             fork_targets: Arc::new(Mutex::new(HashMap::new())),
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
-            records: Arc::new(crate::operation::Records::new()),
+            records: Arc::new(forge_provider_runtime::operations::Operations::new()),
         }
     }
 }
@@ -131,7 +131,7 @@ impl Provider for CodexProvider {
                 if session.is_fenced() {
                     return Err(failure(
                         ProviderOperation::Inspect,
-                        ProviderFailureKind::BindingClosed,
+                        ProviderErrorKind::BindingClosed,
                     ));
                 }
                 native_agents = session.native_agents.load(Ordering::Acquire);
@@ -400,10 +400,9 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         request: PromptRequest,
     ) -> Result<InputAcceptance, ProviderError> {
-        request.validate_turn_identity()?;
         let pending = self
             .pending_inputs
-            .register(binding, &request.scope, context.id());
+            .register_prompt(binding, &context, &request)?;
         let native =
             crate::operation::NativeContext::new(context.clone(), ProviderOperation::TurnStart);
         let payload = (binding.clone(), request.identity());
@@ -577,15 +576,7 @@ impl Provider for CodexProvider {
         &self,
         operations: forge_provider_api::provider::TemporaryGenerationOperations,
     ) -> Result<(), ProviderError> {
-        let records = &self.records;
-        operations
-            .release(
-                &records.open,
-                &records.models,
-                &records.submit,
-                &records.close,
-            )
-            .await?;
+        self.records.release_utility(&operations).await?;
         if let Some(binding) = operations.binding {
             self.closed_bindings.lock().await.remove(&binding);
         }
@@ -666,13 +657,13 @@ impl Provider for CodexProvider {
                 if session.is_fenced() {
                     return Err(failure(
                         ProviderOperation::Inspect,
-                        ProviderFailureKind::SessionMissing,
+                        ProviderErrorKind::SessionMissing,
                     ));
                 }
                 (session.workspace.clone(), Some(session))
             }
         };
-        let read_failure = || failure(ProviderOperation::Inspect, ProviderFailureKind::Rejected);
+        let read_failure = || failure(ProviderOperation::Inspect, ProviderErrorKind::Rejected);
         let interactive = binding
             .as_ref()
             .is_some_and(|session| session.native_agents.load(Ordering::Acquire));
@@ -685,7 +676,7 @@ impl Provider for CodexProvider {
             if session.is_fenced() || session.native_agents.load(Ordering::Acquire) != interactive {
                 return Err(failure(
                     ProviderOperation::Inspect,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 ));
             }
             for (role, scope) in &mut roles {
@@ -837,7 +828,7 @@ mod tests {
     use super::history::{LoggedItem, LoggedTurn, retractable_turn};
     use super::input::native_input_id;
     use crate::error::connection_failure;
-    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+    use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 
     /// Keep a non-launch I/O failure distinct from an executable lookup failure.
     #[test]
@@ -849,7 +840,7 @@ mod tests {
         assert!(matches!(
             error,
             ProviderError::Failure { failure, .. }
-                if failure.kind() == ProviderFailureKind::Transport
+                if failure.kind() == ProviderErrorKind::Transport
         ));
     }
 
@@ -862,14 +853,14 @@ mod tests {
                 "invocation",
             ),
             submission_id: "submission".try_into().unwrap(),
-            attempt_id: forge_provider_api::DeliveryAttemptId::new("attempt").unwrap(),
+            attempt_id: forge_provider_api::SendAttemptId::new("attempt").unwrap(),
             boundary: forge_provider_api::CheckpointId::new("cancelled").unwrap(),
             authorization: forge_provider_api::RetractionAuthorization::OutputFreeCancellation,
         };
         let client_id = native_input_id(&request.submission_id, &request.attempt_id);
         let other_id = native_input_id(
             &request.submission_id,
-            &forge_provider_api::DeliveryAttemptId::new("different").unwrap(),
+            &forge_provider_api::SendAttemptId::new("different").unwrap(),
         );
         let message = |id: &str| LoggedItem {
             r#type: Some("userMessage".into()),

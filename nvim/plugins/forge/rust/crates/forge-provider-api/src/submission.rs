@@ -2,24 +2,17 @@ use crate::ProviderError;
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// Identify the admitted input handed to native transport.
+/// Identify the input attempt written to the native transport.
+/// The provider can still reject the input after this point.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DispatchTarget {
-    /// Correlate the handoff with the owning logical input.
-    Input(crate::SubmissionId),
-}
-
-/// Identify a confirmed transport handoff, independently of native acceptance.
-/// A confirmation is valid only for this binding, invocation, and dispatch target.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DispatchConfirmation {
+pub struct SendConfirmation {
     binding: crate::BindingId,
     scope: crate::InvocationScope,
-    target: DispatchTarget,
-    attempt: crate::DeliveryAttemptId,
+    submission: crate::SubmissionId,
+    attempt: crate::SendAttemptId,
 }
 
-impl DispatchConfirmation {
+impl SendConfirmation {
     /// Get the live binding whose adapter owns cancellation and collection.
     pub fn binding(&self) -> &crate::BindingId {
         &self.binding
@@ -30,160 +23,118 @@ impl DispatchConfirmation {
         &self.scope
     }
 
-    /// Get the immutable host-issued delivery attempt installed for this handoff.
-    pub fn attempt_id(&self) -> &crate::DeliveryAttemptId {
+    /// Get the immutable host-issued send attempt installed for this handoff.
+    pub fn attempt_id(&self) -> &crate::SendAttemptId {
         &self.attempt
     }
 
-    /// Get the typed handoff target without implying acceptance or inspecting opaque authorization.
-    pub fn target(&self) -> &DispatchTarget {
-        &self.target
+    /// Get the input ID assigned before the send began.
+    pub fn submission_id(&self) -> &crate::SubmissionId {
+        &self.submission
     }
 }
 
-/// Observe one attempt before its live binding is known, without taking native ownership.
-/// Clones share the attempt; a retry must create a fresh tracker.
+/// Track one native send across thread startup, cancellation and retries.
+/// Clones share one attempt. Each retry creates a new tracker.
 #[derive(Clone, Debug)]
-pub struct DispatchTracker {
-    identity: Arc<()>,
-    progress: tokio::sync::watch::Sender<DispatchProgress>,
+pub struct SendTracker {
+    progress: tokio::sync::watch::Sender<SendProgress>,
 }
 
-impl DispatchTracker {
+impl SendTracker {
     /// Get an observer that can attach before binding preparation or after confirmation.
-    pub fn observer(&self) -> DispatchObserver {
-        DispatchObserver {
+    pub fn observer(&self) -> SendObserver {
+        SendObserver {
             progress: self.progress.subscribe(),
         }
     }
 
-    /// Bind a tracked send exactly once after installing its configuration and callbacks.
+    /// Bind the input once, after installing its configuration and callbacks.
     pub fn track_input(
         &self,
         binding: crate::BindingId,
         scope: crate::InvocationScope,
         submission: crate::SubmissionId,
-        attempt: crate::DeliveryAttemptId,
-    ) -> Result<DispatchReporter, DispatchBindingError> {
-        self.track(binding, scope, DispatchTarget::Input(submission), attempt)
-    }
-
-    /// Mark an ended send observation as uncertain while preserving an already-confirmed handoff.
-    /// This neither cancels work nor proves non-delivery and never authorizes replay.
-    pub fn finish_observation(&self) {
-        self.progress.send_if_modified(|state| match state {
-            DispatchProgress::Preparing | DispatchProgress::Tracked(_) => {
-                *state = DispatchProgress::Lost;
-                true
+        attempt: crate::SendAttemptId,
+    ) -> Result<SendReporter, SendBindingError> {
+        let installed = self.progress.send_if_modified(|state| {
+            if !matches!(state, SendProgress::Preparing) {
+                return false;
             }
-            DispatchProgress::Confirmed(_) | DispatchProgress::Lost => false,
-        });
-    }
-
-    /// Retain observation cleanup in the actual native worker, independently of result waiters.
-    pub fn observe_worker(&self) -> DispatchWorkerGuard {
-        DispatchWorkerGuard {
-            tracker: self.clone(),
-        }
-    }
-
-    /// Install exact target identity atomically; a second binding cannot replace this attempt.
-    fn track(
-        &self,
-        binding: crate::BindingId,
-        scope: crate::InvocationScope,
-        target: DispatchTarget,
-        attempt: crate::DeliveryAttemptId,
-    ) -> Result<DispatchReporter, DispatchBindingError> {
-        let confirmation = DispatchConfirmation {
-            binding,
-            scope,
-            target,
-            attempt,
-        };
-        let installed = self.progress.send_if_modified(|state| match state {
-            DispatchProgress::Preparing => {
-                *state = DispatchProgress::Tracked(confirmation.clone());
-                true
-            }
-            DispatchProgress::Tracked(_)
-            | DispatchProgress::Confirmed(_)
-            | DispatchProgress::Lost => false,
+            *state = SendProgress::Bound;
+            true
         });
         if !installed {
-            return Err(DispatchBindingError);
+            return Err(SendBindingError);
         }
-        Ok(DispatchReporter {
-            identity: self.identity.clone(),
-            confirmation,
+        Ok(SendReporter {
+            confirmation: Arc::new(SendConfirmation { binding, scope, submission, attempt }),
             progress: self.progress.clone(),
         })
     }
+
+    /// Mark an unfinished send as uncertain when its worker exits.
+    pub fn observe_worker(&self) -> SendWorkerGuard {
+        SendWorkerGuard {
+            tracker: self.clone(),
+        }
+    }
 }
 
-impl Default for DispatchTracker {
-    /// Create one unbound handoff attempt; it contains no native or persisted acceptance evidence.
+impl Default for SendTracker {
     fn default() -> Self {
         Self {
-            identity: Arc::new(()),
-            progress: tokio::sync::watch::channel(DispatchProgress::Preparing).0,
+            progress: tokio::sync::watch::channel(SendProgress::Preparing).0,
         }
     }
 }
 
-/// End observation when its retained native worker exits, without owning cancellation.
-/// Dropping an ordinary observer never drops this guard or changes the attempt.
+/// Preserve a confirmed send if the worker exits during cancellation.
 #[must_use = "retain this guard for the native worker's lifetime"]
-pub struct DispatchWorkerGuard {
-    tracker: DispatchTracker,
+pub struct SendWorkerGuard {
+    tracker: SendTracker,
 }
 
-impl Drop for DispatchWorkerGuard {
-    /// Preserve confirmed dispatch and classify an unfinished worker observation as lost.
+impl Drop for SendWorkerGuard {
     fn drop(&mut self) {
-        self.tracker.finish_observation();
+        self.tracker.progress.send_if_modified(|state| match state {
+            SendProgress::Preparing | SendProgress::Bound => {
+                *state = SendProgress::Lost;
+                true
+            }
+            SendProgress::Confirmed(_) | SendProgress::Lost => false,
+        });
     }
 }
 
-/// Publish tracked handoff only after cancellation/collection ownership is installed.
-/// Clones retain one immutable target; they cannot confirm another attempt.
+/// Let the adapter confirm the send once it can cancel and collect the attempt.
 #[derive(Clone, Debug)]
-pub struct DispatchReporter {
-    identity: Arc<()>,
-    confirmation: DispatchConfirmation,
-    progress: tokio::sync::watch::Sender<DispatchProgress>,
+pub struct SendReporter {
+    confirmation: Arc<SendConfirmation>,
+    progress: tokio::sync::watch::Sender<SendProgress>,
 }
 
-impl PartialEq for DispatchReporter {
-    /// Compare immutable handoff identity and the exact tracker channel, never its mutable progress.
+impl PartialEq for SendReporter {
     fn eq(&self, other: &Self) -> bool {
-        self.confirmation == other.confirmation && Arc::ptr_eq(&self.identity, &other.identity)
+        Arc::ptr_eq(&self.confirmation, &other.confirmation)
     }
 }
-impl Eq for DispatchReporter {}
+impl Eq for SendReporter {}
 
-/// Preserve handoff identity for replay metadata without keeping a progress sender alive.
+/// Identify the same attempt on replay without keeping the sender or payload alive.
 #[derive(Clone)]
-pub(crate) struct DispatchIdentity {
-    confirmation: DispatchConfirmation,
-    identity: std::sync::Weak<()>,
-}
-impl PartialEq for DispatchIdentity {
-    /// Compare immutable target and tracker allocation identity after observers have been released.
+pub(crate) struct SendIdentity(std::sync::Weak<SendConfirmation>);
+
+impl PartialEq for SendIdentity {
     fn eq(&self, other: &Self) -> bool {
-        self.confirmation == other.confirmation
-            && std::sync::Weak::ptr_eq(&self.identity, &other.identity)
+        self.0.ptr_eq(&other.0)
     }
 }
-impl Eq for DispatchIdentity {}
+impl Eq for SendIdentity {}
 
-impl DispatchReporter {
-    /// Snapshot exact immutable correlation without prolonging handoff observation lifetime.
-    pub(crate) fn identity(&self) -> DispatchIdentity {
-        DispatchIdentity {
-            confirmation: self.confirmation.clone(),
-            identity: Arc::downgrade(&self.identity),
-        }
+impl SendReporter {
+    pub(crate) fn identity(&self) -> SendIdentity {
+        SendIdentity(Arc::downgrade(&self.confirmation))
     }
 
     /// Create a bound input handoff channel for an adapter request.
@@ -191,28 +142,24 @@ impl DispatchReporter {
         binding: crate::BindingId,
         scope: crate::InvocationScope,
         submission: crate::SubmissionId,
-        attempt: crate::DeliveryAttemptId,
-    ) -> (Self, DispatchObserver) {
-        let tracker = DispatchTracker::default();
+        attempt: crate::SendAttemptId,
+    ) -> (Self, SendObserver) {
+        let tracker = SendTracker::default();
         let observer = tracker.observer();
         let reporter = tracker
             .track_input(binding, scope, submission, attempt)
-            .expect("a fresh dispatch tracker has no prior binding");
+            .expect("a fresh send tracker has no prior binding");
         (reporter, observer)
     }
 
-    /// Confirm installed tracked handoff; repeated confirmation is idempotent.
-    /// A late confirmation cannot revive a lost observation or manufacture native acceptance.
+    /// Confirm a bound send once. Late replies cannot revive a lost attempt.
     pub fn confirm(&self) {
-        self.progress.send_if_modified(|state| match state {
-            DispatchProgress::Tracked(confirmation) if *confirmation == self.confirmation => {
-                *state = DispatchProgress::Confirmed(self.confirmation.clone());
-                true
+        self.progress.send_if_modified(|state| {
+            if !matches!(state, SendProgress::Bound) {
+                return false;
             }
-            DispatchProgress::Preparing
-            | DispatchProgress::Tracked(_)
-            | DispatchProgress::Confirmed(_)
-            | DispatchProgress::Lost => false,
+            *state = SendProgress::Confirmed(Arc::clone(&self.confirmation));
+            true
         });
     }
 
@@ -222,96 +169,79 @@ impl DispatchReporter {
         binding: &crate::BindingId,
         scope: &crate::InvocationScope,
         submission: &crate::SubmissionId,
-        attempt: &crate::DeliveryAttemptId,
+        attempt: &crate::SendAttemptId,
     ) -> bool {
         self.confirmation.binding == *binding
             && self.confirmation.scope == *scope
-            && self.confirmation.target == DispatchTarget::Input(submission.clone())
+            && self.confirmation.submission == *submission
             && self.confirmation.attempt == *attempt
     }
 }
 
 /// Observe handoff without owning or cancelling the underlying native work.
 #[derive(Clone, Debug)]
-pub struct DispatchObserver {
-    progress: tokio::sync::watch::Receiver<DispatchProgress>,
+pub struct SendObserver {
+    progress: tokio::sync::watch::Receiver<SendProgress>,
 }
 
-impl DispatchObserver {
-    /// Read currently available evidence without inferring dispatch from output or acceptance.
-    pub fn current(&self) -> Result<Option<DispatchConfirmation>, DispatchObservationLost> {
+impl SendObserver {
+    /// Read the outcome without waiting. A missing confirmation cannot authorize a retry.
+    pub fn current(&self) -> Result<Option<Arc<SendConfirmation>>, SendUnconfirmedError> {
         match &*self.progress.borrow() {
-            DispatchProgress::Confirmed(confirmation) => Ok(Some(confirmation.clone())),
-            DispatchProgress::Lost => Err(DispatchObservationLost),
-            DispatchProgress::Preparing | DispatchProgress::Tracked(_) => {
-                if self.progress.has_changed().is_err() {
-                    Err(DispatchObservationLost)
-                } else {
-                    Ok(None)
-                }
+            SendProgress::Confirmed(confirmation) => Ok(Some(Arc::clone(confirmation))),
+            SendProgress::Lost => Err(SendUnconfirmedError),
+            SendProgress::Preparing | SendProgress::Bound => {
+                self.progress.has_changed().map_err(|_| SendUnconfirmedError)?;
+                Ok(None)
             }
         }
     }
 
-    /// Await tracked handoff before or after binding, without waiting for the remote answer.
-    /// Lost observation proves uncertainty, never non-delivery or permission to replay input.
-    pub async fn wait(&mut self) -> Result<DispatchConfirmation, DispatchObservationLost> {
-        loop {
-            let progress = self.progress.borrow_and_update().clone();
-            match progress {
-                DispatchProgress::Confirmed(confirmation) => return Ok(confirmation),
-                DispatchProgress::Lost => return Err(DispatchObservationLost),
-                DispatchProgress::Preparing | DispatchProgress::Tracked(_) => {}
-            }
-            if self.progress.changed().await.is_err() {
-                if let DispatchProgress::Confirmed(confirmation) =
-                    self.progress.borrow_and_update().clone()
-                {
-                    return Ok(confirmation);
-                }
-                return Err(DispatchObservationLost);
-            }
+    /// Wait for the send result independently of the provider's answer.
+    pub async fn wait(&mut self) -> Result<Arc<SendConfirmation>, SendUnconfirmedError> {
+        let result = self.progress
+            .wait_for(|state| matches!(state, SendProgress::Confirmed(_) | SendProgress::Lost))
+            .await
+            .map_err(|_| SendUnconfirmedError)?;
+        match &*result {
+            SendProgress::Confirmed(confirmation) => Ok(Arc::clone(confirmation)),
+            _ => Err(SendUnconfirmedError),
         }
     }
 }
 
-/// Reject replacement of an attempt's immutable binding or dispatch target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("provider dispatch attempt was already bound or observation ended")]
-pub struct DispatchBindingError;
+#[error("provider send attempt was already bound or closed")]
+pub struct SendBindingError;
 
-/// Report an ended handoff observation without making a delivery assertion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("provider dispatch confirmation was not observed")]
-pub struct DispatchObservationLost;
+#[error("provider send could not be confirmed")]
+pub struct SendUnconfirmedError;
 
-/// Retain only facts about a single handoff attempt, independently of exchange lifecycle.
-#[derive(Clone, Debug)]
-enum DispatchProgress {
+#[derive(Debug)]
+enum SendProgress {
     Preparing,
-    Tracked(DispatchConfirmation),
-    Confirmed(DispatchConfirmation),
+    Bound,
+    Confirmed(Arc<SendConfirmation>),
     Lost,
 }
 
-/// Report delivery evidence to the live owner of a native provider send.
-/// Each instance binds one immutable logical input and delivery attempt. A retry supplies
-/// a fresh instance. Callbacks validate that attempt before changing its state.
+/// Record evidence for one native send. Each retry gets a new receipt.
 #[async_trait]
 pub trait InputReceipt: Send + Sync {
     /// Get the host-generated identity used for native input correlation.
     fn id(&self) -> &crate::SubmissionId;
 
-    /// Get this receipt's current immutable delivery attempt for native correlation.
-    fn attempt_id(&self) -> Result<crate::DeliveryAttemptId, ProviderError>;
+    /// Get this receipt's current immutable send attempt for native correlation.
+    fn attempt_id(&self) -> Result<crate::SendAttemptId, ProviderError>;
 
-    /// Record the adapter's send preparation before the provider receives input.
+    /// Record the start of the send before writing to the provider.
     async fn record_sending(
         self: Arc<Self>,
         token: Option<crate::RecoveryToken>,
     ) -> Result<(), ProviderError>;
 
-    /// Commit native evidence that the provider accepted input.
+    /// Record the provider's acceptance of the input.
     async fn record_accepted(
         self: Arc<Self>,
         receipt: Option<crate::RecoveryToken>,

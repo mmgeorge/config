@@ -55,7 +55,7 @@ T["issue_snapshot_recovery"] = function()
   for _ = 1, 2 do index.reload_snapshot(repo, function(result) assert(result.ok, result.message) completed = completed + 1 end) end
   assert(calls == 1 and completed == 0 and #index.list(repo) == 0)
   for _ = 1, 20 do index.search(repo, "first") end
-  eq(calls, 1, { fail_reason = "completion performed storage work while preparation was pending" })
+  eq(calls, 1, { fail_reason = "suggestion performed storage work while preparation was pending" })
   pending({ ready = true, state = { repo = repo, revision = 1 } }, nil)
   wait_until(function() return completed == 2 end, "coalesced snapshot reloads did not both complete")
   eq(index.list(repo)[1].title, "first")

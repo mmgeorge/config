@@ -1,4 +1,4 @@
-use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation, registration::SharedModels};
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation, registration::SharedModels};
 
 #[tokio::test]
 async fn concurrent_catalog_readers_share_a_failure_and_the_next_read_retries() {
@@ -6,7 +6,7 @@ async fn concurrent_catalog_readers_share_a_failure_and_the_next_read_retries() 
     let (release, wait) = tokio::sync::oneshot::channel();
     let first = models.get_or_load(async {
         wait.await.unwrap();
-        Err(ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Initialization))
+        Err(ProviderError::failure(ProviderOperation::ModelList, ProviderErrorKind::Initialization))
     });
     let second = models.get_or_load(async { panic!("duplicate discovery") });
     let (first, second, ()) = tokio::join!(biased; first, second, async { release.send(()).unwrap() });
@@ -36,7 +36,7 @@ async fn invalidation_during_discovery_protects_the_new_generation() {
     let old = models.get_or_load(async {
         models.invalidate();
         models.seed(Vec::new());
-        Err(ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Initialization))
+        Err(ProviderError::failure(ProviderOperation::ModelList, ProviderErrorKind::Initialization))
     });
     assert!(old.await.is_err());
     models.get_or_load(async { panic!("stale failure removed new catalog") }).await.unwrap();

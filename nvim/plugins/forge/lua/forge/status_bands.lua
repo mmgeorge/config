@@ -1,6 +1,6 @@
 local M = {}
 local buffer = require("forge.buffer")
-local projection = require("forge.node_projection")
+local block_view = require("forge.block_view")
 
 local function segment(sequence, first, last, read)
   local result = {}
@@ -48,7 +48,7 @@ local function patch(owner, target, bands, last_block, read)
     text_edit = {}, block_edit = {}, metadata_edit = {}, removed_block = {} }
   local removed, inserted = {}, {}
   gaps(sequence, target, bands, last_block, read, function(first, before, after)
-    local local_patch = projection.patch({ revision = owner.revision, projection = { blocks = before } },
+    local local_patch = block_view.patch({ revision = owner.revision, block_view = { blocks = before } },
       { document = owner.document, revision = result.next, block = after })
     local start = first == sequence:count() and owner.row_count or select(2, sequence:position(sequence:at(first).id))
     result.next_rows = result.next_rows + local_patch.next_rows - local_patch.base_rows
@@ -79,13 +79,13 @@ local function endpoint(owner, id)
 end
 
 function M.apply(session, prepared, source, entries, cache, regions, plan)
-  local projection_owner = session.projection
-  local original = projection_owner.source
+  local view = session.block_view
+  local original = view.source
   local fragment = buffer.fragment(source, true)
-  local candidate = projection.new(fragment)
-  candidate.inline_removals = projection_owner.inline_removals
-  candidate.choice = projection_owner.choice
-  local visible, mapping = projection.render(candidate)
+  local candidate = block_view.new(fragment)
+  candidate.inline_removals = view.inline_removals
+  candidate.choice = view.choice
+  local visible, mapping = block_view.render(candidate)
   local source_patch = patch(original, source.block, plan.bands,
     function(id) return endpoint(original, id), endpoint(fragment, id) end,
     function(node) return session.source_block_cache[node.id].block end)
@@ -94,7 +94,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
       local local_fold = candidate.cache[id].fold
       for _, fold in ipairs(local_fold) do if fold.id == id then return endpoint(session, id), fold["end"].block end end
       return endpoint(session, id), id
-    end, function(node) return projection_owner.cache[node.id].block end)
+    end, function(node) return view.cache[node.id].block end)
   local logical = {}
   gaps(session.root, prepared.entries, plan.bands, function(id) return id, id end, function(node) return node end,
     function(first, before, after)
@@ -116,7 +116,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
       for i = #physical_patch.block_edit, 0, -1 do
         local edit = physical_patch.block_edit[i]
         local last = edit and edit.start_block or session.sequence:count()
-        for j = first, last - 1 do blocks[#blocks + 1] = projection_owner.cache[session.sequence:at(j).id].block end
+        for j = first, last - 1 do blocks[#blocks + 1] = view.cache[session.sequence:at(j).id].block end
         if edit then
           for _, id in ipairs(edit.inserted) do blocks[#blocks + 1] = candidate.cache[id].block end
           first = last + edit.removed_blocks
@@ -124,7 +124,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
       end
       annotated = { document = session.document, revision = plan.fields.revision, block = blocks }
     else
-      result = buffer.apply_projected_patch(session, physical_patch)
+      result = buffer.apply_buffer_patch(session, physical_patch)
       assert(result.kind == "Applied", result.diagnostic or result.kind)
     end
   end
@@ -151,13 +151,13 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
         if after then session.root:fold_boundary(after, "end:" .. id, following.fold["end"].position.row, -1) end
       end
     end
-    for _, id in ipairs(physical_patch.removed_block) do projection_owner.cache[id], projection_owner.mapping[id] = nil, nil end
+    for _, id in ipairs(physical_patch.removed_block) do view.cache[id], view.mapping[id] = nil, nil end
     for _, edit in ipairs(physical_patch.metadata_edit) do
       local item = candidate.cache[edit.block]
       item.entry = original.block[edit.block]
-      projection_owner.cache[edit.block], projection_owner.mapping[edit.block] = item, mapping[edit.block]
+      view.cache[edit.block], view.mapping[edit.block] = item, mapping[edit.block]
     end
-    projection_owner.blocks = nil
+    view.blocks = nil
     local function retire(id)
       local prior = session.source_block_cache[id]
       if prior then for _, fold in ipairs(prior.block.metadata.fold or {}) do session.source_fold.record[fold.id] = nil end end
@@ -184,7 +184,7 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
     session.publication_revision = session.publication_revision + 1
   end
   if annotated then
-    local applied = buffer.apply_projected_snapshot(session, annotated, function()
+    local applied = buffer.apply_buffer_snapshot(session, annotated, function()
       adopt_rows()
       session.render_folded(annotated)
     end)

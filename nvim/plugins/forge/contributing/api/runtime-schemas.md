@@ -1839,7 +1839,7 @@ The opening result includes all collapsed local history. Sync catches up from th
 
 ## OutputDelivery
 
-Source: [forge-timeline/src/output.rs](../../rust/crates/forge-timeline/src/output.rs).
+Source: [forge-transcript/src/output.rs](../../rust/crates/forge-transcript/src/output.rs).
 
 ```rust
 #[derive(Serialize)]

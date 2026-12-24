@@ -7,11 +7,11 @@
 
 ---@return string path Pinned executable path that the fixture's host launcher must use.
 return function()
-  local completion = {}
+  local result = {}
   require("forge.builder").acquire(require("forge.builder").binary_path(), function(lease, failure)
-    completion.lease, completion.failure, completion.done = lease, failure, true
+    result.lease, result.failure, result.done = lease, failure, true
   end)
-  assert(vim.wait(120000, function() return completion.done end, 10), "Forge executable lease did not finish")
-  assert(completion.lease, "Forge executable lease failed: " .. tostring(completion.failure))
-  return completion.lease.path
+  assert(vim.wait(120000, function() return result.done end, 10), "Forge executable lease did not finish")
+  assert(result.lease, "Forge executable lease failed: " .. tostring(result.failure))
+  return result.lease.path
 end

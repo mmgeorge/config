@@ -1,6 +1,5 @@
 use super::error::ToolContext;
-use super::runtime::ControlToolRuntime;
-use super::{ControlToolInvocation, ControlToolResult, ToolResult};
+use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 
 mod changes;
 mod diagnostics;
@@ -42,8 +41,5 @@ pub(super) async fn execute(
         .decode_lsp()
         .context("invalid_argument")?;
     let message = scope.query(arguments).await?;
-    Ok(ControlToolResult {
-        effect: None,
-        message,
-    })
+    Ok(ControlToolResult::text(message))
 }

@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "history"
+path = "tests/main.rs"
 
 [dependencies]
 tempfile = { workspace = true }
@@ -24,6 +29,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tracing = { workspace = true }
 toml_edit = { version = "0.23", features = ["serde"] }
 
 [dev-dependencies]

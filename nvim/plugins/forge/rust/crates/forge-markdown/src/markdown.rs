@@ -45,13 +45,13 @@ pub struct RenderedMarkdown {
     pub code: Vec<MarkdownCode>,
     /// Parsed formulae eligible for host conversion.
     pub math: Vec<MarkdownFormula>,
-    /// Completed source-linked fences whose authored code remains in the projected text.
+    /// Completed source-linked fences whose authored code remains in the rendered text.
     pub linked_fence: Vec<LinkedCodeFence>,
     /// Closed empty fences requesting a Git revision comparison.
     pub linked_diff: Vec<LinkedDiffFence>,
     /// Closed fences whose info string starts with `suggestion`, in source order.
     pub suggestion_fence: Vec<crate::suggestion::SuggestionFence>,
-    /// Preview installed by `suggestion::project` for a valid reply suggestion.
+    /// Preview installed by `suggestion::embed_preview` for a valid reply suggestion.
     pub suggestion: Option<crate::suggestion::RenderedSuggestion>,
     /// Last top-level block separated from a sealed paragraph or heading by a blank line.
     pub source_tail: Option<MarkdownSourceTail>,
@@ -69,9 +69,9 @@ pub struct MarkdownFormula {
     pub display: bool,
 }
 
-/// Reprojected rows after a sealed Markdown prefix.
+/// Replacement rows after a sealed Markdown prefix.
 pub struct MarkdownSuffixReplacement {
-    /// First output row replaced by the projection.
+    /// First output row replaced by the view.
     pub start_row: usize,
     /// Replacement rows with local positions and original link identities.
     pub suffix: RenderedMarkdown,
@@ -509,7 +509,7 @@ impl MarkdownRenderer {
         Some(sentence.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
-    /// Select the first thought sentence and project its inline styles onto a single row.
+    /// Select the first thought sentence and apply its inline styles onto a single row.
     pub fn styled_sentence(
         id: BlockId,
         source: &str,
@@ -631,7 +631,7 @@ impl MarkdownRenderer {
         source: &str,
         profile: &WidthProfile,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile.into(), false)
+        Self::render_source(id, source, profile.into(), false)
     }
 
     /// Presents labelled links, file and web alike, as their labels, retaining destinations as
@@ -643,10 +643,10 @@ impl MarkdownRenderer {
         source: &str,
         profile: impl Into<LayoutWidth<'profile>>,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::project_source(id, source, profile.into(), true)
+        Self::render_source(id, source, profile.into(), true)
     }
 
-    fn project_source(
+    fn render_source(
         id: BlockId,
         source: &str,
         profile: LayoutWidth<'_>,
@@ -812,7 +812,7 @@ impl MarkdownRenderer {
         let text = if omission.is_empty() {
             BufferText::from_rows(&row)?
         } else {
-            project_link_labels(source, &start, &omission, &mut metadata)?
+            render_link_labels(source, &start, &omission, &mut metadata)?
         };
         let source_map = (0..row.len())
             .map(|row| MarkdownSourceRange {
@@ -884,7 +884,7 @@ impl MarkdownRenderer {
         Self::render_layout(id, source, profile, true, None, 0)
     }
 
-    /// Project transcript rows with previously converted formulae.
+    /// Render transcript rows with previously converted formulae.
     pub fn render_transcript_with_math<'profile>(
         id: BlockId,
         source: &str,
@@ -1410,8 +1410,8 @@ impl MarkdownRenderer {
 }
 
 impl MarkdownSourceTail {
-    /// Reproject a top-level rendered suffix when dependencies cannot cross its sealed prefix.
-    pub fn reparse_projected(
+    /// Reparse the suffix when dependencies cannot cross its sealed prefix.
+    pub fn reparse_suffix(
         self,
         id: BlockId,
         source: &str,
@@ -1529,7 +1529,7 @@ fn link_target(block: &BlockId, start: usize, destination: &str) -> TargetId {
     TargetId(format!("markdown-link:{:016x}", hash.finish()))
 }
 
-fn project_link_labels(
+fn render_link_labels(
     source: &str,
     row_start: &[usize],
     omission: &[Range<usize>],
@@ -1573,14 +1573,14 @@ fn project_link_labels(
     metadata
         .decoration
         .retain(|decoration| decoration.range.start != decoration.range.end);
-    let mut projected = String::with_capacity(source.len() - removed_bytes);
+    let mut display_text = String::with_capacity(source.len() - removed_bytes);
     let mut offset = 0;
     for (range, _) in &removed {
-        projected.push_str(&source[offset..range.start]);
+        display_text.push_str(&source[offset..range.start]);
         offset = range.end;
     }
-    projected.push_str(&source[offset..]);
-    BufferText::from_rows(projected.split('\n'))
+    display_text.push_str(&source[offset..]);
+    BufferText::from_rows(display_text.split('\n'))
 }
 
 impl RenderState<'_> {

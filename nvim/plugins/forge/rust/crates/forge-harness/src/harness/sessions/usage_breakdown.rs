@@ -9,9 +9,9 @@ use forge_provider_api::usage::{CreditSubtotal, NativeUsageBreakdown};
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
-use super::SessionControl;
+use super::SessionHandle;
 
-use crate::history::{HistoryReader, ReportedTokenAmount, SqliteStore, TokenAmount};
+use crate::history::{HistoryStore, ReadStore, ReportedTokenAmount, TokenAmount};
 
 use crate::protocol::history::{UsageBreakdown as Query, UsageView as View};
 
@@ -91,7 +91,7 @@ pub struct Report {
 }
 
 #[derive(Default)]
-struct Owner {
+struct SessionUsage {
     profile: Option<String>,
     copilot: bool,
     native_id: Option<String>,
@@ -107,13 +107,13 @@ struct Breakdown {
     subagents: Usage,
     profiles: BTreeMap<String, Usage>,
     models: BTreeMap<Option<String>, Usage>,
-    owners: BTreeMap<String, Owner>,
+    sessions: BTreeMap<String, SessionUsage>,
 }
 
 impl Breakdown {
     fn add_tokens(
         &mut self,
-        owner: &str,
+        session_id: &str,
         profile: Option<&str>,
         model: Option<&str>,
         counts: Counts,
@@ -128,8 +128,8 @@ impl Breakdown {
         } else {
             self.main.add_tokens(counts);
         }
-        if let Some(owner) = self.owners.get_mut(owner) {
-            owner.models.insert(model.map(str::to_owned));
+        if let Some(session_usage) = self.sessions.get_mut(session_id) {
+            session_usage.models.insert(model.map(str::to_owned));
         }
         self.models
             .entry(model.map(str::to_owned))
@@ -137,9 +137,14 @@ impl Breakdown {
             .add_tokens(counts);
     }
 
-    fn add_native(&mut self, view: View, mut owner: Owner, native: NativeUsageBreakdown) {
+    fn add_native(
+        &mut self,
+        view: View,
+        mut session_usage: SessionUsage,
+        native: NativeUsageBreakdown,
+    ) {
         self.total.add_native(&native);
-        if let Some(profile) = owner.profile {
+        if let Some(profile) = session_usage.profile {
             self.subagents.add_native(&native);
             self.profiles
                 .entry(profile)
@@ -156,11 +161,11 @@ impl Breakdown {
                     .filter_map(|credit| credit.amount)
                     .sum();
                 if amount > attributed + 1e-9 {
-                    owner.models.insert(None);
+                    session_usage.models.insert(None);
                 }
             }
-            owner.models.extend(native.models.keys().cloned().map(Some));
-            for model in owner.models {
+            session_usage.models.extend(native.models.keys().cloned().map(Some));
+            for model in session_usage.models {
                 let credits = match model.as_ref() {
                     Some(model) => native.models.get(model).cloned().unwrap_or_default(),
                     None => {
@@ -236,7 +241,7 @@ pub(super) async fn saved(
     Query { view }: Query,
 ) -> Result<Report> {
     tokio::task::spawn_blocking(move || {
-        let history = HistoryReader::current(&data_root)?;
+        let history = ReadStore::current(&data_root)?;
         let usage = read_usage(&history, &session_id, view)?;
         Ok::<_, crate::error::HarnessError>(usage.report(view, Vec::new()))
     })
@@ -245,30 +250,30 @@ pub(super) async fn saved(
 
 /// Read native billing and attribute it alongside committed token counts for the same view.
 pub(super) async fn respond_billing(
-    controller: &SessionControl,
+    handle: &SessionHandle,
     session_id: String,
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
     let Query { view } = request.decode_params()?;
-    let provider = controller.provider_handle();
-    let catalog = controller.provider.catalog.read().await.clone();
+    let provider = handle.provider_handle();
+    let catalog = handle.services.provider.catalog.read().await.clone();
     let binding = provider.query_context(&catalog).await?;
-    let data_root = controller.data_root.clone();
+    let data_root = handle.services.observer.data_root.clone();
     let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
-        let history = HistoryReader::current(&data_root)?;
+        let history = ReadStore::current(&data_root)?;
         history.read_snapshot(|| {
             let mut usage = read_usage(&history, &session_id, view)?;
-            if let Entry::Vacant(owner) = usage.owners.entry(session_id) {
+            if let Entry::Vacant(entry) = usage.sessions.entry(session_id) {
                 let session = history
-                    .load_session(owner.key())?
+                    .load_session(entry.key())?
                     .context("usage session is missing")?;
-                let forked = history.event_session_inherited_history(owner.key())?;
-                owner.insert(Owner {
+                let forked = history.has_inherited_history(entry.key())?;
+                entry.insert(SessionUsage {
                     copilot: session.provider == "copilot",
                     forked,
                     native_id: session.provider_session_id,
-                    ..Owner::default()
+                    ..SessionUsage::default()
                 });
             }
             Ok(usage)
@@ -278,34 +283,32 @@ pub(super) async fn respond_billing(
 
     // The provider's aggregate cannot subtract inherited usage or identify a replaced binding.
     let mut seen = BTreeSet::new();
-    let mut owners = std::mem::take(&mut usage.owners)
-        .into_values()
-        .collect::<Vec<_>>();
-    owners.sort_by_key(|owner| owner.profile.is_some());
-    let jobs = owners
+    let mut sessions: Vec<_> = std::mem::take(&mut usage.sessions).into_values().collect();
+    sessions.sort_by_key(|session_usage| session_usage.profile.is_some());
+    let jobs = sessions
         .into_iter()
-        .map(|owner| {
-            let target = owner
+        .map(|session_usage| {
+            let target = session_usage
                 .native_id
                 .as_deref()
                 .and_then(|id| ProviderSessionId::try_from(id).ok());
             let duplicate = target
                 .as_ref()
                 .is_some_and(|id| !seen.insert(id.as_str().to_owned()));
-            let can_read = owner.copilot
-                && !owner.forked
+            let can_read = session_usage.copilot
+                && !session_usage.forked
                 && !duplicate
-                && (owner.profile.is_none() || target.is_some());
-            (owner, target, can_read)
+                && (session_usage.profile.is_none() || target.is_some());
+            (session_usage, target, can_read)
         })
         .collect::<Vec<_>>();
     let mut readings = stream::iter(jobs)
-        .map(|(owner, target, can_read)| {
+        .map(|(session_usage, target, can_read)| {
             let provider = &provider;
             let catalog = &catalog;
             async move {
                 let result = if can_read {
-                    let target = if owner.profile.is_some() {
+                    let target = if session_usage.profile.is_some() {
                         target.as_ref()
                     } else {
                         None
@@ -316,17 +319,17 @@ pub(super) async fn respond_billing(
                 } else {
                     Ok(None)
                 };
-                (owner, result)
+                (session_usage, result)
             }
         })
         .buffered(4);
     let mut unavailable = false;
-    while let Some((owner, result)) = readings.next().await {
+    while let Some((session_usage, result)) = readings.next().await {
         let native = match result {
             Ok(Some(native)) => native,
-            Ok(None) if !owner.has_turns => continue,
+            Ok(None) if !session_usage.has_turns => continue,
             Ok(None) => {
-                unavailable |= owner.copilot;
+                unavailable |= session_usage.copilot;
                 NativeUsageBreakdown::default()
             }
             Err(_) => {
@@ -334,11 +337,11 @@ pub(super) async fn respond_billing(
                 NativeUsageBreakdown::default()
             }
         };
-        usage.add_native(view, owner, native);
+        usage.add_native(view, session_usage, native);
     }
-    let current_catalog = controller.provider.catalog.read().await.clone();
+    let current_catalog = handle.services.provider.catalog.read().await.clone();
     ensure!(
-        Arc::ptr_eq(&provider, &controller.provider_handle())
+        Arc::ptr_eq(&provider, &handle.provider_handle())
             && catalog.provider_session_id == current_catalog.provider_session_id
             && provider.query_context(&current_catalog).await? == binding,
         "Provider changed while reading usage"
@@ -353,13 +356,13 @@ pub(super) async fn respond_billing(
     Ok(())
 }
 
-fn read_usage(history: &SqliteStore, session_id: &str, view: View) -> Result<Breakdown> {
+fn read_usage(history: &HistoryStore, session_id: &str, view: View) -> Result<Breakdown> {
     let mut usage = Breakdown::default();
     history.usage_turns(session_id, matches!(view, View::Model), |turn| {
         usage
-            .owners
+            .sessions
             .entry(turn.session_id.to_owned())
-            .or_insert_with(|| Owner {
+            .or_insert_with(|| SessionUsage {
                 profile: turn.profile.clone(),
                 copilot: turn.provider == "copilot",
                 native_id: turn.native_id,
@@ -428,16 +431,16 @@ mod tests {
                     [1.58, 4.44],
                 ),
             ] {
-                usage.owners.insert(
+                usage.sessions.insert(
                     id.into(),
-                    Owner {
+                    SessionUsage {
                         profile: profile.map(str::to_owned),
-                        ..Owner::default()
+                        ..SessionUsage::default()
                     },
                 );
                 usage.add_tokens(id, profile, Some(model), tokens);
-                let owner = usage.owners.remove(id).unwrap();
-                usage.add_native(view, owner, native(amount, model, split));
+                let session_usage = usage.sessions.remove(id).unwrap();
+                usage.add_native(view, session_usage, native(amount, model, split));
             }
             usage.report(view, vec![])
         }

@@ -1,16 +1,16 @@
 //! Store the original prompt and its accepted invocation without a preflight read.
 use crate::Result;
 use crate::ensure;
-use crate::{identity::row_id, turn::TurnOwner};
+use crate::{identity::row_id, turn::TurnKey};
 use forge_exchange::input::PromptId;
 use rusqlite::{Connection, params};
 pub fn retain_row(
     connection: &Connection,
-    owner: TurnOwner<'_>,
+    turn_key: TurnKey<'_>,
     prompt: PromptId,
     input_id: &str,
     submission_id: Option<&str>,
-    consumption_observed: bool,
+    consumed: bool,
     display_at_ms: i64,
 ) -> Result<()> {
     let changed = connection.execute(
@@ -24,14 +24,14 @@ pub fn retain_row(
            AND (steer.submission_id IS NULL OR excluded.submission_id IS NULL
                 OR steer.submission_id = excluded.submission_id)",
         params![
-            owner.session_id,
-            row_id(owner.exchange_id)?,
-            row_id(owner.turn_id)?,
+            turn_key.session_id,
+            row_id(turn_key.exchange_id)?,
+            row_id(turn_key.turn_id)?,
             prompt.get(),
             input_id,
             submission_id,
             display_at_ms,
-            consumption_observed,
+            consumed,
         ],
     )?;
     ensure!(

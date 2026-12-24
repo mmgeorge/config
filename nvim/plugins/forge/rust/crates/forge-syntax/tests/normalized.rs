@@ -238,7 +238,7 @@ async fn scoped_highlighting_matches_complete_across_window_boundaries() {
 
     // Query a single row inside window 1 (crossing the 128-row boundary inside the block comment)
     // and verify highlights and hunk_context match the eager complete pass.
-    let project_row = |source: &forge_syntax::syntax::HighlightedSource, row: usize| {
+    let row_highlights = |source: &forge_syntax::syntax::HighlightedSource, row: usize| {
         let mut spans: Vec<_> = source
             .captures_intersecting_rows(row, row + 1)
             .filter(|c| c.family == forge_syntax::syntax::SyntaxFamily::Highlight)
@@ -248,7 +248,7 @@ async fn scoped_highlighting_matches_complete_across_window_boundaries() {
         spans
     };
     for row in [1, 127, 128, 130, 145] {
-        assert_eq!(project_row(&scoped, row), project_row(&complete, row), "row {row}");
+        assert_eq!(row_highlights(&scoped, row), row_highlights(&complete, row), "row {row}");
     }
     assert_eq!(scoped.hunk_context(145), complete.hunk_context(145));
 

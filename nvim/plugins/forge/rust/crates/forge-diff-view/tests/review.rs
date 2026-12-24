@@ -8,9 +8,9 @@ use forge_buffer::{
 };
 use forge_diff_view::file_header::{FileChange, line_count_suffix};
 use forge_diff_view::presentation::{CommitRole, CommitSummary};
-use forge_diff_view::view::suggestion::{SuggestionPages, project};
+use forge_diff_view::view::suggestion::{SuggestionPages, embed_preview};
 use forge_diff_view::view::{
-    controller::{ExpansionState, OpenIntent},
+    expansion::{ExpansionState, OpenIntent},
     model::NodeRef,
 };
 use forge_markdown::markdown::MarkdownRenderer;
@@ -126,7 +126,7 @@ fn render_pages(
         &WidthProfile::default(),
     )
     .unwrap();
-    let stream = project(&mut rendered, &target, retained, pages)
+    let stream = embed_preview(&mut rendered, &target, retained, pages)
         .unwrap()
         .unwrap();
     rendered.block.validate().unwrap();

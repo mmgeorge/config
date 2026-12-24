@@ -18,7 +18,7 @@ members = [
   "crates/forge-git",
   "crates/forge-status",
   "crates/forge-github",
-  "crates/forge-github-documents",
+  "crates/forge-github-view",
   "crates/forge-harness",
   "crates/forge-harness-service",
   "crates/forge-history",
@@ -44,7 +44,6 @@ members = [
   "crates/forge-provider-runtime",
   "crates/forge-providers",
   "crates/forge-rpc-policy",
-  "crates/forge-timeline",
   "crates/forge-shell",
   "crates/forge-source-view",
   "crates/forge-spelling",
@@ -82,7 +81,7 @@ forge-exchange = { path = "crates/forge-exchange" }
 forge-git = { path = "crates/forge-git" }
 forge-status = { path = "crates/forge-status" }
 forge-github = { path = "crates/forge-github" }
-forge-github-documents = { path = "crates/forge-github-documents" }
+forge-github-view = { path = "crates/forge-github-view" }
 forge-harness = { path = "crates/forge-harness" }
 forge-harness-service = { path = "crates/forge-harness-service" }
 forge-history = { path = "crates/forge-history" }
@@ -107,7 +106,6 @@ forge-provider-mock = { path = "crates/forge-provider-mock" }
 forge-provider-runtime = { path = "crates/forge-provider-runtime" }
 forge-providers = { path = "crates/forge-providers" }
 forge-rpc-policy = { path = "crates/forge-rpc-policy" }
-forge-timeline = { path = "crates/forge-timeline" }
 forge-shell = { path = "crates/forge-shell" }
 forge-source-view = { path = "crates/forge-source-view" }
 forge-spelling = { path = "crates/forge-spelling" }
@@ -226,6 +224,7 @@ tiny-skia = "0.12.0"
 
 [dev-dependencies]
 base64 = { workspace = true }
+forge-transcript = { workspace = true }
 forge-buffer = { workspace = true }
 forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
@@ -262,7 +261,7 @@ opt-level = 2
 [profile.dev.package.forge-status]
 opt-level = 2
 
-[profile.dev.package.forge-github-documents]
+[profile.dev.package.forge-github-view]
 opt-level = 2
 
 [profile.dev.package.forge-protocol]

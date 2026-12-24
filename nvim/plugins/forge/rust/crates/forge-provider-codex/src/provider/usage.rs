@@ -6,7 +6,7 @@ use crate::error::{combine_primary, failure};
 use crate::transport::requests;
 use crate::transport::rpc::{MethodReply, NativeRpc};
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::usage::{
     EarnedResets, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageBalance, UsageGroup,
@@ -37,7 +37,7 @@ impl CodexProvider {
         };
         // A legacy parameter rejection may lack a request ID. Keep it away from turn waiters.
         let Some(connection) = runtime.connect_for_usage(&rpc).await.map_err(|source| {
-            failure(operation, ProviderFailureKind::Transport).with_source(source)
+            failure(operation, ProviderErrorKind::Transport).with_source(source)
         })?
         else {
             return Ok(None);
@@ -139,18 +139,18 @@ impl CodexProvider {
             return Ok(None);
         }
         if !runtime.owns_connection(&rpc).await.map_err(|source| {
-            failure(operation, ProviderFailureKind::Transport).with_source(source)
+            failure(operation, ProviderErrorKind::Transport).with_source(source)
         })? {
             return Ok(None);
         }
         if !amounts.is_empty() {
-            let observed_at = amounts.first().and_then(|amount| amount.observed_at);
+            let reported_at = amounts.first().and_then(|amount| amount.reported_at);
             let reading = reading.get_or_insert_with(|| ProviderUsage {
                 source: UsageSource::Queried,
-                observed_at,
+                reported_at,
                 ..ProviderUsage::default()
             });
-            reading.observed_at = reading.observed_at.max(observed_at);
+            reading.reported_at = reading.reported_at.max(reported_at);
             reading.session_usage = amounts;
         }
         Ok(reading)
@@ -195,11 +195,11 @@ async fn read_codex_quota(
     }
     match reply {
         MethodReply::Answered(reply) => reply.map(decode_codex_usage).map_err(|source| {
-            failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol).with_source(source)
+            failure(ProviderOperation::UsageRead, ProviderErrorKind::Protocol).with_source(source)
         }),
         MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
         MethodReply::LegacyUsageParameters | MethodReply::InvalidUsageThread => {
-            Err(failure(operation, ProviderFailureKind::Protocol))
+            Err(failure(operation, ProviderErrorKind::Protocol))
         }
     }
 }
@@ -370,7 +370,7 @@ enum CodexResetStatus {
 }
 
 fn decode_codex_usage(reply: CodexQuotaReply) -> Option<ProviderUsage> {
-    let observed_at = now_ms() / 1000;
+    let reported_at = now_ms() / 1000;
     let primary_id = reply
         .rate_limits
         .as_ref()
@@ -389,7 +389,7 @@ fn decode_codex_usage(reply: CodexQuotaReply) -> Option<ProviderUsage> {
     let mut groups = Vec::new();
     if let Some(primary) = buckets.remove(&primary_id) {
         plan = primary.plan_type.clone().or(plan);
-        if let Some(group) = codex_quota_group(primary, reply.ordinary_usage_allowed, observed_at) {
+        if let Some(group) = codex_quota_group(primary, reply.ordinary_usage_allowed, reported_at) {
             groups.push(group);
         }
     }
@@ -400,7 +400,7 @@ fn decode_codex_usage(reply: CodexQuotaReply) -> Option<ProviderUsage> {
         if plan.is_none() {
             plan.clone_from(&bucket.plan_type);
         }
-        if let Some(group) = codex_quota_group(bucket, None, observed_at) {
+        if let Some(group) = codex_quota_group(bucket, None, reported_at) {
             groups.push(group);
         }
     }
@@ -424,7 +424,7 @@ fn decode_codex_usage(reply: CodexQuotaReply) -> Option<ProviderUsage> {
             .map(codex_plan_name),
         session_usage: Vec::new(),
         source: UsageSource::Queried,
-        observed_at: Some(observed_at),
+        reported_at: Some(reported_at),
         groups,
         earned_resets,
     })
@@ -451,7 +451,7 @@ fn codex_plan_name(plan: &str) -> String {
 fn codex_quota_group(
     quota: CodexQuota,
     ordinary_usage_allowed: Option<bool>,
-    observed_at: i64,
+    reported_at: i64,
 ) -> Option<UsageGroup> {
     let mut windows = Vec::new();
     for (id, window) in [("primary", quota.primary), ("secondary", quota.secondary)] {
@@ -488,7 +488,7 @@ fn codex_quota_group(
                 status,
                 resets_at: window.resets_at.filter(|reset| *reset > 0),
                 reset_estimated: false,
-                observed_at: Some(observed_at),
+                reported_at: Some(reported_at),
                 additional_usage: None,
             });
         }
@@ -526,7 +526,7 @@ fn codex_quota_group(
             status,
             resets_at: None,
             reset_estimated: false,
-            observed_at: Some(observed_at),
+            reported_at: Some(reported_at),
             additional_usage: None,
         });
     }
@@ -574,7 +574,7 @@ fn codex_quota_group(
             status,
             resets_at: cap.resets_at.filter(|reset| *reset > 0),
             reset_estimated: false,
-            observed_at: Some(observed_at),
+            reported_at: Some(reported_at),
             additional_usage: None,
         });
     }
@@ -603,7 +603,7 @@ struct CodexThreadUsage {
 fn decode_codex_session_usage(
     reply: Option<&CodexThreadUsage>,
     thread_id: &str,
-    observed_at: i64,
+    reported_at: i64,
 ) -> Vec<SessionUsageAmount> {
     let Some(usage) = reply.filter(|usage| usage.thread_id == thread_id) else {
         return Vec::new();
@@ -634,7 +634,7 @@ fn decode_codex_session_usage(
             amount,
             unit,
             estimated,
-            observed_at: Some(observed_at),
+            reported_at: Some(reported_at),
         })
     })
     .collect()
@@ -812,19 +812,19 @@ mod quota_tests {
                     amount: "1.234567".to_owned(),
                     unit: SessionUsageUnit::Credits,
                     estimated: true,
-                    observed_at: Some(5),
+                    reported_at: Some(5),
                 },
                 SessionUsageAmount {
                     amount: "0.000042".to_owned(),
                     unit: SessionUsageUnit::Usd,
                     estimated: true,
-                    observed_at: Some(5),
+                    reported_at: Some(5),
                 },
                 SessionUsageAmount {
                     amount: "0".to_owned(),
                     unit: SessionUsageUnit::Usd,
                     estimated: false,
-                    observed_at: Some(5),
+                    reported_at: Some(5),
                 },
             ]
         );

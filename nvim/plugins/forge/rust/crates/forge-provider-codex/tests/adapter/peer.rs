@@ -469,7 +469,7 @@ pub fn failed<'a>(
 pub fn quota_failure_with_invalid_message() -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Completion {
+    struct TurnEndEvent {
         thread_id: &'static str,
         turn: FailedTurn,
     }
@@ -490,7 +490,7 @@ pub fn quota_failure_with_invalid_message() -> impl Serialize {
 
     Notification {
         method: "turn/completed",
-        params: Completion {
+        params: TurnEndEvent {
             thread_id: THREAD,
             turn: FailedTurn {
                 id: "failed-turn",

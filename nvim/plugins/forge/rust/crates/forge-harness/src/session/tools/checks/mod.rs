@@ -1,6 +1,5 @@
 use super::error::ToolContext;
-use super::runtime::ControlToolRuntime;
-use super::{ControlToolInvocation, ControlToolResult, ToolResult};
+use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 
 pub(crate) use forge_tools::checks::is_tool;
 
@@ -26,8 +25,5 @@ pub(super) async fn execute(
     } else {
         scope.invoke(name, arguments).await?
     };
-    Ok(ControlToolResult {
-        effect: None,
-        message,
-    })
+    Ok(ControlToolResult::text(message))
 }

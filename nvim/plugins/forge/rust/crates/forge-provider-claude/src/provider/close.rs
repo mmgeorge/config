@@ -4,10 +4,11 @@ use super::{ClaudeBinding, ClaudeProvider};
 use forge_provider_api::retained_operation::Interruption;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderFailureKind,
+    FailureDisposition, OperationContext, OperationId, ProviderError, ProviderErrorKind,
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, combine_errors, failure};
+use forge_provider_runtime::retained_task::RetainedTask;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -27,7 +28,7 @@ impl ClaudeProvider {
                 context,
                 ProviderOperation::ThreadClose,
                 binding.clone(),
-                async move { provider.close_session(&binding).await },
+                async move { provider.close_binding(&binding).await },
                 move |interruption| {
                     cleanup_provider.interrupt_binding(
                         cleanup_binding,
@@ -59,10 +60,9 @@ impl ClaudeProvider {
     }
 
     fn fence_bindings_for_termination(&self) {
-        for (binding, session) in self.bindings.lock_unpoisoned().iter() {
-            session.state.close_admission();
-            if let Some(active) = session.active.lock_unpoisoned().as_mut() {
-                active.cancelled = true;
+        for (binding, bound) in self.bindings.lock_unpoisoned().iter() {
+            bound.events.close_admission();
+            if let Some(active) = bound.active.lock_unpoisoned().as_ref() {
                 active.cancellation.cancel();
             }
             drop(self.pending_inputs.fence_binding(binding));
@@ -76,15 +76,14 @@ impl ClaudeProvider {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        for session in bindings {
+        for bound in bindings {
             // A killed reader cannot deliver EOF to the prompt and compaction waiters.
-            session
-                .state
+            bound
+                .events
                 .invalidate_binding(ProviderError::Cancelled)
                 .await;
-            session.state.revoke_authority().await;
-            session.state.mark_collected().await;
-            session.history_released.store(true, Ordering::Release);
+            bound.events.mark_collected().await;
+            bound.history_released.store(true, Ordering::Release);
         }
         self.owners.lock().await.clear();
     }
@@ -134,7 +133,7 @@ impl ClaudeProvider {
                 .cloned()
                 .collect::<Vec<_>>();
             for binding in bindings {
-                if let Err(error) = self.close_session(&binding).await {
+                if let Err(error) = self.close_binding(&binding).await {
                     errors.push(error);
                 }
             }
@@ -152,36 +151,24 @@ impl ClaudeProvider {
         }
     }
 
-    pub(super) async fn close_session(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let session = self.binding(binding, ProviderOperation::ThreadClose)?;
-        session.state.close_admission();
+    pub(super) async fn close_binding(&self, binding: &BindingId) -> Result<(), ProviderError> {
+        let bound = self.binding(binding, ProviderOperation::ThreadClose)?;
+        bound.events.close_admission();
         let pending = self.pending_inputs.fence_binding(binding);
-        session.state.revoke_authority().await;
+        bound.events.revoke_authority().await;
         pending.await;
-        let mut retained = session.close_task.lock().await;
-        if retained.as_ref().is_some_and(|task| task.is_finished()) {
-            if let Some(task) = retained.as_ref()
-                && task.join().await.is_ok()
-            {
-                return Ok(());
-            }
-            retained.take();
-        }
-        let task = retained
-            .get_or_insert_with(|| {
-                let session = session.clone();
-                Arc::new(forge_provider_runtime::retained_task::RetainedTask::new(
-                    ProviderOperation::ThreadClose,
-                    tokio::spawn(async move { close_binding(session).await }),
-                ))
-            })
-            .clone();
-        drop(retained);
+        let owned = bound.clone();
+        let (task, _) = RetainedTask::acquire(
+            &bound.close_task,
+            ProviderOperation::ThreadClose,
+            async move { collect_binding(owned).await },
+        )
+        .await;
         let result = task.join().await;
         if result.is_ok() {
             let mut owners = self.owners.lock().await;
-            if owners.get(&session.owner) == Some(binding) {
-                owners.remove(&session.owner);
+            if owners.get(&bound.binding.thread_id) == Some(binding) {
+                owners.remove(&bound.binding.thread_id);
             }
         }
         result
@@ -189,71 +176,66 @@ impl ClaudeProvider {
 
     async fn shutdown_sessions(&self, operation_id: OperationId) -> Result<(), ProviderError> {
         self.admission.store(false, Ordering::Release);
-        let mut retained = self.shutdown_task.lock().await;
-        if retained.as_ref().is_some_and(|task| task.is_finished()) {
-            if let Some(task) = retained.as_ref()
-                && task.join().await.is_ok()
-            {
-                return Ok(());
-            }
-            retained.take();
-        }
-        let task = retained
-            .get_or_insert_with(|| {
-                let provider = self.clone();
-                Arc::new(forge_provider_runtime::retained_task::RetainedTask::new(
-                    ProviderOperation::Shutdown,
-                    tokio::spawn(async move { provider.shutdown_provider(operation_id).await }),
-                ))
-            })
-            .clone();
-        drop(retained);
+        let provider = self.clone();
+        let (task, _) = RetainedTask::acquire(
+            &self.shutdown_task,
+            ProviderOperation::Shutdown,
+            async move { provider.shutdown_provider(operation_id).await },
+        )
+        .await;
         task.join().await
     }
 }
 
 /// Attempt every binding cleanup phase while preserving the first failure for retry.
-async fn close_binding(session: Arc<ClaudeBinding>) -> Result<(), ProviderError> {
+async fn collect_binding(bound: Arc<ClaudeBinding>) -> Result<(), ProviderError> {
     let mut errors = Vec::new();
-    session.state.revoke_callbacks().await;
+    bound.events.revoke_callbacks().await;
     let scope = {
-        let mut active = session.active.lock_unpoisoned();
-        active.as_mut().map(|active| {
-            active.cancelled = true;
+        let active = bound.active.lock_unpoisoned();
+        active.as_ref().map(|active| {
             active.cancellation.cancel();
             active.scope.clone()
         })
     };
     // Request transport exit before joining the active prompt.
-    let collected = match session.cleanup.shutdown().await {
+    let collected = match bound.cleanup.shutdown().await {
         Ok(()) => true,
         Err(error) => {
             errors.push(error.for_operation(ProviderOperation::ThreadClose));
             false
         }
     };
-    if let Some(scope) = scope
-        && let Err(error) = session.settlement(&scope).await
-        && !matches!(error, ProviderError::Cancelled)
-    {
-        errors.push(error);
+    if let Some(scope) = scope {
+        let result = match bound
+            .settlements
+            .record(&scope, ProviderOperation::TurnInterrupt)
+        {
+            Ok(record) => record.wait().await.map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result
+            && !matches!(error, ProviderError::Cancelled)
+        {
+            errors.push(error);
+        }
     }
-    let _operation = session.operation.lock().await;
-    if collected && let Err(error) = session.cleanup.shutdown().await {
+    let _operation = bound.operation.lock().await;
+    if collected && let Err(error) = bound.cleanup.shutdown().await {
         errors.push(error.for_operation(ProviderOperation::ThreadClose));
     }
-    if errors.is_empty() && session.cleanup.is_collected() {
-        session.state.mark_collected().await;
-        session.history_released.store(true, Ordering::Release);
+    if errors.is_empty() && bound.cleanup.is_collected() {
+        bound.events.mark_collected().await;
+        bound.history_released.store(true, Ordering::Release);
         return Ok(());
     }
     if errors.is_empty() {
         errors.push(failure(
             ProviderOperation::ThreadClose,
-            ProviderFailureKind::ResourceConflict,
+            ProviderErrorKind::ResourceConflict,
         ));
     }
     let error = combine_errors(errors);
-    session.state.retain_failure(error.clone()).await;
+    bound.events.retain_failure(error.clone()).await;
     Err(error)
 }

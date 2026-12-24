@@ -168,7 +168,7 @@ struct SkillQuery {
     cwds: Vec<String>,
 }
 
-/// Workspace discovery reuses models observed while opening the conversation.
+/// Workspace discovery reuses models observed while opening the thread.
 #[tokio::test]
 async fn workspace_models_reuse_the_initialized_catalog_without_opening_a_socket() {
     let (provider, session, _events, _socket) = open_durable().await;
@@ -299,8 +299,8 @@ async fn agent_files_follow_workspace_layers_and_refresh_for_bindings() {
     assert_eq!(role.enabled, None);
     assert!(!role.controls.model && !role.controls.effort);
     let scoped = QueryContext::Binding(session.binding.id.clone());
-    let observed = provider.agent_definition_list(context(), scoped).await.unwrap().unwrap();
-    let same = observed.iter().find(|role| role.name == "tide-reader").unwrap();
+    let reported_agents = provider.agent_definition_list(context(), scoped).await.unwrap().unwrap();
+    let same = reported_agents.iter().find(|role| role.name == "tide-reader").unwrap();
     assert!(!same.controls.model && !same.controls.effort);
     assert!(same.applied.is_none());
     std::fs::remove_file(&path).unwrap();
@@ -377,7 +377,7 @@ async fn native_server_details_update_the_live_catalog() {
     assert_eq!(details.len(), 1);
     assert_eq!(details[0].tools[0].name, "outlook");
     let rows = provider
-        .mcp_list(context(), McpQuery::Observed(binding))
+        .mcp_list(context(), McpQuery::Active(binding))
         .await
         .unwrap();
     let status = |name| rows.iter().find(|row| row.name == name).unwrap().status;
@@ -506,7 +506,7 @@ async fn duplicate_resume_is_excluded_until_invalidated_history_owner_is_collect
             Err(error) => error,
         };
         assert!(
-            matches!(error, ProviderError::Failure { failure, .. } if failure.operation() == ProviderOperation::ThreadOpen && failure.kind() == ProviderFailureKind::ResourceConflict)
+            matches!(error, ProviderError::Failure { failure, .. } if failure.operation() == ProviderOperation::ThreadOpen && failure.kind() == ProviderErrorKind::ResourceConflict)
         );
     }
     provider.shutdown(context()).await.unwrap();

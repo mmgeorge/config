@@ -1,14 +1,8 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum NativeDispatch {
-    Preparing,
-    Dispatched,
-}
-
 enum OperationStage {
-    Preparing,
-    Dispatched,
+    Waiting,
+    Started,
     InterruptedBefore(OperationInterruption),
     InterruptedAfter(OperationInterruption),
     Completed,
@@ -25,38 +19,33 @@ impl MockOperation {
     pub(super) fn new(context: OperationContext) -> Self {
         Self {
             context,
-            stage: Arc::new(std::sync::Mutex::new(OperationStage::Preparing)),
+            stage: Arc::new(std::sync::Mutex::new(OperationStage::Waiting)),
         }
     }
 
     /// Recheck a contended admission boundary before any native mutation.
-    pub(super) fn admit(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
+    pub(super) fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let stage = self.stage.lock_unpoisoned();
-        match *stage {
-            OperationStage::Preparing => self.context.check_admission(operation),
-            OperationStage::InterruptedBefore(reason) => Err(reason.failure(
-                operation,
-                ProviderPhase::Admission,
-                FailureDisposition::Unchanged,
-            )),
-            OperationStage::InterruptedAfter(reason) => Err(reason.failure(
-                operation,
-                ProviderPhase::Observation,
-                FailureDisposition::Uncertain,
-            )),
-            OperationStage::Dispatched | OperationStage::Completed => Ok(()),
-        }
+        self.check_stage(&stage, operation)
     }
 
-    /// Linearize native handoff with deadline interruption under the same local phase lock.
-    pub(super) fn dispatch(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
+    /// Start native work under the same lock used by interruption.
+    pub(super) fn start(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         let mut stage = self.stage.lock_unpoisoned();
+        self.check_stage(&stage, operation)?;
+        if matches!(*stage, OperationStage::Waiting) {
+            *stage = OperationStage::Started;
+        }
+        Ok(())
+    }
+
+    fn check_stage(
+        &self,
+        stage: &OperationStage,
+        operation: ProviderOperation,
+    ) -> Result<(), ProviderError> {
         match *stage {
-            OperationStage::Preparing => {
-                self.context.check_admission(operation)?;
-                *stage = OperationStage::Dispatched;
-                Ok(())
-            }
+            OperationStage::Waiting => self.context.check_admission(operation),
             OperationStage::InterruptedBefore(reason) => Err(reason.failure(
                 operation,
                 ProviderPhase::Admission,
@@ -67,7 +56,7 @@ impl MockOperation {
                 ProviderPhase::Observation,
                 FailureDisposition::Uncertain,
             )),
-            OperationStage::Dispatched | OperationStage::Completed => Ok(()),
+            OperationStage::Started | OperationStage::Completed => Ok(()),
         }
     }
 
@@ -85,7 +74,7 @@ impl MockOperation {
                 ProviderPhase::Observation,
                 FailureDisposition::Invalidated,
             )),
-            OperationStage::Preparing | OperationStage::Dispatched | OperationStage::Completed => {
+            OperationStage::Waiting | OperationStage::Started | OperationStage::Completed => {
                 *stage = OperationStage::Completed;
                 Ok(())
             }
@@ -97,23 +86,23 @@ impl MockOperation {
         *self.stage.lock_unpoisoned() = OperationStage::Completed;
     }
 
-    /// Classify interruption from actual native phase without manufacturing negative delivery proof.
+    /// Report the interruption and whether started native work may need cleanup.
     pub(super) fn interrupt(
         &self,
         reason: OperationInterruption,
         operation: ProviderOperation,
-    ) -> (ProviderError, NativeDispatch) {
+    ) -> (ProviderError, bool) {
         let mut stage = self.stage.lock_unpoisoned();
-        let (phase, disposition, dispatched) = match *stage {
-            OperationStage::Preparing | OperationStage::InterruptedBefore(_) => {
+        let (phase, disposition, needs_cleanup) = match *stage {
+            OperationStage::Waiting | OperationStage::InterruptedBefore(_) => {
                 *stage = OperationStage::InterruptedBefore(reason);
                 (
                     ProviderPhase::Admission,
                     FailureDisposition::Unchanged,
-                    NativeDispatch::Preparing,
+                    false,
                 )
             }
-            OperationStage::Dispatched | OperationStage::InterruptedAfter(_) => {
+            OperationStage::Started | OperationStage::InterruptedAfter(_) => {
                 *stage = OperationStage::InterruptedAfter(reason);
                 let disposition = if matches!(
                     operation,
@@ -131,16 +120,16 @@ impl MockOperation {
                 (
                     ProviderPhase::Observation,
                     disposition,
-                    NativeDispatch::Dispatched,
+                    true,
                 )
             }
             OperationStage::Completed => (
                 ProviderPhase::Observation,
                 FailureDisposition::Uncertain,
-                NativeDispatch::Preparing,
+                false,
             ),
         };
-        (reason.failure(operation, phase, disposition), dispatched)
+        (reason.failure(operation, phase, disposition), needs_cleanup)
     }
 }
 
@@ -198,61 +187,47 @@ impl MockOperations {
         excluded: &OperationId,
     ) -> Result<(), ProviderError> {
         let mut failures = Vec::new();
-        if let Err(error) = self.thread_open.join_all_except(excluded).await {
-            failures.push(error);
+        macro_rules! join_operations {
+            ($($store:ident),+ $(,)?) => {
+                $(
+                    if let Err(error) = self.$store.join_all_except(excluded).await {
+                        failures.push(error);
+                    }
+                )+
+            };
         }
-        if let Err(error) = self.thread_configure.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.thread_fork.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.thread_fork_open.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.thread_compact.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.thread_close.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.cancel.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.turn_start.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.turn_steer.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.input_retract.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.thread_rewind.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.model_list.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.skill_list.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.mcp_list.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.terminal_list.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        if let Err(error) = self.terminal_terminate.join_all_except(excluded).await {
-            failures.push(error);
-        }
-        match failures.split_first() {
-            None => Ok(()),
-            Some((first, [])) => Err(first.clone()),
-            Some((first, rest)) => Err(ProviderError::Combined {
-                primary: Box::new(first.clone()),
-                secondary: rest.to_vec(),
-            }),
-        }
+        join_operations!(
+            thread_open,
+            thread_configure,
+            thread_fork,
+            thread_fork_open,
+            thread_compact,
+            thread_close,
+            cancel,
+            turn_start,
+            turn_steer,
+            input_retract,
+            thread_rewind,
+            model_list,
+            skill_list,
+            mcp_list,
+            terminal_list,
+            terminal_terminate,
+        );
+        finish_shutdown(failures)
     }
+}
+
+pub(super) fn finish_shutdown(failures: Vec<ProviderError>) -> Result<(), ProviderError> {
+    let mut failures = failures.into_iter();
+    let Some(primary) = failures.next() else {
+        return Ok(());
+    };
+    if failures.len() == 0 {
+        return Err(primary);
+    }
+    Err(ProviderError::Combined {
+        primary: Box::new(primary),
+        secondary: failures.collect(),
+    })
 }

@@ -4,7 +4,7 @@ use crate::{
     ExchangeState,
     task::{TaskId, TaskRevision, TaskTurnId},
 };
-use forge_provider_api::execution::ExchangeId;
+use forge_provider_api::ExchangeId;
 
 /// Capture source identity and terminal-turn revision without exposing mutable latest selection.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -16,18 +16,6 @@ pub struct ExchangeContinuationSelection {
     pub state: ExchangeState,
 }
 
-impl ExchangeContinuationSelection {
-    /// Get the exact exchange selected by the caller.
-    pub fn id(&self) -> &ExchangeId {
-        &self.id
-    }
-
-    /// Get the completed provider-turn boundary captured at admission.
-    pub fn completed_turn(&self) -> &TaskTurnId {
-        &self.completed_turn
-    }
-}
-
 /// Select one task revision from a committed snapshot rather than whichever task is newest later.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RawSelectedTask", into = "RawSelectedTask")]
@@ -37,12 +25,12 @@ pub struct SelectedTask {
 }
 
 impl TryFrom<RawSelectedTask> for SelectedTask {
-    type Error = super::EmptyIdentity;
+    type Error = super::EmptyIdentityError;
     /// Reject empty persisted or caller-supplied identities before constructing a task target.
     fn try_from(raw: RawSelectedTask) -> Result<Self, Self::Error> {
         let RawSelectedTask { id, revision } = raw;
         if id.as_str().trim().is_empty() || revision.as_str().trim().is_empty() {
-            return Err(super::EmptyIdentity);
+            return Err(super::EmptyIdentityError);
         }
         Ok(Self { id, revision })
     }

@@ -16,16 +16,16 @@ pub enum SessionContext {
     Required,
 }
 
-/// Session ownership required by the operation.
+/// Access to a locally open session required by the operation.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum Ownership {
-    /// The target can be addressed without a local controller.
+pub enum SessionAccess {
+    /// The method can run without opening a session.
     #[default]
     None,
-    /// The operation needs an existing local controller.
+    /// The session must already be open.
     Required,
-    /// The operation can explicitly open a controller.
+    /// The method may open a session.
     Acquire,
 }
 
@@ -55,29 +55,29 @@ pub enum Admission {
 pub enum Recovery {
     /// The generic transport does not reconcile or replay this operation.
     None,
-    /// The session command coordinator preserves and queries the original intent.
+    /// The session records the original command and answers retries.
     SessionCommand,
     /// The feature service owns its durable operation identity and recovery rules.
     Service,
 }
 
-/// Immutable transport requirements generated from the shared method inventory.
+/// Transport requirements from the shared method list.
 ///
-/// The client and host consume the same inventory. These values do not grant
+/// The client and host consume the same method list. These values do not grant
 /// resource authorization or replace method-specific payload validation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MethodPolicy {
-    /// Requiredness of the envelope's explicit session identity.
+    /// Whether the request must include a session ID.
     pub session_context: SessionContext,
-    /// Whether the method requires or can acquire a controller.
-    #[serde(default)]
-    pub ownership: Ownership,
+    /// Whether the method needs an open session or can open one.
+    #[serde(default, rename = "ownership")]
+    pub session_access: SessionAccess,
     /// Minimum initialized service stage.
     pub readiness: Readiness,
     /// Concurrent-request capacity category.
     pub admission: Admission,
-    /// Mutation reconciliation owner.
+    /// How to recover an interrupted request.
     pub recovery: Recovery,
 }
 

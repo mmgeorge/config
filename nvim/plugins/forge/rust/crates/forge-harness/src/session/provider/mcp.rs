@@ -25,7 +25,7 @@ pub(crate) async fn snapshot(
     if let Some(name) = &details {
         configured.retain(|row| row.name == *name);
     }
-    if !configured.is_empty() && !configured.iter().any(can_observe) && details.is_some() {
+    if !configured.is_empty() && !configured.iter().any(can_query_status) && details.is_some() {
         return Ok(configured);
     }
     let integration = &provider.descriptor().capability.integration;
@@ -35,17 +35,17 @@ pub(crate) async fn snapshot(
     let query = match details {
         Some(name) if integration.mcp_tool_catalog => McpQuery::Details { context, name },
         Some(_) => {
-            for row in configured.iter_mut().filter(|row| can_observe(row)) {
+            for row in configured.iter_mut().filter(|row| can_query_status(row)) {
                 row.tool_error =
                     SanitizedMessage::mcp_detail("The provider does not report MCP tools");
             }
             return Ok(configured);
         }
-        None => McpQuery::Observed(context),
+        None => McpQuery::Active(context),
     };
     match provider.mcp_list(query).await {
-        Ok(observed) => {
-            let mut rows = merge_configured(configured, observed);
+        Ok(active) => {
+            let mut rows = merge_configured(configured, active);
             for row in &mut rows {
                 row.resource_id.get_or_insert_with(|| {
                     format!("native:{}:{}", provider.descriptor().kind, row.name)
@@ -59,7 +59,7 @@ pub(crate) async fn snapshot(
 }
 
 /// Keep disabled rows and preparation diagnostics outside runtime discovery.
-fn can_observe(row: &McpDefinition) -> bool {
+fn can_query_status(row: &McpDefinition) -> bool {
     row.enabled
         && match row.status {
             McpStatus::Disabled | McpStatus::Failed | McpStatus::NeedsAuthentication => false,
@@ -84,7 +84,7 @@ fn status_without_observation(
     detail: &str,
 ) -> Vec<McpDefinition> {
     let detail = SanitizedMessage::mcp_detail(detail);
-    for row in configured.iter_mut().filter(|row| can_observe(row)) {
+    for row in configured.iter_mut().filter(|row| can_query_status(row)) {
         row.status = status;
         row.status_detail = detail.clone();
     }
@@ -94,20 +94,20 @@ fn status_without_observation(
 /// Merge runtime observations without replacing shared resource identity, selection, or preparation errors.
 fn merge_configured(
     configured: Vec<McpDefinition>,
-    observed: Vec<McpDefinition>,
+    active: Vec<McpDefinition>,
 ) -> Vec<McpDefinition> {
-    let mut observed: std::collections::HashMap<_, _> = observed
+    let mut active: std::collections::HashMap<_, _> = active
         .into_iter()
         .map(|row| (row.name.clone(), row))
         .collect();
     let mut rows: Vec<_> = configured
         .into_iter()
         .map(|mut row| {
-            let observation = observed.remove(&row.name);
-            if !can_observe(&row) {
+            let server = active.remove(&row.name);
+            if !can_query_status(&row) {
                 return row;
             }
-            match observation {
+            match server {
                 Some(live) => {
                     row.enabled = live.enabled;
                     row.status = live.status;
@@ -128,7 +128,7 @@ fn merge_configured(
             row
         })
         .collect();
-    rows.extend(observed.into_values());
+    rows.extend(active.into_values());
     rows.sort_by(|left, right| left.name.cmp(&right.name));
     rows
 }

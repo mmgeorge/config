@@ -11,7 +11,7 @@ pub enum CheckShell {
 
 pub mod adapter;
 pub mod adapter_result;
-pub mod applicability;
+mod trigger;
 pub mod config;
 pub mod discovery;
 pub mod explicit;
@@ -26,16 +26,14 @@ mod selection;
 pub mod spec;
 pub mod targets;
 
-pub use applicability::{ChangeInventory, CheckApplicability, CheckTrigger};
+pub use trigger::CheckTrigger;
 pub use config::{
     CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckOverrides, CheckPurpose,
     CheckRunner, CheckScope, CheckState, ConfigSnapshot, DiscoveryInputs,
 };
 pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
 pub use preview::CheckPreview;
-pub use selection::{
-    CheckNames, CheckRunRequest, CheckSelection, RunRequest, RunRequestWire, SelectedChecks,
-};
+pub use selection::{CheckSelection, RunRequest, RunRequestWire, SelectedChecks};
 
 pub mod error;
 pub use error::CheckError;

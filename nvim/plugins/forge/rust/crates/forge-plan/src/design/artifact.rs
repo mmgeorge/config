@@ -6,18 +6,22 @@
 //! consistent: the review check toggle and test removal change the document and drop the stored
 //! text, and the next read renders the result in the same grammar the agent edits.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use crate::error::Result;
-use forge_syntax::syntax::DeclarationOverview;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
-use serde_json::value::RawValue;
 
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
 use crate::design::DeclarationDesign;
-use crate::design_document::{DesignDocument, DesignWalkthroughComment};
-use crate::test_selection::{PlanTestCase, PlanTestChange, PlanTestFile};
+use crate::design_document::DesignDocument;
+
+mod checks;
+mod test_cases;
+mod walkthrough;
+
+#[cfg(test)]
+mod tests;
 
 type ArtifactFlowBlock<'text> = (usize, &'text str, Vec<(usize, &'text str)>);
 
@@ -28,9 +32,9 @@ pub enum PlanArtifact {
     Overview,
     /// Holds runtime flows, each a short description and a Mermaid diagram.
     Flows,
-    /// Holds the planned test inventory grouped by file.
+    /// Holds the planned tests grouped by file.
     Tests,
-    /// Lists configured checks with the plan's selection as checkboxes.
+    /// Holds the checks selected by the plan.
     Checks,
     /// Holds the ordered inline comments for declaration review.
     Walkthrough,
@@ -136,15 +140,15 @@ fn render(artifact: PlanArtifact, title: &str, document: &DesignDocument) -> Res
             .clone()
             .unwrap_or_else(|| legacy_overview_text(title, document)),
         PlanArtifact::Flows => document.flows.clone(),
-        PlanArtifact::Tests => tests_text(&document.tests),
-        PlanArtifact::Checks => checks_text(document)?,
+        PlanArtifact::Tests => test_cases::render(&document.tests),
+        PlanArtifact::Checks => checks::render(document)?,
         PlanArtifact::Walkthrough => serde_json::to_string_pretty(&document.walkthrough)?,
     })
 }
 
 /// Convert CRLF and bare CR line endings to LF.
 ///
-/// Authored text enters a plan only through this conversion, because every parser and projection
+/// Authored text enters a plan only through this conversion, because every parser and view
 /// splits rows on LF: a retained CR would make the stored text and its rendered rows disagree on
 /// each row's byte length.
 pub fn lf_line_endings(text: &str) -> String {
@@ -203,18 +207,8 @@ pub struct ParsedArtifacts {
     pub diagnostic: Vec<DeclarationDiagnostic>,
 }
 
-/// Parse every authored artifact into a document, reporting each problem at its line.
-#[cfg(test)]
-pub fn parse_authored(
-    title: &str,
-    design: &DeclarationDesign,
-    config: &forge_checks::CheckConfig,
-) -> Result<ParsedArtifacts> {
-    parse_authored_with_checks(title, design, config, None)
-}
-
 /// Validate explicit invocations as authored, without running a discovery step.
-pub fn parse_authored_with_checks(
+pub(super) fn parse(
     title: &str,
     design: &DeclarationDesign,
     config: &forge_checks::CheckConfig,
@@ -253,7 +247,7 @@ pub fn parse_authored_with_checks(
             diagnostic: &mut diagnostic,
         },
     );
-    document.tests = parse_tests(
+    document.tests = test_cases::parse(
         &text(PlanArtifact::Tests)?,
         Some(config),
         &mut ArtifactReport {
@@ -266,26 +260,14 @@ pub fn parse_authored_with_checks(
         path: PlanArtifact::Checks.path(),
         diagnostic: &mut diagnostic,
     };
-    if let Some(definitions) = explicit {
-        document.check_invocations =
-            parse_check_invocations(&checks_text, definitions, &mut checks_report);
-        document.checks = document
-            .check_invocations
-            .iter()
-            .map(|request| request.check.clone())
-            .collect();
-        let mut seen = std::collections::BTreeSet::new();
-        document.checks.retain(|name| seen.insert(name.clone()));
-    } else {
-        document.checks = parse_checks(&checks_text, Some(config), &mut checks_report);
-    }
+    checks::read(&checks_text, config, explicit, &mut document, &mut checks_report);
     let mut walkthrough_report = ArtifactReport {
         path: PlanArtifact::Walkthrough.path(),
         diagnostic: &mut diagnostic,
     };
-    document.walkthrough = validate_walkthrough(
+    document.walkthrough = walkthrough::validate(
         design,
-        parse_walkthrough(&text(PlanArtifact::Walkthrough)?, &mut walkthrough_report),
+        walkthrough::parse(&text(PlanArtifact::Walkthrough)?, &mut walkthrough_report),
         &mut walkthrough_report,
     )?;
     document.disabled_checks = design
@@ -319,152 +301,6 @@ pub fn parse_authored_with_checks(
         document,
         diagnostic,
     })
-}
-
-/// Keep each entry's source position even when objects span lines or share a line.
-fn parse_walkthrough(
-    text: &str,
-    report: &mut ArtifactReport<'_>,
-) -> Vec<(usize, DesignWalkthroughComment)> {
-    if text.trim().is_empty() {
-        return Vec::new();
-    }
-    let entries = match serde_json::from_str::<Vec<&RawValue>>(text) {
-        Ok(entries) => entries,
-        Err(error) => {
-            walkthrough_json_error(report, &error, 1, 0);
-            return Vec::new();
-        }
-    };
-    let (mut offset, mut line, mut column) = (0, 1, 0);
-    let mut comments = Vec::new();
-    for entry in entries {
-        let entry = entry.get();
-        let start = entry.as_ptr() as usize - text.as_ptr() as usize;
-        let preceding = &text[offset..start];
-        line += preceding.bytes().filter(|byte| *byte == b'\n').count();
-        column = preceding
-            .rsplit_once('\n')
-            .map_or(column + preceding.len(), |(_, tail)| tail.len());
-        offset = start;
-        if !entry.starts_with('{') {
-            report.syntax(line, "", "walkthrough entry must be a JSON object".into());
-            continue;
-        }
-        match serde_json::from_str(entry) {
-            Ok(comment) => comments.push((line, comment)),
-            Err(error) => walkthrough_json_error(report, &error, line, column),
-        }
-    }
-    comments
-}
-
-fn walkthrough_json_error(
-    report: &mut ArtifactReport<'_>,
-    error: &serde_json::Error,
-    first_line: usize,
-    first_column: usize,
-) {
-    let line = first_line + error.line().saturating_sub(1);
-    let column = error.column() + if error.line() <= 1 { first_column } else { 0 };
-    let message = error.to_string();
-    let location = format!(" at line {} column {}", error.line(), error.column());
-    let message = message.strip_suffix(&location).unwrap_or(&message);
-    report.syntax(
-        line,
-        "",
-        format!("invalid walkthrough JSON at line {line} column {column}: {message}"),
-    );
-    report.diagnostic.last_mut().unwrap().column =
-        u32::try_from(column.saturating_sub(1)).unwrap_or(u32::MAX);
-}
-
-fn validate_walkthrough(
-    design: &DeclarationDesign,
-    entries: Vec<(usize, DesignWalkthroughComment)>,
-    report: &mut ArtifactReport<'_>,
-) -> Result<Vec<DesignWalkthroughComment>> {
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let parsed = design.parsed()?;
-    let changed: HashSet<_> = design
-        .changed_paths()
-        .into_iter()
-        .map(|path| design.moved.get(&path).cloned().unwrap_or(path))
-        .collect();
-    let mut inventory = HashMap::new();
-    let mut anchors = HashSet::new();
-    let mut comments = Vec::new();
-    for (line, mut entry) in entries {
-        crate::resolution_deadline::ResolutionDeadline::check()?;
-        if entry
-            .title
-            .as_deref()
-            .is_some_and(|title| title.contains('\0'))
-        {
-            report.content(line, &entry.path, "title must contain no NUL bytes".into());
-        }
-        if entry.comment.trim().is_empty() || entry.comment.contains('\0') {
-            report.content(
-                line,
-                &entry.path,
-                "comment must contain text and no NUL bytes".into(),
-            );
-        }
-        if !changed.contains(&entry.path) {
-            report.content(
-                line,
-                &entry.path,
-                "path must identify a changed file at its review path".into(),
-            );
-            continue;
-        }
-        let symbols = inventory.entry(entry.path.clone()).or_insert_with(|| {
-            let source = if design.proposed_source.contains_key(&entry.path) {
-                parsed.proposed.get(&entry.path).map(String::as_str)
-            } else {
-                design
-                    .baseline
-                    .get(&entry.path)
-                    .map(|file| file.text.as_str())
-            };
-            source
-                .and_then(|source| DeclarationOverview::review_symbols(&entry.path, source))
-                .unwrap_or_default()
-        });
-        let Some(symbol) =
-            forge_syntax::syntax::resolve_symbol(symbols, &entry.symbol, |symbol| &symbol.name)
-        else {
-            let candidates = symbols
-                .iter()
-                .map(|symbol| symbol.name.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let candidates = if candidates.is_empty() {
-                "(none)"
-            } else {
-                &candidates
-            };
-            report.content(
-                line,
-                &entry.symbol,
-                format!(
-                    "unknown or ambiguous symbol in {}. Valid symbols: {candidates}",
-                    entry.path
-                ),
-            );
-            continue;
-        };
-        entry.symbol.clone_from(&symbol.name);
-        if !anchors.insert((entry.path.clone(), entry.symbol.clone())) {
-            report.content(line, &entry.path, "duplicate walkthrough anchor".into());
-        }
-        comments.push(entry);
-    }
-    Ok(comments)
 }
 
 /// Present the authored artifacts to a provider prompt as the text the agent edits.
@@ -766,661 +602,5 @@ fn check_flow(
                 crate::design_flows::allowed_keywords()
             ),
         );
-    }
-}
-
-/// Render the planned tests as one `## file` section per file with one item per test.
-fn tests_text(files: &[PlanTestFile]) -> String {
-    let blocks = files
-        .iter()
-        .map(|file| {
-            let mut lines = vec![format!("## {}", file.file)];
-            for case in &file.cases {
-                let target = case
-                    .target
-                    .as_ref()
-                    .map(|target| format!(" [target: {target}]"))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "- {} `{}`{target}: {}",
-                    change_word(case.change),
-                    case.name,
-                    case.description.replace('\n', "\n  ")
-                ));
-            }
-            lines.join("\n")
-        })
-        .collect::<Vec<_>>();
-    if blocks.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", blocks.join("\n\n"))
-    }
-}
-
-fn change_word(change: PlanTestChange) -> &'static str {
-    match change {
-        PlanTestChange::New => "new",
-        PlanTestChange::Modified => "modified",
-        PlanTestChange::Removed => "removed",
-        PlanTestChange::Reused => "reused",
-    }
-}
-
-/// Parse one `- change \`name\` [target: t]: description` item.
-fn test_case(item: &str) -> Option<PlanTestCase> {
-    let (change, rest) = item.split_once(' ')?;
-    let change = match change {
-        "new" => PlanTestChange::New,
-        "modified" => PlanTestChange::Modified,
-        "removed" => PlanTestChange::Removed,
-        "reused" => PlanTestChange::Reused,
-        _ => return None,
-    };
-    let (name, rest) = rest.trim_start().strip_prefix('`')?.split_once('`')?;
-    let mut rest = rest.trim_start();
-    let mut target = None;
-    if let Some(tagged) = rest.strip_prefix("[target:") {
-        let (value, after) = tagged.split_once(']')?;
-        target = Some(value.trim().to_owned());
-        rest = after.trim_start();
-    }
-    Some(PlanTestCase {
-        name: name.into(),
-        target,
-        change,
-        description: rest.strip_prefix(':')?.trim().into(),
-    })
-}
-
-/// Parse `## file` sections of test items, reporting malformed items and invalid inventories.
-///
-/// With a configuration, each target must name a configured test check by its ID or label.
-fn parse_tests(
-    text: &str,
-    config: Option<&forge_checks::CheckConfig>,
-    report: &mut ArtifactReport<'_>,
-) -> Vec<PlanTestFile> {
-    const SHAPE: &str = "tests are `- new|modified|removed|reused `name` [target: check]: \
-                         scenario`, where the optional target is a test check's ID or label";
-    let mut files: Vec<(usize, PlanTestFile, Vec<usize>)> = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let number = index + 1;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(file) = line.strip_prefix("## ") {
-            files.push((
-                number,
-                PlanTestFile {
-                    file: file.trim().into(),
-                    cases: Vec::new(),
-                },
-                Vec::new(),
-            ));
-            continue;
-        }
-        let Some((_, file, lines)) = files.last_mut() else {
-            report.syntax(
-                number,
-                line.trim(),
-                "tests are grouped under a `## path/to/file` heading".into(),
-            );
-            continue;
-        };
-        if let Some(item) = line.strip_prefix("- ") {
-            match test_case(item) {
-                Some(case) => {
-                    file.cases.push(case);
-                    lines.push(number);
-                }
-                None => report.syntax(number, item.trim(), SHAPE.into()),
-            }
-        } else if let (Some(continuation), Some(case)) =
-            (line.strip_prefix("  "), file.cases.last_mut())
-        {
-            case.description.push('\n');
-            case.description.push_str(continuation.trim_end());
-        } else {
-            report.syntax(number, line.trim(), SHAPE.into());
-        }
-    }
-    let mut paths = BTreeSet::new();
-    for (heading, file, lines) in &files {
-        let reference = format!("## {}", file.file);
-        if let Err(error) = crate::design::validate_relative_path(&file.file) {
-            report.content(*heading, &reference, error.to_string());
-        } else if file.file.chars().any(char::is_control) {
-            report.content(*heading, &reference, "the path must be printable".into());
-        }
-        if !paths.insert(file.file.clone()) {
-            report.content(
-                *heading,
-                &reference,
-                "another section lists the same file; merge them".into(),
-            );
-        }
-        if file.cases.is_empty() {
-            report.content(*heading, &reference, "the file lists no tests".into());
-        }
-        let mut names = BTreeSet::new();
-        for (case, line) in file.cases.iter().zip(lines) {
-            let reference = format!("`{}`", case.name);
-            if case.name.is_empty()
-                || case.name.trim() != case.name
-                || case.name.chars().any(char::is_control)
-            {
-                report.content(
-                    *line,
-                    &reference,
-                    "the test needs a nonempty, unpadded name".into(),
-                );
-            }
-            if !names.insert(case.name.clone()) {
-                report.content(*line, &reference, "the file lists this test twice".into());
-            }
-            if case
-                .target
-                .as_ref()
-                .is_some_and(|target| target.is_empty() || target.chars().any(char::is_control))
-            {
-                report.content(
-                    *line,
-                    &reference,
-                    "the target must name a test check".into(),
-                );
-            } else if let (Some(config), Some(target)) = (config, case.target.as_deref())
-                && let Err(reason) = config.test_target(target)
-            {
-                report.check(*line, &reference, reason);
-            }
-            if case.description.trim().is_empty() {
-                report.content(
-                    *line,
-                    &reference,
-                    "the test needs a scenario and expected result".into(),
-                );
-            }
-        }
-    }
-    files.into_iter().map(|(_, file, _)| file).collect()
-}
-
-/// Render explicit check invocations without changing their order.
-fn checks_text(document: &DesignDocument) -> Result<String> {
-    if !document.check_invocations.is_empty() {
-        let mut text = String::new();
-        for invocation in &document.check_invocations {
-            text.push_str(&serde_json::to_string(invocation)?);
-            text.push('\n');
-        }
-        return Ok(text);
-    }
-    Ok(document.checks.iter().map(|id| format!("{id}\n")).collect())
-}
-
-/// Parse the checks requested by the plan and include their declared prerequisites.
-///
-/// A line's presence selects its check. A leading `- ` is accepted. With a configuration, each ID
-/// must name an enabled check, and Harness adds every unlisted prerequisite after the listed IDs,
-/// so the agent can name just the checks it wants to run.
-fn parse_check_invocations(
-    text: &str,
-    definitions: &[forge_checks::explicit::Definition],
-    report: &mut ArtifactReport<'_>,
-) -> Vec<forge_checks::explicit::Invocation> {
-    use forge_checks::explicit::{Invocation, Operation};
-    let mut invocations = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let invocation: Invocation = match serde_json::from_str(line) {
-            Ok(invocation) => invocation,
-            Err(error) => {
-                report.syntax(
-                    index + 1,
-                    line,
-                    format!("expected one check invocation JSON object per line: {error}"),
-                );
-                continue;
-            }
-        };
-        let result = definitions
-            .iter()
-            .find(|definition| definition.name() == invocation.check)
-            .ok_or_else(|| crate::error::rejected!("unknown check: {}", invocation.check))
-            .and_then(|definition| {
-                crate::error::ensure!(
-                    invocation.operation != Operation::Fix,
-                    "fix is not a verification operation"
-                );
-                definition
-                    .validate_invocation(&invocation)
-                    .map_err(Into::into)
-            });
-        if let Err(error) = result {
-            report.check(index + 1, line, format!("{error:#}"));
-        } else {
-            invocations.push(invocation);
-        }
-    }
-    invocations
-}
-
-fn parse_checks(
-    text: &str,
-    config: Option<&forge_checks::CheckConfig>,
-    report: &mut ArtifactReport<'_>,
-) -> Vec<String> {
-    let mut listed: Vec<(usize, String)> = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let number = index + 1;
-        let id = line.trim();
-        let id = id.strip_prefix("- ").map_or(id, str::trim);
-        if id.is_empty() {
-            continue;
-        }
-        if id.contains(char::is_whitespace) || id.starts_with('[') {
-            report.syntax(
-                number,
-                id,
-                "list one check ID per line, such as `unit`".into(),
-            );
-            continue;
-        }
-        if listed.iter().any(|(_, listed)| listed == id) {
-            report.syntax(number, id, "the check is listed twice".into());
-            continue;
-        }
-        listed.push((number, id.to_owned()));
-    }
-    let mut selected = listed.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
-    let Some(config) = config else {
-        return selected;
-    };
-    let definition = |id: &str| {
-        config
-            .definitions
-            .iter()
-            .find(|definition| definition.id == id)
-    };
-    for (number, id) in &listed {
-        match definition(id) {
-            None => report.check(
-                *number,
-                id,
-                format!(
-                    "no configured check has this ID; configured checks are {}",
-                    config
-                        .definitions
-                        .iter()
-                        .filter(|definition| definition.enabled)
-                        .map(|definition| definition.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ),
-            Some(definition) if !definition.enabled => report.check(
-                *number,
-                id,
-                "the check is disabled in the check configuration".into(),
-            ),
-            Some(_) => {}
-        }
-    }
-    // Follow prerequisites transitively; an index walk visits each appended ID once.
-    let mut position = 0;
-    while position < selected.len() {
-        if let Some(definition) = definition(&selected[position]) {
-            for prerequisite in &definition.depends_on {
-                if !selected.contains(prerequisite) {
-                    selected.push(prerequisite.clone());
-                }
-            }
-        }
-        position += 1;
-    }
-    selected
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    fn report(diagnostic: &mut Vec<DeclarationDiagnostic>) -> ArtifactReport<'_> {
-        ArtifactReport {
-            path: "plan:test.md",
-            diagnostic,
-        }
-    }
-
-    fn lines(diagnostic: &[DeclarationDiagnostic]) -> Vec<(u32, &str)> {
-        diagnostic
-            .iter()
-            .map(|diagnostic| (diagnostic.line, diagnostic.kind.code()))
-            .collect()
-    }
-
-    #[test]
-    fn walkthrough_keeps_order_and_resolves_moved_and_deleted_declarations() -> Result<()> {
-        let mut design = DeclarationDesign::scratch(BTreeMap::from([(
-            "src/worker.rs".into(),
-            "struct Worker;\nimpl Worker { fn start(&self); }\n".into(),
-        )]))?;
-        for (path, text) in [
-            ("old.rs", "struct Worker;\n"),
-            ("deleted.rs", "enum Old { Gone }\n"),
-        ] {
-            design.baseline.insert(
-                path.into(),
-                crate::DeclarationFile {
-                    text: text.into(),
-                    editable_text: text.into(),
-                    source_digest: String::new(),
-                },
-            );
-        }
-        design.moved.insert("old.rs".into(), "src/worker.rs".into());
-        let input = r#"[
-  {"path":"src/worker.rs","symbol":"Worker","comment":"Register the new worker."},
-  {"path":"deleted.rs","symbol":"Old","comment":"Retire the old job type."},
-  {"path":"src/worker.rs","symbol":"start","title":"Acquire the lease","comment":"Acquire the `lease` first."}
-]"#;
-        let mut diagnostic = Vec::new();
-        let comments = validate_walkthrough(
-            &design,
-            parse_walkthrough(input, &mut report(&mut diagnostic)),
-            &mut report(&mut diagnostic),
-        )?;
-        assert!(diagnostic.is_empty());
-        assert_eq!(comments[0].symbol, "Worker");
-        assert_eq!(comments[0].title, None);
-        assert_eq!(comments[1].symbol, "Old");
-        assert_eq!(comments[2].symbol, "Worker::start");
-        assert_eq!(comments[2].title.as_deref(), Some("Acquire the lease"));
-        design.document.walkthrough = comments;
-        let rendered = authored_text(PlanArtifact::Walkthrough, "", &design)?;
-        assert_eq!(
-            rendered,
-            serde_json::to_string_pretty(&design.document.walkthrough)?
-        );
-        assert_eq!(
-            serde_json::from_str::<Vec<DesignWalkthroughComment>>(&rendered)?,
-            design.document.walkthrough
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn walkthrough_reports_json_locations_and_invalid_anchors() -> Result<()> {
-        let proposed = "struct First;\nimpl First { fn start(&self); }\nstruct Second;\nimpl Second { fn start(&self); }\n";
-        let unchanged = "struct Unchanged;\n";
-        let mut design = DeclarationDesign::scratch(BTreeMap::from([
-            ("worker.rs".into(), proposed.into()),
-            ("same.rs".into(), unchanged.into()),
-        ]))?;
-        design.baseline.insert(
-            "same.rs".into(),
-            crate::DeclarationFile {
-                text: unchanged.into(),
-                editable_text: unchanged.into(),
-                source_digest: String::new(),
-            },
-        );
-        let mut diagnostic = Vec::new();
-        let invalid = r#"[
-  {"path":"worker.rs","symbol":"start","comment":"Ambiguous."},
-  {"path":"worker.rs","symbol":"run","comment":"Missing."},
-  {"path":"worker.rs","symbol":"First::start","comment":"Valid."},
-  {"path":"worker.rs","symbol":"First::start","comment":"Duplicate."},
-  {"path":"same.rs","symbol":"Unchanged","comment":"Unchanged."},
-  {"path":"missing.rs","symbol":"Missing","comment":"Missing."},
-  {"path":"worker.rs","symbol":"First","comment":"  "},
-  {"path":"worker.rs","symbol":"Second","comment":"\u0000"},
-  {"path":"worker.rs","symbol":"First","comment":"Unknown field.","caption":"No"},
-  ["worker.rs", null, "Array entry"],
-  {"path":"worker.rs","comment":"Wrong type.","symbol":null},
-  {"path":"worker.rs","symbol":"Second::start","title":"\u0000","comment":"Invalid title."},
-  {"path":"worker.rs","comment":"Missing symbol."},
-  {"path":"worker.rs","symbol":"","comment":"Empty symbol."}
-]"#;
-        let valid_json = parse_walkthrough(invalid, &mut report(&mut diagnostic));
-        assert_eq!(
-            diagnostic.iter().map(|item| item.line).collect::<Vec<_>>(),
-            [10, 11, 12, 14]
-        );
-        assert!(diagnostic[0].reason.contains("unknown field `caption`"));
-        assert!(diagnostic[0].column > 2);
-        assert!(diagnostic[3].reason.contains("missing field `symbol`"));
-        diagnostic.clear();
-        validate_walkthrough(&design, valid_json, &mut report(&mut diagnostic))?;
-        assert_eq!(
-            diagnostic.iter().map(|item| item.line).collect::<Vec<_>>(),
-            [2, 3, 5, 6, 7, 8, 9, 13, 15]
-        );
-        assert_eq!(diagnostic[7].reason, "title must contain no NUL bytes");
-        for item in &diagnostic[..2] {
-            assert!(item.reason.contains("First::start"));
-            assert!(item.reason.contains("Second::start"));
-        }
-        diagnostic.clear();
-        let broken = "[\n  { \"path\": ? }\n]";
-        let error = serde_json::from_str::<Vec<&RawValue>>(broken).unwrap_err();
-        assert!(parse_walkthrough(broken, &mut report(&mut diagnostic)).is_empty());
-        assert_eq!(diagnostic[0].line, error.line() as u32);
-        assert_eq!(diagnostic[0].column + 1, error.column() as u32);
-        assert!(parse_walkthrough(" \n\t", &mut report(&mut diagnostic)).is_empty());
-        assert_eq!(diagnostic.len(), 1);
-        Ok(())
-    }
-
-    /// Keep headings and list items in examples out of the Verify checklist.
-    #[test]
-    fn overview_extracts_only_authored_manual_actions() {
-        let example = "~~~markdown\n# Example title\n## Manual checks\n- Sample item.\n~~~\n\n";
-        let narrative = "# Plan title\n\nA free-form plan.\n";
-        let checks = "## Manual checks\n- Open the view.\n  Confirm the title.\n\n```text\n- Sample item.\n```\n\n";
-        let following = "## Notes\nKeep this section.";
-        let text = format!("{example}{narrative}{checks}{following}");
-        assert_eq!(overview_title(&text), Some("Plan title"));
-        assert_eq!(manual_checks(&text), ["Open the view.\nConfirm the title."]);
-        assert_eq!(
-            without_manual_checks(text),
-            format!("{example}{narrative}{following}")
-        );
-    }
-
-    /// Flow Markdown is kept exactly as written, with no diagnostics for a well-formed flow.
-    #[test]
-    fn flows_keep_their_authored_markdown() {
-        let text = "## Submit a plan\n\nRuns when the agent calls `plan_submit`.\nA rejection changes nothing.\n\n```mermaid\nsequenceDiagram\n    Agent->>Runtime: plan_submit(version)\n    Runtime-->>Agent: submitted\n```\n";
-        let mut diagnostic = Vec::new();
-        assert_eq!(parse_flows(text, &mut report(&mut diagnostic)), text);
-        assert_eq!(diagnostic, Vec::new());
-        assert_eq!(crate::design_flows::heading_rows(text).count(), 1);
-    }
-
-    /// Flow parsing reports trailing text, unknown diagram types, misfenced blocks, and missing
-    /// descriptions or diagrams, each at its line.
-    #[test]
-    fn flows_report_each_malformed_block_at_its_line() {
-        let mut diagnostic = Vec::new();
-        parse_flows(
-            "## Flow\n\nRuns once.\n\n```mermaid\ngraph TD\n  a --> b\n```\ntrailing\n\n## Other\n\n```text\nflowchart TD\n```\n\n## Bare\n\nOnly prose.\n",
-            &mut report(&mut diagnostic),
-        );
-        assert_eq!(
-            lines(&diagnostic),
-            vec![
-                (9, "invalid_plan_artifact"),
-                (6, "invalid_plan_content"),
-                (11, "invalid_plan_content"),
-                (13, "invalid_plan_artifact"),
-                (17, "invalid_plan_content"),
-            ]
-        );
-
-        let mut diagnostic = Vec::new();
-        parse_flows(
-            "## Open\n\nRuns.\n\n```mermaid\nflowchart TD\n",
-            &mut report(&mut diagnostic),
-        );
-        assert_eq!(lines(&diagnostic), vec![(5, "invalid_plan_artifact")]);
-    }
-
-    /// Test inventories round-trip, and malformed or duplicate items are reported at their line.
-    #[test]
-    fn tests_round_trip_and_report_bad_items() {
-        let files = vec![PlanTestFile {
-            file: "src/main.rs".into(),
-            cases: vec![
-                PlanTestCase {
-                    name: "waves_spawn".into(),
-                    target: None,
-                    change: PlanTestChange::New,
-                    description: "Timers spawn waves.\nEnemies pursue.".into(),
-                },
-                PlanTestCase {
-                    name: "arena_bounds".into(),
-                    target: Some("integration".into()),
-                    change: PlanTestChange::Reused,
-                    description: "Clamp is unchanged.".into(),
-                },
-            ],
-        }];
-        let text = tests_text(&files);
-        assert!(
-            text.contains("- reused `arena_bounds` [target: integration]: Clamp is unchanged.")
-        );
-        let mut diagnostic = Vec::new();
-        assert_eq!(
-            parse_tests(&text, None, &mut report(&mut diagnostic)),
-            files
-        );
-        assert_eq!(diagnostic, Vec::new());
-        let mut diagnostic = Vec::new();
-        parse_tests(
-            "- new `orphan`: no file\n## src/a.rs\n- added `x`: y\n- new `x`: y\n- new `x`: z\n",
-            None,
-            &mut report(&mut diagnostic),
-        );
-        assert_eq!(
-            lines(&diagnostic),
-            vec![
-                (1, "invalid_plan_artifact"),
-                (3, "invalid_plan_artifact"),
-                (5, "invalid_plan_content"),
-            ]
-        );
-    }
-
-    /// Check selection reports unknown IDs and missing prerequisites without adding them.
-    #[test]
-    fn checks_report_unknown_ids_and_missing_prerequisites() {
-        use forge_checks::{
-            CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckScope, CheckTrigger,
-        };
-        let definition = |id: &str, depends_on: &[&str]| CheckDefinition {
-            auto: false,
-            id: id.into(),
-            name: id.into(),
-            category: CheckCategory::Custom,
-            enabled: true,
-            area: "Project".into(),
-            trigger: CheckTrigger::AnyChange,
-            scope: CheckScope::All,
-            directory: ".".into(),
-            runner: forge_checks::CheckRunner::Command(CheckOperation {
-                prepare: false,
-                args: None,
-                inputs: None,
-                command: "true".into(),
-            }),
-            depends_on: depends_on.iter().map(|id| (*id).to_owned()).collect(),
-        };
-        let config = CheckConfig {
-            version: 2,
-            definitions: vec![definition("build", &[]), definition("unit", &["build"])],
-        };
-        let mut diagnostic = Vec::new();
-        let selected = parse_checks(
-            "unit\n- unit-tests\n\nnot a check\n- [x] build\n",
-            Some(&config),
-            &mut report(&mut diagnostic),
-        );
-        assert_eq!(
-            selected,
-            vec![
-                "unit".to_owned(),
-                "unit-tests".to_owned(),
-                "build".to_owned()
-            ],
-            "the unlisted prerequisite follows the listed checks"
-        );
-        assert_eq!(
-            lines(&diagnostic),
-            vec![
-                (4, "invalid_plan_artifact"),
-                (5, "invalid_plan_artifact"),
-                (2, "invalid_plan_check"),
-            ]
-        );
-        assert!(
-            diagnostic[2]
-                .reason
-                .contains("configured checks are build, unit")
-        );
-    }
-
-    /// A test target names a configured test check by ID or label; submission refuses any other
-    /// target at its line and lists the valid targets.
-    #[test]
-    fn submission_refuses_a_test_target_that_names_no_test_check() -> Result<()> {
-        let config = forge_checks::CheckConfig {
-            version: 2,
-            definitions: vec![
-                crate::design::review_check("lint", "ESLint", forge_checks::CheckCategory::Lint),
-                crate::design::review_check("test", "Vitest", forge_checks::CheckCategory::Test),
-            ],
-        };
-        let target_diagnostics = |target: &str| -> Result<Vec<DeclarationDiagnostic>> {
-            let mut design = DeclarationDesign::default();
-            design.artifact_text.insert(
-                PlanArtifact::Tests.path().into(),
-                format!(
-                    "## tests/money.test.ts
-- new `splits evenly` [target: {target}]: scenario
-"
-                ),
-            );
-            Ok(parse_authored("Money", &design, &config)?
-                .diagnostic
-                .into_iter()
-                .filter(|diagnostic| diagnostic.path == PlanArtifact::Tests.path())
-                .collect())
-        };
-        for valid in ["test", "Vitest", "vitest"] {
-            assert_eq!(
-                target_diagnostics(valid)?,
-                Vec::new(),
-                "{valid} was refused"
-            );
-        }
-        for invalid in ["Jest", "ESLint"] {
-            let diagnostic = target_diagnostics(invalid)?;
-            assert_eq!(
-                lines(&diagnostic),
-                vec![(2, "invalid_plan_check")],
-                "{invalid}"
-            );
-            assert!(
-                diagnostic[0].reason.contains("`test` (Vitest)"),
-                "{}",
-                diagnostic[0].reason
-            );
-        }
-        Ok(())
     }
 }

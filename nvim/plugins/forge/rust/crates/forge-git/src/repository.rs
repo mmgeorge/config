@@ -10,7 +10,7 @@ use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryIdentity,
-    completion::RevisionState,
+    revision::branches::BranchCache,
     snapshot::{ObservationId, ObservationTiming, RepositoryObservation, collect_observation},
     store::RepositoryStore,
 };
@@ -58,7 +58,7 @@ pub struct RepositoryState {
     observation: Mutex<ObservationState>,
     observation_collection: tokio::sync::Mutex<()>,
     status_refresh: tokio::sync::Mutex<()>,
-    pub(crate) revision: Mutex<RevisionState>,
+    pub(crate) branches: Mutex<BranchCache>,
     pub(crate) line_stats: crate::snapshot::LineStatsCache,
 }
 
@@ -86,7 +86,7 @@ pub struct RepositorySnapshot {
     pub head: crate::snapshot::HeadState,
     pub index: crate::snapshot::IndexStamp,
     pub provider: crate::reader::StatusProvider,
-    pub path: Vec<crate::snapshot::ObservedPath>,
+    pub path: Vec<crate::snapshot::PathSnapshot>,
     pub timing: ObservationTiming,
 }
 
@@ -136,7 +136,7 @@ impl RepositoryState {
             observation: Mutex::new(ObservationState::default()),
             observation_collection: tokio::sync::Mutex::new(()),
             status_refresh: tokio::sync::Mutex::new(()),
-            revision: Mutex::new(RevisionState::default()),
+            branches: Mutex::new(BranchCache::default()),
             line_stats: crate::snapshot::LineStatsCache::default(),
         }
     }
@@ -150,7 +150,7 @@ impl RepositoryState {
             .observation
             .lock()
             .expect("repository observation lock");
-        let mut revision = self.revision.lock().expect("repository revision lock");
+        let mut branches = self.branches.lock().expect("branch cache lock");
         let previous = self
             .generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
@@ -159,12 +159,12 @@ impl RepositoryState {
             .ok()
             .context("repository generation exhausted")?;
         let previous_observation = observation.current.take();
-        let previous_revision = revision.current.take();
+        let previous_branches = branches.current.take();
         self.line_stats.invalidate();
-        drop(revision);
+        drop(branches);
         drop(observation);
         drop(previous_observation);
-        drop(previous_revision);
+        drop(previous_branches);
         Ok(RepositoryGeneration(previous + 1))
     }
 
@@ -300,8 +300,8 @@ impl RepositoryState {
     pub async fn count_headers(
         self: &Arc<Self>,
         store: &RepositoryStore,
-        mut paths: Vec<crate::snapshot::ObservedPath>,
-    ) -> Result<RepositoryRead<Vec<crate::snapshot::ObservedPath>>> {
+        mut paths: Vec<crate::snapshot::PathSnapshot>,
+    ) -> Result<RepositoryRead<Vec<crate::snapshot::PathSnapshot>>> {
         use crate::snapshot::{
             ChangeKind, PathState, WorktreeStamp, collect_line_stats, read_worktree_stamp,
         };
@@ -336,7 +336,7 @@ impl RepositoryState {
                         &mut check,
                     )?;
                     for path in &mut paths {
-                        if path.worktree == WorktreeStamp::Unobserved
+                        if path.worktree == WorktreeStamp::Unchecked
                             && (path.change.unstaged != ChangeKind::Unchanged
                                 || matches!(path.change.state, PathState::Untracked))
                         {
@@ -469,7 +469,7 @@ impl RepositoryState {
     }
 }
 
-/// Tags a read with its repository generation for the feature owner's final adoption check.
+/// Tags a read with its repository generation for the caller's final generation check.
 pub struct RepositoryRead<Output> {
     pub generation: RepositoryGeneration,
     pub value: Output,
@@ -529,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_request_supersedes_older_completion_and_duplicate_adoption() {
+    fn repository_refresh_rejects_stale_and_duplicate_results() {
         let fixture = tempfile::tempdir().unwrap();
         init_repository(fixture.path());
         let (identity, shared) = crate::identity::discover_repository(fixture.path())

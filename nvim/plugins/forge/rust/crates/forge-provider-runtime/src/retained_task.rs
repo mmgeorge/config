@@ -1,6 +1,7 @@
 //! Retain a native worker until its completion has been joined.
 
-use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
+use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use std::{future::Future, sync::Arc};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 /// Keep the original native worker owned across cancelled and repeated collection waits.
@@ -23,6 +24,30 @@ impl<T> RetainedTask<T> {
         }
     }
 
+    /// Return the owned worker or install a retry after a finished attempt failed.
+    /// A prior failure remains available to callers reporting both attempts.
+    pub async fn acquire(
+        slot: &Mutex<Option<Arc<Self>>>,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<T, ProviderError>> + Send + 'static,
+    ) -> (Arc<Self>, Option<ProviderError>)
+    where
+        T: Clone + Send + 'static,
+    {
+        let mut slot = slot.lock().await;
+        let previous = match slot.as_ref() {
+            Some(task) if task.is_finished() => task.join().await.err(),
+            _ => None,
+        };
+        if previous.is_some() {
+            slot.take();
+        }
+        let task = slot
+            .get_or_insert_with(|| Arc::new(Self::new(operation, tokio::spawn(work))))
+            .clone();
+        (task, previous)
+    }
+
     /// Check completion without taking ownership from an active collector.
     pub fn is_finished(&self) -> bool {
         self.state.try_lock().is_ok_and(|state| match &*state {
@@ -40,7 +65,7 @@ impl<T> RetainedTask<T> {
         let result = match &mut *state {
             TaskState::Running(task) => task.await.unwrap_or_else(|_| {
                 Err(ProviderError::from(
-                    ProviderFailure::new(self.operation, ProviderFailureKind::Runtime).at_phase(
+                    ProviderOperationError::new(self.operation, ProviderErrorKind::Runtime).at_phase(
                         forge_provider_api::ProviderPhase::Collection,
                         forge_provider_api::FailureDisposition::Invalidated,
                     ),

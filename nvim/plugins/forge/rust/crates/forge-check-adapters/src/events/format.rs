@@ -178,7 +178,7 @@ impl FormatSink {
         }
     }
 
-    /// Reconcile normal completion and process exit without discarding interrupted results.
+    /// Compare the final record with process exit while retaining interrupted results.
     pub fn finish(mut self, exit: Option<RunExit>, cancelled: bool) -> FormatResult {
         if !cancelled && !self.unsupported {
             if !self.complete && self.error.is_none() {
@@ -337,7 +337,7 @@ mod tests {
 
     /// Unknown totals remain absent and text truncation preserves dirty-file status.
     #[test]
-    fn unknown_coverage_and_bounded_diffs_preserve_observed_results() {
+    fn unknown_coverage_and_bounded_diffs_preserve_reported_results() {
         let mut sink = FormatSink::new(FormatOperation::Check, PathSelection::default()).unwrap();
         let progress = sink.progress_subscribe();
         sink.accept_line(r#"{"event":"plan","widened":"whole workspace"}"#)

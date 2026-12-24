@@ -38,7 +38,7 @@ pub struct CheckpointRecord {
     pub session_id: String,
     /// Canonical working-tree root.
     pub workspace: String,
-    /// Observed commit, or UNBORN.
+    /// Commit at capture time, or UNBORN.
     pub head: String,
     /// Existing root tree, absent for an unborn repository.
     pub tree: Option<String>,
@@ -81,8 +81,8 @@ pub(super) struct ResolvedFile {
 }
 
 impl CheckpointRecord {
-    /// Find live source candidates without retaining new objects or reading clean blobs.
-    pub fn worktree_candidates(
+    /// Find worktree paths to compare with this checkpoint without capturing new objects.
+    pub fn worktree_paths_to_compare(
         &self,
         workspace: &Path,
         data_root: &Path,
@@ -92,16 +92,16 @@ impl CheckpointRecord {
         if let Some(retained) = &self.retained {
             paths.extend(retained.files.keys().cloned());
             let signature = forge_git::checkpoint::signature(workspace, &mut || Ok(()))?;
-            let inventory =
-                forge_git::checkpoint::inventory(workspace, &signature, &mut || Ok(()))?;
-            paths.extend(inventory.candidate);
-            paths.extend(inventory.missing);
-            if self.tree != inventory.tree {
+            let sources =
+                forge_git::checkpoint::sources(workspace, &signature, &mut || Ok(()))?;
+            paths.extend(sources.capture_paths);
+            paths.extend(sources.missing);
+            if self.tree != sources.tree {
                 let previous =
                     forge_git::checkpoint::tree_files(self.git_root(), self.tree.as_deref())?;
-                for path in previous.keys().chain(inventory.base.keys()) {
+                for path in previous.keys().chain(sources.base.keys()) {
                     if previous.get(path).map(|file| (&file.object_id, file.mode))
-                        != inventory
+                        != sources
                             .base
                             .get(path)
                             .map(|file| (&file.object_id, file.mode))
@@ -110,7 +110,7 @@ impl CheckpointRecord {
                     }
                 }
             }
-            paths.retain(|path| !inventory.excluded.contains(path));
+            paths.retain(|path| !sources.excluded.contains(path));
         } else {
             let workspace = dunce::canonicalize(workspace)?;
             let data_root = dunce::canonicalize(data_root)?;

@@ -50,15 +50,15 @@ local function matches(client, method, filename, directory)
   return false
 end
 
----Release all held buffers, synchronizing only after a committed host transaction.
+---Release held buffers and synchronize them with a rename applied on disk.
 ---@param id string
----@param committed boolean
-function M.release(id, committed)
+---@param applied boolean
+function M.release(id, applied)
   local hold = holds[id]
   if not hold then return end
   holds[id] = nil
   local destinations, views = {}, {}
-  if committed then
+  if applied then
     for _, window in ipairs(vim.api.nvim_list_wins()) do
       if hold.buffers[vim.api.nvim_win_get_buf(window)] then
         views[window] = vim.api.nvim_win_call(window, vim.fn.winsaveview)
@@ -85,7 +85,7 @@ function M.release(id, committed)
   for buffer, state in pairs(hold.buffers) do
     if vim.api.nvim_buf_is_valid(buffer) then
       vim.bo[buffer].modifiable = state.modifiable
-      if committed then
+      if applied then
         local destination = destinations[buffer]
         local ok, failure = pcall(function()
           if destination.deleted then
@@ -105,11 +105,11 @@ function M.release(id, committed)
               end
             end)
           else
-            error("buffer changed during commit: " .. destination.path)
+            error("buffer changed during rename: " .. destination.path)
           end
         end)
         vim.bo[buffer].modifiable = state.modifiable
-        if not ok then require("forge.infra.notifications").error("Rename committed on disk: " .. tostring(failure), "Harness LSP") end
+        if not ok then require("forge.infra.notifications").error("Rename applied on disk: " .. tostring(failure), "Harness LSP") end
       end
     end
   end
@@ -117,14 +117,14 @@ function M.release(id, committed)
     if vim.api.nvim_win_is_valid(window) then vim.api.nvim_win_call(window, function() vim.fn.winrestview(view) end) end
   end
   for _, buffer in ipairs(hold.leases) do source.release(buffer) end
-  if committed then
+  if applied then
     for _, notice in ipairs(hold.notifications) do
       if not notice.client:is_stopped() then notice.client:notify(notice.method, notice.params) end
     end
   end
 end
 
----Release preparations when the editor connection is replaced.
+---Release reserved rename edits when the editor connection changes.
 function M.close()
   for id in pairs(holds) do M.release(id, false) end
 end
@@ -217,12 +217,12 @@ function M.prepare(id, workspace, request, authorize, analyze, receive)
     end))
   end
   local function send(client, method, params, buffer, callback)
-    local dispatched = false
+    local requested = false
     local cancel = require("forge.lsp.startup").ready(client, guard(function(_, failure)
       if failure then finish(failure) return end
       local _, _, warning = require("forge.lsp.server_status").ready(client)
       if warning then finish("incomplete_workspace: " .. warning) return end
-      dispatched = true
+      requested = true
       local accepted, request_id = client:request(method, params, guard(function(error, result)
         active_cancel = nil
         if error then finish(method .. ": " .. (error.message or tostring(error))) return end
@@ -232,7 +232,7 @@ function M.prepare(id, workspace, request, authorize, analyze, receive)
       if not accepted then finish("disconnected: " .. client.name) return end
       if not finished then active_cancel = function() client:cancel_request(request_id) end end
     end))
-    if not dispatched and not finished then active_cancel = cancel end
+    if not requested and not finished then active_cancel = cancel end
   end
   local function offset(contents, position, encoding)
     assert(type(position) == "table" and position.line >= 0 and position.character >= 0, "invalid edit position")
@@ -341,7 +341,7 @@ function M.prepare(id, workspace, request, authorize, analyze, receive)
         if not filename then finish(failure) return end
         edit_text(filename, change.edits, client.offset_encoding or "utf-16", change.textDocument.version, next_change)
       else
-        if hook then finish("unsupported: File-operation preparation returned nested resource operations.") return end
+        if hook then finish("unsupported: The file-operation hook returned nested resource operations.") return end
         local operation = { kind = change.kind }
         local update_virtual
         local options = change.options or {}
@@ -489,7 +489,7 @@ function M.prepare(id, workspace, request, authorize, analyze, receive)
     readiness = selected
     local _, _, warning = require("forge.lsp.server_status").ready(selected.client)
     if warning then finish("incomplete_workspace: " .. warning) return end
-    timer:start(10000, 0, vim.schedule_wrap(function() finish("timeout: Rename preparation exceeded 10 seconds.") end))
+    timer:start(10000, 0, vim.schedule_wrap(function() finish("timeout: Resolving the rename exceeded 10 seconds.") end))
     if request.kind == "symbol" then symbol() else file() end
   end))
   if not finished then active_cancel = active_cancel or cancel end

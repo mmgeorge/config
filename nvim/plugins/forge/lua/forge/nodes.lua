@@ -306,7 +306,7 @@ end
 function M.register(session) sessions[session.buffer] = session end
 
 function M.closed(session, id)
-  local choice = session.projection and session.projection.choice[id]
+  local choice = session.block_view and session.block_view.choice[id]
   if choice ~= nil then return choice end
   local record = session.fold and session.fold.record[id]
   if not record then
@@ -332,8 +332,8 @@ function M.at(session, row, include_body)
   end
   local function consider(record)
     local body = include_body == true or type(include_body) == "function" and include_body(record.fold.id)
-    local visible = not session.project_source or require("forge.node_projection").contains(
-      session.projection, record.owner, record.fold.start.row)
+    local visible = not session.refresh_source_view or require("forge.block_view").contains(
+      session.block_view, record.owner, record.fold.start.row)
     local _, start = session.sequence:position(record.owner)
     local _, finish = session.sequence:position(record.fold["end"].block)
     if visible and start and finish then
@@ -376,8 +376,8 @@ function M.toggle_heading(session, window, options)
   local cursor = vim.api.nvim_win_get_cursor(window)
   local location = require("forge.buffer").locate(session, cursor[1] - 1, cursor[2])
   local entry = location and session.block[location.block]
-  if options and options.on_projected and entry and #(entry.metadata.collapse or {}) > 0 then
-    options.on_projected()
+  if options and options.on_declaration_toggle and entry and #(entry.metadata.collapse or {}) > 0 then
+    options.on_declaration_toggle()
     return true
   end
   local record = M.at(session, cursor[1] - 1, options and options.include_body)

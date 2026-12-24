@@ -15,7 +15,7 @@ pub enum ActivityPhase {
     Unavailable,
 }
 
-/// Identify an ordered activity projection within one runtime epoch.
+/// Identify an ordered activity view within one runtime epoch.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct ActivitySnapshot {
     pub revision: u64,

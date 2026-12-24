@@ -36,7 +36,7 @@ local slash_command = require("forge.shared.prompt.slash_command")
 ---@field delivered_entry? ForgeQueuedPrompt Entry that settled while its draft was open.
 ---@field failure? string Reservation failure awaiting recovery.
 ---@field failure_entry? ForgeQueuedPrompt Entry whose reservation failed.
----@field commit? fun() Commit deferred until all reservations settle.
+---@field send_when_reserved? fun() Send the queued edit after its reservations are ready.
 
 ---@param queue (string|ForgeQueuedPrompt)[]
 ---@param entry ForgeQueuedPrompt
@@ -68,7 +68,7 @@ local function unchanged(entry, draft, attachments)
   return draft == queued_text(entry) and vim.deep_equal(attachments or {}, entry.attachments or {})
 end
 
----Reserve `entry` for this edit once any earlier commit of it has settled.
+---Reserve `entry` for this edit once the host acknowledges earlier changes.
 ---@param state table
 ---@param edit ForgeQueueEdit
 ---@param entry ForgeQueuedPrompt
@@ -77,7 +77,7 @@ local function reserve(state, edit, entry)
   edit.reserving[entry.id] = true
   -- An earlier edit of this message may still await its host result. Read the revision only
   -- after it settles, because the displayed revision is stale until then.
-  input_state.after_commit(state, entry.id, function()
+  input_state.after_pending_edits(state, entry.id, function()
     input_state.perform(state, { kind = "reserve", id = entry.id, revision = entry.revision or 0,
       reservation = edit.reservation }, function(failure)
       edit.reserving[entry.id] = nil
@@ -87,10 +87,10 @@ local function reserve(state, edit, entry)
       elseif failure and edit.delivered_entry ~= entry then
         edit.failure, edit.failure_entry = failure, entry
       end
-      local commit = edit.commit
-      if commit and not next(edit.reserving) then
-        edit.commit = nil
-        commit()
+      local send = edit.send_when_reserved
+      if send and not next(edit.reserving) then
+        edit.send_when_reserved = nil
+        send()
       end
     end)
   end)
@@ -121,7 +121,7 @@ function M.release(state, edit, entry)
 end
 
 ---Get whether the message being edited left the queue without this editor removing it, as it does
----when delivery wins the race with the edit's reservation.
+---when sending wins the race with the edit's reservation.
 ---@param state table
 ---@return boolean
 function M.delivered(state)
@@ -164,7 +164,7 @@ function M.move(state, draft, direction)
   if index < 1 then return nil, edit and "Already editing the first queued prompt" or "No queued prompt to edit" end
   if index > #state.queue then return nil, "Already editing the last queued prompt" end
   local entry = state.queue[index]
-  -- The confirmed projection keeps the entry until removal is acknowledged.
+  -- The confirmed queue keeps the entry until removal is acknowledged.
   -- It must not become a new edit target during that interval.
   if state.input and state.input.removing[entry.id] then
     require("forge.infra.perf").diagnostic("ui.queue.rejected", { reason = "removal_pending",
@@ -176,8 +176,8 @@ function M.move(state, draft, direction)
   if entry.local_only and entry.draft_state == "pending" then
     return nil, "This message is still being submitted. Wait for acknowledgement before editing."
   end
-  if entry.delivery == "delivering" or entry.draft_state == "unknown" then
-    return nil, "Delivery has started. The original message cannot be edited."
+  if entry["delivery"] == "delivering" or entry.draft_state == "unknown" then
+    return nil, "Sending has started. The original message cannot be edited."
   end
   if edit then
     local left = edit.entry
@@ -222,7 +222,7 @@ function M.remember(state, draft)
   end
 end
 
----Commit edited entries in place and remove cleared entries, preserving all remaining identities.
+---Save edited entries in place and remove cleared entries, preserving all remaining identities.
 ---@param state table
 ---@param draft string
 ---@param unqueue? boolean
@@ -239,7 +239,7 @@ function M.finish(state, draft, unqueue, resolve_model)
     return nil, "The queued message being edited is no longer available"
   end
   M.remember(state, draft)
-  edit.commit_text, edit.commit_config = {}, {}
+  edit.saved_text, edit.saved_config = {}, {}
   for index, entry in ipairs(state.queue) do
     local text = edit.drafts[entry]
     if text and not (unqueue and entry == edit.entry) then
@@ -256,7 +256,7 @@ function M.finish(state, draft, unqueue, resolve_model)
         edit.entry = entry
         return nil, "Queued message " .. index .. ": " .. failure
       end
-      if config then edit.commit_text[entry], edit.commit_config[entry] = prompt, config end
+      if config then edit.saved_text[entry], edit.saved_config[entry] = prompt, config end
     end
   end
   local restored, restored_attachments, restored_placement = edit.original_draft, edit.original_attachments,
@@ -267,8 +267,8 @@ function M.finish(state, draft, unqueue, resolve_model)
   if not position(state.queue, edit.entry) then
     require("forge.infra.perf").diagnostic("ui.queue.recovered", { reason = "entry_missing",
       entry_id = edit.entry.id, reservation_id = edit.reservation, session_id = state.input and state.input.session_id })
-    -- Delivery can win the race with this reservation while earlier edits still hold theirs.
-    -- Retire the missing entry and commit the surviving reservations below.
+    -- Sending can win the race with this reservation while earlier edits still hold theirs.
+    -- Retire the missing entry and send the edits for surviving reservations below.
     local attachments = current.attachments
     recovered = "sent"
     if (draft ~= "" or #attachments > 0) and not unchanged(edit.entry, draft, attachments) then
@@ -297,7 +297,7 @@ function M.finish(state, draft, unqueue, resolve_model)
     input_state.perform(state, { kind = "release", reservation = edit.reservation })
     return restored, nil, restored_attachments, recovered, restored_placement
   end
-  -- The host answers the commit later, and later still when it waits for a reservation, so each
+  -- The host acknowledges the edit after its reservation is ready, so each
   -- saved row shows its saved text from this frame instead of the host's old copy.
   for _, entry in ipairs(entries) do
     local selected = edit.attachments[entry] or entry.attachments or {}
@@ -313,7 +313,7 @@ function M.finish(state, draft, unqueue, resolve_model)
     edit.failure = failure
     for _, entry in ipairs(entries) do input_state.release_saved_edit(state, entry.id) end
   end
-  local function commit()
+  local function send_edits()
     if edit.failure then failed(edit.failure) return end
     local edits = {}
     for _, entry in ipairs(entries) do
@@ -328,8 +328,8 @@ function M.finish(state, draft, unqueue, resolve_model)
         return
       else
         edits[#edits + 1] = { id = entry.id, revision = entry.revision or 0,
-          text = edit.commit_text and edit.commit_text[entry] or updated,
-          config = edit.commit_config and edit.commit_config[entry],
+          text = edit.saved_text and edit.saved_text[entry] or updated,
+          config = edit.saved_config and edit.saved_config[entry],
           attachments = edit.attachments[entry] or entry.attachments or {} }
       end
     end
@@ -348,8 +348,8 @@ function M.finish(state, draft, unqueue, resolve_model)
         input_state.discard_rejected(state, entry.id)
         local selected = edit.attachments[entry] or entry.attachments or {}
         if updated:find("%S") or #selected > 0 then
-          local text = edit.commit_text and edit.commit_text[entry] or updated
-          local config = edit.commit_config and edit.commit_config[entry] or entry.config
+          local text = edit.saved_text and edit.saved_text[entry] or updated
+          local config = edit.saved_config and edit.saved_config[entry] or entry.config
           local placement = attachment.placement_for_text({ text = updated, attachments = selected,
             placement = edit.placement and edit.placement[entry] }, text)
           input_state.submit(state, { text = text, attachments = selected, placement = placement }, "queue", config)
@@ -358,12 +358,12 @@ function M.finish(state, draft, unqueue, resolve_model)
     end
     input_state.perform(state, { kind = "commit", reservation = edit.reservation, edits = edits }, failed)
   end
-  if edit.reserving and next(edit.reserving) then edit.commit = commit else commit() end
+  if edit.reserving and next(edit.reserving) then edit.send_when_reserved = send_edits else send_edits() end
   return restored, nil, restored_attachments, recovered, restored_placement
 end
 
 ---Format local drafts whose submissions failed or have unconfirmed outcomes.
----@param state ForgeHarnessPresentationState
+---@param state ForgeHarnessViewState
 ---@return string[]
 function M.recoverable_drafts(state)
   local drafts = {}

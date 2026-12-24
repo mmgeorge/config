@@ -1,25 +1,23 @@
-//! Prepare and drive the initial prompt through native completion.
+//! Send the prompt and read native events until the turn ends.
 
 use super::callbacks::{CallbackRouter, InvocationCallbacks, NativeCallbackRouter};
 use super::configure::resolve_model_selection;
 use super::turn::CopilotTurnDriver;
-use super::{ActiveExecution, CopilotProvider};
+use super::{ActiveInvocation, CopilotProvider};
 use crate::events::decoder::CopilotEventDecoder;
-use crate::handle::CopilotSession;
-use crate::input::{self, NativeDeliveryBoundary};
+use crate::thread::CopilotThread;
+use crate::input::{self, NativeHistoryBoundary};
 use crate::transport::wire::{Identity, fields};
-use crate::turn::{CopilotTurnEvent, CopilotTurnEventGuard};
+use crate::turn::{ActiveTurn, TurnLedger};
 use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use copilot_sdk::session::Session;
 use forge_provider_api::SessionHistory;
-use forge_provider_api::completion::ProviderCompletion;
 use forge_provider_api::input::{MessageInput, PromptInput};
 use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::turn_control::TurnControl;
 use forge_provider_api::{
-    ProviderCapability, ProviderError, ProviderRuntime,
-    error::{ProviderFailure, ProviderFailureKind, ProviderOperation},
+    ProviderError, ProviderSessionId,
+    error::{ProviderOperationError, ProviderErrorKind, ProviderOperation},
 };
 use forge_provider_runtime::error::failure;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
@@ -56,9 +54,9 @@ impl CopilotProvider {
         pending.check_admission(ProviderOperation::TurnStart)?;
         if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingClosed,
+                    ProviderErrorKind::BindingClosed,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
@@ -68,9 +66,9 @@ impl CopilotProvider {
         }
         if state.unsafe_history.load(Ordering::Acquire) {
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingInvalidated,
+                    ProviderErrorKind::BindingInvalidated,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
@@ -81,7 +79,7 @@ impl CopilotProvider {
         if state.settlements.lock().await.contains_key(&request.scope) {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         let submission_id = request.submission_id.clone();
@@ -93,7 +91,7 @@ impl CopilotProvider {
         if isolated_text && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::Policy,
+                ProviderErrorKind::Policy,
             ));
         }
         let allowed_tools = request
@@ -106,10 +104,10 @@ impl CopilotProvider {
             || request.receipt.attempt_id().map_err(|_| {
                 failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
+                    ProviderErrorKind::WrongInvocation,
                 )
             })? != request.attempt_id
-            || !request.dispatch.matches(
+            || !request.send.matches(
                 binding,
                 &request.scope,
                 &request.submission_id,
@@ -118,18 +116,18 @@ impl CopilotProvider {
         {
             return Err(failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
         self.descriptor()
             .capability
             .validate_access(&request.configuration.access)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
         if state.stream.lock().await.is_some() {
             return Err(ProviderError::from(
-                ProviderFailure::new(
+                ProviderOperationError::new(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::BindingInvalidated,
+                    ProviderErrorKind::BindingInvalidated,
                 )
                 .at_phase(
                     forge_provider_api::ProviderPhase::Admission,
@@ -142,7 +140,7 @@ impl CopilotProvider {
             if active.as_ref().is_some_and(|task| !task.task.is_finished()) {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::ExecutionActive,
+                    ProviderErrorKind::ExecutionActive,
                 ));
             }
             active.take()
@@ -154,14 +152,14 @@ impl CopilotProvider {
                 Err(error) => {
                     return Err(failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Runtime,
+                        ProviderErrorKind::Runtime,
                     )
                     .with_source(error));
                 }
             }
         }
         let event_sink = state.sink.invocation_sink(&request.scope)?;
-        let session = state.session.read().await.clone();
+        let session = state.thread.read().await.clone();
         // The SDK session's own workspace path is Copilot's session-state directory, so the
         // project directory comes from the request that opened this binding.
         let (workspace, delegation) = {
@@ -185,7 +183,7 @@ impl CopilotProvider {
             &models,
             &self.descriptor().capability,
         )
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected))?;
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
         pending.check_admission(ProviderOperation::TurnStart)?;
         session
             .set_model(
@@ -217,7 +215,7 @@ impl CopilotProvider {
         };
         state.callbacks.install(callbacks).await?;
         let callback_generation = state.callbacks.callbacks(&request.scope).await?.generation;
-        let history_repaired = self.sessions.repair(&state.owner).await.is_some();
+        let history_repaired = self.threads.repair(&state.owner).await.is_some();
         if let Err(error) = pending.check_admission(ProviderOperation::TurnStart) {
             state.callbacks.retire_all(&state.binding.id).await?;
             return Err(error);
@@ -247,8 +245,6 @@ impl CopilotProvider {
             delegation,
             workspace,
             reported_event_types: state.reported_event_types.clone(),
-            model: selected_model,
-            capability: self.descriptor().capability,
             input: request.input,
             recovered: request.recovered_inputs,
             instructions,
@@ -257,26 +253,25 @@ impl CopilotProvider {
                 attachments: request.attachments,
             },
             receipt: Some(request.receipt),
-            dispatch: Some(request.dispatch),
+            send: Some(request.send),
             submission_id: Some(submission_id.clone()),
             scope: request.scope.clone(),
             accepted: Some(accepted),
         };
-        let control: Arc<CallbackRouter> = state.callbacks.clone();
         let (activated, activation) = tokio::sync::oneshot::channel();
         let (registered, registration) = tokio::sync::oneshot::channel();
         let native_operation = crate::operation::current();
-        let dispatch_evidence = native_operation.clone();
+        let send_operation = native_operation.clone();
         let (start_sender, start_receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(crate::operation::scope(native_operation, async move {
             if registration.await.is_err() {
                 return Err(ProviderError::Cancelled);
             }
             let native_start = start_receiver.await.map_err(|error| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                     .with_source(error)
             })?;
-            let guard = match turn.activate(Some(event_sink.clone()), None) {
+            let guard = match turn.activate(options.scope.clone()) {
                 Ok(guard) => {
                     let _ = activated.send(Ok(()));
                     guard
@@ -284,7 +279,7 @@ impl CopilotProvider {
                 Err(_) => {
                     let error = failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::ExecutionActive,
+                        ProviderErrorKind::ExecutionActive,
                     );
                     let _ = activated.send(Err(()));
                     return Err(error);
@@ -296,21 +291,19 @@ impl CopilotProvider {
                 &native_start,
                 options,
                 &event_sink,
-                control.as_ref(),
                 task_state.callbacks.clone(),
             )
             .await;
-            let native_result = result;
             task_state
                 .callbacks
                 .finish_foreground_scope(&grant_scope, callback_generation)
                 .await;
             drop(guard);
-            native_result
+            result
         }));
         let collecting = state.clone();
-        let history_sessions = self.sessions.clone();
-        let history_session = state.session.read().await.clone();
+        let threads = self.threads.clone();
+        let thread = state.thread.read().await.clone();
         let collect_scope = invocation_scope.clone();
         let task = forge_provider_runtime::retained_task::RetainedTask::new(
             ProviderOperation::TurnStart,
@@ -320,20 +313,15 @@ impl CopilotProvider {
             native: task,
             start: Mutex::new(Some(start_sender)),
             state: collecting.clone(),
-            sessions: history_sessions,
-            session: history_session,
-            dispatch: dispatch_evidence,
+            threads,
+            thread,
+            send_operation,
             submission: collecting_submission.clone(),
         });
         let address = forge_provider_api::TurnAddress {
             scope: collect_scope.clone(),
             thread_id: collect_scope.thread_id.clone(),
-            turn_id: collect_scope.turn_id().map_err(|_| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::WrongInvocation,
-                )
-            })?,
+            turn_id: collect_scope.turn_id.clone(),
         };
         let retained = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
             driver,
@@ -371,7 +359,7 @@ impl CopilotProvider {
                 result.map(|_| ())
             }
         });
-        *state.active.lock().await = Some(ActiveExecution {
+        *state.active.lock().await = Some(ActiveInvocation {
             scope: invocation_scope,
             task: collector,
         });
@@ -383,12 +371,12 @@ impl CopilotProvider {
             Ok(Err(())) => {
                 return Err(failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::ExecutionActive,
+                    ProviderErrorKind::ExecutionActive,
                 ));
             }
             Err(error) => {
                 return Err(
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
+                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
                         .with_source(error),
                 );
             }
@@ -399,7 +387,7 @@ impl CopilotProvider {
             Ok(Err(error)) => return Err(error),
             Err(error) => {
                 let failure =
-                    ProviderError::Execution(forge_provider_api::ExecutionFault::EventStreamClosed)
+                    ProviderError::Execution(forge_provider_api::ExecutionError::EventStreamClosed)
                         .with_source(error);
                 return Err(match retained.join().await {
                     Err(collection) => crate::error::combine(failure, collection),
@@ -419,7 +407,7 @@ struct Idle {
 
 #[derive(Default)]
 struct NativeToolWaits {
-    observed: HashSet<String>,
+    received_event_ids: HashSet<String>,
     running: bool,
     incomplete: bool,
     call_finished: Option<Instant>,
@@ -439,7 +427,7 @@ impl NativeToolWaits {
                     | "tool.execution_start"
                     | "tool.execution_complete"
             )
-            || !self.observed.insert(event.id.clone())
+            || !self.received_event_ids.insert(event.id.clone())
         {
             return;
         }
@@ -493,8 +481,6 @@ struct TurnOptions {
     workspace: String,
     /// The binding's memory of unapplied notification types it has already warned about.
     reported_event_types: crate::events::decoder::ReportedEventTypes,
-    model: Option<String>,
-    capability: ProviderCapability,
     input: forge_provider_api::forge::TurnInput,
     recovered: Vec<forge_provider_api::session::RecoveredInput>,
     /// The turn's `<forge>` block, which starts the user message.
@@ -502,23 +488,22 @@ struct TurnOptions {
     attachments: MessageInput,
     receipt: Option<Arc<dyn InputReceipt>>,
     /// Confirm the exact tracked input transport handoff independently of acceptance.
-    dispatch: Option<forge_provider_api::submission::DispatchReporter>,
+    send: Option<forge_provider_api::submission::SendReporter>,
     submission_id: Option<forge_provider_api::SubmissionId>,
     accepted: Option<tokio::sync::oneshot::Sender<std::result::Result<(), ProviderError>>>,
 }
 
 async fn run(
-    session: &Arc<CopilotSession>,
-    turn_event_guard: &CopilotTurnEventGuard<'_>,
+    thread: &Arc<CopilotThread>,
+    turn_event_guard: &ActiveTurn<'_>,
     native_start: &forge_provider_api::NativeTurnStart,
     mut options: TurnOptions,
     owner_sink: &forge_provider_api::ProviderEventSink,
-    control: &dyn TurnControl,
-    native_callbacks: Arc<dyn NativeCallbackRouter>,
+    native_callbacks: Arc<CallbackRouter>,
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
     let writer = owner_sink.activity_writer();
     let sink = &writer;
-    let turn_event = turn_event_guard.events();
+    let turn_event = turn_event_guard.ledger();
     match (&options.submission_id, &options.receipt) {
         (Some(submission), Some(receipt)) if submission == receipt.id() => {
             normalize_internal(
@@ -530,21 +515,20 @@ async fn run(
                     ),
                 ),
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             )?;
         }
         (None, None) => {}
         (Some(_), Some(_) | None) | (None, Some(_)) => {
             return Err(native_failure(
                 ProviderOperation::TurnStart,
-                ProviderFailureKind::WrongInvocation,
+                ProviderErrorKind::WrongInvocation,
             ));
         }
     }
-    session.ensure_healthy()?;
-    let owned_session = session;
-    let session = &session.inner;
-    if !owned_session.instructions.lock_unpoisoned().initialized() {
+    thread.ensure_healthy()?;
+    let session = &thread.sdk_session;
+    if !thread.instructions.lock_unpoisoned().initialized() {
         let sources = crate::transport::request::typed(
             "session.instructions.getSources",
             session.rpc().instructions().get_sources(),
@@ -554,7 +538,7 @@ async fn run(
         let mut available = Vec::new();
         if let Ok(result) = sources {
             for source in result.sources {
-                if owned_session
+                if thread
                     .disabled_instruction_sources
                     .lock_unpoisoned()
                     .contains(&source.id)
@@ -570,46 +554,38 @@ async fn run(
                 }
             }
         }
-        owned_session.instructions.lock_unpoisoned().initialize(
+        thread.instructions.lock_unpoisoned().initialize(
             included,
             available,
             &options.workspace,
         );
     }
-    let output = ProviderCompletion {
-        provider_session_id: Some(session.id().to_string().try_into().map_err(|_| {
-            native_failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol)
-        })?),
-        capability: options.capability,
-        runtime: ProviderRuntime {
-            provider: "Copilot CLI".into(),
-            model: options.model.clone(),
-        },
-        ..Default::default()
-    };
-    let decoder =
-        CopilotEventDecoder::new(sink.invocation_scope()?.clone(), options.workspace.clone())
-            .with_spill_directory(owned_session.generation.spill_directory())
-            .with_callbacks(native_callbacks.clone())
-            .with_history(Arc::downgrade(session))
-            .with_agent_dispatch(owned_session.agent_settings.lock().await.dispatch())
-            .with_instructions(owned_session.instructions.clone())
-            .with_reported_event_types(options.reported_event_types.clone());
+    let session_id = ProviderSessionId::try_from(session.id().to_string()).map_err(|_| {
+        native_failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
+    })?;
+    let decoder = CopilotEventDecoder::new(
+        sink.invocation_scope()?.clone(),
+        session_id,
+        options.workspace.clone(),
+    )
+    .with_spill_directory(thread.generation.spill_directory())
+    .with_callbacks(native_callbacks.clone())
+    .with_history(Arc::downgrade(session))
+    .with_child_model_evidence(thread.agent_settings.lock().await.child_models())
+    .with_instructions(thread.instructions.clone())
+    .with_reported_event_types(options.reported_event_types.clone());
     let retained_context = Arc::new(tokio::sync::Mutex::new(
         crate::events::intake::TurnContext {
             decoder,
-            output,
             sink: sink.clone(),
         },
     ));
-    let mut subscription = owned_session
+    let mut subscription = thread
         .events
         .attach(retained_context.clone())
         .await?;
     let mut active_context = retained_context.lock().await;
-    let crate::events::intake::TurnContext {
-        decoder, output, ..
-    } = &mut *active_context;
+    let decoder = &mut active_context.decoder;
     decoder.todos_changed(sink).await?;
     let provider_text = user_text(session, &options.input).await?;
     let provider_text = with_attachment_context(provider_text, &options.attachments.attachments);
@@ -627,7 +603,7 @@ async fn run(
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let (cursor, anchor) = owned_session.delivery_boundary().await?;
+    let (cursor, anchor) = thread.history_boundary().await?;
     let attachments = options
         .recovered
         .iter()
@@ -637,18 +613,19 @@ async fn run(
     message_prompt.push_str(&prompt);
     let message = input::message(message_prompt, attachments);
     let sending = turn_event_guard
-        .send_native(
+        .send_prompt(
             cursor.clone(),
             message.prompt.clone(),
             options.submission_id.clone(),
-            |authority| async {
-                owned_session.ensure_healthy()?;
-                control.before_send(&options.scope).await?;
+            async {
+                thread.ensure_healthy()?;
+                native_callbacks.callbacks(&options.scope).await?
+                    .control.before_send(&options.scope).await?;
                 if let Some(submission) = &options.receipt {
                     input::record_sending(
                         submission,
                         &options.scope,
-                        NativeDeliveryBoundary {
+                        NativeHistoryBoundary {
                             session_id: session.id().to_string(),
                             cursor: cursor.clone(),
                             anchor: anchor.clone(),
@@ -658,12 +635,12 @@ async fn run(
                     )
                     .await?;
                 }
-                owned_session.ensure_healthy()?;
+                thread.ensure_healthy()?;
                 let message_id = input::send(
                     session,
                     message,
-                    options.dispatch.as_ref(),
-                    authority,
+                    options.send.as_ref(),
+                    turn_event_guard.ledger(),
                     ProviderOperation::TurnStart,
                 )
                 .await?;
@@ -682,15 +659,15 @@ async fn run(
         .await;
     if let Err(error) = sending {
         let acceptance_error = error.provider().cloned().unwrap_or_else(|| {
-            native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
         });
-        let acceptance_error =
-            if crate::operation::current().is_some_and(|operation| operation.dispatched()) {
-                crate::error::after_input_dispatch(acceptance_error, ProviderOperation::TurnStart)
-            } else {
-                acceptance_error
-            };
-        if crate::operation::current().is_some_and(|operation| !operation.dispatched())
+        let send_started = crate::operation::mutation_started();
+        let acceptance_error = if send_started == Some(true) {
+            crate::error::after_input_send(acceptance_error, ProviderOperation::TurnStart)
+        } else {
+            acceptance_error
+        };
+        if send_started == Some(false)
             && let Some(receipt) = &options.receipt
         {
             receipt
@@ -707,33 +684,34 @@ async fn run(
         let _ = accepted.send(Ok(()));
     }
     let mut provider_aborted = false;
+    let mut checkpoint = None;
     let mut native_tool_waits = NativeToolWaits::default();
     let processing: std::result::Result<crate::turn::IdleOutcome, ProviderError> = async {
         loop {
             tokio::select! {
                 () = turn_event.wait_withdrawal() => return Ok(crate::turn::IdleOutcome::Aborted),
                 settled = turn_event.idle_settled() => {
-                    normalize_internal(settled, ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
-                    return normalize_internal(turn_event.terminal_outcome(), ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+                    normalize_internal(settled, ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
+                    return normalize_internal(turn_event.terminal_outcome(), ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
                 },
                 provider_event = subscription.recv() => {
                     let provider_event = provider_event.map_err(|error| {
-                        native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)
+                        native_failure(ProviderOperation::ThreadClose, ProviderErrorKind::Transport)
                             .with_source(error)
                     })?;
-                    let (observed_at_ms, observed_at) = subscription.receipt_time(&provider_event);
+                    let (received_at_ms, received_at) = subscription.receipt_time(&provider_event);
                     if crate::events::decoder::child_event(&provider_event) {
-                        decoder.decode_at(&provider_event, observed_at_ms, output, sink).await?;
+                        decoder.decode_at(&provider_event, received_at_ms, sink).await?;
                         continue;
                     }
-                    native_tool_waits.observe(&provider_event, observed_at);
-                    normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
+                    native_tool_waits.observe(&provider_event, received_at);
+                    normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
                     if provider_event.agent_id.is_none()
                         && provider_event.event_type == "user.message"
                         && let Some(submission) = fields::<Identity>(&provider_event.data).message_id
                             .map(|message| turn_event.accepted_submission(message))
                             .transpose()
-                            .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(error))?
+                            .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(error))?
                             .flatten()
                     {
                         decoder.consumed_input(&provider_event, submission, sink).await?;
@@ -748,15 +726,15 @@ async fn run(
                         if decoder.root_address().is_none() && !aborted {
                             continue;
                         }
-                        decoder.decode_at(&provider_event, observed_at_ms, output, sink).await?;
-                        output.provider_checkpoint_id = if provider_event.ephemeral == Some(true) {
+                        decoder.decode_at(&provider_event, received_at_ms, sink).await?;
+                        checkpoint = if provider_event.ephemeral == Some(true) {
                             provider_event.parent_id.clone()
                         } else {
                             Some(provider_event.id.clone())
                         };
                         let outcome = if aborted { crate::turn::IdleOutcome::Aborted }
                             else { crate::turn::IdleOutcome::Completed };
-                        normalize_internal(turn_event.observe_idle_timestamp(&provider_event, outcome, observed_at_ms), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)?;
+                        normalize_internal(turn_event.record_idle(&provider_event, outcome, received_at_ms), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
                         continue;
                     }
                     if provider_event.event_type == "session.todos_changed" {
@@ -764,17 +742,15 @@ async fn run(
                         continue;
                     }
                     if provider_event.agent_id.is_none() && provider_event.event_type == "assistant.turn_start" {
-                        native_start.observed(observed_at_ms).await?;
+                        native_start.publish_started(received_at_ms).await?;
                     }
-                    decoder.decode_at(&provider_event, observed_at_ms, output, sink).await?;
+                    decoder.decode_at(&provider_event, received_at_ms, sink).await?;
                     // An abort that discards still-queued input is terminal once no root turn runs;
                     // Copilot reports no `user.message` for that input and need not emit an idle.
-                    if normalize_internal(turn_event.observe_abort_terminal(&provider_event, observed_at_ms), ProviderOperation::TurnStart, ProviderFailureKind::Protocol)? {
+                    if normalize_internal(turn_event.settle_on_abort(&provider_event, received_at_ms), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)? {
                         return Ok(crate::turn::IdleOutcome::Aborted);
                     }
                 }
-                result = control.receive(&options.scope) => { result?; }
-
             }
         }
         }.await;
@@ -784,7 +760,7 @@ async fn run(
         if let Err(error) = processing {
             failure = crate::error::combine(
                 failure,
-                crate::error::after_input_dispatch(error, ProviderOperation::TurnStart),
+                crate::error::after_input_send(error, ProviderOperation::TurnStart),
             );
         }
         for additional in callback_failures {
@@ -794,7 +770,7 @@ async fn run(
     }
     let native_cancelled = matches!(processing, Ok(crate::turn::IdleOutcome::Aborted));
     if let Err(error) = processing {
-        let error = crate::error::after_input_dispatch(error, ProviderOperation::TurnStart);
+        let error = crate::error::after_input_send(error, ProviderOperation::TurnStart);
         return match decoder.interrupt_content(sink).await {
             Ok(()) => Err(error),
             Err(cleanup) => Err(crate::error::combine(error, cleanup)),
@@ -816,12 +792,12 @@ async fn run(
         .map_err(|error| {
             native_failure(
                 ProviderOperation::TurnInterrupt,
-                ProviderFailureKind::Protocol,
+                ProviderErrorKind::Protocol,
             )
             .with_source(error)
         })?
     } else {
-        normalized_result(turn_event, output)?
+        normalized_result(turn_event, checkpoint)?
     };
     decoder.finish_native(native.outcome(), sink).await?;
     drop(active_context);
@@ -851,37 +827,35 @@ fn with_attachment_context(
 
 /// Freeze the retained native idle outcome and its exact accepted input attempts once.
 fn normalized_result(
-    turn_event: &CopilotTurnEvent,
-    completion: &ProviderCompletion,
+    turn_event: &TurnLedger,
+    checkpoint: Option<String>,
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
     let outcome = match normalize_internal(
         turn_event.terminal_outcome(),
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Protocol,
+        ProviderErrorKind::Protocol,
     )? {
         crate::turn::IdleOutcome::Completed => forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
         },
         crate::turn::IdleOutcome::Aborted => forge_provider_api::turn::TurnOutcome::Interrupted,
     };
     let inputs = normalize_internal(
         turn_event.covered_inputs(),
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Protocol,
+        ProviderErrorKind::Protocol,
     )?;
-    let checkpoint = completion
-        .provider_checkpoint_id
-        .clone()
+    let checkpoint = checkpoint
         .map(forge_provider_api::CheckpointId::new)
         .transpose()
         .map_err(|error| {
-            native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+            native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                 .with_source(error)
         })?;
     let completed_at_ms = normalize_internal(
         turn_event.completed_at_ms(),
         ProviderOperation::TurnStart,
-        ProviderFailureKind::Protocol,
+        ProviderErrorKind::Protocol,
     )?;
     forge_provider_api::TurnResult::new(
         outcome,
@@ -892,13 +866,13 @@ fn normalized_result(
         checkpoint,
     )
     .map_err(|error| {
-        native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+        native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
             .with_source(error)
     })
 }
 
-fn native_failure(operation: ProviderOperation, kind: ProviderFailureKind) -> ProviderError {
-    ProviderError::from(ProviderFailure::new(operation, kind))
+fn native_failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
+    ProviderError::from(ProviderOperationError::new(operation, kind))
 }
 
 async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<String, ProviderError> {
@@ -911,7 +885,7 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
             )
             .await
             .map_err(|error| {
-                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
                     .with_source(error)
             })?
             .skills
@@ -920,7 +894,7 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
             if !skill_available {
                 return Err(native_failure(
                     ProviderOperation::TurnStart,
-                    ProviderFailureKind::Rejected,
+                    ProviderErrorKind::Rejected,
                 ));
             }
             match crate::transport::request::typed(
@@ -933,14 +907,14 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
             )
             .await
             .map_err(|error| {
-                native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)
+                native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
                     .with_source(error)
             })? {
                 SlashCommandInvocationResult::AgentPrompt(result) => result.prompt,
                 _ => {
                     return Err(native_failure(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::Protocol,
+                        ProviderErrorKind::Protocol,
                     ));
                 }
             }
@@ -962,7 +936,7 @@ async fn user_text(
 fn normalize_internal<T>(
     result: crate::failure::Result<T>,
     operation: ProviderOperation,
-    kind: ProviderFailureKind,
+    kind: ProviderErrorKind,
 ) -> Result<T, ProviderError> {
     result.map_err(|error| {
         let cause = if let Some(provider) = error.provider().cloned() {
@@ -970,8 +944,8 @@ fn normalize_internal<T>(
         } else {
             native_failure(operation, kind).with_source(error)
         };
-        // Every caller validates a live native turn or terminal observed after input handoff.
-        crate::error::after_input_dispatch(cause, operation)
+        // Callers validate a native turn or a terminal event after the send.
+        crate::error::after_input_send(cause, operation)
     })
 }
 

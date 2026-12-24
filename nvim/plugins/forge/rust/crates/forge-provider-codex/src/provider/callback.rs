@@ -5,13 +5,13 @@ use super::turn::NoticeParameters;
 use crate::error::failure;
 use crate::events::normalization::protocol_error;
 use crate::transport::protocol::{CallbackId, NativeMessage};
-use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
 use forge_provider_api::session::PromptRequest;
 use forge_provider_api::{
-    AdapterActivity, AdapterActivityWriter, InvocationScope, ProviderError, ProviderFailure,
+    AdapterActivity, AdapterActivityWriter, InvocationScope, ProviderError, ProviderOperationError,
     ProviderNoticeSeverity, ProviderWarning, ProviderWarningKind, SanitizedMessage, WarningScope,
 };
 use serde::Deserialize;
@@ -23,18 +23,15 @@ async fn callback_subject(
     normalization: &tokio::sync::Mutex<crate::events::normalization::CodexNormalization>,
     scope: &forge_provider_api::InvocationScope,
     native_item_id: Option<&str>,
-) -> Result<PermissionSubject, ProviderError> {
+) -> PermissionSubject {
     let Some(native_item_id) = native_item_id else {
-        return Ok(PermissionSubject::Unattached);
+        return PermissionSubject::Unattached;
     };
-    let turn_id = scope.turn_id().map_err(|source| {
-        protocol_error("Codex callback has no valid invocation turn").with_source(source)
-    })?;
-    Ok(normalization
+    normalization
         .lock()
         .await
-        .tool_item_id(&turn_id, native_item_id)
-        .map_or(PermissionSubject::Unattached, PermissionSubject::Tool))
+        .tool_item_id(&scope.turn_id, native_item_id)
+        .map_or(PermissionSubject::Unattached, PermissionSubject::Tool)
 }
 
 pub(super) async fn handle_native_request(
@@ -44,7 +41,7 @@ pub(super) async fn handle_native_request(
     child: Option<&super::children::Child>,
 ) -> Result<(), ProviderError> {
     let id = message.id.clone().ok_or_else(|| {
-        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol).with_source(
+        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(
             crate::error::CodexError::ProtocolInvariant(
                 "native callback request omitted its JSON-RPC identity",
             ),
@@ -90,14 +87,14 @@ pub(super) async fn handle_native_request(
             } else if let Some(child) = child {
                 // The child endpoint enforces its own tool catalog and approval scope.
                 if let PermissionSubject::Tool(item) =
-                    callback_subject(normalization, scope, Some(call.id.as_str())).await?
+                    callback_subject(normalization, scope, Some(call.id.as_str())).await
                 {
                     call.item_id = Some(item);
                 }
                 session.normalization.lock().await.replay_sensitive = true;
                 match request
                     .provider_tools
-                    .call_observed_child_reply(&request.scope, child, call)
+                    .call_child_tool_reply(&request.scope, child, call)
                     .await
                 {
                     Ok(reply) => {
@@ -119,7 +116,7 @@ pub(super) async fn handle_native_request(
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::REGISTRATION.identity(),
-                    subject: callback_subject(normalization, scope, Some(call.id.as_str())).await?,
+                    subject: callback_subject(normalization, scope, Some(call.id.as_str())).await,
                     reason: None,
                     target_list: vec![PermissionTarget::HostTool {
                         name: name.to_owned(),
@@ -214,19 +211,19 @@ pub(super) async fn handle_native_request(
             let params = NoticeParameters::deserialize(&message.params).map_err(|source| {
                 protocol_error("Codex approval request has an invalid item address").with_source(source)
             })?;
-            let subject = callback_subject(normalization, scope, params.item_id).await?;
-            let prepared = session
+            let subject = callback_subject(normalization, scope, params.item_id).await;
+            let approval = session
                 .approval_context
-                .prepare(&message, subject)
+                .resolve_request(&message, subject)
                 .map_err(|source| {
                     protocol_error("Codex approval request failed subject or target validation").with_source(source)
                 })?;
             let decision = match child {
                 Some(child) => request
                     .permissions
-                    .authorize_observed_child(&request.scope, child, prepared.request.clone())
+                    .authorize_child_tool(&request.scope, child, approval.request.clone())
                     .await,
-                None => request.permissions.authorize(scope, prepared.request.clone()).await,
+                None => request.permissions.authorize(scope, approval.request.clone()).await,
             };
             if session.is_fenced() {
                 return session.rpc.lock().await.reject_request(&id).await;
@@ -247,19 +244,18 @@ pub(super) async fn handle_native_request(
             };
             if let Some(refusal) = refusal
                 && let Some(native_item_id) = params.item_id
-                && let Ok(turn_id) = scope.turn_id()
             {
                 normalization.lock().await.approval_refusal_record(
-                    &turn_id,
+                    &scope.turn_id,
                     native_item_id,
                     refusal,
                 );
             }
-            prepared.validate().map_err(|source| {
+            approval.validate().map_err(|source| {
                 ProviderError::from(
-                    ProviderFailure::new(
+                    ProviderOperationError::new(
                         ProviderOperation::TurnStart,
-                        ProviderFailureKind::ResourceConflict,
+                        ProviderErrorKind::ResourceConflict,
                     )
                     .at_phase(
                         forge_provider_api::ProviderPhase::Observation,
@@ -286,7 +282,7 @@ pub(super) async fn handle_native_request(
                     .turn_context
                     .lock()
                     .await
-                    .deliver(&rpc, &thread, &[declined_call_note(reason)], || {})
+                    .inject(&rpc, &thread, &[declined_call_note(reason)], || {})
                     .await;
             }
             crate::tools::approval::codex_response(&message, &decision).map_err(|source| {
@@ -311,14 +307,14 @@ async fn reject_interaction(
     reason: &'static str,
 ) -> Result<(), ProviderError> {
     session.rpc.lock().await.reject_request(id).await?;
-    let turn_id = scope.turn_id().map_err(|source| {
-        protocol_error("Codex callback has no valid invocation turn").with_source(source)
-    })?;
     let writer = child_writer.cloned().unwrap_or_else(|| session.sink.activity_writer());
     writer.send_wait(AdapterActivity::Warning(ProviderWarning {
         severity: ProviderNoticeSeverity::Error,
-        scope: WarningScope::Turn { thread_id: scope.thread_id.clone(), turn_id },
-        kind: ProviderWarningKind::NativeNotice { category: ProviderFailureKind::Rejected },
+        scope: WarningScope::Turn {
+            thread_id: scope.thread_id.clone(),
+            turn_id: scope.turn_id.clone(),
+        },
+        kind: ProviderWarningKind::NativeNotice { category: ProviderErrorKind::Rejected },
         message: SanitizedMessage::new(reason).expect("static warning is nonempty"),
     })).await?;
     Ok(())

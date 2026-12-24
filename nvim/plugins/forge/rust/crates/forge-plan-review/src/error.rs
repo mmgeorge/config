@@ -39,7 +39,7 @@ pub enum PlanReviewError {
     /// A review check could not be resolved.
     #[error("{0}")]
     Check(#[from] forge_checks::CheckError),
-    /// Syntax analysis failed while projecting a declaration or code reference.
+    /// Syntax analysis failed while rendering a declaration or code reference.
     #[error("{0}")]
     Syntax(#[from] forge_syntax::syntax::SyntaxError),
     /// A declaration comparison could not retain its diff analysis result.

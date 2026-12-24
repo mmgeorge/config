@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
+
 /// Change session policy through the same FIFO as input and exchange controls.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "change", content = "selection", rename_all = "snake_case")]
@@ -23,9 +25,77 @@ pub(crate) enum PermissionChange {
     /// Reverse the session's permission to invoke tui-test.
     ToggleTuiTest,
     /// Change root invocation access/approval policy, collecting affected work before replacement.
-    ExecutionPolicy {
-        change: crate::session::tasks::PermissionChange,
-    },
+    ExecutionPolicy { change: ExecutionPolicyChange },
+}
+
+/// Capture an execution policy change for the session owner.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename = "PermissionChange", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionPolicyChange {
+    /// Toggle workspace and full reads without changing writes or approval.
+    ToggleReadScope,
+    /// Toggle writes between off and workspace without remembering full scope.
+    ToggleWriteEnabled,
+    /// Enable workspace writes without reducing an existing write scope or changing approvals.
+    EnableWorkspaceWrites,
+    /// Toggle enabled writes between workspace and full, enabling full from off.
+    ToggleWriteScope,
+    /// Change only the tool approval selection.
+    SetApproval { mode: ApprovalMode },
+    #[serde(rename = "enable_yolo")]
+    /// Toggle full unsandboxed Allow to full-access Ask with supported sandboxing.
+    ToggleYolo,
+}
+
+impl ExecutionPolicyChange {
+    /// Apply this intent to candidate state before validation and persistence.
+    pub fn apply(
+        self,
+        access: &mut AccessPolicy,
+        approval_mode: &mut ApprovalMode,
+        sandbox_supported: bool,
+    ) {
+        match self {
+            Self::ToggleReadScope => {
+                access.read_access = match access.read_access {
+                    DirectoryScope::Workspace => DirectoryScope::Full,
+                    DirectoryScope::Full => DirectoryScope::Workspace,
+                }
+            }
+            Self::ToggleWriteEnabled => {
+                access.write_access = match access.write_access {
+                    WriteScope::Off => WriteScope::Workspace,
+                    WriteScope::Workspace | WriteScope::Full => WriteScope::Off,
+                }
+            }
+            Self::EnableWorkspaceWrites => {
+                if access.write_access == WriteScope::Off {
+                    access.write_access = WriteScope::Workspace;
+                }
+            }
+            Self::ToggleWriteScope => {
+                access.write_access = match access.write_access {
+                    WriteScope::Off | WriteScope::Workspace => WriteScope::Full,
+                    WriteScope::Full => WriteScope::Workspace,
+                }
+            }
+            Self::SetApproval { mode } => *approval_mode = mode,
+            Self::ToggleYolo => {
+                let was_yolo = access.read_access == DirectoryScope::Full
+                    && access.write_access == WriteScope::Full
+                    && *approval_mode == ApprovalMode::Allow
+                    && !access.sandbox;
+                access.sandbox = was_yolo && sandbox_supported;
+                access.read_access = DirectoryScope::Full;
+                access.write_access = WriteScope::Full;
+                *approval_mode = if was_yolo {
+                    ApprovalMode::Ask
+                } else {
+                    ApprovalMode::Allow
+                };
+            }
+        }
+    }
 }
 
 /// Retain a nonempty patch to the inherited automatic-check admission policy.
@@ -53,7 +123,7 @@ impl CheckPreferencesUpdate {
             overrides: Some(ScopedCheckOverrides::try_from(StoredCheckOverrides {
                 scope: match current.filter(|task| !task.status().terminal()) {
                     Some(task) => CheckPreferenceScope::Task(super::TaskSelection::capture(task)),
-                    None => CheckPreferenceScope::Conversation,
+                    None => CheckPreferenceScope::Session,
                 },
                 configuration,
                 values,
@@ -105,7 +175,8 @@ impl TryFrom<CheckPreferenceFields> for CheckPreferencesUpdate {
 #[serde(tag = "scope", content = "task", rename_all = "snake_case")]
 pub(crate) enum CheckPreferenceScope {
     /// Apply to an ad hoc conversation only while no live task has replaced it.
-    Conversation,
+    #[serde(rename = "conversation")]
+    Session,
     /// Apply only to this captured live task revision.
     Task(super::TaskSelection),
 }
@@ -114,7 +185,7 @@ impl CheckPreferenceScope {
     /// Get the storage key for the captured override scope.
     pub(crate) fn task_id(&self) -> Option<&str> {
         match self {
-            Self::Conversation => None,
+            Self::Session => None,
             Self::Task(task) => Some(task.id().as_str()),
         }
     }
@@ -122,7 +193,7 @@ impl CheckPreferenceScope {
     pub(crate) fn validate(&self, current: Option<&crate::session::tasks::Task>) -> bool {
         match self {
             Self::Task(task) => task.validate(current).is_ok(),
-            Self::Conversation => current.is_none_or(|task| task.status().terminal()),
+            Self::Session => current.is_none_or(|task| task.status().terminal()),
         }
     }
 }
@@ -261,7 +332,7 @@ impl InvocationDisposition {
 /// Describe a rejected configuration while persisting only its classification.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
-pub enum ConfigurationRejection {
+pub enum ConfigurationError {
     /// The requested model is absent from the normalized catalog.
     #[error("the selected model is unavailable")]
     ModelUnavailable,
@@ -313,7 +384,7 @@ pub enum ConfigurationRejection {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ProviderRejection {
-    kind: forge_provider_api::ProviderFailureKind,
+    kind: forge_provider_api::ProviderErrorKind,
     #[serde(skip)]
     message: Option<String>,
 }
@@ -331,14 +402,14 @@ impl std::fmt::Display for ProviderRejection {
 }
 
 /// Describe a provider rejection by the condition the user can act on.
-fn provider_rejection_text(kind: forge_provider_api::ProviderFailureKind) -> String {
+fn provider_rejection_text(kind: forge_provider_api::ProviderErrorKind) -> String {
     match kind {
-        forge_provider_api::ProviderFailureKind::ResourceConflict => "configuration cannot change while provider work such as a background terminal is still running; stop it from the terminal list and retry. Existing settings remain active".into(),
+        forge_provider_api::ProviderErrorKind::ResourceConflict => "configuration cannot change while provider work such as a background terminal is still running; stop it from the terminal list and retry. Existing settings remain active".into(),
         kind => format!("configuration was rejected ({kind:?}); existing settings remain active"),
     }
 }
 
-impl ConfigurationRejection {
+impl ConfigurationError {
     /// Preserve the reason for a rejected catalog lookup or unchanged settings change.
     pub(in crate::session) fn provider(
         operation: forge_provider_api::ProviderOperation,

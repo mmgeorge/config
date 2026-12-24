@@ -18,7 +18,7 @@ pub(super) async fn run_native_subagent(
     cancellation: Option<&mut watch::Receiver<bool>>,
 ) -> Result<(), ProviderError> {
     ensure_open(session, ProviderOperation::TurnStart)?;
-    let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    let protocol = || failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
     let delegation_item =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
     let delegation = ToolDescriptor {
@@ -54,7 +54,7 @@ pub(super) async fn run_native_subagent(
     );
     let child = TurnAddress {
         thread_id: child_scope.thread_id.clone(),
-        turn_id: child_scope.turn_id().map_err(|_| protocol())?,
+        turn_id: child_scope.turn_id.clone(),
         scope: child_scope,
     };
     let agent = Arc::new(AgentDescription {
@@ -82,11 +82,11 @@ pub(super) async fn run_native_subagent(
     })
     .await?;
     let parent = session.sink.invocation_sink(&turn.scope)?;
-    let publisher = parent.observed_turn_publisher(child.clone())?;
-    publisher.start_handle().observed(now_ms()).await?;
+    let publisher = parent.child_turn_publisher(child.clone())?;
+    publisher.start_handle().publish_started(now_ms()).await?;
     let writer = parent
         .activity_writer()
-        .register_observed_turn(child.clone())?;
+        .register_child_turn(child.clone())?;
     let path = "README.md".to_owned();
     let read_item =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
@@ -120,7 +120,7 @@ pub(super) async fn run_native_subagent(
             thread_id: child.thread_id.clone(),
             turn_id: child.turn_id.clone(),
             item_id: read_item,
-            event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+            event: ItemEvent::Completed(FinishedItem::ToolCall(ToolSnapshot {
                 outcome: ToolOutcome::Succeeded,
                 descriptor: None,
                 output: None,
@@ -143,7 +143,7 @@ pub(super) async fn run_native_subagent(
             text: Arc::clone(&text),
             classification: MessageClassification::Known(AgentMessageRole::Response),
         },
-        MessageCompletion {
+        MessageSnapshot {
             text,
             outcome: MessageOutcome::Completed,
         },
@@ -165,7 +165,7 @@ pub(super) async fn run_native_subagent(
     let completed_at = now_ms();
     let result = TurnResult::new(
         TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
         },
         completed_at,
         None,
@@ -179,7 +179,7 @@ pub(super) async fn run_native_subagent(
         thread_id: turn.thread_id.clone(),
         turn_id: turn.turn_id.clone(),
         item_id: delegation_item,
-        event: ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+        event: ItemEvent::Completed(FinishedItem::ToolCall(ToolSnapshot {
             outcome: ToolOutcome::Succeeded,
             descriptor: None,
             output: None,
@@ -220,7 +220,7 @@ pub(super) async fn run_file_write(
     ) {
         return Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Authorization,
+            ProviderErrorKind::Authorization,
         ));
     }
     let descriptor = ToolDescriptor {
@@ -243,20 +243,20 @@ pub(super) async fn run_file_write(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             (ProviderChangeKind::Add, String::new())
         }
-        Err(_) => return Err(failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)),
+        Err(_) => return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)),
     };
     let diff = write_patch(&path, kind, &original, &text);
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?;
     }
     std::fs::write(destination, text)
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Runtime))?;
+        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime))?;
     sink.send_wait(AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
         turn_id: turn.turn_id.clone(),
         item_id,
-        event: ItemEvent::Completed(ItemCompletion::FileChange(ToolCompletion {
+        event: ItemEvent::Completed(FinishedItem::FileChange(ToolSnapshot {
             outcome: ToolOutcome::Succeeded,
             descriptor: None,
             output: None,
@@ -323,7 +323,7 @@ pub(super) async fn run_tool_call(
     if !request.tools.iter().any(|tool| tool.name == name) {
         return Err(failure(
             ProviderOperation::TurnStart,
-            ProviderFailureKind::Rejected,
+            ProviderErrorKind::Rejected,
         ));
     }
     let item_id = ItemId::new(call.id.as_str()).expect("allocated tool identity is nonempty");
@@ -367,7 +367,7 @@ pub(super) async fn run_tool_call(
                 Err(_) => (
                     ToolOutcome::Failed {
                         diagnostic: ToolDiagnostic {
-                            kind: ProviderFailureKind::Unknown,
+                            kind: ProviderErrorKind::Unknown,
                             message: SanitizedMessage::new("host tool failed")
                                 .expect("static tool failure is sanitized"),
                         },
@@ -392,8 +392,8 @@ pub(super) async fn run_tool_call(
         PermissionResponse::Cancelled => (ToolOutcome::Cancelled, None, true),
     };
     let result = output.clone();
-    sink.send_wait(item(ItemEvent::Completed(ItemCompletion::ToolCall(
-        ToolCompletion {
+    sink.send_wait(item(ItemEvent::Completed(FinishedItem::ToolCall(
+        ToolSnapshot {
             outcome,
             output,
             descriptor: None,
@@ -463,7 +463,7 @@ pub(super) async fn configure_unset_checks(
     #[derive(serde::Serialize)]
     struct Empty {}
 
-    let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
+    let protocol = || failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
     let output = run_tool_call(
         session,
         request,

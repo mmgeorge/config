@@ -1,17 +1,17 @@
 use forge_exchange::timeline::SessionEventKind;
 
-/// Describe the native limiting condition without treating normal completion as a notice.
+/// Describe the native limiting condition without treating a normal turn result as a notice.
 pub fn turn_stop_notice(
-    reason: forge_provider_api::turn::TurnCompletionReason,
+    reason: forge_provider_api::turn::TurnEndReason,
 ) -> Option<&'static str> {
-    use forge_provider_api::turn::TurnCompletionReason;
+    use forge_provider_api::turn::TurnEndReason;
     match reason {
-        TurnCompletionReason::Normal => None,
-        TurnCompletionReason::Refusal => Some("The provider refused to continue."),
-        TurnCompletionReason::TokenLimit => {
+        TurnEndReason::Normal => None,
+        TurnEndReason::Refusal => Some("The provider refused to continue."),
+        TurnEndReason::TokenLimit => {
             Some("The provider stopped because it reached its token limit.")
         }
-        TurnCompletionReason::RequestLimit => {
+        TurnEndReason::RequestLimit => {
             Some("The provider stopped because this turn reached its model-request limit.")
         }
     }

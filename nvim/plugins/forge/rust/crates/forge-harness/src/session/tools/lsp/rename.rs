@@ -4,7 +4,7 @@ use super::mutation_error::{MutationError, Result};
 use forge_tools::lsp::rename::Request;
 
 use super::service::LspScope;
-use crate::session::tools::{ControlToolInvocation, ControlToolResult};
+use crate::session::tools::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
 pub(crate) use forge_tools::lsp::is_mutation;
 
 /// Exclude mutations from every read-only interaction mode.
@@ -34,9 +34,9 @@ impl Drop for EditorHold {
 
 /// Apply one authorized rename, retaining ownership through commit and rollback.
 pub(super) async fn execute(
-    runtime: &mut crate::session::tools::runtime::ControlToolRuntime,
+    runtime: &mut ControlToolRuntime,
     invocation: ControlToolInvocation,
-) -> crate::session::tools::ToolResult<ControlToolResult> {
+) -> ToolResult<ControlToolResult> {
     crate::session::tools::error::ensure!(
         allowed_mode(runtime.context.mode) && !runtime.context.question_discussion,
         "access_denied: LSP rename is unavailable in a read-only interaction."
@@ -46,7 +46,7 @@ pub(super) async fn execute(
     ))?;
     let child = invocation.child;
     let original_scope = match &child {
-        Some(owner) => owner.sink.scope().invocation(),
+        Some(child) => child.sink.scope().invocation(),
         None => runtime.context.question_invocation.as_ref(),
     }
     .cloned()
@@ -109,8 +109,8 @@ pub(super) async fn execute(
         committed: false,
     };
     let prepared = scope.mutation_request(&id, request).await?;
-    let publication = runtime.context.provider_completion.clone();
-    let live = runtime.context.live_host_effects.clone();
+    let updates = runtime.context.turn_updates.clone();
+    let live = runtime.context.tool_callbacks.clone();
     let repository_scope = runtime.context.repository_access.clone();
     let live_scope = original_scope.clone();
     let live_call = call_id.clone();
@@ -118,7 +118,7 @@ pub(super) async fn execute(
     let (result, batch) = runtime
         .lsp_mutations
         .run(
-            move || -> Result<(String, crate::session::provider::HostEffectBatch)> {
+            move || -> Result<(String, crate::session::provider::TurnUpdate)> {
                 let _guard = guard;
                 let mut hold = hold;
                 let mut transaction = super::transaction::Transaction::prepare(
@@ -130,25 +130,25 @@ pub(super) async fn execute(
                 scope.check().map_err(MutationError::Service)?;
                 transaction.commit()?;
                 hold.committed = true;
-                let mut completion = crate::session::provider::ProviderCompletion::default();
-                completion.host_file_changes.push(super::HostFileChange {
+                let mut report = crate::session::provider::TurnReport::default();
+                report.host_file_changes.push(super::HostFileChange {
                     reservation: Some(std::sync::Arc::new(transaction.reservation())),
                     scope: original_scope,
                     call_id,
                     native_item_id,
                     changes: transaction.changes(),
                 });
-                completion.native.evidence.workspace_changed = transaction.changed();
-                completion.native.evidence.tool_called = true;
-                let batch = publication
-                    .publish_batch(completion)
+                report.native.evidence.workspace_changed = transaction.changed();
+                report.native.evidence.tool_called = true;
+                let batch = updates
+                    .record_for_commit(report)
                     .map_err(MutationError::Publication)?;
-                if let Some(owner) = child {
-                    owner
+                if let Some(child) = child {
+                    child
                         .sink
                         .publish_child_change(
-                            owner.binding,
-                            batch.completion.host_file_changes[0].clone(),
+                            child.binding,
+                            batch.report().host_file_changes[0].clone(),
                         )
                         .map_err(MutationError::Publication)?;
                 }
@@ -157,12 +157,9 @@ pub(super) async fn execute(
         )
         .await?;
     if let Some(live) = live {
-        live.commit(live_scope, live_call, batch)
+        crate::session::provider::CallbackRequest::send(&live, live_scope, live_call, batch)
             .await
             .map_err(MutationError::Publication)?;
     }
-    Ok(ControlToolResult {
-        effect: None,
-        message: result,
-    })
+    Ok(ControlToolResult::text(result))
 }

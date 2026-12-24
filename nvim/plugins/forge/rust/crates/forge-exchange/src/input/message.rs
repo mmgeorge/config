@@ -1,49 +1,75 @@
-//! Keep canonical input delivery combinations valid independently of their wire projection.
+//! Keep queued content, send state and provider receipts consistent.
 
-use super::{AttachmentSelection, InputConfig};
+use super::{AttachmentSelection, InputConfig, InputId};
 use forge_provider_api::SubmissionId;
 use serde::{Deserialize, Serialize};
 
-use super::{InputDelivery, InputIntent, InputPurpose, InputRoute};
+use super::{InputStatus, InputIntent, InputKind, InputRoute};
 
-/// Author input content without granting delivery, reservation, or receipt authority.
+/// Prefer a user's steer over a question reply, then a host tool result.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SteeringPriority {
+    User,
+    Question,
+    HostResult,
+}
+
+/// Input content before the session queues it.
 #[derive(Clone, Debug)]
 pub struct InputDraft {
-    pub id: String,
+    pub id: InputId,
     pub text: String,
-    pub purpose: InputPurpose,
+    pub kind: InputKind,
     pub attachments: Vec<AttachmentSelection>,
     pub config: Option<InputConfig>,
     pub intent: InputIntent,
 }
 
-/// Retain content together with exactly one valid delivery phase.
-#[derive(Clone, Debug, Deserialize)]
+/// Retain content together with exactly one valid send state.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(try_from = "InputRecord")]
 pub struct InputMessage {
-    pub id: String,
+    pub id: InputId,
     pub revision: u64,
     pub text: String,
-    pub purpose: InputPurpose,
+    pub kind: InputKind,
     pub attachments: Vec<AttachmentSelection>,
     pub config: Option<InputConfig>,
     pub intent: InputIntent,
-    /// Original composer content carried only until the owner admits the prompt.
+    /// Original composer content carried only until the session admits the prompt.
     authored: Option<super::PromptDraft>,
-    /// Immutable authored prompt allocated by the live queue owner.
+    /// Immutable authored prompt allocated by the live queue.
     prompt_id: Option<super::PromptId>,
     /// Typed Harness input for messages Harness produces, such as task entries; `text` is then
     /// its display text. A Status diff request retains its typed context here too.
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
-    state: DeliveryState,
+    state: SendState,
 }
 
-#[derive(Clone, Debug)]
-enum DeliveryState {
+/// An input and the exact revision selected by its caller.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InputRevision {
+    /// Selected session input.
+    pub id: InputId,
+    /// Expected content and send state revision.
+    pub revision: u64,
+}
+
+impl From<&InputMessage> for InputRevision {
+    fn from(message: &InputMessage) -> Self {
+        Self {
+            id: message.id.clone(),
+            revision: message.revision,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SendState {
     Queued {
         reservation: Option<String>,
     },
-    Delivering {
+    Sending {
         route: InputRoute,
         submission: Option<SubmissionId>,
     },
@@ -59,12 +85,11 @@ enum DeliveryState {
     },
 }
 
-/// Keep only the queue-owned fields changed during delivery and control transitions.
-pub struct DeliveryUndo {
-    id: String,
+/// Restore queue fields and send state after a failed write.
+pub struct InputStatusUndo {
     revision: u64,
     intent: InputIntent,
-    state: DeliveryState,
+    state: SendState,
 }
 
 /// Own the changed input fields until its edit is durable.
@@ -75,16 +100,17 @@ pub struct ContentUndo {
     prompt: Option<forge_provider_api::PromptInput>,
 }
 
-/// Decode the transport representation before validating its delivery combinations.
-#[derive(Deserialize, Serialize)]
+/// Decode an input before validating its status and receipt.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InputRecord {
-    id: String,
+    id: InputId,
     #[serde(default)]
     revision: u64,
     text: String,
     #[serde(default)]
-    purpose: InputPurpose,
+    #[serde(rename = "purpose")]
+    kind: InputKind,
     #[serde(default)]
     attachments: Vec<AttachmentSelection>,
     config: Option<InputConfig>,
@@ -94,15 +120,15 @@ struct InputRecord {
     authored: Option<super::PromptDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<Box<forge_provider_api::forge::TurnInput>>,
-    #[serde(default)]
-    delivery: InputDelivery,
+    #[serde(default, rename = "delivery")]
+    status: InputStatus,
     route: Option<InputRoute>,
     reservation: Option<String>,
     submission_id: Option<String>,
     error: Option<String>,
 }
 
-/// Reject contradictory delivery data before it enters the canonical queue.
+/// Reject incompatible status and receipt fields before queueing an input.
 #[derive(Debug, thiserror::Error)]
 pub enum InputMessageError {
     #[error("input delivery requires its selected route")]
@@ -111,8 +137,6 @@ pub enum InputMessageError {
     MissingReceipt,
     #[error("failed input requires a reason")]
     MissingReason,
-    #[error("input submission identity is invalid")]
-    InvalidReceipt,
     /// The submission identity parser rejected the supplied value.
     #[error("input submission identity is invalid")]
     InvalidReceiptCause(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -125,12 +149,12 @@ pub enum InputMessageError {
 }
 
 impl InputMessage {
-    /// Create new unsent content without accepting caller-supplied delivery metadata.
+    /// Create new unsent content without accepting caller-supplied send status.
     pub fn queued(draft: InputDraft) -> Self {
         let InputDraft {
             id,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
@@ -139,14 +163,30 @@ impl InputMessage {
             id,
             revision: 0,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
             authored: None,
             prompt_id: None,
             turn: None,
-            state: DeliveryState::Queued { reservation: None },
+            state: SendState::Queued { reservation: None },
+        }
+    }
+
+    /// Clear queue and provider metadata supplied by an editor before accepting a new prompt.
+    pub fn reset_for_submission(&mut self, turn: Option<forge_provider_api::forge::TurnInput>) {
+        self.revision = 0;
+        self.prompt_id = None;
+        self.turn = turn.map(Box::new);
+        self.queue();
+    }
+
+    /// Omit unavailable attachments from both the sent prompt and the saved editor draft.
+    pub fn retain_attachments(&mut self, keep: impl Fn(&AttachmentSelection) -> bool) {
+        self.attachments.retain(&keep);
+        if let Some(draft) = &mut self.authored {
+            draft.attachments.retain(keep);
         }
     }
 
@@ -226,17 +266,15 @@ impl InputMessage {
         }
     }
 
-    pub fn delivery_undo(&self) -> DeliveryUndo {
-        DeliveryUndo {
-            id: self.id.clone(),
+    pub fn status_undo(&self) -> InputStatusUndo {
+        InputStatusUndo {
             revision: self.revision,
             intent: self.intent.clone(),
             state: self.state.clone(),
         }
     }
 
-    pub fn restore_delivery(&mut self, prior: DeliveryUndo) {
-        self.id = prior.id;
+    pub fn restore_status(&mut self, prior: InputStatusUndo) {
         self.revision = prior.revision;
         self.intent = prior.intent;
         self.state = prior.state;
@@ -244,54 +282,55 @@ impl InputMessage {
 
     /// Admit a direct user prompt alongside a running check.
     pub fn is_direct_prompt(&self) -> bool {
-        self.intent == InputIntent::Auto && matches!(self.purpose, InputPurpose::User)
+        self.intent == InputIntent::Auto && matches!(self.kind, InputKind::User)
     }
 
-    /// The receipt can arrive before the exchange publishes the corresponding user input.
+    /// Classify content that can join a running turn, independent of send state.
+    pub fn steering_priority(&self) -> Option<SteeringPriority> {
+        if self.intent != InputIntent::Auto || self.config.is_some() || self.text.trim().is_empty() {
+            return None;
+        }
+        match self.kind {
+            InputKind::User => Some(SteeringPriority::User),
+            InputKind::Question { .. } => Some(SteeringPriority::Question),
+            InputKind::CheckResult { .. } | InputKind::ChildResults { .. } => {
+                Some(SteeringPriority::HostResult)
+            }
+            _ => None,
+        }
+    }
+
+    /// Check for an accepted user steer before it appears in the exchange.
     pub fn is_accepted_user_steer(&self) -> bool {
-        matches!(self.purpose, InputPurpose::User)
-            && self.delivery() == InputDelivery::Accepted
+        matches!(self.kind, InputKind::User)
+            && self.status() == InputStatus::Accepted
             && self.route() == Some(InputRoute::Steering)
     }
 
     /// Identify a user steer the queue can still retain or return to the next turn.
     pub fn is_pending_steering(&self) -> bool {
-        self.is_direct_prompt()
-            && self.config.is_none()
-            && !self.text.trim().is_empty()
-            && match self.delivery() {
-                InputDelivery::Queued => self.reservation().is_none(),
-                InputDelivery::Delivering => self.route() == Some(InputRoute::Steering),
-                InputDelivery::Accepted | InputDelivery::Failed => false,
+        self.steering_priority() == Some(SteeringPriority::User)
+            && match self.status() {
+                InputStatus::Queued => self.reservation().is_none(),
+                InputStatus::Sending => self.route() == Some(InputRoute::Steering),
+                InputStatus::Accepted | InputStatus::Failed => false,
             }
     }
 
-    pub fn recoverable_copy(&self, id: String, reason: &str) -> Self {
-        let Self {
-            id: _,
-            revision: _,
-            text,
-            purpose,
-            attachments,
-            config,
-            intent: _,
-            authored: _,
-            prompt_id,
-            turn,
-            state: _,
-        } = self;
+    /// Keep the original prompt reference but give its retry a fresh queue identity.
+    pub fn retry_copy(&self, id: InputId, reason: &str) -> Self {
         Self {
             id,
             revision: 1,
-            text: text.clone(),
-            purpose: purpose.clone(),
-            attachments: attachments.clone(),
-            config: config.clone(),
+            text: self.text.clone(),
+            kind: self.kind.clone(),
+            attachments: self.attachments.clone(),
+            config: self.config.clone(),
             intent: InputIntent::Queue,
             authored: None,
-            prompt_id: *prompt_id,
-            turn: turn.clone(),
-            state: DeliveryState::Failed {
+            prompt_id: self.prompt_id,
+            turn: self.turn.clone(),
+            state: SendState::Failed {
                 route: None,
                 submission: None,
                 reservation: None,
@@ -302,17 +341,17 @@ impl InputMessage {
 
     /// A Stop receipt can be recovered explicitly while later prompts remain eligible.
     pub fn is_stop_return(&self) -> bool {
-        self.id.starts_with(super::STOP_DRAFT_PREFIX)
+        self.id.as_str().starts_with(super::STOP_DRAFT_PREFIX)
             && self.error() == Some(super::STOP_DRAFT_RESTORED)
     }
 
-    /// Consume content independently of the queue's delivery authority.
+    /// Consume content independently of send status.
     pub fn into_draft(self) -> InputDraft {
         let Self {
             id,
             revision: _,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
@@ -324,7 +363,7 @@ impl InputMessage {
         InputDraft {
             id,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
@@ -332,33 +371,33 @@ impl InputMessage {
     }
 
     /// Get the presentation category for the current phase.
-    pub fn delivery(&self) -> InputDelivery {
+    pub fn status(&self) -> InputStatus {
         match self.state {
-            DeliveryState::Queued { .. } => InputDelivery::Queued,
-            DeliveryState::Delivering { .. } => InputDelivery::Delivering,
-            DeliveryState::Accepted { .. } => InputDelivery::Accepted,
-            DeliveryState::Failed { .. } => InputDelivery::Failed,
+            SendState::Queued { .. } => InputStatus::Queued,
+            SendState::Sending { .. } => InputStatus::Sending,
+            SendState::Accepted { .. } => InputStatus::Accepted,
+            SendState::Failed { .. } => InputStatus::Failed,
         }
     }
 
-    /// Get the delivery route once the owner has selected it.
+    /// Get the route once the session has selected it.
     pub fn route(&self) -> Option<InputRoute> {
         match self.state {
-            DeliveryState::Queued { .. } => None,
-            DeliveryState::Delivering { route, .. } | DeliveryState::Accepted { route, .. } => {
+            SendState::Queued { .. } => None,
+            SendState::Sending { route, .. } | SendState::Accepted { route, .. } => {
                 Some(route)
             }
-            DeliveryState::Failed { route, .. } => route,
+            SendState::Failed { route, .. } => route,
         }
     }
 
-    /// Get the current editor reservation, available only before delivery.
+    /// Get the current editor reservation, available only for queued or failed input.
     pub fn reservation(&self) -> Option<&str> {
         match &self.state {
-            DeliveryState::Queued { reservation } | DeliveryState::Failed { reservation, .. } => {
+            SendState::Queued { reservation } | SendState::Failed { reservation, .. } => {
                 reservation.as_deref()
             }
-            DeliveryState::Delivering { .. } | DeliveryState::Accepted { .. } => None,
+            SendState::Sending { .. } | SendState::Accepted { .. } => None,
         }
     }
 
@@ -369,68 +408,68 @@ impl InputMessage {
 
     fn submission(&self) -> Option<&SubmissionId> {
         match &self.state {
-            DeliveryState::Queued { .. } => None,
-            DeliveryState::Delivering { submission, .. }
-            | DeliveryState::Failed { submission, .. } => submission.as_ref(),
-            DeliveryState::Accepted { submission, .. } => Some(submission),
+            SendState::Queued { .. } => None,
+            SendState::Sending { submission, .. }
+            | SendState::Failed { submission, .. } => submission.as_ref(),
+            SendState::Accepted { submission, .. } => Some(submission),
         }
     }
 
     /// Get the normalized failure reason without manufacturing a failure for cancelled input.
     pub fn error(&self) -> Option<&str> {
         match &self.state {
-            DeliveryState::Failed { error, .. } => Some(error),
-            DeliveryState::Queued { .. }
-            | DeliveryState::Delivering { .. }
-            | DeliveryState::Accepted { .. } => None,
+            SendState::Failed { error, .. } => Some(error),
+            SendState::Queued { .. }
+            | SendState::Sending { .. }
+            | SendState::Accepted { .. } => None,
         }
     }
 
     /// Reset edited or explicitly retried content to unsent state, retiring old receipt authority.
     pub fn queue(&mut self) {
-        self.state = DeliveryState::Queued { reservation: None };
+        self.state = SendState::Queued { reservation: None };
     }
 
     /// Claim unsent content for the route chosen by the exchange owner.
     pub fn claim(&mut self, route: InputRoute) {
-        self.state = DeliveryState::Delivering {
+        self.state = SendState::Sending {
             route,
             submission: None,
         };
         // A claimed copy is being sent, so no Stop decides its place in the queue any more.
     }
 
-    /// Reserve or release only content whose delivery has not begun.
+    /// Reserve or release only content that is queued or failed.
     pub fn reserve(&mut self, reservation: Option<String>) -> Result<(), InputMessageError> {
         if reservation.as_ref().is_some_and(String::is_empty) {
             return Err(InputMessageError::InvalidReservation);
         }
         match &mut self.state {
-            DeliveryState::Queued {
+            SendState::Queued {
                 reservation: current,
             }
-            | DeliveryState::Failed {
+            | SendState::Failed {
                 reservation: current,
                 ..
             } => {
                 *current = reservation;
                 Ok(())
             }
-            DeliveryState::Delivering { .. } | DeliveryState::Accepted { .. } => {
+            SendState::Sending { .. } | SendState::Accepted { .. } => {
                 Err(InputMessageError::InvalidPhase)
             }
         }
     }
 
-    /// Validate the complete replacement phase before changing canonical delivery state.
-    pub fn set_delivery(
+    /// Validate the route and receipt before setting the new status.
+    pub fn set_status(
         &mut self,
-        delivery: InputDelivery,
+        status: InputStatus,
         submission: Option<String>,
         error: Option<String>,
     ) -> Result<(), InputMessageError> {
-        self.state = if delivery == InputDelivery::Queued {
-            DeliveryState::Queued { reservation: None }
+        self.state = if status == InputStatus::Queued {
+            SendState::Queued { reservation: None }
         } else {
             let submission = match submission {
                 Some(id) => Some(
@@ -439,8 +478,8 @@ impl InputMessage {
                 ),
                 None => self.submission().cloned(),
             };
-            DeliveryState::validate(
-                delivery,
+            SendState::validate(
+                status,
                 self.route(),
                 self.reservation().map(str::to_owned),
                 submission,
@@ -459,13 +498,13 @@ impl TryFrom<InputRecord> for InputMessage {
             id,
             revision,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
             authored,
             turn,
-            delivery,
+            status,
             route,
             reservation,
             submission_id,
@@ -475,7 +514,7 @@ impl TryFrom<InputRecord> for InputMessage {
             return Err(InputMessageError::InvalidReservation);
         }
         if authored.is_some()
-            && (!matches!(purpose, InputPurpose::User) || delivery != InputDelivery::Queued)
+            && (!matches!(kind, InputKind::User) || status != InputStatus::Queued)
         {
             return Err(InputMessageError::InvalidAuthoredDraft);
         }
@@ -483,12 +522,12 @@ impl TryFrom<InputRecord> for InputMessage {
             .map(SubmissionId::try_from)
             .transpose()
             .map_err(|error| InputMessageError::InvalidReceiptCause(Box::new(error)))?;
-        let state = DeliveryState::validate(delivery, route, reservation, submission, error)?;
+        let state = SendState::validate(status, route, reservation, submission, error)?;
         Ok(Self {
             id,
             revision,
             text,
-            purpose,
+            kind,
             attachments,
             config,
             intent,
@@ -500,40 +539,40 @@ impl TryFrom<InputRecord> for InputMessage {
     }
 }
 
-impl DeliveryState {
+impl SendState {
     fn validate(
-        delivery: InputDelivery,
+        status: InputStatus,
         route: Option<InputRoute>,
         reservation: Option<String>,
         submission: Option<SubmissionId>,
         error: Option<String>,
     ) -> Result<Self, InputMessageError> {
-        Ok(match delivery {
-            InputDelivery::Queued => {
+        Ok(match status {
+            InputStatus::Queued => {
                 if route.is_some() || submission.is_some() || error.is_some() {
                     return Err(InputMessageError::InvalidPhase);
                 }
-                DeliveryState::Queued { reservation }
+                SendState::Queued { reservation }
             }
-            InputDelivery::Delivering => {
+            InputStatus::Sending => {
                 if reservation.is_some() || error.is_some() {
                     return Err(InputMessageError::InvalidPhase);
                 }
-                DeliveryState::Delivering {
+                SendState::Sending {
                     route: route.ok_or(InputMessageError::MissingRoute)?,
                     submission,
                 }
             }
-            InputDelivery::Accepted => {
+            InputStatus::Accepted => {
                 if reservation.is_some() || error.is_some() {
                     return Err(InputMessageError::InvalidPhase);
                 }
-                DeliveryState::Accepted {
+                SendState::Accepted {
                     route: route.ok_or(InputMessageError::MissingRoute)?,
                     submission: submission.ok_or(InputMessageError::MissingReceipt)?,
                 }
             }
-            InputDelivery::Failed => DeliveryState::Failed {
+            InputStatus::Failed => SendState::Failed {
                 route,
                 submission,
                 reservation,
@@ -553,7 +592,7 @@ impl Serialize for InputMessage {
         record.serialize_field("id", &self.id)?;
         record.serialize_field("revision", &self.revision)?;
         record.serialize_field("text", &self.text)?;
-        record.serialize_field("purpose", &self.purpose)?;
+        record.serialize_field("purpose", &self.kind)?;
         record.serialize_field("attachments", &self.attachments)?;
         record.serialize_field("config", &self.config)?;
         record.serialize_field("intent", &self.intent)?;
@@ -563,7 +602,7 @@ impl Serialize for InputMessage {
         if let Some(turn) = &self.turn {
             record.serialize_field("turn", turn)?;
         }
-        record.serialize_field("delivery", &self.delivery())?;
+        record.serialize_field("delivery", &self.status())?;
         record.serialize_field("route", &self.route())?;
         record.serialize_field("reservation", &self.reservation())?;
         record.serialize_field("submission_id", &self.submission_id())?;

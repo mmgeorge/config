@@ -47,10 +47,10 @@ impl MockProvider {
                     })
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, needs_cleanup) =
                         operation.interrupt(reason, ProviderOperation::ThreadFork);
                     Interruption::new(observation, async move {
-                        if matches!(dispatched, NativeDispatch::Dispatched) {
+                        if needs_cleanup {
                             // Wait for admission to settle before looking for this result's binding.
                             let admission = cleanup.admission.lock().await;
                             let installed =
@@ -90,14 +90,9 @@ impl MockProvider {
                     result
                 },
                 move |reason| {
-                    let (observation, dispatched) =
+                    let (observation, _) =
                         operation.interrupt(reason, ProviderOperation::ThreadFork);
-                    Interruption::new(observation, async move {
-                        match dispatched {
-                            NativeDispatch::Preparing => Ok(()),
-                            NativeDispatch::Dispatched => Ok(()),
-                        }
-                    })
+                    Interruption::new(observation, async { Ok(()) })
                 },
             )
             .await
@@ -117,7 +112,7 @@ impl MockProvider {
                     .histories
                     .lock()
                     .unwrap()
-                    .get(&source.owner)
+                    .get(&source.thread_id)
                     .cloned()
                     .unwrap_or_default()
             }
@@ -132,16 +127,16 @@ impl MockProvider {
                 if source.binding.provider_session_id.as_ref() != Some(provider_session_id) {
                     return Err(failure(
                         ProviderOperation::ThreadFork,
-                        ProviderFailureKind::HistoryConflict,
+                        ProviderErrorKind::HistoryConflict,
                     ));
                 }
                 if source.active.lock().await.is_some() {
                     return Err(failure(
                         ProviderOperation::ThreadFork,
-                        ProviderFailureKind::ExecutionActive,
+                        ProviderErrorKind::ExecutionActive,
                     ));
                 }
-                self.checkpoint_history(&source.owner, checkpoint)?
+                self.checkpoint_history(&source.thread_id, checkpoint)?
             }
             // A checkpoint is immutable, so this fork reads it while the source executes.
             session::ForkSource::Checkpoint {
@@ -156,18 +151,18 @@ impl MockProvider {
                     .find(|session| {
                         session.binding.provider_session_id.as_ref() == Some(provider_session_id)
                     })
-                    .map(|session| session.owner.clone())
+                    .map(|session| session.thread_id.clone())
                     .ok_or_else(|| {
                         failure(
                             ProviderOperation::ThreadFork,
-                            ProviderFailureKind::SessionMissing,
+                            ProviderErrorKind::SessionMissing,
                         )
                     })?;
                 self.checkpoint_history(&source_owner, checkpoint)?
             }
         };
         validate_model_selection(&request.target.configuration.model)?;
-        operation.dispatch(ProviderOperation::ThreadFork)?;
+        operation.start(ProviderOperation::ThreadFork)?;
         self.control
             .histories
             .lock()
@@ -184,15 +179,15 @@ impl MockProvider {
 
     fn checkpoint_history(
         &self,
-        owner: &ThreadId,
+        thread_id: &ThreadId,
         checkpoint: &CheckpointId,
     ) -> Result<Vec<CheckpointId>, ProviderError> {
         let histories = self.control.histories.lock().unwrap();
-        let source_history = histories.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+        let source_history = histories.get(thread_id).map(Vec::as_slice).unwrap_or(&[]);
         let index = source_history
             .iter()
             .position(|retained| retained == checkpoint)
-            .ok_or_else(|| failure(ProviderOperation::ThreadFork, ProviderFailureKind::Rejected))?;
+            .ok_or_else(|| failure(ProviderOperation::ThreadFork, ProviderErrorKind::Rejected))?;
         Ok(source_history[..=index].to_vec())
     }
 }
