@@ -3,23 +3,22 @@
 use std::sync::Arc;
 
 use forge_provider_api::error::{
-    ObservationCleanupError, ProviderCleanupError, ProviderOperation,
+    ExecutionCleanupError, ProviderCleanupError, ProviderOperation,
 };
 use forge_provider_api::{ExecutionError, ProviderError};
-use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::NativeReady;
+use super::TurnReply;
 use crate::session::provider::threads::EventQueue;
 use crate::session::provider::{EventScope, HarnessEvent, HostEvent, Provider, ThreadIdentity};
 
 #[derive(Default)]
 pub(super) struct ThreadCleanup {
-    task: JoinSet<ObservationCleanupError>,
+    task: JoinSet<ExecutionCleanupError>,
     failure: Option<ExecutionError>,
-    cleanup_error: Option<Arc<ObservationCleanupError>>,
+    cleanup_error: Option<Arc<ExecutionCleanupError>>,
     pending_errors: Vec<ProviderError>,
-    failed_reply: Option<oneshot::Sender<Result<NativeReady, ProviderError>>>,
+    failed_reply: Option<TurnReply>,
     reply_cause: Option<ProviderError>,
 }
 
@@ -41,7 +40,7 @@ impl ThreadCleanup {
         events: &Arc<EventQueue>,
         failure: ExecutionError,
         cause: Option<ProviderError>,
-        reply: Option<oneshot::Sender<Result<NativeReady, ProviderError>>>,
+        reply: Option<TurnReply>,
     ) {
         debug_assert!(!self.failed());
         self.failure = Some(failure.clone());
@@ -57,7 +56,7 @@ impl ThreadCleanup {
         self.reply_cause = cause;
     }
 
-    /// Keep later failures out of the primary observation.
+    /// Keep later failures out of the original stream error.
     pub(super) fn append_error(&mut self, error: ProviderError) {
         if let Some(report) = &mut self.cleanup_error {
             Arc::make_mut(report).record_collection_failure(collection_error(error));
@@ -66,11 +65,11 @@ impl ThreadCleanup {
         }
     }
 
-    /// Report a failure from a task collected after the observation loop has stopped.
+    /// Report a failure from a task collected after the event loop has stopped.
     pub(super) fn collection_failed(&mut self, error: ProviderError, events: &EventQueue) {
         let failure = self.failure.get_or_insert(ExecutionError::ResultUnconfirmed);
         let report = self.cleanup_error.get_or_insert_with(|| {
-            Arc::new(ObservationCleanupError::new(failure.clone(), None, None, None))
+            Arc::new(ExecutionCleanupError::new(failure.clone(), None, None, None))
         });
         let report = Arc::make_mut(report);
         report.record_collection_failure(collection_error(error));
@@ -103,7 +102,7 @@ impl ThreadCleanup {
         if let Some(reply) = self.failed_reply.take() {
             let error = if report.collected() {
                 let primary = self.reply_cause.take().unwrap_or_else(|| {
-                    ProviderError::Execution(report.observation().clone())
+                    ProviderError::Execution(report.execution_error().clone())
                 });
                 if additional.is_empty() {
                     primary
@@ -125,7 +124,7 @@ impl ThreadCleanup {
         self,
         events: &EventQueue,
         binding_lost: bool,
-    ) -> Result<(), Arc<ObservationCleanupError>> {
+    ) -> Result<(), Arc<ExecutionCleanupError>> {
         if binding_lost || self.failed() {
             events.close();
         } else {
@@ -137,12 +136,12 @@ impl ThreadCleanup {
         Ok(())
     }
 
-    fn failed_cleanup_task(&self, error: &tokio::task::JoinError) -> ObservationCleanupError {
+    fn failed_cleanup_task(&self, error: &tokio::task::JoinError) -> ExecutionCleanupError {
         let error = crate::session::provider::lifecycle_error::classify_source(
             ProviderOperation::ThreadClose,
             error,
         );
-        let report = ObservationCleanupError::new(
+        let report = ExecutionCleanupError::new(
             self.failure.clone().unwrap_or(ExecutionError::EventStreamClosed),
             None,
             None,
@@ -162,7 +161,7 @@ pub(super) async fn close_failed_binding(
     events: Arc<EventQueue>,
     failure: ExecutionError,
     cause: Option<ProviderError>,
-) -> ObservationCleanupError {
+) -> ExecutionCleanupError {
     let result = if provider.session_lost() {
         provider.await_disposal().await
     } else {
@@ -173,7 +172,7 @@ pub(super) async fn close_failed_binding(
             Ok(())
         })
     };
-    let report = ObservationCleanupError::new(
+    let report = ExecutionCleanupError::new(
         failure,
         None,
         None,

@@ -1,6 +1,7 @@
-//! Encode ACP input and correlate prompt publication with native delivery evidence.
+//! Encode ACP input and correlate native sends with provider acceptance.
 
 use super::AcpConnection;
+use crate::callbacks::PromptActivity;
 use agent_client_protocol::v1::schema::{self as acp, PromptRequest};
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{
@@ -33,19 +34,6 @@ impl AcpSubmission {
     }
 }
 
-/// Report the agent's first activity for a prompt that is still running.
-///
-/// ACP v1 answers `session/prompt` only when the turn ends. Until then, the agent's own
-/// activity for the prompt's turn is the only evidence that it took the prompt.
-#[async_trait::async_trait]
-pub(super) trait PromptObservation: Send + Sync {
-    /// Record that the native writer took the prompt, so later activity can answer it.
-    fn published(&self);
-
-    /// Wait until the agent reports activity for the turn of the published prompt.
-    async fn wait_activity(&self);
-}
-
 /// Report the moment a submission is accepted, before its own reply ends the turn.
 ///
 /// A steer's caller returns on this signal while the steer's reply still owns the rest of the
@@ -58,10 +46,10 @@ impl AcpConnection {
     /// The reply accepts the receipt. The receipt becomes `Accepted` earlier on either signal
     /// that the agent took the request while it is still running:
     ///
-    /// - With `observation` (a root prompt), the agent's first activity for the prompt's turn.
+    /// - With `prompt_activity` (a root prompt), the agent's first activity for the prompt's turn.
     ///   A stop that kills the agent after that point finds an accepted prompt instead of an
     ///   uncertain send, so the host does not queue a copy the agent would answer twice.
-    /// - For a steer published behind a still-open request, that request's reply. Antigravity
+    /// - For a steer sent behind a still-open request, that request's reply. Antigravity
     ///   answers the interrupted request as soon as it takes the steer and keeps working in the
     ///   same turn, so the steer's own reply arrives only when the whole turn ends.
     ///
@@ -75,7 +63,7 @@ impl AcpConnection {
         receipt: Option<Arc<dyn InputReceipt>>,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
-        observation: Option<&dyn PromptObservation>,
+        prompt_activity: Option<&PromptActivity>,
         acceptance: Option<AcceptanceSignal>,
     ) -> Result<crate::transport::response::NativePromptEnd, ProviderError> {
         let mut acceptance = acceptance;
@@ -86,7 +74,7 @@ impl AcpConnection {
                 receipt,
                 send,
                 cancellation,
-                observation,
+                prompt_activity,
                 &mut acceptance,
             )
             .await;
@@ -104,7 +92,7 @@ impl AcpConnection {
         receipt: Option<Arc<dyn InputReceipt>>,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
-        observation: Option<&dyn PromptObservation>,
+        prompt_activity: Option<&PromptActivity>,
         acceptance: &mut Option<AcceptanceSignal>,
     ) -> Result<crate::transport::response::NativePromptEnd, ProviderError> {
         let method = kind.method();
@@ -127,20 +115,20 @@ impl AcpConnection {
         }
         let mut accepted_early = false;
         let response =
-            match self.publish_prompt(method, parameter, send, cancellation, observation) {
+            match self.send_prompt(method, parameter, send, cancellation, prompt_activity) {
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
-                Ok(Some(mut published)) => {
-                    let handoff = published.take_handoff();
-                    let reply = self.await_prompt_reply(published, &session_id, cancellation);
+                Ok(Some(mut sent)) => {
+                    let handoff = sent.take_handoff();
+                    let reply = self.await_prompt_reply(sent, &session_id, cancellation);
                     tokio::pin!(reply);
                     let taken = async {
-                        match (handoff, observation) {
+                        match (handoff, prompt_activity) {
                             // The connection owns the sender, so the wait ends at that reply.
                             (Some(mut handoff), _) => {
                                 let _ = handoff.wait_for(|replied| *replied).await;
                             }
-                            (None, Some(observation)) => observation.wait_activity().await,
+                            (None, Some(prompt_activity)) => prompt_activity.wait().await,
                             (None, None) => std::future::pending().await,
                         }
                     };

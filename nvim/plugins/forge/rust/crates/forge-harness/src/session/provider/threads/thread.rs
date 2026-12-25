@@ -1,25 +1,41 @@
 //! Run the provider's event stream and commands for a single thread.
-use crate::session::provider::ThreadScope;
+use crate::session::provider::lifecycle_error::turn_protocol_error;
+use crate::session::provider::{
+    ThreadScope,
+    submission::{SendAttempt, Submission},
+};
+use crate::error::SettlementError;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use forge_provider_api::error::{ObservationCleanupError, ProviderCleanupError};
+use forge_provider_api::error::{ExecutionCleanupError, ProviderCleanupError};
 use forge_provider_api::lifecycle::{ExecutionError, SubmissionId};
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
-use super::{SettlementStatus, InvocationLedger, SendState, protocol};
+use super::{SettlementStatus, InvocationLedger, SendState};
 use crate::session::provider::events::{NativeEventSource, QueueItem};
 use crate::session::provider::{
     HarnessEvent, HarnessEventSink, TurnUpdates, InvocationScope, Provider, ProviderError,
-    ProviderRequest, ThreadIdentity, TurnReport, TurnId,
+    ProviderPrompt, ThreadIdentity, TurnReport, TurnId, TurnUpdate,
 };
 
-type AdmittedInvocationMap = Arc<Mutex<HashMap<InvocationScope, Arc<[String]>>>>;
+type AdmittedInvocationMap = Mutex<HashMap<InvocationScope, Arc<[String]>>>;
+type TurnReply = oneshot::Sender<Result<PromptReply, ProviderError>>;
+
+/// Return the native result and revision before the caller takes settlement authority.
+enum PromptReply {
+    Ready {
+        report: TurnReportDetails,
+        revision: SettlementRevision,
+        batches: Vec<TurnUpdate>,
+    },
+    Stale(Box<ProviderPrompt>),
+}
 
 /// Keep the provider's event stream and turn commands under one thread handle.
 pub(crate) struct ThreadHandle {
@@ -31,10 +47,10 @@ pub(crate) struct ThreadHandle {
     forced_stop: tokio_util::sync::CancellationToken,
     /// Tells the provider bridge that the driver releases its event stream on purpose.
     stream_stop: crate::session::provider::bindings::StopReading,
-    observer: Arc<super::EventQueue>,
+    session_events: Arc<super::EventQueue>,
     task: tokio::sync::Mutex<ThreadTask>,
     activity: Arc<Mutex<Option<InvocationScope>>>,
-    admitted: AdmittedInvocationMap,
+    admitted: Arc<AdmittedInvocationMap>,
 }
 
 /// Native turn result and the exclusive ticket required for host settlement.
@@ -46,103 +62,72 @@ pub(crate) struct NativeReady {
     /// Acknowledge only after the session has recorded the native result.
     pub(crate) ticket: SettlementTicket,
     /// Individually identified tool update batches retained by this invocation.
-    pub(crate) batches: Vec<crate::session::provider::TurnUpdate>,
+    pub(crate) batches: Vec<TurnUpdate>,
 }
 
-/// Result of checking a continuation against the retained host revision.
-pub(crate) enum ContinuationAttempt {
-    Ready(Box<NativeReady>),
-    /// No reducer admission or native send occurred; retain this prepared input.
-    Stale(Box<ProviderRequest>),
+/// A finished provider call or an unsent prompt whose prior revision changed.
+pub(crate) enum PromptResult {
+    Finished(NativeReady),
+    /// A stale revision leaves the prepared prompt and its tools available for another attempt.
+    Stale(Box<ProviderPrompt>),
+}
+
+impl PromptResult {
+    fn into_ready(self) -> Result<NativeReady, ProviderError> {
+        match self {
+            Self::Finished(ready) => Ok(ready),
+            Self::Stale(_) => Err(turn_protocol_error()),
+        }
+    }
+}
+
+/// Retain the merged result and terminal facts used by the session.
+struct TurnReportDetails {
+    outcome: Result<TurnReport, ProviderError>,
+    unanswered_denial: Option<forge_provider_api::SanitizedMessage>,
+    terminal_failure: Option<forge_provider_api::ProviderOperationError>,
 }
 
 /// Own exclusive settlement authority for one revision, with idempotent acknowledgment.
 pub(crate) struct SettlementTicket {
-    /// Failure reported by a covered native turn, before any host publication override.
+    /// Failure reported by a covered native turn, before any host-side error override.
     pub(crate) terminal_failure: Option<forge_provider_api::ProviderOperationError>,
+    revision: SettlementRevision,
+    waiter: ReadinessWaiter,
+    commands: mpsc::Sender<Command>,
+}
+
+/// Identify the invocation and its exact native and host update revisions.
+#[derive(Clone)]
+struct SettlementRevision {
     scope: InvocationScope,
-    revision: u64,
+    invocation_revision: u64,
     updates_revision: u64,
     nonce: u64,
-    commands: mpsc::Sender<Command>,
+}
+
+/// Release settlement rights if the caller drops its wait or the ticket it receives.
+#[derive(Default)]
+struct ReadinessWaiter {
     abandoned: Arc<AtomicBool>,
 }
 
-impl Drop for SettlementTicket {
-    fn drop(&mut self) {
-        self.abandoned.store(true, Ordering::Release);
-    }
-}
-
-/// Preserve waiter cancellation across queued readiness output without sending another command.
-struct ReadinessWaiter {
-    abandoned: Option<Arc<AtomicBool>>,
-}
-
 impl ReadinessWaiter {
-    /// Register an exclusive readiness observer before its command is queued.
-    fn new() -> Self {
-        Self {
-            abandoned: Some(Arc::new(AtomicBool::new(false))),
-        }
-    }
-
-    /// Get the ownership fence retained by the invocation and its readiness token.
-    fn abandonment(&self) -> Arc<AtomicBool> {
-        self.abandoned
-            .as_ref()
-            .expect("readiness waiter is armed until output")
-            .clone()
-    }
-
-    /// Transfer cancellation responsibility to the settlement ticket.
-    fn release(mut self) {
-        self.abandoned.take();
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
     }
 }
 
 impl Drop for ReadinessWaiter {
     fn drop(&mut self) {
-        if let Some(abandoned) = &self.abandoned {
-            abandoned.store(true, Ordering::Release);
-        }
-    }
-}
-
-/// Explain why a host settlement token could not be acknowledged.
-#[derive(Debug)]
-pub enum SettlementError {
-    /// A continuation, pending control, or new tool update invalidated this token.
-    Stale,
-    /// The provider thread closed before settlement.
-    Unavailable,
-    /// The provider thread rejected the acknowledgment.
-    Provider(ProviderError),
-}
-
-impl std::fmt::Display for SettlementError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stale => formatter.write_str("host settlement revision is stale"),
-            Self::Unavailable => formatter.write_str("provider thread closed before settlement"),
-            Self::Provider(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl std::error::Error for SettlementError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Provider(error) => Some(error),
-            Self::Stale | Self::Unavailable => None,
-        }
+        self.abandon();
     }
 }
 
 impl SettlementTicket {
     /// Retire this preview while retaining the token until a newer readiness result is owned.
     pub(crate) fn retire_for_refresh(&self) {
-        self.abandoned.store(true, Ordering::Release);
+        self.waiter.abandon();
     }
 
     /// Acknowledge the reviewed turn and tool update revisions exactly once.
@@ -150,10 +135,7 @@ impl SettlementTicket {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::AcknowledgeSettlement {
-                scope: self.scope.clone(),
-                revision: self.revision,
-                updates_revision: self.updates_revision,
-                nonce: self.nonce,
+                revision: self.revision.clone(),
                 reply,
             })
             .await
@@ -170,21 +152,21 @@ impl ExchangeRelease {
     pub(crate) async fn released(self) -> Result<(), ProviderError> {
         self.0
             .await
-            .map_err(|_| protocol("provider thread lost exchange release result"))?
+            .map_err(|_| turn_protocol_error())?
     }
 }
 
 enum ThreadTask {
-    Running(JoinHandle<Result<(), Arc<ObservationCleanupError>>>),
+    Running(JoinHandle<Result<(), Arc<ExecutionCleanupError>>>),
     Closed,
-    Failed(Arc<ObservationCleanupError>),
+    Failed(Arc<ExecutionCleanupError>),
 }
 
 enum Command {
     Close,
     ReserveInvocation {
         scope: InvocationScope,
-        reservation: InputReservation,
+        reservation: SendAttempt,
     },
     ResumeExchange {
         collection: ExchangeCollection,
@@ -213,37 +195,27 @@ enum Command {
     },
     Steer {
         scope: InvocationScope,
-        input: crate::session::provider::SteeringInput,
-        publication: Option<Arc<tokio::sync::Notify>>,
+        submission: Arc<Submission>,
+        editor_ready: Option<Arc<tokio::sync::Notify>>,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     StartTurn {
-        request: Box<ProviderRequest>,
+        prompt: Box<ProviderPrompt>,
         scope: InvocationScope,
         sink: HarnessEventSink,
-        continuation: Option<(InvocationScope, u64, u64, u64)>,
-        stale: Option<oneshot::Sender<ProviderRequest>>,
+        prior_revision: Option<SettlementRevision>,
         abandoned: Arc<AtomicBool>,
-        reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
+        reply: TurnReply,
     },
     WaitReady {
         scope: InvocationScope,
         abandoned: Arc<AtomicBool>,
-        reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
+        reply: TurnReply,
     },
     AcknowledgeSettlement {
-        scope: InvocationScope,
-        revision: u64,
-        updates_revision: u64,
-        nonce: u64,
+        revision: SettlementRevision,
         reply: oneshot::Sender<Result<(), SettlementError>>,
     },
-}
-
-/// Retain the receipt and attempt for an admitted input.
-struct InputReservation {
-    submission: Arc<crate::session::provider::submission::Submission>,
-    attempt_id: forge_provider_api::SendAttemptId,
 }
 
 /// Preserve collected predispatch evidence without retaining live receipt or callback resources.
@@ -254,17 +226,17 @@ struct PreventedInput {
 
 /// Distinguish reserved input from a send stopped by an exchange fence.
 enum ReservationOrigin {
-    PreparedForeground,
+    PreparedInput,
     Execution,
 }
 
-/// Prove the exact thread-issued cancellation generation collected for configuration replacement.
+/// Prove that the thread collected the Stop currently blocking the exchange.
 #[derive(Clone)]
 pub(crate) struct ExchangeCollection {
-    scope: InvocationScope,
-    fence_id: forge_provider_api::OperationId,
+    fence: Arc<InvocationScope>,
     pub(crate) withdrawn: Option<forge_provider_api::CoveredInput>,
-    commands: mpsc::Sender<Command>,
+    /// Identity of the thread that issued the fence, without keeping it alive.
+    thread_admissions: Weak<AdmittedInvocationMap>,
 }
 
 /// Return the thread-confirmed collection proof for a configuration change.
@@ -304,14 +276,14 @@ enum CancellationKind {
 }
 
 impl ThreadHandle {
-    /// Reserve the prepared input before the session schedules the foreground turn.
+    /// Reserve the prepared input before the session schedules the provider turn.
     pub(crate) fn reserve_invocation(
         &self,
         scope: InvocationScope,
-        submission: Arc<crate::session::provider::submission::Submission>,
+        submission: Arc<Submission>,
     ) -> Result<(), ProviderError> {
         if scope.thread() != self.thread || !self.healthy.load(Ordering::Acquire) {
-            return Err(protocol("prepared reservation has no live thread"));
+            return Err(turn_protocol_error());
         }
         let record = submission
             .record()
@@ -331,7 +303,7 @@ impl ThreadHandle {
         self.commands
             .try_send(Command::ReserveInvocation {
                 scope,
-                reservation: InputReservation {
+                reservation: SendAttempt {
                     submission,
                     attempt_id: record.attempt_id.clone(),
                 },
@@ -348,23 +320,24 @@ impl ThreadHandle {
         &self,
         collection: ExchangeCollection,
     ) -> Result<(), ProviderError> {
-        if collection.scope.thread() != self.thread
-            || !self.commands.same_channel(&collection.commands)
+        if collection.fence.thread() != self.thread
+            || !std::ptr::eq(
+                Arc::as_ptr(&self.admitted),
+                collection.thread_admissions.as_ptr(),
+            )
         {
-            return Err(protocol(
-                "configuration replacement belongs to another thread",
-            ));
+            return Err(turn_protocol_error());
         }
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::ResumeExchange { collection, reply })
             .await
-            .map_err(|_| protocol("provider thread closed before configuration replacement"))?;
+            .map_err(|_| turn_protocol_error())?;
         response
             .await
-            .map_err(|_| protocol("provider thread lost configuration replacement result"))?
+            .map_err(|_| turn_protocol_error())?
     }
-    /// Stop the host continuation scheduler and cancel the exact active attempt of this exchange.
+    /// Stop pending input and cancel the exact active attempt of this exchange.
     pub(crate) async fn cancel_exchange(
         &self,
         scope: InvocationScope,
@@ -383,7 +356,7 @@ impl ThreadHandle {
     /// The exchange's invocations leave the thread once their native work reaches a terminal
     /// state, without a settlement commit, so the next exchange can start on the same provider
     /// process. Call this before cancelling the exchange, so a cancellation that cannot prove
-    /// the provider idle answers the returned release instead of failing the observation.
+    /// the provider idle answers the returned release instead of failing the event drain.
     /// The release resolves when the exchange owns no invocation.
     pub(crate) async fn abandon_exchange(
         &self,
@@ -398,11 +371,11 @@ impl ThreadHandle {
                 reply,
             })
             .await
-            .map_err(|_| protocol("provider thread closed before exchange release"))?;
+            .map_err(|_| turn_protocol_error())?;
         // The caller interrupts only after the thread confirms abandonment.
         admission
             .await
-            .map_err(|_| protocol("provider thread closed before exchange release"))??;
+            .map_err(|_| turn_protocol_error())??;
         Ok(ExchangeRelease(response))
     }
 
@@ -414,7 +387,7 @@ impl ThreadHandle {
         progress: Option<tokio::sync::watch::Sender<crate::session::provider::NativeInterrupt>>,
     ) -> Result<ExchangeCollection, ProviderError> {
         if scope.thread() != self.thread {
-            return Err(protocol("exchange cancellation belongs to another thread"));
+            return Err(turn_protocol_error());
         }
         let (reply, response) = oneshot::channel();
         self.commands
@@ -425,46 +398,34 @@ impl ThreadHandle {
                 reply,
             })
             .await
-            .map_err(|_| protocol("provider thread closed before exchange cancellation"))?;
+            .map_err(|_| turn_protocol_error())?;
         response
             .await
-            .map_err(|_| protocol("provider thread lost exchange cancellation result"))?
+            .map_err(|_| turn_protocol_error())?
     }
-    /// Prove that this thread admitted a scope even after its native settlement was published.
-    pub(crate) fn admitted_invocation(
+    /// Get the pending inputs for a follow-up admitted on this thread and exchange.
+    pub(crate) fn admitted_inputs(
         &self,
-        scope: &InvocationScope,
-    ) -> Result<bool, ProviderError> {
-        if scope.thread() != self.thread {
-            return Ok(false);
+        current: &InvocationScope,
+        candidate: &InvocationScope,
+    ) -> Result<Option<Arc<[String]>>, ProviderError> {
+        if candidate.thread() != self.thread
+            || candidate.thread_id() != current.thread_id()
+            || candidate.exchange_id != current.exchange_id
+        {
+            return Ok(None);
         }
-        self.admitted
-            .lock()
-            .map(|scopes| scopes.contains_key(scope))
-            .map_err(|_| protocol("admitted scope snapshot poisoned"))
+        let admitted = self.admitted.lock()
+            .map_err(|_| turn_protocol_error())?;
+        Ok(admitted.get(candidate).cloned())
     }
 
-    /// Get the owed inputs offered with an exact admitted invocation.
-    pub(crate) fn pending_message_ids(
-        &self,
-        scope: &InvocationScope,
-    ) -> Result<Arc<[String]>, ProviderError> {
-        if scope.thread() != self.thread {
-            return Err(protocol("pending input evidence belongs to another thread"));
-        }
-        self.admitted
-            .lock()
-            .map_err(|_| protocol("admitted scope snapshot poisoned"))?
-            .get(scope)
-            .cloned()
-            .ok_or_else(|| protocol("pending input evidence has no admitted invocation"))
-    }
     /// Get the retained thread's currently admitted scope for an explicit host exchange cancellation.
     pub(crate) fn active_invocation_scope(&self) -> Result<Option<InvocationScope>, ProviderError> {
         self.activity
             .lock()
             .map(|scope| scope.clone())
-            .map_err(|_| protocol("activity snapshot poisoned"))
+            .map_err(|_| turn_protocol_error())
     }
     /// Get the provider ID attached to saved submissions.
     pub(crate) fn provider_id(&self) -> crate::session::provider::ProviderId {
@@ -515,8 +476,8 @@ impl ThreadHandle {
                 let report = cleanup::close_failed_binding(
                     self.provider.clone(),
                     self.thread.clone(),
-                    self.observer.clone(),
-                    previous.observation().clone(),
+                    self.session_events.clone(),
+                    previous.execution_error().clone(),
                     None,
                 )
                 .await;
@@ -539,126 +500,103 @@ impl ThreadHandle {
         }
     }
 
-    /// Register a control on the original invocation before sending its native request.
+    /// Send input to the invocation that accepted steering.
     pub(crate) async fn steer(
         &self,
         scope: InvocationScope,
-        input: crate::session::provider::SteeringInput,
-        publication: Option<Arc<tokio::sync::Notify>>,
+        submission: Arc<Submission>,
+        editor_ready: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<(), ProviderError> {
         if scope.thread() != self.thread {
-            return Err(protocol("steering belongs to another provider thread"));
+            return Err(turn_protocol_error());
         }
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Steer {
                 scope,
-                input,
-                publication,
+                submission,
+                editor_ready,
                 reply,
             })
             .await
-            .map_err(|_| protocol("provider thread is no longer available"))?;
+            .map_err(|_| turn_protocol_error())?;
         response
             .await
-            .map_err(|_| protocol("provider thread closed before steering acknowledgment"))?
+            .map_err(|_| turn_protocol_error())?
     }
 
     /// Admit an attempt and return its native-ready preview without releasing host ownership.
     pub(crate) async fn run_until_ready(
         &self,
-        request: ProviderRequest,
+        prompt: ProviderPrompt,
         sink: HarnessEventSink,
         store: &Arc<crate::session::provider::submission::SubmissionStore>,
     ) -> Result<NativeReady, ProviderError> {
-        self.submit_until_ready(request, sink, store, None, None)
+        self.submit_until_ready(prompt, sink, store, None)
+            .await?
+            .into_ready()
+    }
+
+    /// Preserve the prepared prompt when revision validation rejects before admission.
+    pub(crate) async fn run_follow_up(
+        &self,
+        ticket: &SettlementTicket,
+        mut prompt: ProviderPrompt,
+        sink: HarnessEventSink,
+        store: &Arc<crate::session::provider::submission::SubmissionStore>,
+    ) -> Result<PromptResult, ProviderError> {
+        let supplied = sink.invocation_scope()?;
+        let revision = &ticket.revision;
+        if !self.commands.same_channel(&ticket.commands)
+            || supplied.thread_id() != revision.scope.thread_id()
+            || supplied.exchange_id != revision.scope.exchange_id
+        {
+            return Err(turn_protocol_error());
+        }
+        // A successor has a new receipt and scope; the predecessor's handoff cannot authorize it.
+        prompt.request.send_tracker = super::super::SendTracker::default();
+        self.submit_until_ready(prompt, sink, store, Some(revision.clone()))
             .await
     }
 
-    /// Preserve the prepared request when revision validation rejects before admission.
-    pub(crate) async fn continue_attempt(
-        &self,
-        ticket: &SettlementTicket,
-        mut request: ProviderRequest,
-        sink: HarnessEventSink,
-        store: &Arc<crate::session::provider::submission::SubmissionStore>,
-    ) -> Result<ContinuationAttempt, ProviderError> {
-        let supplied = sink.invocation_scope()?;
-        if !self.commands.same_channel(&ticket.commands)
-            || supplied.thread_id() != ticket.scope.thread_id()
-            || supplied.exchange_id != ticket.scope.exchange_id
-        {
-            return Err(protocol(
-                "continuation ticket belongs to another invocation or generation",
-            ));
-        }
-        // A successor has a new receipt and scope; the predecessor's handoff cannot authorize it.
-        request.send_tracker = super::super::SendTracker::default();
-        let (stale, mut rejected) = oneshot::channel();
-        let result = self
-            .submit_until_ready(
-                request,
-                sink,
-                store,
-                Some((
-                    ticket.scope.clone(),
-                    ticket.revision,
-                    ticket.updates_revision,
-                    ticket.nonce,
-                )),
-                Some(stale),
-            )
-            .await;
-        if let Ok(request) = rejected.try_recv() {
-            return Ok(ContinuationAttempt::Stale(Box::new(request)));
-        }
-        result.map(|ready| ContinuationAttempt::Ready(Box::new(ready)))
-    }
-
-    /// Prepare durable input before either initial or same-invocation admission.
+    /// Prepare durable input before starting a prompt or its follow-up.
     async fn submit_until_ready(
         &self,
-        mut request: ProviderRequest,
+        mut prompt: ProviderPrompt,
         sink: HarnessEventSink,
         store: &Arc<crate::session::provider::submission::SubmissionStore>,
-        continuation: Option<(InvocationScope, u64, u64, u64)>,
-        stale: Option<oneshot::Sender<ProviderRequest>>,
-    ) -> Result<NativeReady, ProviderError> {
+        prior_revision: Option<SettlementRevision>,
+    ) -> Result<PromptResult, ProviderError> {
         let scope = sink.invocation_scope()?.clone();
-        if request.thread()? != self.thread || scope.thread() != self.thread {
-            return Err(protocol("execution request belongs to another thread"));
+        if prompt.request.thread()? != self.thread || scope.thread() != self.thread {
+            return Err(turn_protocol_error());
         }
-        if request.submission.is_none() {
-            request.submission = Some(
-                store.prepare(&request, self.provider.descriptor().kind.clone())
-                    .map_err(|_| protocol("provider input reservation failed"))?,
+        if prompt.request.submission.is_none() {
+            prompt.request.submission = Some(
+                store.prepare(&prompt.request, self.provider.descriptor().kind.clone())
+                    .map_err(|_| turn_protocol_error())?,
             );
         }
-        let context = request.control_context.get_or_insert_with(|| {
-            crate::session::tools::ControlTurnContext::inactive(request.mode)
-        });
-        if continuation.is_none() {
-            context.turn_updates.begin_attempt()?;
+        if prior_revision.is_none() {
+            prompt.tools.turn_updates.begin_attempt()?;
         }
         let (reply, response) = oneshot::channel();
-        let waiter = ReadinessWaiter::new();
+        let waiter = ReadinessWaiter::default();
         self.commands
             .send(Command::StartTurn {
-                request: Box::new(request),
+                prompt: Box::new(prompt),
                 scope,
                 sink,
-                continuation,
-                stale,
-                abandoned: waiter.abandonment(),
+                prior_revision,
+                abandoned: waiter.abandoned.clone(),
                 reply,
             })
             .await
-            .map_err(|_| protocol("provider thread is no longer available"))?;
-        let result = response
+            .map_err(|_| turn_protocol_error())?;
+        let reply = response
             .await
-            .map_err(|_| protocol("provider thread closed before reporting a result"))?;
-        waiter.release();
-        result
+            .map_err(|_| turn_protocol_error())??;
+        Ok(self.take_reply(reply, waiter))
     }
 
     /// Await a fresh preview after a stale settlement token.
@@ -667,20 +605,38 @@ impl ThreadHandle {
         scope: InvocationScope,
     ) -> Result<NativeReady, ProviderError> {
         let (reply, response) = oneshot::channel();
-        let waiter = ReadinessWaiter::new();
+        let waiter = ReadinessWaiter::default();
         self.commands
             .send(Command::WaitReady {
                 scope,
-                abandoned: waiter.abandonment(),
+                abandoned: waiter.abandoned.clone(),
                 reply,
             })
             .await
-            .map_err(|_| protocol("provider thread is no longer available"))?;
-        let result = response
+            .map_err(|_| turn_protocol_error())?;
+        let reply = response
             .await
-            .map_err(|_| protocol("provider thread closed before readiness"))?;
-        waiter.release();
-        result
+            .map_err(|_| turn_protocol_error())??;
+        self.take_reply(reply, waiter).into_ready()
+    }
+
+    fn take_reply(&self, reply: PromptReply, waiter: ReadinessWaiter) -> PromptResult {
+        match reply {
+            PromptReply::Stale(prompt) => PromptResult::Stale(prompt),
+            PromptReply::Ready { report, revision, batches } => {
+                PromptResult::Finished(NativeReady {
+                    unanswered_denial: report.unanswered_denial,
+                    outcome: report.outcome,
+                    ticket: SettlementTicket {
+                        terminal_failure: report.terminal_failure,
+                        revision,
+                        waiter,
+                        commands: self.commands.clone(),
+                    },
+                    batches,
+                })
+            }
+        }
     }
 }
 
@@ -692,12 +648,12 @@ impl Drop for ThreadHandle {
     }
 }
 
-fn thread_join_error(error: tokio::task::JoinError) -> Arc<ObservationCleanupError> {
+fn thread_join_error(error: tokio::task::JoinError) -> Arc<ExecutionCleanupError> {
     let cause = crate::session::provider::lifecycle_error::classify_source(
         forge_provider_api::error::ProviderOperation::TurnStart,
         &error,
     );
-    Arc::new(ObservationCleanupError::new(
+    Arc::new(ExecutionCleanupError::new(
         ExecutionError::EventStreamClosed,
         None,
         None,

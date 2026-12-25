@@ -13,7 +13,7 @@ use super::exchange_stop::TurnStatus;
 pub(super) enum ActiveCommand {
     /// Rollback retains native collection and detached filesystem work.
     Rollback(Box<RollbackRun>),
-    /// Task control retains collection, atomic mutation, and journaled input scheduling.
+    /// The task command retains collection, atomic mutation, and journaled input scheduling.
     Task(Box<TaskCommandRun>),
     /// Input admission/editing has a finite preparation and commit boundary.
     Input(InputCommandRun),
@@ -33,22 +33,11 @@ impl ActiveCommand {
         }
     }
 
-    /// Permit a command's exact replacement foreground without reopening its prior invocation's tool gate.
-    pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
+    /// Permit a command's exact replacement request without reopening its prior invocation's tool gate.
+    pub(super) fn allows_prompt(&self, work: uuid::Uuid) -> bool {
         match self {
-            Self::NativeCommand(run) => run.authorizes_foreground(work),
+            Self::NativeCommand(run) => run.allows_prompt(work),
             Self::Task(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => false,
-        }
-    }
-    /// Take the next Stop signal for the running turn.
-    pub(super) fn take_collection_signal(
-        &mut self,
-    ) -> Option<crate::session::ForegroundSignal> {
-        match self {
-            Self::Task(run) => run.take_collection_signal(),
-            Self::NativeCommand(run) => run.take_collection_signal(),
-            Self::Rollback(run) => run.take_collection_signal(),
-            Self::Input(_) | Self::Configuration(_) => None,
         }
     }
     /// Close new invocation tools only for stages that require execution quiescence.
@@ -72,7 +61,7 @@ impl ActiveCommand {
     pub(super) fn start(
         command: QueuedCommand,
         services: &SessionServices,
-        has_foreground: bool,
+        has_request: bool,
     ) -> Self {
         match &command.request.command {
             Command::Rollback(_) => Self::Rollback(Box::new(RollbackRun::start(command, services))),
@@ -80,16 +69,16 @@ impl ActiveCommand {
                 Self::Task(Box::new(TaskCommandRun::start(command, services)))
             }
             Command::Input { .. } => {
-                Self::Input(InputCommandRun::start(command, services.observer.input.workspace()))
+                Self::Input(InputCommandRun::start(command, services.view.input.workspace()))
             }
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::SetCheckEditing { enabled },
             )) => {
                 let current = services
-                    .observer
+                    .view
                     .check_editing
                     .load(std::sync::atomic::Ordering::Acquire);
-                if !has_foreground || *enabled == current {
+                if !has_request || *enabled == current {
                     return Self::Configuration(command);
                 }
                 Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))
@@ -121,20 +110,19 @@ impl ActiveCommand {
         }
     }
 
-    /// Attach a retry to the exact command, including a submit awaiting handoff.
-    pub(super) fn observer_command(
+    /// Find the active request a retry identifies, including input awaiting native handoff.
+    pub(super) fn command_for_retry(
         &mut self,
         id: &super::command::CommandId,
-    ) -> &mut QueuedCommand {
-        if let Self::NativeCommand(run) = self {
-            if let Some(input) = run.handoff_input.as_mut()
-                && input.command.request.id == *id
-            {
-                return &mut input.command;
-            }
-            return &mut run.command;
-        }
-        self.queued_mut()
+    ) -> Option<&mut QueuedCommand> {
+        let command = match self {
+            Self::NativeCommand(run) => match run.handoff_input.as_mut() {
+                Some(input) if input.command.request.id == *id => &mut input.command,
+                _ => &mut run.command,
+            },
+            other => other.queued_mut(),
+        };
+        (command.request.id == *id).then_some(command)
     }
 
     /// Apply confirmed dispatch to the task operation awaiting its exact handoff.
@@ -152,7 +140,7 @@ impl ActiveCommand {
         }
     }
 
-    /// Fail the dispatch wait if its foreground ends without confirmed transport handoff.
+    /// Fail the dispatch wait if its request ends without confirmed transport handoff.
     pub(super) fn input_send_unconfirmed(&mut self, work: uuid::Uuid) {
         match self {
             Self::Task(run) => run.input_send_unconfirmed(work),
@@ -173,7 +161,7 @@ impl ActiveCommand {
     /// Await one fact without blocking the driver's provider event or command intake.
     pub(super) async fn next(
         &mut self,
-        foreground: &TurnStatus,
+        status: &TurnStatus,
         collection: &TurnStatus,
         task_send: super::task_command::TaskSendGate,
         steering_active: bool,
@@ -192,7 +180,7 @@ impl ActiveCommand {
                     return std::future::pending().await;
                 }
                 let status = if run.preserves_checks() {
-                    foreground
+                    status
                 } else {
                     collection
                 };
@@ -206,7 +194,7 @@ impl ActiveCommand {
 pub(super) enum CommandEvent {
     /// Rollback collection or detached file work produced one retained fact.
     Rollback(RollbackEvent),
-    /// Task control has a correlated collection, commit, or input scheduling fact.
+    /// The task command has a correlated collection, commit, or input scheduling fact.
     Task(TaskCommandEvent),
     /// The session can apply the new settings.
     Configuration,

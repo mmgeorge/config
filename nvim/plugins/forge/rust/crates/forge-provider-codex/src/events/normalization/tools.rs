@@ -2,7 +2,7 @@
 
 use super::{
     ApprovalRefusal, CodexNormalization, ItemPart, NativeItem, NativeItemKind, NativeItemLifetime,
-    Result, item_event, observation_warning, protocol_error,
+    Result, item_event, invalid_event_warning, protocol_error,
 };
 use crate::events::decode::{NativeItemData, NativeToolKind, normalize_tool_activity};
 use crate::transport::protocol::NativeMessage;
@@ -26,7 +26,7 @@ pub(super) fn update(
             protocol_error("native tool lifecycle event could not be normalized")
         })?;
     if snapshot.output_delta && snapshot.output.is_none() {
-        events.push(observation_warning(
+        events.push(invalid_event_warning(
             address,
             "Codex tool output delta has missing or invalid text. Skipped the output.",
         ));
@@ -72,7 +72,7 @@ pub(super) fn update(
     if item.has_synthetic_finish() {
         // Codex keeps a process alive after `turn/interrupt`, so its output and
         // final status can arrive after Forge closed the item as interrupted.
-        // The turn is settled; this late activity belongs to no observer.
+        // The turn is settled; this late activity has no event reader.
         return Ok(());
     }
     // Resolve terminal replay evidence before moving the incoming payloads.
@@ -221,7 +221,7 @@ fn start_command(
                 )
                 .into());
             }
-            NativeItemLifetime::Foreground => {
+            NativeItemLifetime::TurnBound => {
                 item.lifetime = NativeItemLifetime::UnifiedExec {
                     process_id: process_id.to_owned(),
                 }

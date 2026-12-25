@@ -1,4 +1,5 @@
 use forge_harness::error::Result;
+use forge_harness::protocol::approval::ApprovalAnswer;
 use forge_harness::session::ApprovalMode;
 use forge_harness::session::approvals::{
     document::{CATEGORY_BASH, CATEGORY_MCP, PermissionDecision},
@@ -6,7 +7,7 @@ use forge_harness::session::approvals::{
 };
 use forge_harness::session::provider::{
     ApprovalScope, InvocationScope, ThreadIdentity,
-    approval::{ApprovalAnswer, ApprovalResolution, Approvals},
+    approval::{ApprovalResolution, Approvals},
     events,
 };
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};

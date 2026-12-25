@@ -67,7 +67,8 @@ pub enum HandoffOpening {
     /// Harness started a task with this title.
     TaskStarted { title: String },
     /// Harness continued a task for this reason.
-    TaskContinuation { reason: String },
+    #[serde(rename = "task_continuation")]
+    TaskFollowUp { reason: String },
     /// A collected check result opened the exchange.
     CheckResult,
     /// The user's answer to a question opened the exchange.
@@ -317,7 +318,7 @@ fn write_exchange(writer: &mut Writer, exchange: &HandoffExchange) {
     ];
     match &exchange.opening {
         HandoffOpening::TaskStarted { title } => attributes.push(("title", title.clone())),
-        HandoffOpening::TaskContinuation { reason } => {
+        HandoffOpening::TaskFollowUp { reason } => {
             attributes.push(("reason", reason.clone()));
         }
         _ => {}
@@ -453,7 +454,7 @@ fn opening_name(opening: &HandoffOpening) -> &'static str {
     match opening {
         HandoffOpening::User => "user",
         HandoffOpening::TaskStarted { .. } => "task_started",
-        HandoffOpening::TaskContinuation { .. } => "task_continuation",
+        HandoffOpening::TaskFollowUp { .. } => "task_continuation",
         HandoffOpening::CheckResult => "check_result",
         HandoffOpening::QuestionResponse => "question_response",
         HandoffOpening::StatusChange => "status_change",

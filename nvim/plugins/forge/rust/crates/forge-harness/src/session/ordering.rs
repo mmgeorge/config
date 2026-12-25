@@ -1,30 +1,29 @@
-//! Release transport ordering when caller intent reaches the session owner.
+//! Let the server start the next request as soon as this one reaches the session queue.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::future::Future;
-
 use tokio::sync::oneshot;
 
 tokio::task_local! {
-    static ADMITTED: RefCell<Option<oneshot::Sender<()>>>;
+    static ENQUEUED: Cell<Option<oneshot::Sender<()>>>;
 }
 
-/// Observe owner admission without retaining transport ordering through command completion.
-pub async fn observe<F: Future>(notification: Option<oneshot::Sender<()>>, work: F) -> F::Output {
-    ADMITTED.scope(RefCell::new(notification), work).await
+/// Run a request with its place in the server's per-session queue.
+/// The server also releases the next request if routing ends before enqueue.
+pub async fn with_enqueue_signal<F: Future>(
+    enqueued: Option<oneshot::Sender<()>>,
+    work: F,
+) -> F::Output {
+    ENQUEUED.scope(Cell::new(enqueued), work).await
 }
 
-/// Transfer the notification when a caller command moves into a retained worker.
-pub(crate) fn take_notification() -> Option<oneshot::Sender<()>> {
-    ADMITTED
-        .try_with(|notification| notification.borrow_mut().take())
-        .ok()
-        .flatten()
+/// Move the signal to the worker that will enqueue this prompt.
+pub(crate) fn take_enqueue_signal() -> Option<oneshot::Sender<()>> {
+    ENQUEUED.try_with(Cell::take).ok().flatten()
 }
 
-/// Release caller ordering after enqueue, or before routing a request without an owner command.
-pub(crate) fn complete() {
-    if let Some(notification) = take_notification() {
-        let _ = notification.send(());
+pub(crate) fn release_next_request() {
+    if let Some(enqueued) = take_enqueue_signal() {
+        let _ = enqueued.send(());
     }
 }

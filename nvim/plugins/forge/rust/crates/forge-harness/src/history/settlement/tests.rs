@@ -29,7 +29,8 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
         item_id: ItemId::new("command")?,
     };
     let scope = address.scope.clone().into();
-    let start = crate::session::fixture::start(
+    crate::session::fixture::start(
+        &mut store,
         &mut exchange,
         &scope,
         &ProviderEvent::Turn {
@@ -37,13 +38,7 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(10)),
         },
-    )?
-    .context("missing initial start")?;
-    assert!(
-        store
-            .stage_root_native_turn_start(&mut exchange, &start, &[], None, None)?
-            .0
-    );
+    )?;
     let event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
@@ -55,7 +50,7 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
         test_support::message(&address, "comment", None, "Checking"),
         11,
     )?;
-    for (observation, now) in [
+    for (item, now) in [
         (
             ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
                 name: "exec".into(),
@@ -87,7 +82,7 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
             15,
         ),
     ] {
-        exchange.update(&scope, &event(observation), now, Vec::new())?;
+        exchange.update(&scope, &event(item), now, Vec::new())?;
     }
     apply_message(
         &mut exchange,
@@ -126,7 +121,6 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
     let terminal = exchange
         .prepare_terminal_turn(&address, &completed, 19)?
         .context("terminal turn")?;
-    store.stage_terminal_turn_in_memory(&exchange, &terminal, &[], None)?;
     exchange.apply_terminal_turn(&terminal);
     exchange.finish(ExchangeOutcome::Complete, 20)?;
     // Open the writer against the production schema before injecting the failing trigger.
@@ -181,10 +175,10 @@ fn table_counts(store: &HistoryStore, exchange_id: &str) -> Result<(i64, i64, i6
 
 fn apply_message(
     exchange: &mut forge_exchange::Exchange,
-    observation: crate::session::provider::HarnessEvent,
+    message: crate::session::provider::HarnessEvent,
     at: i64,
 ) -> Result<()> {
-    let crate::session::provider::HarnessEvent::Native { scope, event, .. } = observation else {
+    let crate::session::provider::HarnessEvent::Native { scope, event, .. } = message else {
         unreachable!("fixture message is native");
     };
     exchange.update(&scope, &event, at, Vec::new())?;
@@ -242,23 +236,23 @@ fn settlement_retains_overlapping_approval_resolutions() -> Result<()> {
             },
         ))
     };
-    assert!(exchange.observe_approval(&scope, &requested("first")?, 40)?);
+    assert!(exchange.record_approval(&scope, &requested("first")?, 40)?);
     assert!(exchange.execution_started_at_ms().is_none());
     let question = BTreeSet::from(["question".to_owned()]);
-    assert!(exchange.observe_question_waits(&question, 41));
-    assert!(exchange.observe_approval(&scope, &requested("second")?, 42)?);
-    assert!(exchange.observe_approval(&scope, &resolved("first", 43)?, 43)?);
+    assert!(exchange.set_question_waits(&question, 41));
+    assert!(exchange.record_approval(&scope, &requested("second")?, 42)?);
+    assert!(exchange.record_approval(&scope, &resolved("first", 43)?, 43)?);
     assert!(exchange.metrics.awaiting_approval());
     assert!(exchange.metrics.awaiting_answer());
     assert!(exchange.execution_started_at_ms().is_none());
 
     let resolution = resolved("second", 44)?;
-    assert!(exchange.observe_approval(&scope, &resolution, 44)?);
+    assert!(exchange.record_approval(&scope, &resolution, 44)?);
     assert!(!exchange.metrics.awaiting_approval());
     assert!(exchange.metrics.awaiting_answer());
     assert!(exchange.execution_started_at_ms().is_none());
-    assert!(!exchange.observe_approval(&scope, &resolution, 45)?);
-    assert!(exchange.observe_question_waits(&BTreeSet::new(), 50));
+    assert!(!exchange.record_approval(&scope, &resolution, 45)?);
+    assert!(exchange.set_question_waits(&BTreeSet::new(), 50));
     assert_eq!(exchange.execution_started_at_ms(), Some(50));
     assert!(!exchange.metrics.awaiting_user());
     assert_eq!(

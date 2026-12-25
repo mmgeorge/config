@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::session::provider::submission::{SendAttempt, SubmissionRetirement};
-use crate::session::provider::{NativeInterrupt, SendObserver};
+use crate::session::provider::{NativeInterrupt, SendConfirmationReceiver};
 
 use super::*;
 
@@ -16,8 +16,8 @@ impl ThreadLoop {
         collection: ExchangeCollection,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     ) {
-        let scope = &collection.scope;
-        let current = match self.admission.collection_is_current(&collection, &self.commands) {
+        let scope = collection.fence.as_ref();
+        let current = match self.admission.collection_is_current(&collection) {
             Ok(current) => current,
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -25,7 +25,7 @@ impl ThreadLoop {
             }
         };
         let collected = |invocation: &Invocation| {
-            invocation.pending_controls == 0
+            invocation.pending_steers == 0
                 && invocation.terminal.is_some()
                 && (matches!(invocation.terminal, Some(Ok(_)))
                     || self.ledger.not_started(&invocation.scope))
@@ -69,7 +69,7 @@ impl ThreadLoop {
         progress: Option<watch::Sender<NativeInterrupt>>,
         reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
     ) {
-        let collection = self.admission.install_fence(&scope, self.commands.clone());
+        let collection = self.admission.install_fence(&scope);
         let target = self
             .ledger
             .active_scope()
@@ -77,7 +77,7 @@ impl ThreadLoop {
                 active.thread_id() == scope.thread_id() && active.exchange_id == scope.exchange_id
             })
             .cloned()
-            .unwrap_or_else(|| collection.scope.clone());
+            .unwrap_or_else(|| collection.fence.as_ref().clone());
         self.cancel(target, input, CancellationReply {
             collection,
             progress,
@@ -92,7 +92,7 @@ impl ThreadLoop {
         mut reply: CancellationReply,
     ) {
         if self.cleanup.failed() || scope.thread() != self.thread {
-            reply.complete(Err(protocol("cancellation has no live thread")));
+            reply.complete(Err(turn_protocol_error()));
             return;
         }
         let current = self.invocation.as_ref().filter(|turn| turn.scope == scope);
@@ -171,9 +171,7 @@ impl ThreadLoop {
                     &input.attempt_id,
                     SendState::NotConsumed,
                 ).is_err() {
-                    reply.complete(Err(protocol(
-                        "prevented cancellation conflicts with the send result",
-                    )));
+                    reply.complete(Err(turn_protocol_error()));
                     return;
                 }
                 turn.terminal = Some(Err(ProviderError::Cancelled));
@@ -191,7 +189,7 @@ impl ThreadLoop {
         reply: oneshot::Sender<Result<(), ProviderError>>,
     ) {
         if self.cleanup.failed() {
-            let _ = admitted.send(Err(protocol("abandoned exchange has no live thread")));
+            let _ = admitted.send(Err(turn_protocol_error()));
             return;
         }
         // A send the provider has not accepted is abandoned like any other. The Stop
@@ -218,7 +216,7 @@ enum Cancellation {
         finished: watch::Receiver<bool>,
     },
     /// The provider may already have received the send.
-    Native(SendObserver),
+    Native(SendConfirmationReceiver),
 }
 
 impl Cancellation {
@@ -237,18 +235,18 @@ impl Cancellation {
                         .cancel_prepared_invocation(scope, SubmissionRetirement::Cancelled, progress)
                         .await
                         .map(|()| None),
-                    Err(error) => Err(protocol("prevented submission lost task collection evidence")
+                    Err(error) => Err(turn_protocol_error()
                         .with_source(error)),
                 };
                 (CancellationKind::Prevented(evidence), result)
             }
-            Self::Native(mut send_observer) => {
-                let result = match send_observer.wait().await {
+            Self::Native(mut send_confirmation) => {
+                let result = match send_confirmation.wait().await {
                     Ok(confirmation) if confirmation.scope() == scope => provider
                         .collect_invocation_with_input(scope.clone(), input, progress)
                         .await
                         .map(|receipt| receipt.withdrawn),
-                    Ok(_) => Err(protocol("cancellation input changed")),
+                    Ok(_) => Err(turn_protocol_error()),
                     Err(error) => Err(ProviderError::MutationUnconfirmed.with_source(error)),
                 };
                 (CancellationKind::Native, result)
@@ -260,7 +258,7 @@ impl Cancellation {
 /// A turn's original send, kept until its result and outstanding controls settle.
 pub(super) struct StartAttempt {
     pub(super) input: SendAttempt,
-    pub(super) send_observer: SendObserver,
+    pub(super) send_confirmation: SendConfirmationReceiver,
     pub(super) task: AbortHandle,
     pub(super) finished: watch::Receiver<bool>,
 }
@@ -281,7 +279,7 @@ impl StartAttempt {
                 })
             }
             SubmissionRetirement::Sending | SubmissionRetirement::Accepted => {
-                Ok(Cancellation::Native(self.send_observer.clone()))
+                Ok(Cancellation::Native(self.send_confirmation.clone()))
             }
         }
     }

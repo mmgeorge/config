@@ -4,7 +4,7 @@
 
 use forge_harness::error::{Context, Result};
 use forge_harness::history::HistoryStore;
-use forge_harness::session::planning::{
+use forge_harness::plan::{
     DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore,
 };
 use forge_syntax::syntax::{DeclarationCalls, DeclarationOverview};
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
             .into_iter()
             .map(|function| FunctionBody {
                 owner: function.owner,
-                behavior: Some(forge_harness::session::planning::FunctionBehavior::Change(
+                behavior: Some(forge_harness::plan::FunctionBehavior::Change(
                     "+ record_definition_navigation()".into(),
                 )),
             })
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         );
         proposed_calls.get_mut("src/change.rs").unwrap().push(FunctionBody {
             owner: "planned_probe".into(),
-            behavior: Some(forge_harness::session::planning::FunctionBehavior::Algorithm(
+            behavior: Some(forge_harness::plan::FunctionBehavior::Algorithm(
                 "result ← value\nrecord(ProbeResult.value)\ndirection ← movement_direction(0)\nabilities.start_dash(direction)\nabilities.cooldown ← 0\ndecrease_cooldowns(cooldown_remaining, weapon.cooldown, elapsed_seconds, minimum_remaining = 0, preserve_order = stored_firing_order)\n# Preserve firing order while decreasing cooldowns\nif result ≠ none:\n  return ProbeResult(value = result)\nreturn ProbeResult(value = none)".into(),
             )),
         });
@@ -95,7 +95,7 @@ fn main() -> Result<()> {
             .push(FunctionBody {
                 owner: "added_tests::added_case".into(),
                 behavior: Some(
-                    forge_harness::session::planning::FunctionBehavior::Algorithm("return".into()),
+                    forge_harness::plan::FunctionBehavior::Algorithm("return".into()),
                 ),
             });
         proposed.insert(

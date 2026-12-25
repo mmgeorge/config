@@ -163,12 +163,12 @@ impl Session {
         let selection = match &validated.defaults {
             Some(selection) => selection.clone(),
             None => {
-                SettingsStore::open(&self.observer.data_root)?
+                SettingsStore::open(&self.view.data_root)?
                     .get(&configured.workspace, &configured.id, &configured.provider)?
                     .desired
             }
         };
-        self.observer.session_cache.ensure_configuration_certain()?;
+        self.view.session_cache.ensure_configuration_certain()?;
         Ok(Some(ProviderSettingsUpdate {
             deadline: None,
             configuration: configured.into(),
@@ -176,7 +176,7 @@ impl Session {
             baseline: Arc::clone(&validated.baseline),
             runtime: Arc::clone(&self.provider_runtime),
             thread: ThreadIdentity::root(&self.info.id),
-            session_cache: Arc::clone(&self.observer.session_cache),
+            session_cache: Arc::clone(&self.view.session_cache),
         }))
     }
 
@@ -212,7 +212,7 @@ impl Session {
             Some(write) => drop(write),
             None => retain_settings_fence(
                 &self.provider_runtime,
-                &self.observer.session_cache,
+                &self.view.session_cache,
                 SessionId::from(self.info.id.as_str()),
             ),
         }

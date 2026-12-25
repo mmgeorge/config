@@ -50,34 +50,6 @@ pub(crate) struct RewindProvider<'session> {
     pub(crate) newest_session_compaction_ms: Option<i64>,
 }
 
-/// Describe the native checkpoints available from one owner in the fork picker.
-pub(crate) enum ForkCheckpoints {
-    Unavailable(&'static str),
-    Available { newest_compaction_ms: Option<i64> },
-}
-
-impl ForkCheckpoints {
-    /// Get the reason this specific finished turn cannot supply a native fork boundary.
-    pub(crate) fn unavailable(&self, turn: &forge_exchange::turn::Turn) -> Option<&'static str> {
-        let newest_compaction_ms = match self {
-            Self::Unavailable(reason) => return Some(reason),
-            Self::Available {
-                newest_compaction_ms,
-            } => newest_compaction_ms,
-        };
-        let Some(finished_at) = turn.completed_at_ms() else {
-            return Some("The selected turn has not finished");
-        };
-        if turn.provider_boundary().is_none() {
-            return Some("The selected turn has no recorded provider checkpoint");
-        }
-        if newest_compaction_ms.is_some_and(|time| time >= finished_at) {
-            return Some("The provider cannot fork before its context was compacted");
-        }
-        None
-    }
-}
-
 /// Report whether a compaction may have replaced the provider's native history.
 fn replaced_history(compaction: &crate::session::provider::Compaction) -> bool {
     matches!(
@@ -268,7 +240,7 @@ impl ExchangeRollbackReview {
     pub(crate) fn list(
         now_ms: i64,
         exchanges: Vec<Exchange>,
-        plan_list: &[crate::session::planning::PlanRecord],
+        plan_list: &[crate::plan::PlanRecord],
         provider: &RewindProvider<'_>,
     ) -> Vec<Self> {
         let unavailable = exchanges
@@ -311,22 +283,22 @@ fn captured_edit_stats(exchange: &Exchange) -> Option<forge_diff::patch::PatchSt
 /// before the exchange.
 fn task_command(
     exchange: &Exchange,
-    plan_list: &[crate::session::planning::PlanRecord],
+    plan_list: &[crate::plan::PlanRecord],
 ) -> Option<String> {
     let crate::session::ExchangeOpening::TaskStarted { start } = &exchange.opening else {
         return None;
     };
     match start.kind {
-        crate::session::tasks::TaskKind::Goal => {
+        crate::task::TaskKind::Goal => {
             (!start.title.is_empty()).then(|| format!("/goal {}", start.title))
         }
-        crate::session::tasks::TaskKind::Plan => plan_list
+        crate::task::TaskKind::Plan => plan_list
             .iter()
             .filter(|plan| plan.created_at_ms <= exchange.created_at_ms)
             .max_by_key(|plan| plan.created_at_ms)
             .filter(|plan| !plan.request.trim().is_empty())
             .map(|plan| format!("/plan {}", plan.request)),
-        crate::session::tasks::TaskKind::Implement => None,
+        crate::task::TaskKind::Implement => None,
     }
 }
 
@@ -582,7 +554,7 @@ mod tests {
         };
         let fixture = || {
             let mut compacted = completed_at("third", 3, 30);
-            compacted.observe_compaction(
+            compacted.record_compaction(
                 crate::session::provider::Compaction {
                     id: "mid-turn".into(),
                     thread_id: crate::session::provider::ThreadIdentity::root("session")

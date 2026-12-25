@@ -1,14 +1,11 @@
 use crate::error::{Result, ensure};
-use forge_exchange::{input::InputId, question::QuestionId, turn::TurnState};
+use forge_exchange::{
+    Exchange, ExchangeOpening, ExchangeOutcome, ExchangeState, HistoryDisposition,
+    input::{InputId, UserInputContent}, question::QuestionId, turn::TurnState,
+};
 use rusqlite::{Connection, TransactionBehavior};
 
-use crate::{
-    history::{PromptId, SettledChild, HistoryStore},
-    session::{
-        Exchange, ExchangeOpening, ExchangeOutcome, ExchangeState,
-        HistoryDisposition,
-    },
-};
+use crate::history::{PromptId, HistoryStore};
 
 use super::super::{
     question,
@@ -19,9 +16,10 @@ use super::{ExchangeKey, Opening, OpeningInput};
 
 use forge_history::{
     exchange::{
+        agent::AgentRecord,
         lifecycle::{self, write_finalization},
         start::{ExchangeOrigin, NewExchange, allocate_exchange},
-        stop::settle_unfinished_foreground,
+        stop::settle_unfinished_turn_tools,
     },
     identity::row_id,
     message,
@@ -97,7 +95,7 @@ impl HistoryStore {
                         &payload,
                     )
                     .map_err(forge_history::StorageError::from)?;
-                    settle_unfinished_foreground(transaction, &exchange.id, now_ms)?;
+                    settle_unfinished_turn_tools(transaction, &exchange.id, now_ms)?;
                     message::retire_replaced_responses(
                         transaction,
                         row_id(&exchange.id)?,
@@ -159,7 +157,7 @@ impl HistoryStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         insert_exchange(&transaction, exchange)?;
         transaction.commit()?;
-        self.publish_exchange_membership(exchange)
+        self.update_exchange_cache(exchange)
     }
 
     /// Allocate and commit a staged exchange with the saved prompt and authorizing revision.
@@ -258,7 +256,7 @@ impl HistoryStore {
         {
             origin.previous_workspace = None;
         }
-        self.publish_exchange_membership(exchange)
+        self.update_exchange_cache(exchange)
     }
 
     /// Freeze the owned execution boundary before capturing its closing workspace state.
@@ -277,12 +275,12 @@ impl HistoryStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Save a failed foreground exchange and its child agents.
-    pub(crate) fn save_foreground_failure(
+    /// Save a failed active exchange and its child agents.
+    pub(crate) fn save_exchange_failure(
         &mut self,
         exchange: &Exchange,
         now_ms: i64,
-        children: &[SettledChild],
+        children: &[AgentRecord<'_>],
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.writer()?;
@@ -308,14 +306,14 @@ impl HistoryStore {
                     {
                         forge_history::ensure!(
                             matches!(turn.state(), TurnState::Finished { .. }),
-                            "foreground failure still owns a running turn"
+                            "request failure still owns a running turn"
                         );
                         forge_history::ensure!(
                             turn.completed_at_ms().is_some(),
                             "settled turn has no completion time"
                         );
                     }
-                    settle_unfinished_foreground(transaction, &exchange.id, now_ms)?;
+                    settle_unfinished_turn_tools(transaction, &exchange.id, now_ms)?;
                     if let Some(pending_inputs) = writer.pending(&exchange.session_id) {
                         for id in pending_inputs.steering_ids(&exchange.id) {
                             transaction.remove_pending(&exchange.session_id, &id)?;
@@ -334,7 +332,7 @@ impl HistoryStore {
                             .map_err(forge_history::StorageError::from)
                         }
                         _ => {
-                            forge_history::bail!("foreground failure must be finalizing or settled")
+                            forge_history::bail!("request failure must be finalizing or settled")
                         }
                     }
                 },
@@ -348,7 +346,7 @@ impl HistoryStore {
     pub(crate) fn save_exchange_close(
         &mut self,
         exchange: &Exchange,
-        children: &[SettledChild],
+        children: &[AgentRecord<'_>],
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.writer()?;
@@ -370,7 +368,7 @@ impl HistoryStore {
             },
         )?;
         self.pending_settlements.remove(&exchange.id);
-        self.publish_exchange_membership(exchange)
+        self.update_exchange_cache(exchange)
     }
 
     /// Close an exchange inside the same transaction that records its contents and closing checkpoint.
@@ -412,7 +410,7 @@ impl HistoryStore {
         }
         lifecycle::close_exchange(connection, exchange)?;
         super::super::usage::commit_turn_usage(connection, exchange)?;
-        forge_history::context_growth::write_turn_context(connection, exchange)?;
+        forge_history::context_growth::save_context_usage(connection, exchange)?;
         if outcome == ExchangeOutcome::Interrupted {
             return Ok(());
         }
@@ -466,7 +464,7 @@ fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Openi
         access_label: exchange.opening_access_label.clone(),
         input: match &exchange.opening {
             ExchangeOpening::User {
-                content: crate::session::input::UserInputContent::UserText { .. },
+                content: UserInputContent::UserText { .. },
             } => OpeningInput::UserText,
             ExchangeOpening::User { content } => OpeningInput::Generated {
                 content: content.clone(),
@@ -474,7 +472,7 @@ fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Openi
             ExchangeOpening::TaskStarted { start } => OpeningInput::TaskStarted {
                 start: start.clone(),
             },
-            ExchangeOpening::TaskContinuation { reason } => OpeningInput::TaskContinuation {
+            ExchangeOpening::TaskFollowUp { reason } => OpeningInput::TaskFollowUp {
                 reason: reason.clone(),
             },
             ExchangeOpening::NativeAgent => {

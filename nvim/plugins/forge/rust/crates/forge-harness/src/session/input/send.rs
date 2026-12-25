@@ -6,7 +6,7 @@ mod settlement;
 mod steering;
 
 pub(in crate::session) use progress::{
-    InputCleanup, InputPermissions, InputSendEvent, InputSendProgress, PendingTurnReply,
+    InputCleanup, InputPermissions, InputSendEvent, InputSendProgress,
 };
 pub(in crate::session) use steering::SteeringRoute;
 
@@ -31,7 +31,7 @@ use crate::session::{
     },
 };
 use progress::{
-    AttachmentResult, InputForegroundStart, SubmissionResult, SteeringResult,
+    AttachmentResult, PromptStart, SubmissionResult, SteeringResult,
     TurnResult,
 };
 use settlement::SendSettlement;
@@ -42,14 +42,14 @@ use super::submissions::{
 };
 use super::{InputStatus, InputMatch, InputMessage, InputKindExt as _, InputUpdate};
 use crate::session::{
-    ForegroundResult, ForegroundTurn, Session,
+    ExchangeResult, InputRequest, Session,
     provider::submission::{Submission, SubmissionStatus},
     provider_slot::ProviderPermit,
     updates::{self, SessionUpdate, SessionUpdateStream},
 };
 
 enum InputDestination {
-    Foreground {
+    Prompt {
         check_scope_id: Option<crate::session::provider::ExchangeId>,
     },
     Steering {
@@ -71,7 +71,7 @@ pub(in crate::session) struct InputSend {
     selected: Option<crate::session::provider::ExchangeId>,
     collected: bool,
     provider_permit: Option<ProviderPermit>,
-    control: Option<OwnedSemaphorePermit>,
+    command_permit: Option<OwnedSemaphorePermit>,
     provider_guard: Option<ProviderReadGuard>,
     terminal_events: Vec<SessionEvent>,
     destination: InputDestination,
@@ -81,14 +81,14 @@ impl InputSend {
     fn direct_source(&self) -> bool {
         self.pending.is_some()
             || self.message.route().is_none()
-                && (self.message.kind.task_receipt().is_some()
+                && (self.message.kind.task_input().is_some()
                     || matches!(
                         self.message.kind,
-                        super::InputKind::QuestionContinuation { .. }
-                            | super::InputKind::ExplicitQuestionContinuation { .. }
+                        super::InputKind::QuestionFollowUp { .. }
+                            | super::InputKind::ResumeQuestions { .. }
                             | super::InputKind::Clarification { .. }
                             | super::InputKind::Question { .. }
-                            | super::InputKind::TaskNotice { .. }
+                            | super::InputKind::GoalChanged { .. }
                     ))
     }
 
@@ -109,7 +109,7 @@ impl InputSend {
                 services,
             );
         }
-        let update = services.observer.input
+        let update = services.view.input
             .set_status_if_current(
                 self.input.id.as_str(),
                 InputMatch::Claimed(self.input.revision),
@@ -132,23 +132,23 @@ impl InputSend {
     pub(in crate::session) fn start(
         message: InputMessage,
         provider_permit: ProviderPermit,
-        control: OwnedSemaphorePermit,
+        command_permit: OwnedSemaphorePermit,
         check_scope_id: Option<crate::session::provider::ExchangeId>,
         services: &SessionServices,
     ) -> Self {
         Self::start_with_destination(
             message,
             Some(provider_permit),
-            control,
+            command_permit,
             services,
-            InputDestination::Foreground { check_scope_id },
+            InputDestination::Prompt { check_scope_id },
         )
     }
 
     /// Send the selected message to an already-running turn.
     pub(in crate::session) fn start_steering(
         message: InputMessage,
-        control: OwnedSemaphorePermit,
+        command_permit: OwnedSemaphorePermit,
         order: OwnedSemaphorePermit,
         target: SteeringRoute,
         services: &SessionServices,
@@ -156,7 +156,7 @@ impl InputSend {
         Self::start_with_destination(
             message,
             None,
-            control,
+            command_permit,
             services,
             InputDestination::Steering {
                 target,
@@ -169,7 +169,7 @@ impl InputSend {
     fn start_with_destination(
         message: InputMessage,
         provider_permit: Option<ProviderPermit>,
-        control: OwnedSemaphorePermit,
+        command_permit: OwnedSemaphorePermit,
         services: &SessionServices,
         destination: InputDestination,
     ) -> Self {
@@ -179,7 +179,7 @@ impl InputSend {
             crate::session::input::InputKind::Compact
         );
         let pending = if !compact && message.route().is_none() {
-            services.observer.input.pending.get(message.id.as_str())
+            services.view.input.pending.get(message.id.as_str())
         } else {
             None
         };
@@ -229,18 +229,18 @@ impl InputSend {
             selected: None,
             collected: false,
             provider_permit,
-            control: Some(control),
+            command_permit: Some(command_permit),
             provider_guard: None,
             terminal_events: Vec::new(),
             destination,
         }
     }
 
-    /// Check whether this input still needs control of session settings before native dispatch.
-    pub(in crate::session) fn needs_session_control(&self) -> bool {
+    /// Hold session changes until the provider send starts.
+    pub(in crate::session) fn blocks_session_changes(&self) -> bool {
         !matches!(
             self.stage,
-            SendStage::Foreground { .. }
+            SendStage::Prompt { .. }
                 | SendStage::Settling(_)
                 | SendStage::Steering(_)
                 | SendStage::Consumed
@@ -249,18 +249,18 @@ impl InputSend {
 
     /// Find an ordinary user prompt whose first dispatch has yet to start.
     pub(in crate::session) fn unsent_user_prompt(&self) -> Option<&InputRevision> {
-        (self.needs_session_control()
+        (self.blocks_session_changes()
             && self.message.is_direct_prompt()
-            && matches!(self.destination, InputDestination::Foreground { .. }))
+            && matches!(self.destination, InputDestination::Prompt { .. }))
         .then_some(&self.input)
     }
 
     /// Prevent later input from overtaking this input's initial native handoff.
     pub(in crate::session) fn blocks_next_send(&self) -> bool {
-        self.needs_session_control()
+        self.blocks_session_changes()
             || matches!(
                 self.stage,
-                SendStage::Foreground {
+                SendStage::Prompt {
                     submission: Some(_),
                     confirmed: false,
                     ..
@@ -269,11 +269,11 @@ impl InputSend {
     }
 
     /// Wait for the input's worker or turn result while the session keeps polling provider events.
-    pub(in crate::session) async fn next(&mut self, foreground: TurnStatus) -> InputSendEvent {
+    pub(in crate::session) async fn next(&mut self, status: TurnStatus) -> InputSendEvent {
         if self.event_pending {
             return std::future::pending().await;
         }
-        let event = self.poll_next(foreground).await;
+        let event = self.poll_next(status).await;
         // The owner can buffer this event while applying other ready facts.
         // Its completed worker must stay unpolled until the event is applied.
         self.event_pending = true;
@@ -281,7 +281,7 @@ impl InputSend {
     }
 
     /// Observe the current stage once without changing its owner-applied state.
-    async fn poll_next(&mut self, foreground: TurnStatus) -> InputSendEvent {
+    async fn poll_next(&mut self, status: TurnStatus) -> InputSendEvent {
         match &mut self.stage {
             SendStage::ReadingProvider { task } => InputSendEvent::ProviderRead(task.await),
             SendStage::ChangingSession => {
@@ -298,18 +298,18 @@ impl InputSend {
                 self.stop
                     .as_mut()
                     .expect("input is waiting for Stop")
-                    .next(foreground)
+                    .next(status)
                     .await,
             ),
             SendStage::Attachments { task } => InputSendEvent::Attachments(task.await),
-            SendStage::Submission { task, .. } => InputSendEvent::Submission(task.await),
-            SendStage::Foreground {
+            SendStage::Submission(task) => InputSendEvent::Submission(task.await),
+            SendStage::Prompt {
                 submission: None,
                 confirmed: true,
                 ..
             } => InputSendEvent::Ready,
-            SendStage::Foreground { response, .. } => {
-                InputSendEvent::Foreground(response.await)
+            SendStage::Prompt { response, .. } => {
+                InputSendEvent::Prompt(response.await)
             }
             SendStage::Steering(send) => send.next().await,
             SendStage::Settling(_) => InputSendEvent::SendSettled,
@@ -320,9 +320,9 @@ impl InputSend {
         }
     }
 
-    /// Record handoff only for the foreground started by this input.
+    /// Record handoff only for the request started by this input.
     pub(in crate::session) fn confirm_input_send(&mut self, id: uuid::Uuid) {
-        if let SendStage::Foreground {
+        if let SendStage::Prompt {
             work, confirmed, ..
         } = &mut self.stage
             && *work == id
@@ -335,7 +335,7 @@ impl InputSend {
     pub(in crate::session) fn update(
         &mut self,
         event: InputSendEvent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         session: &mut Session,
         services: &SessionServices,
         submissions: &mut InputSubmissions,
@@ -353,7 +353,7 @@ impl InputSend {
                 self.apply_compaction(event, session, services, submissions, admission)
             }
             InputSendEvent::Stop(event) => {
-                self.apply_collection(event, foreground, session, services, admission)
+                self.apply_collection(event, status, session, services, admission)
             }
             InputSendEvent::Attachments(result) => {
                 self.prepare_submission(result, session, services, submissions, admission)
@@ -361,7 +361,7 @@ impl InputSend {
             InputSendEvent::Submission(result) => {
                 self.send_input(result, session, services, submissions, admission)
             }
-            InputSendEvent::Foreground(result) => {
+            InputSendEvent::Prompt(result) => {
                 self.finish_turn(result, services, submissions, admission.storage_available)
             }
             InputSendEvent::SteeringQueued(result) => {
@@ -386,12 +386,12 @@ impl InputSend {
         failure: OperationError,
         submission_error: Option<InputSubmissionError>,
     ) -> InputCleanup {
-        let mut reply = None;
-        let collects_foreground = self.stop.is_some();
+        let mut terminal_events = self.terminal_events;
+        let stops_request = self.stop.is_some();
         let mut retained = self
             .stop
             .map(ExchangeStop::into_retained)
-            .unwrap_or_else(|| StoppedWork::configuration(self.control));
+            .unwrap_or_else(|| StoppedWork::configuration(self.command_permit));
         retained.retain_provider(self.provider_guard);
         match self.change {
             Some(SettingsOrCompaction::Settings(run)) => {
@@ -405,11 +405,11 @@ impl InputSend {
         match self.stage {
             SendStage::ReadingProvider { task, .. } => retained.retain_worker(task),
             SendStage::Attachments { task, .. } => retained.retain_worker(task),
-            SendStage::Submission { task, .. } => retained.retain_worker(task),
+            SendStage::Submission(task) => retained.retain_worker(task),
             SendStage::Steering(send) => send.retain(&mut retained),
             SendStage::ChangingSession
             | SendStage::Collecting
-            | SendStage::Foreground {
+            | SendStage::Prompt {
                 submission: Some(_),
                 ..
             }
@@ -418,24 +418,18 @@ impl InputSend {
             | SendStage::Closing
             | SendStage::Rejected(_)
             | SendStage::Consumed => {}
-            SendStage::Foreground {
-                work,
-                response,
-                submission: None,
-                ..
-            } => {
-                reply = Some(PendingTurnReply { work, response })
+            SendStage::Prompt { response, submission: None, .. } => {
+                terminal_events.extend(take_terminal_events(response));
             }
         }
         InputCleanup {
             input: self.input,
             failure,
             submission_error,
-            collects_foreground,
+            stops_request,
             retained,
             provider_permit: self.provider_permit,
-            reply,
-            terminal_events: self.terminal_events,
+            terminal_events,
         }
     }
 
@@ -493,10 +487,9 @@ impl InputSend {
                 unreachable!("queued model settings cannot change access")
             }
             SettingsProgress::Committed { mut updates } => {
-                let configured = session
-                    .finish_configuration(None, None, None)
+                let _ = session
+                    .finish_configuration(None, None, None, &mut updates)
                     .map_err(OperationError::Domain)?;
-                updates.extend(configured.updates.into_updates());
                 self.change = None;
                 if admission.session_closing {
                     self.stage = match self.kind {
@@ -549,27 +542,27 @@ impl InputSend {
             }),
             CompactionProgress::Settled => {
                 run.outcome().map_err(OperationError::from)?;
-                let configuration = session
-                    .finish_configuration(None, self.selected.as_ref(), None)
+                let mut updates = Vec::new();
+                let resume = session
+                    .finish_configuration(None, self.selected.as_ref(), None, &mut updates)
                     .map_err(OperationError::Domain)?;
-                let updates = configuration.updates.into_updates();
                 if !admission.session_closing
-                    && let Some(prompt) = configuration.resume
+                    && let Some(prompt) = resume
                 {
-                    let (publication, stream) = updates::channel();
-                    if let Some(transaction) = session
-                        .begin_continuation(
+                    let (sink, stream) = updates::channel();
+                    if let Some(request) = session
+                        .resume_prompt(
                             self.selected
                                 .as_ref()
                                 .expect("resumed compaction retains its selected exchange"),
                             prompt,
                             None,
-                            publication,
+                            sink,
                         )
                         .map_err(OperationError::Domain)?
                     {
                         return Ok(
-                            self.handoff_turn(transaction, stream, None, updates, None)
+                            self.handoff_turn(request, stream, None, updates, None)
                         );
                     }
                 }
@@ -586,7 +579,7 @@ impl InputSend {
     fn apply_collection(
         &mut self,
         event: StopEvent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         session: &mut Session,
         services: &SessionServices,
         admission: InputPermissions,
@@ -596,7 +589,7 @@ impl InputSend {
             .stop
             .as_mut()
             .expect("input collection retains its state")
-            .update(event, foreground, session, services)?;
+            .update(event, status, session, services)?;
         if !storage_available {
             return Err(OperationError::StorageUncommitted);
         }
@@ -680,10 +673,10 @@ impl InputSend {
             .descriptor()
             .kind
             .clone();
-        if let Some(pending) = &self.pending && !services.observer.input.pending.contains(&pending.id) {
+        if let Some(pending) = &self.pending && !services.view.input.pending.contains(&pending.id) {
             return self.finish_interrupted(InputAbandonment::Superseded, None, submissions, services);
         }
-        let (input, attachments) = payload::provider_input(
+        let input = payload::provider_input(
             &self.message,
             self.pending.as_deref(),
             attachments,
@@ -702,7 +695,7 @@ impl InputSend {
         let task = tokio::spawn(async move {
             store.prepare_input_request(&request, provider, policy)
         });
-        self.stage = SendStage::Submission { task, attachments };
+        self.stage = SendStage::Submission(task);
         Ok(InputSendProgress::waiting())
     }
 
@@ -715,11 +708,7 @@ impl InputSend {
         admission: InputPermissions,
     ) -> Result<InputSendProgress, OperationError> {
         let storage_available = admission.storage_available;
-        let SendStage::Submission { attachments, .. } =
-            std::mem::replace(&mut self.stage, SendStage::Consumed)
-        else {
-            unreachable!("receipt result requires resolved attachments")
-        };
+        self.stage = SendStage::Consumed;
         let result = result.map_err(OperationError::WorkerFailed)?;
         let submission = match result {
             Ok(submission) => submission,
@@ -752,7 +741,7 @@ impl InputSend {
             )
             && submission
                 .retire_prepared_for_queue()
-                .map_err(OperationError::InputObservation)?
+                .map_err(OperationError::InputSend)?
                 == crate::session::provider::submission::SubmissionRetirement::Cancelled
         {
             // Capture no new queue binding before retiring an attempt the adapter never saw.
@@ -766,20 +755,15 @@ impl InputSend {
         let direct = self.direct_source().then(|| {
             let route = match self.destination {
                 InputDestination::Steering { .. } => super::InputRoute::Steering,
-                InputDestination::Foreground { .. } => super::InputRoute::Turn,
+                InputDestination::Prompt { .. } => super::InputRoute::Turn,
             };
             (self.message.clone(), route)
         });
         let input = submissions
             .register(self.input.clone(), submission.clone(), direct, services)
             .map_err(|error| OperationError::Domain(error.into()))?;
-        if matches!(
-            submission
-                .record()
-                .map_err(OperationError::Domain)?
-                .send_state,
-            SubmissionStatus::Accepted { .. }
-        ) {
+        let record = submission.record().map_err(OperationError::Domain)?;
+        if matches!(record.send_state, SubmissionStatus::Accepted { .. }) {
             self.begin_settlement(
                 submission,
                 InputSendResult::Completed,
@@ -805,30 +789,30 @@ impl InputSend {
                 .provider_guard
                 .as_ref()
                 .expect("steering holds its provider read lock");
-            let send = SteeringSend::start(target, provider_guard, submission, message, attachments)?;
+            let send = SteeringSend::start(target, provider_guard, submission, message.text)?;
             self.stage = SendStage::Steering(send);
-            self.control.take();
+            self.command_permit.take();
             return Ok(InputSendProgress::Waiting {
                 events: Vec::new(),
                 updates: Vec::new(),
                 input,
             });
         }
-        let (publication, stream) = updates::channel();
-        let InputDestination::Foreground { check_scope_id } = &self.destination else {
+        let (sink, stream) = updates::channel();
+        let InputDestination::Prompt { check_scope_id } = &self.destination else {
             unreachable!("steering has its own state");
         };
-        let transaction = session
+        let request = session
             .begin_queued_turn(
                 message,
                 submission.clone(),
-                attachments,
-                publication,
+                record.request.input.attachments().to_vec(),
+                sink,
                 check_scope_id.clone(),
             )
             .map_err(OperationError::Domain)?;
         let progress = self.handoff_turn(
-            transaction,
+            request,
             stream,
             Some(submission),
             Vec::new(),
@@ -845,10 +829,10 @@ impl InputSend {
         submissions: &mut InputSubmissions,
         storage_available: bool,
     ) -> Result<InputSendProgress, OperationError> {
-        let SendStage::Foreground { submission, .. } =
+        let SendStage::Prompt { submission, .. } =
             std::mem::replace(&mut self.stage, SendStage::Consumed)
         else {
-            unreachable!("foreground result belongs to its input")
+            unreachable!("request result belongs to its input")
         };
         let Some(submission) = submission else {
             if let Ok(Ok(result)) = result {
@@ -877,7 +861,6 @@ impl InputSend {
                     return Ok(InputSendProgress::Finished {
                         events: result.event,
                         input,
-                        reply: None,
                     });
                 }
                 let send_result = match error {
@@ -941,7 +924,7 @@ impl InputSend {
         let collecting = !user_cancelled
             && (admission.session_closing
                 || services
-                    .observer.input
+                    .view.input
                     .is_suspended()
                     .map_err(OperationError::Domain)?);
         let unsent = match send_state {
@@ -968,7 +951,6 @@ impl InputSend {
             return Ok(InputSendProgress::Finished {
                 events: Vec::new(),
                 input,
-                reply: None,
             });
         }
         let (send_result, failure) = match outcome {
@@ -997,7 +979,7 @@ impl InputSend {
             return Err(OperationError::StorageUncommitted);
         }
         settlement.apply(
-            &self.destination, self.message.kind.task_receipt().is_some(), session, services, submissions,
+            &self.destination, self.message.kind.task_input().is_some(), session, services, submissions,
         )
     }
 
@@ -1021,13 +1003,13 @@ impl InputSend {
                 .take()
                 .expect("input preflight rejection is consumed once")),
             SendStage::Local
-            | SendStage::Foreground {
+            | SendStage::Prompt {
                 submission: None,
                 confirmed: true,
                 ..
             } => {
                 let input = services
-                    .observer.input
+                    .view.input
                     .set_status_if_current(
                         self.input.id.as_str(),
                         InputMatch::Claimed(self.input.revision),
@@ -1036,25 +1018,18 @@ impl InputSend {
                         None,
                     )
                     .map_err(OperationError::Domain)?;
-                let reply = if let SendStage::Foreground { work, response, .. } =
-                    std::mem::replace(&mut self.stage, SendStage::Consumed)
-                {
-                    Some(PendingTurnReply { work, response })
-                } else {
-                    None
+                let events = match std::mem::replace(&mut self.stage, SendStage::Consumed) {
+                    SendStage::Prompt { response, .. } => take_terminal_events(response),
+                    _ => Vec::new(),
                 };
-                Ok(InputSendProgress::Finished {
-                    events: Vec::new(),
-                    input,
-                    reply,
-                })
+                Ok(InputSendProgress::Finished { events, input })
             }
             SendStage::ReadingProvider { .. }
             | SendStage::ChangingSession
             | SendStage::Collecting
             | SendStage::Attachments { .. }
-            | SendStage::Submission { .. }
-            | SendStage::Foreground { .. }
+            | SendStage::Submission(_)
+            | SendStage::Prompt { .. }
             | SendStage::Steering(_)
             | SendStage::Settling(_)
             | SendStage::Consumed => {
@@ -1065,7 +1040,7 @@ impl InputSend {
 
     fn handoff_turn(
         &mut self,
-        transaction: ForegroundTurn,
+        request: InputRequest,
         updates: SessionUpdateStream,
         submission: Option<Arc<Submission>>,
         committed: Vec<SessionUpdate>,
@@ -1074,17 +1049,17 @@ impl InputSend {
         let id = uuid::Uuid::new_v4();
         let receipt = submission.as_ref().map(|submission| submission.receipt_id().clone());
         let (reply, response) = oneshot::channel();
-        self.stage = SendStage::Foreground {
+        self.stage = SendStage::Prompt {
             work: id,
             response,
             submission,
             confirmed: false,
         };
         self.release_input_guards();
-        InputSendProgress::Foreground(InputForegroundStart {
+        InputSendProgress::Prompt(PromptStart {
             id,
             receipt,
-            transaction,
+            request,
             updates,
             provider_permit: self.provider_permit.take().expect("input holds the provider slot"),
             reply,
@@ -1107,12 +1082,12 @@ impl InputSend {
         let suspended = !direct
             && !self.message.kind.runs_while_queue_paused()
             && services
-                .observer.input
+                .view.input
                 .is_suspended()
                 .map_err(OperationError::Domain)?;
         Ok((suspended
             || *services.cancellation.subscribe().borrow()
-            || services.observer.session_cache.configuration_is_uncertain())
+            || services.view.session_cache.configuration_is_uncertain())
         .then_some(InputAbandonment::ReturnToQueue))
     }
 
@@ -1131,7 +1106,7 @@ impl InputSend {
         } else if self.direct_source() {
             None
         } else {
-            let store = &services.observer.input;
+            let store = &services.view.input;
             let guard = InputMatch::Claimed(self.input.revision);
             match reason {
                 InputAbandonment::Cancelled | InputAbandonment::Retracted => {
@@ -1158,7 +1133,6 @@ impl InputSend {
         Ok(InputSendProgress::Finished {
             events: Vec::new(),
             input,
-            reply: None,
         })
     }
 
@@ -1176,7 +1150,7 @@ impl InputSend {
         let suspended = if direct {
             false
         } else {
-            let (status, suspended) = services.observer.input.status(self.input.id.as_str())
+            let (status, suspended) = services.view.input.status(self.input.id.as_str())
                 .map_err(OperationError::Domain)?;
             if status != Some(InputStatus::Sending) {
                 return Ok(Some(InputAbandonment::Superseded));
@@ -1201,17 +1175,17 @@ impl InputSend {
 
     /// Collect the current turn without waiting for this unsent input.
     fn collect(&mut self, checks: CheckCollectionPolicy, services: &SessionServices) {
-        let control = self.control.take().or_else(|| {
+        let command_permit = self.command_permit.take().or_else(|| {
             self.stop
                 .as_mut()
-                .and_then(ExchangeStop::take_control)
+                .and_then(ExchangeStop::take_command_permit)
         });
         self.stop = Some(ExchangeStop::for_input(
             self.input.clone(),
             checks,
             services,
             self.provider_guard.clone(),
-            control,
+            command_permit,
         ));
         self.stage = SendStage::Collecting;
     }
@@ -1225,13 +1199,13 @@ impl InputSend {
             }
             SendKind::ConfigurationOnly => self.stage = SendStage::Local,
             SendKind::Prompt => {
-                if matches!(self.destination, InputDestination::Foreground { .. })
+                if matches!(self.destination, InputDestination::Prompt { .. })
                     && !self.collected
                 {
                     self.collect(CheckCollectionPolicy::Preserve, services);
                     return;
                 }
-                let workspace = services.observer.input.workspace().to_owned();
+                let workspace = services.view.input.workspace().to_owned();
                 let attachments = self.message.attachments.clone();
                 self.stage = SendStage::Attachments {
                     task: tokio::spawn(async move {
@@ -1263,14 +1237,14 @@ impl InputSend {
         if let InputDestination::Steering { order, .. } = &mut self.destination
             && order.take().is_some()
         {
-            services.observer.input.changed.notify_one();
+            services.view.input.changed.notify_one();
         }
     }
 
     /// Release collection and settings guards after the send owns its invocation.
     fn release_input_guards(&mut self) {
         self.stop.take();
-        self.control.take();
+        self.command_permit.take();
         self.provider_guard.take();
     }
 }
@@ -1295,13 +1269,10 @@ enum SendStage {
     Attachments {
         task: JoinHandle<crate::error::Result<Vec<crate::attachment::InputAttachment>>>,
     },
-    Submission {
-        task: JoinHandle<Result<Arc<Submission>, crate::session::provider::ProviderError>>,
-        attachments: Vec<crate::attachment::InputAttachment>,
-    },
-    Foreground {
+    Submission(JoinHandle<Result<Arc<Submission>, crate::session::provider::ProviderError>>),
+    Prompt {
         work: uuid::Uuid,
-        response: oneshot::Receiver<crate::error::Result<ForegroundResult>>,
+        response: oneshot::Receiver<crate::error::Result<ExchangeResult>>,
         /// Compaction continuations settle the input at handoff, without a new receipt.
         submission: Option<Arc<Submission>>,
         confirmed: bool,
@@ -1313,4 +1284,16 @@ enum SendStage {
     Closing,
     Rejected(Option<OperationError>),
     Consumed,
+}
+
+fn take_terminal_events(
+    mut response: oneshot::Receiver<crate::error::Result<ExchangeResult>>,
+) -> Vec<SessionEvent> {
+    // Stop accepting new replies before taking an already buffered one. Later sends keep
+    // their result so the session loop can send its events directly.
+    response.close();
+    match response.try_recv() {
+        Ok(Ok(result)) => result.event,
+        _ => Vec::new(),
+    }
 }

@@ -216,7 +216,7 @@ pub struct SessionRequest {
     /// Keep ephemeral host-owned resources alive for the binding lifetime.
     pub resource_lease: Option<std::sync::Arc<dyn ResourceLease>>,
     /// Advertise host-owned tools using normalized definitions.
-    pub tools: Vec<crate::control::ControlToolDefinition>,
+    pub tools: Vec<crate::host_tools::ToolDefinition>,
     /// Connect to the host's retained canonical tool service when the transport requires MCP.
     pub tool_endpoint: Option<HostToolEndpoint>,
     /// Supply host-prepared base instructions for this session.
@@ -280,7 +280,7 @@ impl std::fmt::Debug for HostToolEndpoint {
 /// Identify the persistent thread role independently of provider naming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionMode {
-    /// The user's retained foreground thread.
+    /// The user's retained chat thread.
     Interactive,
     /// A retained background thread with its own host owner; not temporary text work.
     Background,
@@ -561,7 +561,7 @@ pub struct PromptRequest {
     /// Authorize exactly these tools for this invocation, independently of cached native schemas.
     /// Providers with mutable catalogs advertise this subset; immutable catalogs may retain the
     /// session's registration superset but must reject every call absent from this list.
-    pub tools: Vec<crate::control::ControlToolDefinition>,
+    pub tools: Vec<crate::host_tools::ToolDefinition>,
     /// Optional host endpoint for invocation-specific transport. Adapters with a binding-owned
     /// endpoint receive it in `SessionRequest` and route calls through the active authority.
     pub tool_endpoint: Option<HostToolEndpoint>,
@@ -581,7 +581,7 @@ pub struct PromptRequest {
     pub recovered_inputs: Vec<RecoveredInput>,
     /// Carry the standing sections that changed since this thread last received them.
     /// [`Self::blocks`] renders them with the input's elements for the provider's channel.
-    pub context: crate::forge::TurnContext,
+    pub context: crate::forge::PromptSections,
     /// Carry files admitted and resolved by the host input owner.
     pub attachments: Arc<[crate::input::FileAttachment]>,
     /// Report native delivery transitions to the live input owner.
@@ -589,9 +589,9 @@ pub struct PromptRequest {
     /// Authorize callbacks against this invocation's immutable scope.
     pub permissions: std::sync::Arc<dyn crate::permissions::ProviderPermissions>,
     /// Execute host-owned tools against this invocation's immutable scope.
-    pub provider_tools: std::sync::Arc<dyn crate::control::ProviderTools>,
-    /// Coordinate turn controls for this invocation only.
-    pub turn_control: std::sync::Arc<dyn crate::turn_control::TurnControl>,
+    pub provider_tools: std::sync::Arc<dyn crate::host_tools::ProviderTools>,
+    /// Coordinate turn guards for this invocation only.
+    pub turn_guard: std::sync::Arc<dyn crate::turn_guard::TurnGuard>,
 }
 
 impl PromptRequest {
@@ -652,7 +652,7 @@ impl PartialEq for PromptRequest {
             && std::sync::Arc::ptr_eq(&self.receipt, &other.receipt)
             && std::sync::Arc::ptr_eq(&self.permissions, &other.permissions)
             && std::sync::Arc::ptr_eq(&self.provider_tools, &other.provider_tools)
-            && std::sync::Arc::ptr_eq(&self.turn_control, &other.turn_control)
+            && std::sync::Arc::ptr_eq(&self.turn_guard, &other.turn_guard)
     }
 }
 impl Eq for PromptRequest {}
@@ -762,7 +762,7 @@ impl SteeringSource {
 
 /// Prove acceptance of the request's exact tracked attempt without native message identifiers.
 /// The retained operation context and request bind this logical ID to its attempt. This value
-/// does not prove terminal execution or foreground collection; those arrive through observations.
+/// does not prove turn completion or cleanup. Later provider events report both.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InputAcceptance {
     /// Identify the logical input accepted by the provider.

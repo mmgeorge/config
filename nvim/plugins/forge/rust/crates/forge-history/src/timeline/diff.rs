@@ -16,7 +16,7 @@ pub enum SavedDiff {
     /// Host operations attached to a notice.
     Host { session_id: String, notice_id: i64, artifact_id: ArtifactId },
     /// Net edits pinned to an exchange and its baseline.
-    Reported { session_id: String, exchange_id: i64, object_id: String },
+    Edits { session_id: String, exchange_id: i64, object_id: String },
     /// Plan changes from all contributing operations in a root exchange.
     PlanEdits { session_id: String, exchange_id: i64 },
     /// Workspace or document changes from a submitted review.
@@ -54,8 +54,8 @@ impl SavedDiff {
                 );
                 file_changes::read_saved(connection, &objects::open(root)?, *artifact_id)?
             }
-            Self::Reported { session_id, exchange_id, object_id } => {
-                return reported(connection, root, session_id, *exchange_id, object_id);
+            Self::Edits { session_id, exchange_id, object_id } => {
+                return read_edits(connection, root, session_id, *exchange_id, object_id);
             }
             Self::PlanEdits { session_id, exchange_id } => {
                 let patch = super::plan_edits::patch(connection, &objects::open(root)?, session_id, *exchange_id)?;
@@ -70,7 +70,7 @@ impl SavedDiff {
     }
 }
 
-fn reported(
+fn read_edits(
     connection: &Connection,
     root: &Path,
     session: &str,

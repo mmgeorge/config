@@ -159,7 +159,7 @@ async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
         ProviderConnectionEvent, ProviderEvent, ProviderNoticeSeverity, TurnEvent,
     };
 
-    let (fixture, _provider, mut opened) = start_observation_prompt("elicitation").await;
+    let (fixture, _provider, mut opened) = start_prompt_with_event_stream("elicitation").await;
     let mut rejected = false;
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
@@ -201,7 +201,7 @@ async fn wire_elicitation_is_rejected_without_stopping_the_turn() {
 async fn wire_subagent_metadata_reaches_the_child() {
     use forge_provider_api::{AgentEvent, AgentLifecycleEvent, ProviderEvent, TurnEvent};
 
-    let (_fixture, _provider, mut opened) = start_observation_prompt("children").await;
+    let (_fixture, _provider, mut opened) = start_prompt_with_event_stream("children").await;
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Agent {
@@ -235,7 +235,7 @@ async fn wire_rewind_leaves_the_turn_without_a_diagnostic() {
     use forge_provider_api::turn::TurnOutcome;
     use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, TurnEvent};
 
-    let (_fixture, _provider, mut opened) = start_observation_prompt("rewind").await;
+    let (_fixture, _provider, mut opened) = start_prompt_with_event_stream("rewind").await;
     loop {
         match opened.events.recv().await.unwrap().unwrap().event {
             ProviderEvent::Provider {
@@ -258,7 +258,7 @@ async fn wire_rewind_leaves_the_turn_without_a_diagnostic() {
     }
 }
 
-async fn start_observation_prompt(
+async fn start_prompt_with_event_stream(
     mode: &str,
 ) -> (WireFixture, AcpProvider, forge_provider_api::OpenedSession) {
     use forge_provider_api::provider::Provider;
@@ -275,7 +275,7 @@ async fn start_observation_prompt(
     (fixture, provider, opened)
 }
 
-/// A host that admits a prompt without callbacks or foreground effects.
+/// A host that admits a prompt without callbacks or starting a turn.
 struct InstructionTurnHost;
 
 #[async_trait]
@@ -297,18 +297,18 @@ impl forge_provider_api::permissions::ProviderPermissions for InstructionTurnHos
 }
 
 #[async_trait]
-impl forge_provider_api::control::ProviderTools for InstructionTurnHost {
+impl forge_provider_api::host_tools::ProviderTools for InstructionTurnHost {
     async fn call(
         &self,
         _: &forge_provider_api::InvocationScope,
-        _: forge_provider_api::control::ToolCall,
+        _: forge_provider_api::host_tools::ToolCall,
     ) -> Result<String, ProviderError> {
         panic!("the instruction fixture does not call host tools")
     }
 }
 
 #[async_trait]
-impl forge_provider_api::turn_control::TurnControl for InstructionTurnHost {
+impl forge_provider_api::turn_guard::TurnGuard for InstructionTurnHost {
     async fn before_send(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -420,7 +420,7 @@ fn fixture_prompt_with_receipt(
             forge_provider_api::input::PromptInput::Text(prompt.into()),
         ),
         recovered_inputs: Vec::new(),
-        context: forge_provider_api::forge::TurnContext {
+        context: forge_provider_api::forge::PromptSections {
             task: Some(forge_provider_api::forge::Task::None),
             ..Default::default()
         },
@@ -428,7 +428,7 @@ fn fixture_prompt_with_receipt(
         receipt,
         permissions: host.clone(),
         provider_tools: host.clone(),
-        turn_control: host,
+        turn_guard: host,
     }
 }
 

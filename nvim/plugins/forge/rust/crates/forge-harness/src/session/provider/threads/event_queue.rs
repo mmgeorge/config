@@ -8,23 +8,23 @@ use crate::session::provider::events::QueueItem;
 use crate::session::provider::tool_admission::ToolAdmission;
 use crate::session::provider::{HarnessEvent, ProviderError};
 use forge_provider_bindings::event_status::{BindingEventStatus, event_queue_poisoned};
-pub(crate) use forge_provider_bindings::event_status::{NativeAvailability, ObservationEnd};
+pub(crate) use forge_provider_bindings::event_status::{NativeAvailability, EventStreamEnd};
 
 type Result<T> = std::result::Result<T, ProviderError>;
 
-/// Retain provider session events while the foreground request owns the session state.
+/// Retain provider events until the session can apply them.
 #[derive(Default)]
 pub(crate) struct EventQueue {
     pending: Mutex<VecDeque<QueueItem>>,
     ready: Notify,
-    /// Live foregrounds that consume this queue themselves, in their own publication order.
-    foreground_claims: AtomicUsize,
-    /// Wakes the session-wide intake when events arrive or the last foreground claim ends.
+    /// In-flight calls consuming this queue directly.
+    call_claims: AtomicUsize,
+    /// Wakes the session-wide intake when events arrive or the last call claim ends.
     unclaimed_ready: Notify,
     closed: AtomicBool,
     binding_lost: AtomicBool,
     status: BindingEventStatus,
-    // One queue belongs to one binding. Its validated descendants and continuations
+    // One queue belongs to one binding. Its child and follow-up calls
     // share the parent exchange fence, while individual grants retain the full turn.
     admissions: Mutex<HashMap<forge_provider_api::ExchangeId, Weak<ToolAdmission>>>,
 }
@@ -35,14 +35,14 @@ impl EventQueue {
         self.binding_lost.load(Ordering::Acquire)
     }
 
-    /// Record retirement before waking the foreground waiter or closing the queue.
+    /// Record retirement before waking the call waiter or closing the queue.
     pub(super) fn mark_binding_lost(&self) {
         self.binding_lost.store(true, Ordering::Release);
     }
 
-    /// Match only the native loss already owned by this generation's observer.
+    /// Match only the native loss already owned by the binding.
     pub(crate) fn is_terminal_failure(&self, error: &crate::error::HarnessError) -> bool {
-        let Some(ObservationEnd::Lost { failure }) = self.end() else {
+        let Some(EventStreamEnd::Lost { failure }) = self.end() else {
             return false;
         };
         error.chain().any(|cause| {
@@ -51,7 +51,7 @@ impl EventQueue {
     }
 
     /// Get terminal ownership evidence after the accepted event prefix has drained.
-    pub(crate) fn end(&self) -> Option<ObservationEnd> {
+    pub(crate) fn end(&self) -> Option<EventStreamEnd> {
         if !self.is_closed() {
             return None;
         }
@@ -76,7 +76,7 @@ impl EventQueue {
         self.status.closed();
         self.close();
     }
-    /// Close observation only after the native thread has stopped publishing.
+    /// Close the queue only after the native thread stops sending events.
     pub(crate) fn close(&self) {
         let _pending = self
             .pending
@@ -100,7 +100,7 @@ impl EventQueue {
 
     /// Queue an event before waking the session or active turn.
     pub(crate) fn push(&self, event: HarnessEvent) -> Result<()> {
-        self.push_observation(QueueItem::Event(event))
+        self.push_item(QueueItem::Event(event))
     }
 
     /// Record tool progress once, even when the active turn closes while routing this event.
@@ -111,7 +111,7 @@ impl EventQueue {
     ) -> Result<()> {
         sink.validate_scope(&item)?;
         if let QueueItem::Event(event) = &item {
-            self.observe_tools(event)
+            self.update_tool_admission(event)
                 .map_err(forge_provider_api::events::EventSendError::transport)?;
         }
         if let Some(item) = sink.send_scoped(item)? {
@@ -121,9 +121,9 @@ impl EventQueue {
     }
 
     /// Preserve events and input acknowledgments in one ordered session event queue.
-    pub(crate) fn push_observation(&self, observation: QueueItem) -> Result<()> {
-        match &observation {
-            QueueItem::Event(event) => self.observe_tools(event)?,
+    pub(crate) fn push_item(&self, item: QueueItem) -> Result<()> {
+        match &item {
+            QueueItem::Event(event) => self.update_tool_admission(event)?,
             QueueItem::HostFileChange { scope, change, .. } => {
                 if scope != &change.scope {
                     return Err(ProviderError::Execution(
@@ -133,29 +133,29 @@ impl EventQueue {
             }
             QueueItem::InputAccepted(_) => {}
         }
-        self.enqueue(observation)
+        self.enqueue(item)
     }
 
-    fn enqueue(&self, observation: QueueItem) -> Result<()> {
+    fn enqueue(&self, item: QueueItem) -> Result<()> {
         let mut pending = self.pending.lock().map_err(|_| event_queue_poisoned())?;
         if self.is_closed() {
             return Err(event_queue_poisoned());
         }
-        // A continuation of the last queued output delta needs no additional slot.
+        // Merging the last two queued output deltas needs no additional slot.
         if !pending
             .back_mut()
-            .is_some_and(|last| last.coalesce_output(&observation))
+            .is_some_and(|last| last.coalesce_output(&item))
         {
             if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
                 return Err(ProviderError::Execution(
                     forge_provider_api::lifecycle::ExecutionError::EventStreamOverflow,
                 ));
             }
-            if let QueueItem::Event(HarnessEvent::Native { source, event, .. }) = &observation {
+            if let QueueItem::Event(HarnessEvent::Native { source, event, .. }) = &item {
                 self.status
                     .accept(&source.binding_id, source.sequence, event);
             }
-            pending.push_back(observation);
+            pending.push_back(item);
         }
         drop(pending);
         self.ready.notify_one();
@@ -164,12 +164,12 @@ impl EventQueue {
     }
 
     /// Record tool activity before publishing the event to the session.
-    fn observe_tools(&self, event: &HarnessEvent) -> Result<()> {
+    fn update_tool_admission(&self, event: &HarnessEvent) -> Result<()> {
         if let HarnessEvent::Native { scope, .. } = event
             && let Some(scope) = scope.invocation()
             && let Some(admission) = self.tool_admission(scope)?
         {
-            admission.observe(event).map_err(|error| {
+            admission.apply_event(event).map_err(|error| {
                 crate::session::provider::lifecycle_error::classify(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     error,
@@ -192,7 +192,7 @@ impl EventQueue {
             .and_then(Weak::upgrade))
     }
 
-    /// Track a foreground exchange's tool admission without extending its lifetime.
+    /// Track a call exchange's tool admission without extending its lifetime.
     pub(crate) fn watch_tools(
         &self,
         scope: &crate::session::provider::InvocationScope,
@@ -204,7 +204,7 @@ impl EventQueue {
         Ok(())
     }
 
-    /// Close observation when the native owner retires.
+    /// Close the queue when the native thread retires.
     pub(crate) fn retire(&self) -> Result<()> {
         self.close();
         self.admissions
@@ -235,7 +235,7 @@ impl EventQueue {
         Ok(events)
     }
 
-    /// Require old observations and their failure to be consumed before replacing the owner.
+    /// Require pending events and their error to be consumed before replacing the owner.
     pub(crate) fn ready_for_replacement(&self) -> Result<bool> {
         let empty = self
             .pending
@@ -256,43 +256,43 @@ impl EventQueue {
         Ok(pending || (self.is_closed() && self.status.failed()?))
     }
 
-    /// Make a live foreground the queue's only consumer until the returned claim drops.
+    /// Give the provider call sole access to drain the queue until the claim drops.
     ///
-    /// A foreground drains this queue into its own queue and applies one event per publication
+    /// A call drains this queue into its own queue and applies one event per editor update
     /// acknowledgment, while the session-wide intake drains it directly. With both consuming, the
-    /// intake applied a native child's later events while the foreground still held its earlier
+    /// intake applied a native child's later events while the call still held its earlier
     /// ones, and the child's record then refused the earlier events as a sequence regression.
-    pub(crate) fn claim_for_foreground(self: &Arc<Self>) -> ForegroundClaim {
-        self.foreground_claims.fetch_add(1, Ordering::AcqRel);
-        ForegroundClaim {
+    pub(crate) fn claim_for_call(self: &Arc<Self>) -> EventQueueClaim {
+        self.call_claims.fetch_add(1, Ordering::AcqRel);
+        EventQueueClaim {
             queue: Arc::clone(self),
         }
     }
 
-    /// Wake the session-wide intake only when no foreground consumes the new event itself.
+    /// Wake the session intake only when no call consumes the queue directly.
     fn notify_unclaimed(&self) {
-        if !self.foreground_claimed() {
+        if !self.call_claimed() {
             self.unclaimed_ready.notify_one();
         }
     }
 
-    /// Get whether a live foreground currently consumes this queue.
+    /// Check whether a call currently consumes this queue.
     ///
     /// A closed queue receives no further events, so its remainder no longer races a
-    /// foreground's queue; any owner may drain it, as replacing a closed generation requires.
-    pub(crate) fn foreground_claimed(&self) -> bool {
-        self.foreground_claims.load(Ordering::Acquire) != 0 && !self.is_closed()
+    /// call's queue; any owner may drain it, as replacing a closed generation requires.
+    pub(crate) fn call_claimed(&self) -> bool {
+        self.call_claims.load(Ordering::Acquire) != 0 && !self.is_closed()
     }
 
-    /// Report pending work for the session-wide intake, which waits while a foreground consumes.
+    /// Report pending work for the session-wide intake, which waits while a call consumes.
     pub(crate) fn has_unclaimed_pending(&self) -> Result<bool> {
-        if self.foreground_claimed() {
+        if self.call_claimed() {
             return Ok(false);
         }
         self.has_pending()
     }
 
-    /// Wait until the session-wide intake may drain: events are pending and no foreground
+    /// Wait until the session-wide intake may drain: events are pending and no call
     /// consumes them, or the queue closed.
     pub(crate) async fn unclaimed_notified(&self) -> Result<()> {
         let notified = self.unclaimed_ready.notified();
@@ -326,15 +326,15 @@ impl EventQueue {
     }
 }
 
-/// Hold a foreground's sole consumption of the session queue; dropping it hands any events
+/// Hold a call's sole consumption of the session queue; dropping it hands any events
 /// left behind back to the session-wide intake.
-pub(crate) struct ForegroundClaim {
+pub(crate) struct EventQueueClaim {
     queue: Arc<EventQueue>,
 }
 
-impl Drop for ForegroundClaim {
+impl Drop for EventQueueClaim {
     fn drop(&mut self) {
-        self.queue.foreground_claims.fetch_sub(1, Ordering::AcqRel);
+        self.queue.call_claims.fetch_sub(1, Ordering::AcqRel);
         self.queue.unclaimed_ready.notify_one();
     }
 }
@@ -346,8 +346,8 @@ mod tests {
     use super::*;
     use crate::error::Result;
 
-    /// Create an thread-scoped tool observation for queue fixtures.
-    fn tool_observation(
+    /// Create an thread-scoped tool item for queue fixtures.
+    fn tool_event(
         address: forge_exchange::turn::ToolAddress,
         event: forge_provider_api::message::ItemEvent,
     ) -> HarnessEvent {
@@ -362,12 +362,12 @@ mod tests {
         )
     }
 
-    /// Create a tool start observation in the given invocation.
+    /// Create a tool start item in the given invocation.
     fn tool_started(
         scope: &crate::session::provider::InvocationScope,
         item: &str,
     ) -> Result<HarnessEvent> {
-        Ok(tool_observation(
+        Ok(tool_event(
             forge_exchange::turn::ToolAddress {
                 turn: crate::session::provider::TurnAddress {
                     scope: scope.clone(),
@@ -382,33 +382,33 @@ mod tests {
         ))
     }
 
-    /// A live foreground is the queue's only consumer: the session-wide intake sees nothing
+    /// A live call is the queue's only consumer: the session-wide intake sees nothing
     /// to drain while the claim holds, and is woken to drain the remainder when it ends.
     ///
-    /// A native child's events once reached both consumers. The foreground queued 116 through
-    /// 130 behind its publication acknowledgments while the intake applied 131 directly, so the
+    /// A native child's events once reached both consumers. The call queued 116 through
+    /// 130 behind its editor acknowledgements while the intake applied 131 directly, so the
     /// child's record refused every earlier event as a sequence regression.
     #[tokio::test]
-    async fn foreground_claim_defers_idle_event_consumption() -> Result<()> {
+    async fn prompt_reader_receives_events_before_idle_polling_resumes() -> Result<()> {
         use futures_util::FutureExt;
         let queue = Arc::new(EventQueue::default());
         let child = crate::session::provider::InvocationScope::new(
             crate::session::provider::ThreadIdentity::root("session"),
             "exchange",
         );
-        let claim = queue.claim_for_foreground();
+        let claim = queue.claim_for_call();
         queue.push(tool_started(&child, "earlier")?)?;
         queue.push(tool_started(&child, "later")?)?;
         assert!(
             queue.has_pending()?,
-            "the foreground must still see its events"
+            "the call must still see its events"
         );
         assert!(!queue.has_unclaimed_pending()?);
         let intake = queue.unclaimed_notified();
         tokio::pin!(intake);
         assert!(
             intake.as_mut().now_or_never().is_none(),
-            "the intake woke beside a foreground"
+            "the intake woke beside a call"
         );
         let earlier = queue.drain_up_to(1)?;
         assert_eq!(earlier.len(), 1);
@@ -445,7 +445,7 @@ mod tests {
             output: None,
             changes: Default::default(),
         }));
-        queue.push(tool_observation(
+        queue.push(tool_event(
             forge_exchange::turn::ToolAddress {
                 turn: crate::session::provider::TurnAddress {
                     thread_id: scope.thread_id.clone(),

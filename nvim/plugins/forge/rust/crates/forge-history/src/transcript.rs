@@ -42,7 +42,7 @@ pub fn session_name_lines(
         exchanges.extend(inherited.into_iter().rev().take(remaining));
     }
     for exchange_id in exchanges.into_iter().rev() {
-        crate::continuation::transcript_lines(connection, exchange_id, &mut append)?;
+        crate::fork_history::transcript_lines(connection, exchange_id, &mut append)?;
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ use crate::clock::{Clock as _, SystemClock};
 use crate::error::{Context, Result, ensure};
 
 use super::{HistoryStore, state};
-use crate::session::SessionInfo;
+use crate::session_info::SessionInfo;
 
 /// Hold the session's file lock and share its latest name with the editor.
 pub(super) struct SessionLease {
@@ -24,8 +24,8 @@ impl SessionLease {
             .get_or_insert_with(|| name.to_owned());
     }
 
-    /// Publish an accepted name while the history writer still excludes the next name write.
-    pub(super) fn publish_name(&self, name: &str) {
+    /// Cache the accepted name before the history writer releases its lock.
+    pub(super) fn cache_name(&self, name: &str) {
         *self
             .name
             .lock()
@@ -42,7 +42,7 @@ pub(crate) struct SessionMetadataWriter {
 
 impl SessionMetadataWriter {
     /// Read the last committed session name from memory.
-    pub(crate) fn published_name(&self) -> Option<String> {
+    pub(crate) fn cached_name(&self) -> Option<String> {
         let lease = self.lease.upgrade()?;
         lease
             .name
@@ -194,7 +194,7 @@ impl HistoryStore {
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                return Err(crate::session::SessionLeaseConflictError {
+                return Err(crate::session_info::SessionLeaseConflictError {
                     session_id: session_id.to_owned(),
                 }
                 .into());
@@ -211,7 +211,7 @@ impl HistoryStore {
             .join("session-owner")
             .join(format!(
                 "{}.lock",
-                crate::session::planning::digest(session_id.as_bytes())
+                forge_plan::digest(session_id.as_bytes())
             ))
     }
 }

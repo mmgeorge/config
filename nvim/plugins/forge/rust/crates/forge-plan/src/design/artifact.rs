@@ -303,27 +303,14 @@ pub(super) fn parse(
     })
 }
 
-/// Present the authored artifacts to a provider prompt as the text the agent edits.
-///
-/// Implementation prompts omit `## Manual checks` and `plan:checks.md`, which belong to Verify
-/// and to Harness's Check phase.
-pub fn model_artifacts(
+/// Present the authored artifacts, including verification, as text in the provider prompt.
+pub(crate) fn model_artifacts(
     title: &str,
     design: &DeclarationDesign,
-    include_verification: bool,
 ) -> Result<BTreeMap<&'static str, String>> {
     let mut artifacts = BTreeMap::new();
     for artifact in PlanArtifact::AUTHORED {
-        if artifact == PlanArtifact::Checks && !include_verification {
-            continue;
-        }
-        let text = authored_text(artifact, title, design)?;
-        let text = if artifact == PlanArtifact::Overview && !include_verification {
-            without_manual_checks(text)
-        } else {
-            text
-        };
-        artifacts.insert(artifact.path(), text);
+        artifacts.insert(artifact.path(), authored_text(artifact, title, design)?);
     }
     Ok(artifacts)
 }
@@ -463,14 +450,6 @@ pub fn manual_checks(text: &str) -> Vec<String> {
         }
     }
     checks
-}
-
-/// Remove Verify instructions while preserving every other byte of the overview.
-fn without_manual_checks(mut text: String) -> String {
-    for section in manual_check_sections(&text).into_iter().rev() {
-        text.replace_range(section, "");
-    }
-    text
 }
 
 /// Join section lines verbatim after removing blank lines at either edge.

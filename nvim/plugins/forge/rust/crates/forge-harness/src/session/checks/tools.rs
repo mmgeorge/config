@@ -331,7 +331,7 @@ impl CheckToolScope {
         &self,
         name: &str,
         arguments: D,
-        identity: forge_provider_api::control::ToolCallId,
+        identity: forge_provider_api::host_tools::ToolCallId,
     ) -> Result<String>
     where
         D: serde::Deserializer<'de> + Send,
@@ -345,7 +345,7 @@ impl CheckToolScope {
         &self,
         name: &str,
         arguments: D,
-        identity: Option<forge_provider_api::control::ToolCallId>,
+        identity: Option<forge_provider_api::host_tools::ToolCallId>,
     ) -> Result<String>
     where
         D: serde::Deserializer<'de> + Send,
@@ -872,7 +872,7 @@ impl ConfigurationEdit for ConfigureChecks {
             ensure!(
                 previous
                     .as_ref()
-                    .map(|source| crate::session::planning::digest(source))
+                    .map(|source| crate::plan::digest(source))
                     == helper.expected_digest,
                 "helper changed since setup began: {}",
                 helper.path
@@ -1071,7 +1071,7 @@ impl CheckSupervisor {
     fn override_path(&self, task_id: Option<&str>) -> PathBuf {
         self.root.join(format!(
             "overrides-{}.json",
-            crate::session::planning::digest(task_id.unwrap_or("conversation").as_bytes())
+            crate::plan::digest(task_id.unwrap_or("conversation").as_bytes())
         ))
     }
 
@@ -1130,7 +1130,7 @@ impl CheckSupervisor {
         editing: Option<&AtomicBool>,
         task: Option<&crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<Catalog> {
-        self.publish_definitions(
+        self.save_definitions(
             placement,
             DefinitionEdit::Replace { request, directory },
             sink,
@@ -1156,7 +1156,7 @@ impl CheckSupervisor {
             )?),
         };
         let result = self
-            .publish_definitions(
+            .save_definitions(
                 self.session_placement(),
                 DefinitionEdit::EditOne {
                     check_id,
@@ -1197,7 +1197,7 @@ impl CheckSupervisor {
         self.catalog(None)
     }
 
-    async fn publish_definitions(
+    async fn save_definitions(
         &self,
         placement: crate::session::timeline::TimelinePlacement,
         edit: DefinitionEdit,
@@ -1289,7 +1289,7 @@ impl CheckSupervisor {
             ensure!(
                 previous
                     .as_ref()
-                    .map(|source| crate::session::planning::digest(source))
+                    .map(|source| crate::plan::digest(source))
                     == helper.expected_digest,
                 "helper changed since setup began: {}",
                 helper.path

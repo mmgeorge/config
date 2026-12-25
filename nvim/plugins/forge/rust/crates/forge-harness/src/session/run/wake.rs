@@ -1,14 +1,7 @@
 //! Wait for session work and route each event to its handler.
 
+use super::{editor_updates::send_updates, messages::next_steering};
 use super::*;
-
-/// Report whether the session finishes this step or restarts it without the step tail.
-pub(super) enum WakeEnd {
-    /// Run the step tail: notify input admission and yield.
-    Finished,
-    /// Start the next step immediately.
-    RestartStep,
-}
 
 impl SessionLoop {
     /// Apply one wake through the handler that owns its state changes.
@@ -20,10 +13,10 @@ impl SessionLoop {
     ) -> WakeEnd {
         // A timer wake cannot invalidate handoff evidence already available when its command applies.
         if matches!(&wake, Wake::Command(_))
-            && let Some(runtime) = self.foreground.as_mut()
+            && let Some(runtime) = self.scheduled_input.as_mut()
         {
             runtime.read_handoff(&env.session_id, step);
-            if let TurnSend::Sent(confirmation) = &runtime.handoff {
+            if let PromptSend::Sent(confirmation) = &runtime.handoff {
                 if let Some(input) = self.inputs.prompt.as_mut() {
                     input.confirm_input_send(runtime.id);
                 }
@@ -39,36 +32,22 @@ impl SessionLoop {
                 } else {
                     self.collection_status()
                 };
-                self.command_wake(env, step, &status, wake)
-                    .await
+                return self.command_wake(env, step, &status, wake).await;
             }
-            Wake::TurnSendResult(wake) => self.record_send(env, step, wake).await,
-            Wake::Foreground(wake) => self.foreground_wake(env, step, wake).await,
-            Wake::FailedForeground(wake) => {
-                self.failed_foreground_wake(env, step, wake).await
-            }
-            Wake::PublicationResult(result) => {
-                match result {
-                    Some(Ok((id, Err(error)))) => {
-                        tracing::warn!(%id, step, %error, "internal publication failed")
-                    }
-                    Some(Err(error)) => {
-                        tracing::error!(step, %error, "internal publication worker failed")
-                    }
-                    Some(Ok((_, Ok(())))) | None => {}
-                }
-                WakeEnd::Finished
+            Wake::PromptSendResult(wake) => self.record_send(env, step, wake).await,
+            Wake::Exchange(wake) => self.handle_exchange_event(env, step, wake).await,
+            Wake::CleanupResult(wake) => {
+                self.cleanup_finished(env, step, wake).await
             }
             Wake::Event(wake) => {
                 match *wake {
                     Some(event) => self.handle_event(event, env, step).await,
                     None => self.queue.drained = true,
                 }
-                WakeEnd::Finished
             }
             Wake::StopFinished(wake) => self.stop_finished_wake(env, step, wake).await,
             Wake::RollbackCollected(wake) => {
-                self.rollback_collected_wake(env, step, wake).await
+                return self.rollback_collected_wake(env, step, wake).await;
             }
             Wake::InputCollected(wake) => self.input_collected_wake(env, step, wake).await,
             Wake::InputSend(target, event) => {
@@ -76,31 +55,21 @@ impl SessionLoop {
                 self.handle_input_result(env, step, &turn, (target, event))
                     .await
             }
-            Wake::Submission(wake) => self.submission_update(env, step, wake).await,
+            Wake::Submission(wake) => return self.submission_update(env, step, wake).await,
             Wake::SessionUpdate(update) => {
-                match update {
-                    Ok(Some(update)) => publish_updates(
-                        &mut self.deferred_publications,
-                        &mut self.queue.commands,
-                        vec![update],
-                        &env.services,
-                        step,
-                    ).await,
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(session = %env.session_id, step, %error, "session update lost"),
-                }
-                WakeEnd::Finished
+                send_updates(&mut self.queue.commands, [*update], &env.services, step).await;
             }
             Wake::CheckEvent(wake) => self.queue_check(wake),
             Wake::CheckCollected(wake) => self.finish_check(env, step, wake),
-            Wake::Restart(wake) => self.observation_recovery_wake(env, step, wake).await,
+            Wake::Restart(wake) => self.listener_recovered(env, step, wake).await,
             Wake::Shutdown(wake) => {
                 let status = self.collection_status();
                 self.shutdown_wake(env, step, &status, wake).await
             }
             Wake::ShutdownRetry => self.shutdown_retry_wake(env).await,
-            Wake::Recheck => WakeEnd::Finished,
+            Wake::Recheck => {}
         }
+        WakeEnd::Finished
     }
 
     /// Wait for one wake and retain it through the next intake pass.
@@ -117,15 +86,12 @@ impl SessionLoop {
             ..
         } = env;
         let allowed = self.allowed_work(services);
-        let foreground_status = self.collection_status();
+        let event_status = self.collection_status();
         let input_status = self.turn_status();
         let Self {
-            foreground,
+            scheduled_input,
             command,
-            publication_sender,
-            publication_recovery_at,
             history_failures,
-            deferred_publications,
             steering_ready,
             shutdown,
             pending_wake,
@@ -135,30 +101,25 @@ impl SessionLoop {
             session_updates,
             tasks:
                 RunningTasks {
-                    failed_turns: failed_foregrounds,
+                    failed_turns: cleanup_jobs,
                     stops: running_stops,
                     rollbacks: rollback_cleanup,
-                    reply_jobs,
-                    input_stops: input_cleanup,
+                            input_stops: input_cleanup,
                     ..
                 },
             ..
         } = self;
         let task_send = allowed.task_send;
         let steering_active = !self.inputs.steering.is_empty();
-        let handoff = foreground.as_mut().and_then(ActiveTurn::pending_handoff);
-        let can_start_work = deferred_publications.updates.is_empty();
-        let tools_ready = can_start_work && (
-            (!waiting_for_state && !self.pending_checks.is_empty())
-                || self.question_tools.iter().any(|request| {
-                    !allowed.open_question_tools || !request.waits_for_capacity(&self.question_waits)
-                })
-        );
-        let timeout_waiting_for_slot = can_start_work
-            && !waiting_for_state
+        let handoff = scheduled_input.as_mut().and_then(ScheduledInput::pending_handoff);
+        let tools_ready = (!waiting_for_state && !self.pending_checks.is_empty())
+            || self.question_tools.iter().any(|request| {
+                !allowed.open_question_tools || !request.waits_for_capacity(&self.question_waits)
+            });
+        let timeout_waiting_for_slot = !waiting_for_state
             && self.pending_approval_timeout.is_some()
             && allowed.start_approval_timeout;
-        let foreground_pending = foreground.is_some();
+        let call_pending = scheduled_input.is_some();
         {
             let group_ready = check_runs.group_ready.clone();
             let wake = tokio::select! {
@@ -173,17 +134,11 @@ impl SessionLoop {
                         duration_ms = threshold.as_millis() as u64,
                     );
                     std::future::pending::<Wake>().await
-                }, if foreground_pending && tracing::enabled!(tracing::Level::WARN) => wake,
+                }, if call_pending && tracing::enabled!(tracing::Level::WARN) => wake,
                 _ = std::future::ready(()), if tools_ready => Wake::Recheck,
                 // A fork can release the provider without sending any session event.
                 Ok(_) = services.provider_slot.acquire(), if timeout_waiting_for_slot => Wake::Recheck,
                 _ = self.question_waits.next() => Wake::Recheck,
-                _ = async {
-                    match *publication_recovery_at {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => Wake::Recheck,
                 changed = history_failures.changed(), if !self.queue.commands.storage_unavailable() => {
                     // A closed writer reports nothing further; stop polling its channel.
                     if changed.is_err() {
@@ -191,21 +146,15 @@ impl SessionLoop {
                     }
                     Wake::Recheck
                 },
-                _ = async {
-                    match deferred_publications.retry_at {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => Wake::Recheck,
                 _ = async { drop(live.lock().await); }, if waiting_for_state => Wake::Recheck,
                 _ = self.question_inputs.next(question_changes), if !self.queue.drained && !self.queue.commands.storage_unavailable() => Wake::Recheck,
                 _ = async {
                     tokio::select! {
-                        _ = publication_sender.next() => {},
-                        _ = services.publications.changed() => {},
-                        _ = services.publications.reconnect_lease_expiry() => {},
+                        _ = services.editor.next_send() => {},
+                        _ = services.editor.changed() => {},
+                        _ = services.editor.reconnect_lease_expiry() => {},
                         _ = async {
-                            match services.publications.document_deadline() {
+                            match services.editor.document_deadline() {
                                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                                 None => std::future::pending().await,
                             }
@@ -225,41 +174,40 @@ impl SessionLoop {
                 event = check_events.recv(), if !self.queue.drained => Wake::CheckEvent(event),
                 _ = group_ready.notified() => Wake::Recheck,
                 completed = check_runs.next(), if check_runs.has_workers() => Wake::CheckCollected(completed),
-                update = session_updates.recv() => Wake::SessionUpdate(update),
+                Some(update) = session_updates.recv() => Wake::SessionUpdate(update),
                 event = self.queue.receiver.recv(), if !self.queue.drained => Wake::Event(Box::new(event)),
                 signal = async {
-                    match foreground.as_mut() {
+                    match scheduled_input.as_mut() {
                         Some(runtime) => runtime.next().await,
                         None => std::future::pending().await,
                     }
-                } => Wake::Foreground(signal),
+                } => Wake::Exchange(signal),
                 send_result = async {
                     match handoff {
                         Some(mut pending) => {
-                            let outcome = pending.observer.wait().await;
+                            let outcome = pending.confirmation.wait().await;
                             (pending.work_id, outcome)
                         }
                         None => std::future::pending().await,
                     }
-                } => Wake::TurnSendResult(send_result),
+                } => Wake::PromptSendResult(send_result),
                 _ = self.queue.shutdown_retry.notified(), if self.queue.drained => Wake::ShutdownRetry,
                 event = async {
                     match shutdown.as_mut() {
-                        Some(shutdown) => shutdown.next(foreground_status.clone()).await,
+                        Some(shutdown) => shutdown.next(event_status.clone()).await,
                         None => std::future::pending().await,
                     }
                 } => Wake::Shutdown(event),
                 prepared = async {
                     match command.as_mut() {
-                        Some(command) => command.next(&input_status, &foreground_status, task_send, steering_active).await,
+                        Some(command) => command.next(&input_status, &event_status, task_send, steering_active).await,
                         None => std::future::pending().await,
                     }
                 } => Wake::Command(prepared),
-                collected = failed_foregrounds.join_next(), if !failed_foregrounds.is_empty() => Wake::FailedForeground(collected),
+                collected = cleanup_jobs.join_next(), if !cleanup_jobs.is_empty() => Wake::CleanupResult(collected),
                 collected = running_stops.join_next(), if !running_stops.is_empty() => Wake::StopFinished(collected),
                 collected = rollback_cleanup.join_next(), if !rollback_cleanup.is_empty() => Wake::RollbackCollected(collected),
-                completed = reply_jobs.join_next(), if !reply_jobs.is_empty() => Wake::PublicationResult(completed),
-            };
+                };
             *pending_wake = Some(wake);
         }
     }
@@ -277,9 +225,8 @@ impl SessionLoop {
         let steering_active = !self.inputs.steering.is_empty();
         let event_status = self.collection_status();
         let input_status = self.turn_status();
-        self.collect_signals();
         let Self {
-            foreground,
+            scheduled_input,
             command,
             steering_ready,
             shutdown,
@@ -288,11 +235,10 @@ impl SessionLoop {
             check_runs,
             tasks:
                 RunningTasks {
-                    failed_turns: failed_foregrounds,
+                    failed_turns: cleanup_jobs,
                     stops: running_stops,
                     rollbacks: rollback_cleanup,
-                    reply_jobs,
-                    input_stops: input_cleanup,
+                            input_stops: input_cleanup,
                     ..
                 },
             ..
@@ -306,28 +252,28 @@ impl SessionLoop {
                 Some(ActiveCommand::NativeCommand(run))
             ) if run.starts_steering_collection(event)
         );
-        let mut ready_wake = foreground
+        let mut ready_wake = scheduled_input
             .as_mut()
-            .and_then(|runtime| runtime.collection_signals.pop_front())
-            .map(|signal| Wake::Foreground(ForegroundInput::Signal(Box::new(signal), false)))
+            .and_then(|runtime| runtime.stop_events.pop_front())
+            .map(|event| Wake::Exchange(ExchangeWake::Event(Box::new(event))))
             .or_else(|| {
                 // Give a ready consumption echo the same priority as in the normal ready-event
                 // path, even when the waiting poll had already selected Ctrl-I.
                 if steering_collection_ready && event_budget > 0 {
-                    foreground
+                    scheduled_input
                         .as_mut()
                         .and_then(|runtime| runtime.next().now_or_never())
-                        .map(Wake::Foreground)
+                        .map(Wake::Exchange)
                 } else {
                     None
                 }
             })
             .or_else(|| pending_wake.take());
         if ready_wake.is_none() && event_budget > 0 {
-            ready_wake = foreground
+            ready_wake = scheduled_input
                 .as_mut()
                 .and_then(|runtime| runtime.next().now_or_never())
-                .map(Wake::Foreground);
+                .map(Wake::Exchange);
             if ready_wake.is_none() {
                 ready_wake = command
                     .as_mut()
@@ -368,11 +314,11 @@ impl SessionLoop {
                     .and_then(|shutdown| shutdown.next(event_status.clone()).now_or_never())
                     .map(Wake::Shutdown);
             }
-            if ready_wake.is_none() && !failed_foregrounds.is_empty() {
-                ready_wake = failed_foregrounds
+            if ready_wake.is_none() && !cleanup_jobs.is_empty() {
+                ready_wake = cleanup_jobs
                     .join_next()
                     .now_or_never()
-                    .map(Wake::FailedForeground);
+                    .map(Wake::CleanupResult);
             }
             if ready_wake.is_none() && !running_stops.is_empty() {
                 ready_wake = running_stops
@@ -391,12 +337,6 @@ impl SessionLoop {
                     .join_next()
                     .now_or_never()
                     .map(Wake::InputCollected);
-            }
-            if ready_wake.is_none() && !reply_jobs.is_empty() {
-                ready_wake = reply_jobs
-                    .join_next()
-                    .now_or_never()
-                    .map(Wake::PublicationResult);
             }
             if ready_wake.is_none() {
                 ready_wake = check_events

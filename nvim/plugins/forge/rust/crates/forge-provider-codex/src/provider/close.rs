@@ -160,9 +160,9 @@ impl CodexProvider {
             return Ok(());
         }
         let mut errors = Vec::new();
-        if let Some(observer) = session.terminal_observer.lock().await.take() {
-            observer.abort();
-            if let Err(error) = observer.await
+        if let Some(monitor) = session.terminal_monitor.lock().await.take() {
+            monitor.abort();
+            if let Err(error) = monitor.await
                 && !error.is_cancelled()
             {
                 errors.push(failure(
@@ -214,7 +214,7 @@ impl CodexProvider {
         if let Err(error) = rpc.close().await {
             errors.push(error);
         }
-        *session.observations.write().await = true;
+        *session.queries_closed.write().await = true;
         collect_turn_workers(
             &session,
             rpc.transport_lost() || self.runtime.report_exit().await,

@@ -1,4 +1,4 @@
-//! Maintain the scalar turn row alongside the observations that establish its facts.
+//! Update saved turn state, timing and tool data.
 
 use crate::{
     Context, Result, ensure,

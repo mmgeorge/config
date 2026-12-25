@@ -10,11 +10,12 @@ mod wait;
 
 pub(crate) use batch::QuestionBatch;
 pub(crate) use ask::{QuestionDraft, QuestionOrigin};
-pub(crate) use reply::{ReplyContext, ReplyDisposition};
+pub(crate) use reply::{ReplyContext, ReplyAction};
 pub(crate) use rows::{QuestionRows, attach_rows};
-pub(crate) use wait::{
-    LocalQuestionWait, QuestionWait, QuestionWaitEnd, QuestionWaitError, QuestionWaitPolicy,
-};
+pub(crate) use wait::{LocalQuestionWait, QuestionWait, QuestionWaitError};
+pub(super) use wait::QuestionWaits;
+#[cfg(test)]
+use wait::{QuestionWaitEnd, QuestionWaitPolicy};
 
 use rows::count_decision_sets;
 
@@ -92,17 +93,7 @@ impl QuestionCommand {
                 text,
             )?;
         }
-        let references = crate::attachment::render_source_references(
-            &questions.workspace,
-            std::mem::take(&mut self.attachments),
-        )?;
-        if !references.is_empty() {
-            if !text.trim().is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&references);
-        }
-        Ok(())
+        append_question_attachments(text, &questions.workspace, &mut self.attachments)
     }
 }
 
@@ -149,7 +140,7 @@ struct QuestionRuntime {
     /// Exact live tool-wait answers, keyed by the ordered question identities.
     wait_results: HashMap<Vec<QuestionId>, Arc<[QuestionRecord]>>,
     asking_tools: HashMap<QuestionId, AskingTool>,
-    chat_continuation: BTreeMap<String, ChatContinuation>,
+    follow_ups: BTreeMap<String, QuestionFollowUp>,
     cancelled_exchanges: BTreeSet<String>,
 }
 
@@ -160,13 +151,12 @@ struct AskingTool {
     item_id: String,
 }
 
-/// Retain one automatic continuation for an interrupted chat request.
+/// Track whether an interrupted chat still needs a prompt after its answers.
 #[derive(Clone, Copy, PartialEq)]
-enum ChatContinuation {
-    Waiting,
-    Admitted,
-    Completed,
-    Cancelled,
+enum QuestionFollowUp {
+    Pending,
+    Queued,
+    Finished,
 }
 
 /// Distinguish a mismatched retry from a missing result or storage failure.
@@ -347,7 +337,7 @@ impl SessionQuestions {
                             .iter()
                             .find(|option| option.id == *option_id)
                             .context("saved answer references a missing option")?;
-                        crate::session::planning::PlanQuestionResponse::Selected {
+                        crate::plan::PlanQuestionResponse::Selected {
                             option: option.label.clone(),
                             feedback: feedback.clone(),
                         }
@@ -357,12 +347,12 @@ impl SessionQuestions {
                     | QuestionResolution::Dismissed
                     | QuestionResolution::Withdrawn { .. }
                     | QuestionResolution::Retired { .. } => {
-                        crate::session::planning::PlanQuestionResponse::Other { text: text.clone() }
+                        crate::plan::PlanQuestionResponse::Other { text: text.clone() }
                     }
                 };
                 Ok(QuestionReplyContent {
                     reply: reply.clone(),
-                    question: crate::session::planning::PlanQuestion {
+                    question: crate::plan::PlanQuestion {
                         id: source.id.as_str().to_owned(),
                         header: content.header.clone(),
                         question: content.question.clone(),
@@ -370,7 +360,7 @@ impl SessionQuestions {
                         options: content
                             .options
                             .iter()
-                            .map(|option| crate::session::planning::PlanQuestionOption {
+                            .map(|option| crate::plan::PlanQuestionOption {
                                 recommended: option.recommended,
                                 label: option.label.clone(),
                                 description: option.description.clone(),
@@ -393,7 +383,7 @@ impl SessionQuestions {
     pub(crate) fn decision_counts(
         &self,
         exchange: &crate::session::Exchange,
-        plan: Option<&crate::session::planning::PlanRecord>,
+        plan: Option<&crate::plan::PlanRecord>,
     ) -> forge_exchange::question::QuestionCounts {
         let mut counts = forge_exchange::question::QuestionCounts::default();
         count_decision_sets(
@@ -409,7 +399,7 @@ impl SessionQuestions {
     pub(crate) fn interaction(
         &self,
         exchange_id: &str,
-    ) -> Option<crate::session::planning::PlanElicitation> {
+    ) -> Option<crate::plan::PlanElicitation> {
         let id = exchange_id.parse::<i64>().ok()?;
         self.cache
             .interactions
@@ -422,7 +412,7 @@ impl SessionQuestions {
     /// Get the newest committed interaction decision set.
     pub(crate) fn latest_interaction(
         &self,
-    ) -> Option<(String, crate::session::planning::PlanElicitation)> {
+    ) -> Option<(String, crate::plan::PlanElicitation)> {
         self.cache
             .interactions
             .lock()
@@ -564,7 +554,7 @@ impl SessionQuestions {
         task_id: Option<&str>,
         replies: impl Iterator<Item = &'a forge_provider_api::QuestionReply>,
         context: ReplyContext<'_>,
-    ) -> Result<ReplyDisposition> {
+    ) -> Result<ReplyAction> {
         reply::disposition(self, task_id, replies, context)
     }
 
@@ -573,7 +563,7 @@ impl SessionQuestions {
         for reply in self.pending_replies()? {
             let replies = std::iter::once(&reply.reply).chain(&reply.additional_replies);
             if self.reply_disposition(reply.task_id.as_deref(), replies, ReplyContext::Readiness)?
-                == ReplyDisposition::StartTurn
+                == ReplyAction::StartTurn
             {
                 return Ok(true);
             }
@@ -593,17 +583,15 @@ impl SessionQuestions {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Get interrupted chat requests whose required decisions are all resolved.
-    pub(crate) fn ready_chat_continuations(&self) -> Result<Vec<String>> {
-        let ready: Vec<_> = self
+    /// Select the next interrupted chat once its required answers are ready.
+    pub(crate) fn ready_follow_up(&self) -> Result<Option<String>> {
+        let ready = self
             .runtime()
-            .chat_continuation
+            .follow_ups
             .iter()
-            .filter(|(_, continuation)| matches!(continuation, ChatContinuation::Waiting))
-            .map(|(exchange_id, _)| exchange_id.clone())
-            .collect();
-        if ready.is_empty() || self.committed().snapshot.required_pending() {
-            return Ok(Vec::new());
+            .find_map(|(id, state)| (*state == QuestionFollowUp::Pending).then(|| id.clone()));
+        if ready.is_none() || self.committed().snapshot.required_pending() {
+            return Ok(None);
         }
         if !self
             .cache
@@ -612,74 +600,79 @@ impl SessionQuestions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if !self.pending_replies()?.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         Ok(ready)
     }
 
-    /// Mark a waiting chat continuation as queued without reviving a cancelled one.
-    pub(crate) fn chat_continuation_admitted(&self, exchange_id: &str) -> Result<()> {
-        self.set_chat_continuation(exchange_id, ChatContinuation::Admitted)
+    /// Mark a follow-up as queued without reviving cancelled input.
+    pub(crate) fn mark_follow_up_queued(&self, exchange_id: &str) -> Result<()> {
+        self.set_follow_up(exchange_id, QuestionFollowUp::Queued)
     }
 
-    /// Stop considering the submitted continuation when cancelling unfinished work.
-    pub(crate) fn chat_continuation_completed(&self, exchange_id: &str) -> Result<()> {
-        self.set_chat_continuation(exchange_id, ChatContinuation::Completed)
+    /// Record completion so the source chat cannot queue a second follow-up.
+    pub(crate) fn finish_follow_up(&self, exchange_id: &str) -> Result<()> {
+        self.set_follow_up(exchange_id, QuestionFollowUp::Finished)
     }
 
-    fn set_chat_continuation(&self, exchange_id: &str, next: ChatContinuation) -> Result<()> {
+    fn set_follow_up(&self, exchange_id: &str, next: QuestionFollowUp) -> Result<()> {
         let mut history = self.writer.lease()?;
         let transaction = history.edit_questions(&self.session_id)?;
-        let current = self.runtime().chat_continuation.get(exchange_id)
-            .copied()
-            .context("chat continuation is missing")?;
+        let current = {
+            let runtime = self.runtime();
+            let current = runtime.follow_ups.get(exchange_id).copied();
+            if current.is_none() && runtime.cancelled_exchanges.contains(exchange_id) {
+                return Ok(());
+            }
+            current.context("question follow-up is missing")?
+        };
         let revision = next_revision(self.committed().snapshot.revision)?;
         transaction.set_next_revision(revision)?;
         transaction.commit()?;
 
-        if next == ChatContinuation::Completed || current == ChatContinuation::Waiting {
-            self.runtime().chat_continuation.insert(exchange_id.to_owned(), next);
+        if next == QuestionFollowUp::Finished || current == QuestionFollowUp::Pending {
+            self.runtime().follow_ups.insert(exchange_id.to_owned(), next);
         }
         Arc::make_mut(&mut self.committed().snapshot).revision = revision;
         self.changed.send_replace(revision);
         Ok(())
     }
 
-    /// Reject queued answers after their chat request was cancelled.
-    pub(crate) fn can_resume_chat(&self, exchange_id: &str) -> Result<bool> {
-        let can_resume = matches!(
-            self.runtime().chat_continuation.get(exchange_id),
-            Some(ChatContinuation::Waiting | ChatContinuation::Admitted)
+    /// Check that the follow-up still belongs to a chat with required questions.
+    pub(crate) fn can_send_follow_up(&self, exchange_id: &str) -> bool {
+        let unfinished = matches!(
+            self.runtime().follow_ups.get(exchange_id),
+            Some(QuestionFollowUp::Pending | QuestionFollowUp::Queued)
         );
-        Ok(can_resume && self.committed().exchange(exchange_id).any(|question| {
+        unfinished && self.committed().exchange(exchange_id).any(|question| {
             question.requirement == QuestionRequirement::Required
                 && !matches!(question.resolution, QuestionResolution::Retired { .. })
-        }))
+        })
     }
 
-    /// Check the selected exchange and task revision before sending a continuation.
-    pub(crate) fn workflow_continuation_is_current(
+    /// Check the selected exchange and task revision before sending reserved question input.
+    pub(crate) fn question_input_is_current(
         &self,
-        selection: &crate::session::command::ExchangeContinuationSelection,
+        selection: &crate::session::command::ExchangeSelection,
     ) -> Result<bool> {
         let history = self.writer.lease()?;
-        let Some((exchange, task)) = history.question_continuation(&self.session_id, selection.id.as_str())? else {
+        let Some((exchange, task)) = history.latest_question_exchange(&self.session_id, selection.id.as_str())? else {
             return Ok(false);
         };
         Ok(crate::session::command::validate_question_exchange(selection, &exchange, task.as_ref()).is_ok())
     }
 
-    /// Revoke cancelled chat continuations while keeping optional questions answerable.
+    /// Revoke unfinished chat follow-ups while keeping optional questions answerable.
     ///
     /// Collect the required questions whose tools can no longer return an answer.
     pub(crate) fn cancel_chat(&self, active_exchange: Option<&str>) -> Result<Vec<QuestionRecord>> {
-        self.commands.retire_question_continuation(None);
+        self.commands.release_question_input(None);
         let mut history = self.writer.lease()?;
         let transaction = history.edit_questions(&self.session_id)?;
-        let mut cancelled = self.runtime().unfinished_chats();
+        let mut cancelled = self.runtime().unfinished_follow_ups();
         if let Some(exchange_id) = active_exchange {
             cancelled.insert(exchange_id.to_owned());
         }
@@ -687,7 +680,7 @@ impl SessionQuestions {
         let original = self.snapshot();
         let revision = next_revision(original.revision)?;
         transaction.set_next_revision(revision)?;
-        let now = crate::session::provider::retry::now_ms();
+        let now = crate::clock::now_ms();
         let mut unanswered = Vec::new();
         for question in &original.questions {
             if cancelled.contains(&question.exchange_id)
@@ -837,19 +830,17 @@ impl SessionQuestions {
 }
 
 impl QuestionRuntime {
-    fn unfinished_chats(&self) -> BTreeSet<String> {
-        self.chat_continuation.iter()
-            .filter(|(_, status)| matches!(status, ChatContinuation::Waiting | ChatContinuation::Admitted))
+    fn unfinished_follow_ups(&self) -> BTreeSet<String> {
+        self.follow_ups.iter()
+            .filter(|(_, status)| matches!(status, QuestionFollowUp::Pending | QuestionFollowUp::Queued))
             .map(|(id, _)| id.clone())
             .collect()
     }
 
     fn cancel_chats(&mut self, cancelled: BTreeSet<String>) -> BTreeSet<AskingTool> {
-        for (id, status) in &mut self.chat_continuation {
-            if cancelled.contains(id) && *status != ChatContinuation::Completed {
-                *status = ChatContinuation::Cancelled;
-            }
-        }
+        self.follow_ups.retain(|id, state| {
+            *state == QuestionFollowUp::Finished || !cancelled.contains(id)
+        });
         let mut released = BTreeSet::new();
         self.asking_tools.retain(|_, tool| {
             if cancelled.contains(&tool.exchange_id) {
@@ -871,7 +862,7 @@ impl QuestionState {
     ) -> Result<pending_replies::PendingChanges> {
         self.snapshot.revision = next_revision(self.snapshot.revision)?;
         transaction.set_next_revision(self.snapshot.revision)?;
-        let now = crate::session::provider::retry::now_ms();
+        let now = crate::clock::now_ms();
         for &index in &self.changed_questions {
             transaction.update_question(
                 &self.original.questions[index],
@@ -881,6 +872,23 @@ impl QuestionState {
         }
         pending_replies::pending_changes(questions, self)
     }
+}
+
+/// Append the rendered source selections to the answer text.
+pub(super) fn append_question_attachments(
+    text: &mut String,
+    workspace: &Path,
+    attachments: &mut Vec<crate::attachment::AttachmentSelection>,
+) -> Result<()> {
+    let references =
+        crate::attachment::render_source_references(workspace, std::mem::take(attachments))?;
+    if !references.is_empty() {
+        if !text.trim().is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&references);
+    }
+    Ok(())
 }
 
 fn next_revision(revision: u64) -> Result<u64> {

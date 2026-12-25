@@ -5,9 +5,9 @@ use super::state_code::StateCode;
 #[cfg(test)]
 use crate::error::Result;
 #[cfg(test)]
-use crate::session::ExchangeOutcome;
+use forge_exchange::ExchangeOutcome;
 #[cfg(test)]
-use crate::session::HistoryDisposition;
+use forge_exchange::HistoryDisposition;
 pub(in crate::history) use forge_history::exchange::*;
 #[cfg(test)]
 use rusqlite::{Connection, params};

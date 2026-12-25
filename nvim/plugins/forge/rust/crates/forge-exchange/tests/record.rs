@@ -1,8 +1,9 @@
 use super::completed_event;
 use forge_exchange::turn::test_support::{
-    self, NativeEvent, ObserveEvent as _, item_event, turn_event,
+    self, NativeEvent, item_event, turn_event,
 };
 use forge_exchange::*;
+use forge_plan::{PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet};
 use forge_provider_api::{
     AgentMessageRole, InspectableArguments, FinishedItem, ItemEvent, ItemStart, ToolSnapshot,
     ToolDescriptor, ToolItemEvent,
@@ -46,7 +47,7 @@ pub(super) fn finish_turn(
     };
     assert!(
         exchange
-            .observe_event(&completed_event(address, outcome, at), at)
+            .apply_event(&completed_event(address, outcome, at), at)
             .unwrap()
     );
 }
@@ -67,7 +68,7 @@ fn completed_response(
         at,
         pending.iter().map(|id| (*id).to_owned()).collect(),
     )?;
-    exchange.observe_event(&test_support::message_completed(address, id, text), at)?;
+    exchange.apply_event(&test_support::message_completed(address, id, text), at)?;
     Ok(())
 }
 
@@ -213,7 +214,7 @@ fn running_turn(
         &address,
         forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms)),
     );
-    assert!(exchange.observe_event(&started, now_ms).unwrap());
+    assert!(exchange.apply_event(&started, now_ms).unwrap());
     address
 }
 
@@ -372,7 +373,7 @@ fn replaced_response_yields_to_the_first_streaming_text() -> forge_exchange::err
     exchange.resume(4)?;
     let replacement = running_turn(&mut exchange, "replacement", 4);
     assert!(exchange.response().is_none());
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &replacement,
             "answer",
@@ -488,7 +489,7 @@ fn dispatched_steer_precedes_output_that_arrived_before_acknowledgement() {
         Some(AgentMessageRole::Commentary),
         "Checking the next request",
     );
-    assert!(exchange.observe_event(&continuation_commentary, 5).unwrap());
+    assert!(exchange.apply_event(&continuation_commentary, 5).unwrap());
     let continuation_row = displayed(&exchange).last().unwrap().clone();
     let prompt = exchange
         .append_fallback_prompt(
@@ -513,7 +514,7 @@ fn dispatched_steer_precedes_output_that_arrived_before_acknowledgement() {
             )),
         },
     );
-    assert!(exchange.observe_event(&late, 7).unwrap());
+    assert!(exchange.apply_event(&late, 7).unwrap());
     assert_eq!(exchange.response().unwrap().1.text(), "Original response");
     let (turn, tool) = exchange.tools().next().expect("original tool");
     assert_eq!(turn.provider(), &original);
@@ -588,7 +589,7 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
         Some(AgentMessageRole::Commentary),
         "Reading files",
     );
-    assert!(exchange.observe_event(&before, 2).unwrap());
+    assert!(exchange.apply_event(&before, 2).unwrap());
     let prompt = acknowledge(&mut exchange, &address, &steer, 3);
     assert_eq!(
         prompt.consumption,
@@ -606,7 +607,7 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
             event: forge_provider_api::MessageItemEvent::Delta(" and tests".into()),
         },
     );
-    assert!(exchange.observe_event(&delta, 4).unwrap());
+    assert!(exchange.apply_event(&delta, 4).unwrap());
     assert_eq!(
         exchange.turn[0].messages()[0].text(),
         "Reading files and tests"
@@ -627,7 +628,7 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
         Some(AgentMessageRole::Response),
         "Short form",
     );
-    assert!(exchange.observe_event(&after, 6).unwrap());
+    assert!(exchange.apply_event(&after, 6).unwrap());
     let order = displayed(&exchange);
     let row = order.iter().position(|id| *id == prompt.id).unwrap();
     let response = order
@@ -646,7 +647,7 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
             event: forge_provider_api::MessageItemEvent::Delta(" answer".into()),
         },
     );
-    assert!(exchange.observe_event(&streaming, 8).unwrap());
+    assert!(exchange.apply_event(&streaming, 8).unwrap());
     assert_eq!(exchange.turn[0].messages()[2].text(), "Short form answer");
     assert_eq!(
         acknowledge(&mut exchange, &address, &steer, 9).id,
@@ -666,7 +667,7 @@ fn tools_after_a_steering_message_are_owned_after_it() {
         Some(AgentMessageRole::Commentary),
         "Reading files",
     );
-    assert!(exchange.observe_event(&before, 2).unwrap());
+    assert!(exchange.apply_event(&before, 2).unwrap());
     let start = |name: &str| {
         ItemStart::CommandExecution(ToolDescriptor {
             name: name.into(),
@@ -722,11 +723,11 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> forge_exchange::err
         },
     );
     let before = exchange.clone();
-    assert!(exchange.observe_event(&output, 2).is_err());
+    assert!(exchange.apply_event(&output, 2).is_err());
     assert_eq!(exchange, before);
-    assert!(exchange.observe_event(&start, 3)?);
-    assert!(!exchange.observe_event(&start, 4)?);
-    assert!(exchange.observe_event(&output, 5)?);
+    assert!(exchange.apply_event(&start, 3)?);
+    assert!(!exchange.apply_event(&start, 4)?);
+    assert!(exchange.apply_event(&output, 5)?);
     assert_eq!(exchange.tool_counter.total, 1);
     assert_eq!(exchange.tools().count(), 1);
     Ok(())
@@ -754,8 +755,8 @@ fn repeated_tool_lifecycle_events_preserve_one_call() -> forge_exchange::error::
         ItemEvent::Completed(FinishedItem::CommandExecution(finished)),
     ] {
         let event = item_event(&turn, "survey", event);
-        assert!(exchange.observe_event(&event, 8)?);
-        assert!(!exchange.observe_event(&event, 9)?);
+        assert!(exchange.apply_event(&event, 8)?);
+        assert!(!exchange.apply_event(&event, 9)?);
     }
     let call = forge_exchange::turn::ToolAddress {
         turn,
@@ -783,13 +784,13 @@ fn conflicting_tool_result_preserves_tool_outcome_and_output() -> forge_exchange
         }))
     };
     let event = |event| item_event(&turn, "survey", event);
-    exchange.observe_event(
+    exchange.apply_event(
         &event(ItemEvent::Started(ItemStart::CommandExecution(descriptor()))),
         2,
     )?;
-    exchange.observe_event(&event(finished("rye")), 3)?;
+    exchange.apply_event(&event(finished("rye")), 3)?;
     let before = exchange.clone();
-    assert!(exchange.observe_event(&event(finished("wheat")), 4).is_err());
+    assert!(exchange.apply_event(&event(finished("wheat")), 4).is_err());
     assert_eq!(exchange, before);
     Ok(())
 }
@@ -803,7 +804,7 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload()
     let (mut exchange, address) = started("first");
     let tool_event = |id, event| item_event(&address, id, ItemEvent::Tool { event });
     for (id, title) in [("earlier", "Earlier"), ("later", "Later")] {
-        exchange.observe_event(
+        exchange.apply_event(
             &item_event(
                 &address,
                 id,
@@ -816,12 +817,12 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload()
         )?;
     }
     assert_eq!(exchange.running_tool_label().as_deref(), Some("Later (+1)"));
-    exchange.observe_event(&tool_event("later", ToolItemEvent::ExecutionStarted), 3)?;
-    exchange.observe_event(&tool_event("earlier", ToolItemEvent::ExecutionStarted), 3)?;
+    exchange.apply_event(&tool_event("later", ToolItemEvent::ExecutionStarted), 3)?;
+    exchange.apply_event(&tool_event("earlier", ToolItemEvent::ExecutionStarted), 3)?;
     assert_eq!(exchange.running_tool_label().as_deref(), Some("Later (+1)"));
 
-    exchange.observe_event(&tool_event("earlier", ToolItemEvent::Backgrounded), 4)?;
-    exchange.observe_event(
+    exchange.apply_event(&tool_event("earlier", ToolItemEvent::Backgrounded), 4)?;
+    exchange.apply_event(
         &completed_event(
             &address,
             TurnOutcome::Completed {
@@ -834,7 +835,7 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload()
     assert_eq!(exchange.running_tool_label().as_deref(), Some("Earlier"));
     let mut restored: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(restored.running_tool_label().as_deref(), Some("Earlier"));
-    restored.observe_event(
+    restored.apply_event(
         &item_event(
             &address,
             "earlier",
@@ -866,12 +867,12 @@ fn finished_compaction_updates_the_original_row_once() -> forge_exchange::error:
         completed_at_ms: None,
         result: Default::default(),
     };
-    let position = source.observe_compaction(compaction.clone(), 2);
+    let position = source.record_compaction(compaction.clone(), 2);
     assert_eq!(
         timeline.update_compaction(&source.node_list[position]),
         Some((position, true))
     );
-    let position = source.observe_compaction(
+    let position = source.record_compaction(
         forge_provider_api::Compaction {
             state: forge_provider_api::CompactionState::Completed,
             completed_at_ms: Some(3),
@@ -906,7 +907,7 @@ fn finished_compaction_updates_the_original_row_once() -> forge_exchange::error:
 #[test]
 fn unacknowledged_echo_preserves_order_after_reload() -> forge_exchange::error::Result<()> {
     let (mut exchange, address) = started("first");
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "answer",
@@ -915,7 +916,7 @@ fn unacknowledged_echo_preserves_order_after_reload() -> forge_exchange::error::
         ),
         2,
     )?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message_completed(&address, "answer", "First answer"),
         3,
     )?;
@@ -951,9 +952,9 @@ fn early_echo_anchors_acknowledgement_before_later_output() {
         Some(AgentMessageRole::Response),
         "Short form",
     );
-    assert!(exchange.observe_event(&after, 3).unwrap());
+    assert!(exchange.apply_event(&after, 3).unwrap());
     let completed = test_support::message_completed(&address, "after", "Short form");
-    assert!(exchange.observe_event(&completed, 3).unwrap());
+    assert!(exchange.apply_event(&completed, 3).unwrap());
     finish_turn(&mut exchange, &address, 4);
     assert!(
         displayed(&exchange)
@@ -992,36 +993,70 @@ fn early_echo_anchors_acknowledgement_before_later_output() {
 }
 
 #[test]
-fn rejected_question_feedback_restores_the_input_tail() -> forge_exchange::error::Result<()> {
+fn question_answers_close_the_wait_and_update_the_transcript() -> forge_exchange::error::Result<()> {
+    let (exchange, questions) = exchange_with_answered_question()?;
+    let previous = exchange.clone();
+    let answered = exchange.with_question_answers(questions, 2)?;
+    assert_eq!(exchange, previous);
+    assert!(!answered.awaiting_input());
+    assert!(answered.elicitation().is_none());
+    assert_eq!(answered.check_setup, Some(checks::CheckSetupState::Reviewed));
+
+    let feedback = "Planning feedback:\n- Drying rack: North wall";
+    assert!(answered.node_list.iter().any(|node| matches!(
+        node,
+        ExchangeNode::QuestionPresented { question, answer, .. }
+            if question.id == "ink-room" && answer.as_deref() == Some(feedback)
+    )));
+    let input = answered.input_nodes().next().expect("answer input");
+    let target = input.question.as_ref().expect("answer target");
+    assert_eq!(input.intent, InputIntent::Answer);
+    assert_eq!(input.text, feedback);
+    assert_eq!(target.set_id, "ink-room");
+    assert_eq!(
+        target.answer,
+        previous.elicitation().expect("saved questions").answer
+    );
+    Ok(())
+}
+
+#[test]
+fn question_answers_do_not_change_a_finalizing_exchange() -> forge_exchange::error::Result<()> {
+    let (mut exchange, questions) = exchange_with_answered_question()?;
+    exchange.begin_finalization(ExchangeOutcome::Complete, 2)?;
+    let previous = exchange.clone();
+    let error = exchange.with_question_answers(questions, 3).unwrap_err();
+    assert!(error.to_string().contains("state=Finalizing"));
+    assert_eq!(exchange, previous);
+    Ok(())
+}
+
+fn exchange_with_answered_question() -> forge_exchange::error::Result<(Exchange, PlanElicitation)> {
     let mut exchange = interaction();
     exchange.resume(1)?;
-    let question = QuestionInput {
-        set_id: "review".into(),
-        question_id: None,
-        answer: Vec::new(),
-    };
-    let prompt = format!("{}:input:1", exchange.id);
-    let previous = exchange.clone();
-    let error = exchange
-        .commit_question_feedback("feedback".into(), question.clone(), 2, |staged| {
-            assert!(staged.has_input_node(&prompt));
-            Err::<(), _>(forge_exchange::ExchangeError::Rejected(
-                "feedback rejected".into(),
-            ))
-        })
-        .unwrap_err();
-    assert_eq!(error.to_string(), "feedback rejected");
-    assert_eq!(exchange, previous);
-    assert!(!exchange.has_input_node(&prompt));
-    assert_eq!(exchange.input_nodes().count(), 0);
-
-    exchange.commit_question_feedback("feedback".into(), question, 2, |staged| {
-        assert_eq!(staged.input_nodes().count(), 1);
-        assert!(staged.has_input_node(&prompt));
-        Ok::<_, forge_exchange::ExchangeError>(())
-    })?;
-    assert!(exchange.has_input_node(&prompt));
-    Ok(())
+    exchange.check_setup = Some(checks::CheckSetupState::Discovery);
+    let mut questions = PlanElicitation::new(PlanQuestionSet {
+        id: "ink-room".into(),
+        questions: vec![PlanQuestion {
+            id: "rack".into(),
+            header: "Drying rack".into(),
+            question: "Where should the rack go?".into(),
+            options: Vec::new(),
+            allow_freeform: true,
+        }],
+    });
+    exchange.append_content_node(ExchangeNode::question_row(
+        "rack",
+        questions.question_set.clone(),
+        None,
+    ));
+    questions.answer(
+        "rack",
+        PlanQuestionResponse::Other { text: "North wall".into() },
+    )?;
+    exchange.set_elicitation(Some(questions.clone()));
+    exchange.set_awaiting_input(true);
+    Ok((exchange, questions))
 }
 
 #[test]
@@ -1030,7 +1065,7 @@ fn stop_preserves_completed_messages_and_restores_streaming_on_rejection()
     use forge_exchange::turn::{MessageState, TurnOutcome, TurnState};
 
     let (mut exchange, address) = started("first");
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "complete",
@@ -1039,11 +1074,11 @@ fn stop_preserves_completed_messages_and_restores_streaming_on_rejection()
         ),
         2,
     )?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message_completed(&address, "complete", "Complete answer"),
         3,
     )?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(&address, "streaming", None, "Draft"),
         4,
     )?;
@@ -1074,7 +1109,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure()
 -> forge_exchange::error::Result<()> {
     let running = || -> forge_exchange::error::Result<Exchange> {
         let (mut exchange, address) = started("first");
-        exchange.observe_event(
+        exchange.apply_event(
             &item_event(
                 &address,
                 "command",
@@ -1082,7 +1117,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure()
             ),
             2,
         )?;
-        exchange.observe_event(
+        exchange.apply_event(
             &item_event(
                 &address,
                 "command",
@@ -1092,7 +1127,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure()
             ),
             3,
         )?;
-        exchange.observe_event(
+        exchange.apply_event(
             &test_support::message(&address, "prose", None, "Pending answer"),
             4,
         )?;
@@ -1143,7 +1178,7 @@ fn covered_input_without_echo_waits_until_settlement() {
         let (mut exchange, address) = started("first");
         let prompt = acknowledge(&mut exchange, &address, &submission("steer"), 2);
         let completed = completed_event(&address, outcome, 3);
-        assert!(exchange.observe_event(&completed, 3).unwrap());
+        assert!(exchange.apply_event(&completed, 3).unwrap());
         assert!(matches!(
             consumption(&exchange, &prompt.id),
             InputConsumption::AwaitingConsumption { .. }
@@ -1190,7 +1225,7 @@ fn foreign_evidence_cannot_consume_input() {
     ));
     // A later invocation of the same exchange cannot consume the first invocation's input.
     let completed = completed_event(&first, forge_exchange::turn::TurnOutcome::Interrupted, 4);
-    assert!(exchange.observe_event(&completed, 4).unwrap());
+    assert!(exchange.apply_event(&completed, 4).unwrap());
     let second = running_turn(&mut exchange, "second", 5);
     let report = observe(&mut exchange, &echo(&second, "echo", &steer), 6);
     assert!(consumed_input(report).is_none());
@@ -1221,11 +1256,11 @@ fn instruction_read_reports_its_source_position_and_ignores_duplicates()
         exchange.source_node(source_position),
         Some(ExchangeNode::InstructionRead { .. })
     ));
-    assert!(!exchange.observe_event(&event, 6)?);
+    assert!(!exchange.apply_event(&event, 6)?);
     assert_eq!(exchange.source_node_count(), source_position + 1);
     finish_turn(&mut exchange, &address, 7);
     let completed_rows = exchange.source_node_count();
-    assert!(exchange.observe_event(&event, 8).is_err());
+    assert!(exchange.apply_event(&event, 8).is_err());
     assert_eq!(exchange.source_node_count(), completed_rows);
     Ok(())
 }
@@ -1248,9 +1283,9 @@ fn completed_turn_accepts_its_first_model_confirmation() -> forge_exchange::erro
             }),
         ))
     };
-    assert!(exchange.observe_event(&confirmation("garden", 3)?, 3)?);
-    assert!(!exchange.observe_event(&confirmation("garden", 4)?, 4)?);
-    assert!(exchange.observe_event(&confirmation("orchard", 5)?, 5).is_err());
+    assert!(exchange.apply_event(&confirmation("garden", 3)?, 3)?);
+    assert!(!exchange.apply_event(&confirmation("garden", 4)?, 4)?);
+    assert!(exchange.apply_event(&confirmation("orchard", 5)?, 5).is_err());
     let retained = exchange
         .turn_by_address(&address)
         .unwrap()
@@ -1271,8 +1306,8 @@ fn repeated_turn_diagnostic_is_recorded_once() -> forge_exchange::error::Result<
         &address,
         TurnEvent::Error { error, message: None },
     );
-    assert!(exchange.observe_event(&diagnostic, 2)?);
-    assert!(!exchange.observe_event(&diagnostic, 3)?);
+    assert!(exchange.apply_event(&diagnostic, 2)?);
+    assert!(!exchange.apply_event(&diagnostic, 3)?);
     assert_eq!(exchange.turn_by_address(&address).unwrap().errors(), &[error]);
     Ok(())
 }
@@ -1293,15 +1328,15 @@ fn interaction_appends_to_commentary_only_while_its_turn_is_running()
             detail: Some("Check the rye seed count".into()),
         }),
     };
-    let scope = address.scope.clone().into();
+    let event = NativeEvent { scope: address.scope.clone().into(), event };
     let position = exchange.source_node_count();
-    assert!(exchange.observe_provider_event(&scope, &event, 2)?);
+    assert!(exchange.apply_event(&event, 2)?);
     assert!(matches!(
         exchange.source_node(position),
         Some(ExchangeNode::AgentInteraction { turn_id, .. }) if turn_id == exchange.turn[0].id()
     ));
     finish_turn(&mut exchange, &address, 3);
-    assert!(!exchange.observe_provider_event(&scope, &event, 4)?);
+    assert!(!exchange.apply_event(&event, 4)?);
     Ok(())
 }
 
@@ -1311,7 +1346,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order()
     let (mut exchange, address) = started("first");
     let pending = submission("pending");
     let prompt = acknowledge(&mut exchange, &address, &pending, 2);
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(&address, "later", None, "Later content"),
         3,
     )?;
@@ -1396,7 +1431,7 @@ fn closed_consumption_settles_late_acknowledgement() {
 fn echo_and_empty_reasoning_leave_a_continuation_output_free() {
     let continuation = |name: &str| {
         let mut exchange = interaction();
-        exchange.opening = forge_exchange::ExchangeOpening::TaskContinuation {
+        exchange.opening = forge_exchange::ExchangeOpening::TaskFollowUp {
             reason: "The active task requires another turn".into(),
         };
         exchange.resume(1).unwrap();
@@ -1405,7 +1440,7 @@ fn echo_and_empty_reasoning_leave_a_continuation_output_free() {
         (exchange, address)
     };
     let (mut echoed, address) = continuation("echoed");
-    assert!(echoed.is_output_free_continuation());
+    assert!(echoed.is_empty_task_follow_up());
     observe(
         &mut echoed,
         &forge_exchange::turn::test_support::reasoning(
@@ -1416,7 +1451,7 @@ fn echo_and_empty_reasoning_leave_a_continuation_output_free() {
         ),
         3,
     );
-    assert!(echoed.is_output_free_continuation());
+    assert!(echoed.is_empty_task_follow_up());
     let (mut reasoned, address) = continuation("reasoned");
     observe(
         &mut reasoned,
@@ -1428,7 +1463,7 @@ fn echo_and_empty_reasoning_leave_a_continuation_output_free() {
         ),
         3,
     );
-    assert!(!reasoned.is_output_free_continuation());
+    assert!(!reasoned.is_empty_task_follow_up());
 }
 
 /// Report one native user item the way Codex does: the start carries no text and the
@@ -1461,14 +1496,14 @@ fn streamed_native_input(
     }
 }
 
-/// Harness-authored input that a provider echoes without a submission, such as the
-/// continuation that delivers child results to a running parent, is never a transcript row,
+/// Harness-authored input that a provider echoes without a submission, such as a
+/// message carrying child results to a running parent, is never a transcript row,
 /// even when the provider reports its text only after the item starts. Native input that
 /// Harness did not author keeps its row.
 #[test]
 fn harness_authored_input_echoed_after_its_start_draws_no_row() {
     let (mut exchange, address) = started("first");
-    let continuation = forge_provider_api::forge::TurnInput::child_continuation(vec![
+    let child_input = forge_provider_api::forge::TurnInput::from_child_results(vec![
         forge_provider_api::forge::AgentResult {
             agent: "/root/code-explorer-1".into(),
             task_id: "task".into(),
@@ -1482,7 +1517,7 @@ fn harness_authored_input_echoed_after_its_start_draws_no_row() {
         &mut exchange,
         &address,
         "continuation",
-        &forge_provider_api::forge::input_block(&continuation),
+        &forge_provider_api::forge::input_block(&child_input),
     );
     assert_eq!(displayed(&exchange), Vec::<String>::new());
     streamed_native_input(

@@ -188,7 +188,7 @@ impl AcpCliLaunch {
         let result = tokio::select! {
             biased;
             interruption = context.interrupted() => Err(interruption.failure(
-                operation, ProviderPhase::Observation, FailureDisposition::Unchanged,
+                operation, ProviderPhase::ReadingResult, FailureDisposition::Unchanged,
             )),
             _ = binding_closed => Err(binding_closed_failure().into()),
             _ = resources.closing.cancelled() => Err(binding_closed_failure().into()),

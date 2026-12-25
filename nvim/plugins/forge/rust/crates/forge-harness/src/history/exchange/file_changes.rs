@@ -1,12 +1,9 @@
 use super::super::checkpoint::EditsSummary;
 use super::ExchangeKey;
 use crate::error::{Context, Result, ensure};
-use crate::{
-    history::objects::ObjectStore,
-    session::provider::ThreadScope,
-    session::tools::lsp::HostFileChange,
-    session::{Exchange, HistoryDisposition, HostFileChangeEdit},
-};
+use crate::history::objects::ObjectStore;
+use forge_thread_identity::ThreadScope;
+use forge_exchange::{Exchange, HistoryDisposition, HostFileChange, HostFileChangeEdit};
 use forge_exchange::change::ProviderDiffBuilder;
 use forge_history::{exchange::file_changes, exchange_summary};
 use rusqlite::Connection;

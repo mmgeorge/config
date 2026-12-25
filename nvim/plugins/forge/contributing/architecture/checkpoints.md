@@ -22,7 +22,7 @@ The timeline offers two accounts of an exchange. **Checkpoint** compares the com
 
 Harness forwards a structured child edit under the child turn that produced it. An LSP operation can also supply host-side evidence. A shell command may change the checkpoint without reporting a structured edit. Overlapping activity and a later disk read cannot supply a missing original version or establish authorship.
 
-A path alone cannot identify who wrote each part of a file. Undo compares the recorded endpoints and warns about discrepancies, including edits between exchanges. Only the checkpoint pair determines which paths it restores.
+A path alone cannot identify who wrote each part of a file. Undo compares each edit’s before and after content with the checkpoints and warns about discrepancies, including changes between exchanges. Only the checkpoint pair determines which paths it restores.
 
 ## Comparison
 

@@ -6,7 +6,7 @@
 //! names the aside, never as the user's own words, so another model's text cannot borrow the
 //! origin user's authority.
 
-use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
 use crate::error::Context;
 use crate::session::{AsideOrigin, SessionInfo};
 pub(super) use forge_tools::origin::{NAME, is_tool};
@@ -98,9 +98,9 @@ struct OriginMessage {
 
 /// Queue the message in the origin session's input.
 pub(in crate::session::tools) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let Some(scope) = runtime.context.aside.clone() else {
         return Err(super::ToolError::Rejected(
             forge_tools::toolsets::unavailable_reason(NAME),
@@ -120,7 +120,7 @@ pub(in crate::session::tools) async fn execute(
         scope.message(message),
         input.mode,
     ).await?;
-    ControlToolResult::structured(SendReceipt {
+    ToolOutput::structured(SendReceipt {
         delivered: true,
         origin_session_id: &scope.origin.session_id,
         input_id,

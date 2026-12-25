@@ -36,7 +36,7 @@ pub struct ReceivedMessage {
     pub value: Result<Value, serde_json::Error>,
 }
 
-/// Keep the socket reader alive independently of any RPC or foreground consumer.
+/// Keep the socket reader alive independently of any RPC or turn.
 pub struct CodexConnection {
     pub(crate) models: Arc<crate::transport::rpc::ModelCatalog>,
     pub(crate) runtime_id: Arc<()>,

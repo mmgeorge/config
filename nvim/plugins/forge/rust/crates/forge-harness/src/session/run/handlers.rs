@@ -1,4 +1,4 @@
-//! Apply each kind of driver wake in its own module.
+//! Handle commands, input, provider events and shutdown.
 
 mod checks;
 mod command;
@@ -6,4 +6,4 @@ mod input;
 mod restart;
 mod shutdown;
 mod stop;
-mod turn;
+mod exchange;

@@ -3,20 +3,20 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use forge_provider_api::{
     BindingId, InvocationScope, ProviderError, ProviderId,
-    control::{ProviderTools, ToolCall, ToolReply},
+    host_tools::{ProviderTools, ToolCall, ToolReply},
     error::{ProviderOperationError, ProviderErrorKind, ProviderOperation},
     permissions::{
         PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
         ProviderPermissions,
     },
     session::CallbackError,
-    turn_control::TurnControl,
+    turn_guard::TurnGuard,
 };
 use futures_util::FutureExt;
 use tokio::sync::Notify;
 
-use crate::session::tools::{ControlToolExecutor, ControlToolInvocation, ControlTurnContext};
-use crate::session::tools::control_endpoint::BindingControl;
+use crate::session::tools::{ToolExecutor, ToolInvocation, ToolContext};
+use crate::session::tools::mcp_endpoint::BindingTools;
 
 use super::{TurnUpdates, TurnReport, ThreadScope};
 
@@ -27,15 +27,15 @@ pub(crate) struct HostInvocation {
     binding: BindingId,
     scope: InvocationScope,
     pub(super) submission_scope: super::request::SubmissionScope,
-    executor: ControlToolExecutor,
-    child_executor: ControlToolExecutor,
+    executor: ToolExecutor,
+    child_executor: ToolExecutor,
     filesystem_authoring: bool,
     permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
     directories: Mutex<Option<super::approval::DirectoryPolicyGuard>>,
     tools: std::collections::HashSet<String>,
     checkpoint: Option<crate::session::checkpoints::ToolGate>,
     turn_updates: Arc<TurnUpdates>,
-    binding_control: Option<Arc<BindingControl>>,
+    binding_tools: Option<Arc<BindingTools>>,
     collection_published: std::sync::OnceLock<Result<(), CallbackError>>,
     events: super::HarnessEventSink,
     skills: Mutex<Option<super::approval::SkillPermissions>>,
@@ -50,7 +50,7 @@ pub(crate) struct HostInvocation {
 #[derive(Eq, Hash, PartialEq)]
 struct CallbackKey {
     actor: InvocationScope,
-    id: forge_provider_api::control::ToolCallId,
+    id: forge_provider_api::host_tools::ToolCallId,
 }
 
 /// Report a refusal without turning a cancelled tool into a failed native interrupt.
@@ -64,7 +64,7 @@ fn refused_before_execution(name: &str, error: crate::error::HarnessError) -> To
         );
         return cancelled_reply();
     }
-    ToolReply::failed(crate::session::tools::control_tool_failure_text(
+    ToolReply::failed(crate::session::tools::tool_failure_text(
         name,
         &crate::session::tools::ToolError::Operation(error.into()),
         None,
@@ -97,7 +97,7 @@ enum HostCallTransport {
 #[derive(Clone)]
 enum HostCallState {
     Running,
-    Published(HostCallReply),
+    WaitingForReply(HostCallReply),
     Complete(Result<ToolReply, ProviderError>),
 }
 
@@ -136,7 +136,7 @@ pub(crate) struct HostInvocationResources {
     pub(crate) provider_id: ProviderId,
     pub(crate) permissions: Arc<crate::session::approvals::provider::ProviderPermissionContext>,
     pub(crate) directories: Option<super::approval::DirectoryPolicyGuard>,
-    pub(crate) binding_control: Option<Arc<BindingControl>>,
+    pub(crate) binding_tools: Option<Arc<BindingTools>>,
     pub(crate) events: super::HarnessEventSink,
     pub(crate) skills: Option<super::approval::SkillPermissions>,
 }
@@ -147,7 +147,7 @@ struct InvocationState {
     native_input: NativeInputAdmission,
     pending: usize,
     failure: Option<CallbackError>,
-    foreground_settled: bool,
+    call_settled: bool,
 }
 
 /// Distinguish host-only preparation from an input request handed to the adapter.
@@ -177,8 +177,8 @@ impl HostInvocation {
         binding: BindingId,
         scope: InvocationScope,
         request: &super::ProviderRequest,
-        context: ControlTurnContext,
-        tools: &[forge_provider_api::control::ControlToolDefinition],
+        context: ToolContext,
+        tools: &[forge_provider_api::host_tools::ToolDefinition],
         resources: HostInvocationResources,
     ) -> Self {
         let HostInvocationResources {
@@ -186,7 +186,7 @@ impl HostInvocation {
             provider_id,
             permissions,
             directories,
-            binding_control,
+            binding_tools,
             events,
             skills,
         } = resources;
@@ -197,8 +197,8 @@ impl HostInvocation {
             .map(Mutex::new);
         let checkpoint = context.checkpoint.clone();
         // Keep access checks and the task's revocation fence, without handing a
-        // child a check lease, task controls or an endpoint for session changes.
-        let child = ControlTurnContext {
+        // child a check lease, task permissions or an endpoint for session changes.
+        let child = ToolContext {
             checkpoint: checkpoint.clone(),
             permission_policy: context.permission_policy.clone(),
             permission_required: context.permission_required,
@@ -209,11 +209,9 @@ impl HostInvocation {
             submission_cancelled: context.submission_cancelled.clone(),
             question_discussion: context.question_discussion,
             workspace_root: context.workspace_root.clone(),
-            repository_access: context.repository_access.clone(),
-            repository_process: context.repository_process.clone(),
             repository: context.repository.clone(),
             lsp: context.lsp.clone(),
-            ..ControlTurnContext::inactive(context.mode)
+            ..ToolContext::inactive(context.mode)
         };
         Self {
             provider_closed,
@@ -222,14 +220,14 @@ impl HostInvocation {
             scope,
             submission_scope: request.submission_scope(),
             filesystem_authoring: context.plan_authoring.is_some(),
-            executor: ControlToolExecutor::new(context),
-            child_executor: ControlToolExecutor::new(child),
+            executor: ToolExecutor::new(context),
+            child_executor: ToolExecutor::new(child),
             permissions,
             directories: Mutex::new(directories),
             tools: tools.iter().map(|tool| tool.name.to_owned()).collect(),
             checkpoint,
             turn_updates,
-            binding_control,
+            binding_tools,
             collection_published: std::sync::OnceLock::new(),
             events,
             skills: Mutex::new(skills),
@@ -268,8 +266,8 @@ impl HostInvocation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(control) = &self.binding_control {
-            control.unbind(self);
+        if let Some(tools) = &self.binding_tools {
+            tools.unbind(self);
         }
         self.skills
             .lock()
@@ -279,11 +277,11 @@ impl HostInvocation {
         native_input
     }
 
-    /// Keep settled invocations and their late background observers outside foreground cleanup.
-    pub(crate) fn foreground_pending(&self) -> bool {
+    /// Keep settled invocations and their late background work outside call cleanup.
+    pub(crate) fn call_pending(&self) -> bool {
         self.state
             .lock()
-            .map_or(true, |state| !state.foreground_settled)
+            .map_or(true, |state| !state.call_settled)
     }
 
     /// Commit the native-call boundary while this exact host invocation still permits admission.
@@ -301,8 +299,8 @@ impl HostInvocation {
             }
         }
         state.native_input = NativeInputAdmission::Requested;
-        if let Some(control) = &self.binding_control {
-            control.bind(&self.scope, self.clone());
+        if let Some(tools) = &self.binding_tools {
+            tools.bind(&self.scope, self.clone());
         }
         Ok(())
     }
@@ -348,7 +346,7 @@ impl HostInvocation {
         })
     }
 
-    /// Close callback admission and drain admitted work and publication after native execution.
+    /// Close callback admission and drain admitted work and reply after native execution.
     pub(crate) async fn collect(&self) -> Result<(), CallbackError> {
         {
             let mut state = self
@@ -359,8 +357,8 @@ impl HostInvocation {
                 state.admission = Admission::Finishing;
             }
         }
-        if let Some(control) = &self.binding_control {
-            control.unbind(self);
+        if let Some(tools) = &self.binding_tools {
+            tools.unbind(self);
         }
         // Native-only goal evidence needs a retained batch revision even without a tool call.
         let collection_result = self.collection_published.get_or_init(|| {
@@ -410,7 +408,7 @@ impl HostInvocation {
             }
             Err(_) => return Err(CallbackError::Uncertain),
         }
-        state.foreground_settled = true;
+        state.call_settled = true;
         Ok(())
     }
 }
@@ -436,7 +434,7 @@ impl HostInvocation {
     /// Retain the reply future so a repeated callback shares the same commit.
     fn commit_reply(
         &self,
-        call_id: forge_provider_api::control::ToolCallId,
+        call_id: forge_provider_api::host_tools::ToolCallId,
         batch: super::TurnUpdate,
         mut message: ToolReply,
     ) -> HostCallReply {
@@ -444,7 +442,7 @@ impl HostInvocation {
         let scope = self.scope.clone();
         async move {
             let report = batch.report();
-            if report.plan_submit.is_some() || report.goal_control.is_some() {
+            if report.plan_submit.is_some() || report.goal_request.is_some() {
                 let sender = commit.ok_or_else(|| {
                     ProviderError::from(ProviderOperationError::new(
                         ProviderOperation::TurnStart,
@@ -476,14 +474,14 @@ impl HostInvocation {
     /// Run a tool once and wait for the session to record its result when required.
     async fn execute_call(
         &self,
-        call_id: forge_provider_api::control::ToolCallId,
+        call_id: forge_provider_api::host_tools::ToolCallId,
         record: &HostCall,
         admitted: &mut CallbackPermit<'_>,
         child: Option<&forge_provider_api::TurnAddress>,
     ) -> Result<ToolReply, ProviderError> {
-        let mut invocation = ControlToolInvocation::from(record.call.clone());
+        let mut invocation = ToolInvocation::from(record.call.clone());
         if let Some(child) = child {
-            invocation.child = Some(crate::session::tools::ChildPublication {
+            invocation.child = Some(crate::session::tools::ChildToolTarget {
                 address: child.clone(),
                 binding: self.binding.clone(),
                 sink: self
@@ -513,7 +511,7 @@ impl HostInvocation {
         let mut report = TurnReport::default();
         let message = match outcome.result {
             Ok(result) => ToolReply::succeeded(result.into_message(&mut report)),
-            Err(error) => ToolReply::failed(crate::session::tools::control_tool_failure_text(
+            Err(error) => ToolReply::failed(crate::session::tools::tool_failure_text(
                 &record.call.name,
                 &error,
                 outcome.rejected_plan.as_ref(),
@@ -521,12 +519,12 @@ impl HostInvocation {
             )),
         };
         let batch = self.turn_updates.record_for_commit(report)?;
-        let publication = self.commit_reply(call_id, batch, message);
+        let reply = self.commit_reply(call_id, batch, message);
         *record.state.lock().map_err(|_| rejected())? =
-            HostCallState::Published(publication.clone());
+            HostCallState::WaitingForReply(reply.clone());
         record.changed.notify_waiters();
         admitted.resolved = true;
-        publication.await
+        reply.await
     }
 }
 
@@ -651,7 +649,7 @@ impl HostInvocation {
         };
         match retained {
             Some(HostCallState::Complete(result)) => return result,
-            Some(HostCallState::Published(publication)) => return publication.await,
+            Some(HostCallState::WaitingForReply(reply)) => return reply.await,
             Some(HostCallState::Running) | None => {}
         }
         let mut admitted = match self.admit(scope) {
@@ -746,8 +744,8 @@ impl HostInvocation {
             let state = record.state.lock().map_err(|_| rejected())?.clone();
             match state {
                 HostCallState::Running => changed.await,
-                HostCallState::Published(publication) => {
-                    let result = publication.await;
+                HostCallState::WaitingForReply(reply) => {
+                    let result = reply.await;
                     *record.state.lock().map_err(|_| rejected())? =
                         HostCallState::Complete(result.clone());
                     record.changed.notify_waiters();
@@ -798,7 +796,7 @@ impl HostInvocation {
 }
 
 #[async_trait]
-impl TurnControl for HostInvocation {
+impl TurnGuard for HostInvocation {
     async fn before_send(&self, scope: &InvocationScope) -> Result<(), ProviderError> {
         let mut admitted = self.admit(scope)?;
         admitted.resolved = true;

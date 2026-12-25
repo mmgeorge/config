@@ -156,7 +156,7 @@ pub(super) enum NativeInterrupt {
     NotActive,
 }
 
-/// Interrupt the native foreground and descendants while retaining independent terminal identities.
+/// Interrupt the native turn and its descendants while retaining independent terminal identities.
 pub(super) async fn interrupt_native(
     session: &CodexBinding,
     thread_id: &str,

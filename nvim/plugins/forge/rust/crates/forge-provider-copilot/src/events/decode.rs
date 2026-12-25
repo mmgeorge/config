@@ -55,7 +55,7 @@ pub fn decode_compaction(
                 forge_provider_api::ProviderErrorKind::Unknown,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
         );
@@ -103,7 +103,7 @@ pub fn decode_compaction(
             update.result.summary_content = previous.result.summary_content.clone();
         }
         let mut retained = previous.clone();
-        retained.observe(update, now);
+        retained.merge_update(update, now);
         Ok(retained)
     } else {
         Ok(update)

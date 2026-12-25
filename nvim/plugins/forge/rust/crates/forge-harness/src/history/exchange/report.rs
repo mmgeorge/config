@@ -1,7 +1,7 @@
 use super::ExchangeKey;
 use crate::error::{Context, Result};
-use crate::session::ExchangeNode;
-use crate::session::planning::implementation_report::{ImplementationReport, ReportStore};
+use crate::plan::implementation_report::{ImplementationReport, ReportStore};
+use forge_exchange::node::ExchangeNode;
 pub(in crate::history) use forge_history::exchange::report::{record, visible};
 
 impl crate::history::HistoryStore {

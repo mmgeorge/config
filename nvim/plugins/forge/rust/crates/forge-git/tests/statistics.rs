@@ -44,9 +44,10 @@ async fn counts_only_changed_sides_and_reuses_them_without_reading_sources() {
     let root = directory.path();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    let (observation, timing) = repository.observe_with_timing(&store).await.unwrap();
+    let snapshot = repository.status_with_counts(&store).await.unwrap();
+    let timing = &snapshot.timing;
     let find = |name: &str| {
-        observation
+        snapshot
             .path
             .iter()
             .find(|path| path.change.path.raw() == name.as_bytes())
@@ -85,7 +86,7 @@ async fn counts_only_changed_sides_and_reuses_them_without_reading_sources() {
     );
     assert_eq!(timing.line_stats_detail.unchanged_side_pairs, 0);
     assert_eq!(timing.line_stats_detail.source_reads, 12);
-    let (_, repeated) = repository.observe_with_timing(&store).await.unwrap();
+    let repeated = repository.status_with_counts(&store).await.unwrap().timing;
     assert_eq!(repeated.line_stats_detail.compared_pairs, 0);
     assert_eq!(repeated.line_stats_detail.fast_count_pairs, 0);
     assert_eq!(repeated.line_stats_detail.cache_hits, 7);
@@ -102,8 +103,8 @@ async fn display_reuses_the_worktree_analysis_until_the_source_changes() {
     std::fs::write(root.join("both"), "original\nstaged\nworktree\n").unwrap();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    let observation = repository.observe_with_timing(&store).await.unwrap().0;
-    let both = observation
+    let snapshot = repository.status_with_counts(&store).await.unwrap();
+    let both = snapshot
         .path
         .iter()
         .find(|path| path.change.path.raw() == b"both")
@@ -130,9 +131,9 @@ async fn recreation_and_repository_invalidation_retire_prepared_analysis() {
     let root = directory.path();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    let (observation, _) = repository.observe_with_timing(&store).await.unwrap();
+    let snapshot = repository.status_with_counts(&store).await.unwrap();
     let find = |name: &str| {
-        observation
+        snapshot
             .path
             .iter()
             .find(|path| path.change.path.raw() == name.as_bytes())
@@ -171,7 +172,7 @@ async fn lfs_attributes_skip_cached_counts_and_all_source_reads() {
     std::fs::write(root.join("untracked"), b"\0binary asset").unwrap();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_owned()).await.unwrap().unwrap();
-    let (_, before) = repository.observe_with_timing(&store).await.unwrap();
+    let before = repository.status_with_counts(&store).await.unwrap().timing;
     assert!(before.line_stats_detail.source_reads > 0);
 
     std::fs::create_dir_all(root.join(".git/info")).unwrap();
@@ -180,7 +181,8 @@ async fn lfs_attributes_skip_cached_counts_and_all_source_reads() {
         "both filter=lfs -text\nuntracked filter=lfs -text\n",
     )
     .unwrap();
-    let (snapshot, timing) = repository.observe_with_timing(&store).await.unwrap();
+    let snapshot = repository.status_with_counts(&store).await.unwrap();
+    let timing = &snapshot.timing;
     assert_eq!(snapshot.path.len(), 2);
     assert_eq!(timing.line_stats_detail.source_reads, 0);
     assert_eq!(timing.line_stats_detail.skipped_pairs, 3);
@@ -199,8 +201,8 @@ async fn retained_worktree_analysis_rejects_changed_configuration_attributes_and
         std::fs::write(root.join("unstaged"), "original\nnew\n").unwrap();
         let store = RepositoryStore::default();
         let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-        let observation = repository.observe(&store).await.unwrap();
-        let prepared = observation.path[0].analysis[0].as_ref().unwrap();
+        let snapshot = repository.status_with_counts(&store).await.unwrap();
+        let prepared = snapshot.path[0].analysis[0].as_ref().unwrap();
         assert!(prepared.load(&repository, &store).await.unwrap().is_some());
         match change {
             "configuration" => {

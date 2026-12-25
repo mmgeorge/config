@@ -43,7 +43,7 @@ pub struct ComparisonRequest {
 }
 
 #[derive(Debug)]
-pub struct ComparisonObservation {
+pub struct ComparisonSnapshot {
     pub commit: gix::ObjectId,
     /// Full symbolic ref, or commit ID for a detached worktree.
     pub checkout: Option<String>,
@@ -66,12 +66,12 @@ pub fn checkout_identity(repository: &gix::Repository) -> Result<String> {
 }
 
 /// Compare the immutable snapshots of one stash layer without reading the live checkout.
-pub async fn observe_stash(
+pub async fn compare_stash(
     store: &RepositoryStore,
     repository: Arc<RepositoryState>,
     target: StashTarget,
     side: StashSide,
-) -> Result<ComparisonObservation> {
+) -> Result<ComparisonSnapshot> {
     let worker = Arc::clone(&repository);
     let analysis = Arc::clone(&store.analysis);
     let generation = repository.generation();
@@ -87,7 +87,7 @@ pub async fn observe_stash(
                     StashSide::Unstaged => (Some(source.index), source.worktree),
                     StashSide::Untracked => {
                         let Some(untracked) = source.untracked else {
-                            return Ok(ComparisonObservation {
+                            return Ok(ComparisonSnapshot {
                                 checkout: None,
                                 commit: source.worktree,
                                 worktree: false,
@@ -151,7 +151,7 @@ pub async fn observe_stash(
                         prepared.generation = Some(generation);
                     }
                 }
-                Ok(ComparisonObservation {
+                Ok(ComparisonSnapshot {
                     checkout: None,
                     commit: after,
                     worktree: false,
@@ -163,11 +163,11 @@ pub async fn observe_stash(
         .value)
 }
 
-pub async fn observe(
+pub async fn compare(
     store: &RepositoryStore,
     repository: Arc<RepositoryState>,
     request: ComparisonRequest,
-) -> Result<RepositoryRead<ComparisonObservation>> {
+) -> Result<RepositoryRead<ComparisonSnapshot>> {
     ensure!(
         !request.reference.is_empty() && !request.reference.chars().any(char::is_control),
         "invalid comparison reference"
@@ -368,7 +368,7 @@ pub async fn observe(
                     "checkout changed during comparison enumeration"
                 );
             }
-            Ok(ComparisonObservation {
+            Ok(ComparisonSnapshot {
                 checkout,
                 commit,
                 worktree: request.worktree,

@@ -340,7 +340,7 @@ impl StatusService {
         )
         .await?;
         let mut path = Vec::new();
-        let mut observation = Vec::new();
+        let mut snapshot = Vec::new();
         for (id, selected) in selected {
             let file = version
                 .file
@@ -399,13 +399,13 @@ impl StatusService {
                 side,
                 lines,
             });
-            observation.push(file.path_snapshot.clone());
+            snapshot.push(file.path_snapshot.clone());
         }
-        Ok((path, head, observation))
+        Ok((path, head, snapshot))
     }
 
     /// Adopt a confirmed discard only while its base document, HEAD, and repository
-    /// generation still match. Otherwise the editor requests a fresh observation.
+    /// generation still match. Otherwise the editor requests a fresh snapshot.
     pub async fn discard_settlement(
         &self,
         id: &DocumentId,
@@ -1096,7 +1096,7 @@ impl StatusService {
                 .flat_map(|file| [file.old_syntax.clone(), file.new_syntax.clone()])
                 .flatten()
                 .collect();
-            let mut observation: HashMap<_, _> = previous_ids
+            let mut snapshot: HashMap<_, _> = previous_ids
                 .iter()
                 .map(|id| &document.file[id])
                 .map(|file| (file.record.path.clone(), capture_path(file)))
@@ -1149,10 +1149,10 @@ impl StatusService {
                             source_statistics.insert((path.clone(), section), statistics);
                         }
                     }
-                    observation.insert(path.clone(), path_snapshot);
+                    snapshot.insert(path.clone(), path_snapshot);
                 } else if let Some(confirmed) = mutations.index.confirmed.get(path) {
                     let mut confirmed = confirmed.clone();
-                    if let Some(previous) = observation.get(path) {
+                    if let Some(previous) = snapshot.get(path) {
                         if confirmed.change.staged_stats == LineStats::Unknown {
                             if let Some(file) = counted.get(path).filter(|file| {
                                 file.section == StatusSection::Staged && file.index_preview.is_some()
@@ -1176,9 +1176,9 @@ impl StatusService {
                             confirmed.change.unstaged_stats = previous.change.unstaged_stats;
                         }
                     }
-                    observation.insert(path.clone(), confirmed);
+                    snapshot.insert(path.clone(), confirmed);
                 } else {
-                    observation.remove(path);
+                    snapshot.remove(path);
                 }
             }
             for pending in &mutations.pending {
@@ -1199,7 +1199,7 @@ impl StatusService {
             let (section_edit, selected) = crate::reconcile::paths(
                 &mut document,
                 &previous_ids,
-                &observation.into_values().collect::<Vec<_>>(),
+                &snapshot.into_values().collect::<Vec<_>>(),
             )?;
             reconcile_us += reconcile_started.elapsed().as_micros();
             for id in &selected {
@@ -1670,8 +1670,8 @@ impl StatusService {
                         .into(),
                 );
                 if let Some(repository) = state.repository.clone() {
-                    match repository.observe_inventory(&self.store).await {
-                        Ok((observation, _)) => {
+                    match repository.status_paths(&self.store).await {
+                        Ok(snapshot) => {
                             let documents: Vec<_> = self
                                 .document
                                 .lock()
@@ -1690,10 +1690,10 @@ impl StatusService {
                                 }
                             }
                             affected.extend(
-                                observation.path.iter().map(|path| path.change.path.clone()),
+                                snapshot.path.iter().map(|path| path.change.path.clone()),
                             );
-                            state.head = Some(observation.head.clone());
-                            state.index.confirmed = observation
+                            state.head = Some(snapshot.head.clone());
+                            state.index.confirmed = snapshot
                                 .path
                                 .iter()
                                 .map(|path| (path.change.path.clone(), path.clone()))

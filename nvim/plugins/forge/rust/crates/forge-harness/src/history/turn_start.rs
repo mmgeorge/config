@@ -1,81 +1,63 @@
 //! Persist the selected input before handing a turn to the provider.
+
 use crate::error::Result;
-use crate::{
-    history::{PromptId, HistoryStore, writer::HistoryWriter},
-    session::provider::ProviderRequest,
-};
 use forge_history::exchange::start::{TurnInput, allocate_turn};
-use forge_provider_api::{ExchangeId, InvocationScope};
+use forge_provider_api::{ExchangeId, TurnId};
+#[cfg(test)]
+use forge_provider_api::InvocationScope;
 #[cfg(test)]
 use rusqlite::Connection;
 use rusqlite::TransactionBehavior;
+
+use super::{DeferredSteerRow, HistoryStore, writer::HistoryWriter};
 
 impl HistoryStore {
     /// Allocate the initial turn ID in an immediate transaction before starting native work.
     pub(crate) fn record_provider_turn(
         &mut self,
-        request: &ProviderRequest,
+        exchange_id: &ExchangeId,
         provider: &str,
-        exchange_id: ExchangeId,
-        prompt_id: Option<PromptId>,
+        reasoning_effort: Option<&str>,
         requested_at_ms: i64,
-    ) -> Result<InvocationScope> {
-        let thread_id = request.thread()?.thread_id();
-        let input_id = request.submission.as_ref()
-            .map(|submission| submission.record())
-            .transpose()?
-            .and_then(|record| record.input_message_id.clone());
-        let input = turn_input(request, prompt_id, input_id);
+        input: &TurnInput,
+    ) -> Result<TurnId> {
         let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let turn_id = allocate_turn(
-            &transaction,
-            &exchange_id,
-            provider,
-            (!request.effort.is_empty()).then_some(request.effort.as_str()),
-            requested_at_ms,
-            &input,
+            &transaction, exchange_id, provider, reasoning_effort, requested_at_ms, input,
         )?;
         transaction.commit()?;
-        Ok(InvocationScope { thread_id, exchange_id, turn_id })
+        Ok(turn_id)
     }
 
-    /// Record a continuation through the session writer without retaining the provider request.
-    pub(crate) fn record_provider_continuation(
+    /// Allocate a continuation's turn ID through the session writer.
+    pub(crate) fn record_provider_follow_up(
         root: &std::path::Path,
-        request: &ProviderRequest,
-        provider: String,
         exchange_id: ExchangeId,
-        input_id: Option<String>,
+        provider: String,
+        reasoning_effort: Option<String>,
         requested_at_ms: i64,
-    ) -> Result<InvocationScope> {
-        let thread_id = request.thread()?.thread_id();
-        let effort = (!request.effort.is_empty()).then(|| request.effort.clone());
-        let input = turn_input(request, None, input_id);
+        input: TurnInput,
+    ) -> Result<TurnId> {
         HistoryWriter::for_root(root)?
             .commit(move |transaction| {
-                let turn_id = allocate_turn(
-                    transaction,
-                    &exchange_id,
-                    &provider,
-                    effort.as_deref(),
-                    requested_at_ms,
-                    &input,
-                )?;
-                Ok(InvocationScope { thread_id, exchange_id, turn_id })
+                allocate_turn(
+                    transaction, &exchange_id, &provider, reasoning_effort.as_deref(),
+                    requested_at_ms, &input,
+                )
             })
             .map_err(crate::HarnessError::from)
     }
-}
 
-fn turn_input(
-    request: &ProviderRequest,
-    prompt_id: Option<PromptId>,
-    input_id: Option<String>,
-) -> TurnInput {
-    TurnInput {
-        prompt_id: prompt_id.or_else(|| request.input.prompt_id()),
-        input_id,
-        requested_service_tier: Some(request.service_tier),
+    /// Queue the new turn's steering and compaction evidence for settlement.
+    pub(crate) fn stage_started_turn(
+        &mut self,
+        exchange_id: &str,
+        started_at_ms: i64,
+        steers: impl IntoIterator<Item = DeferredSteerRow>,
+    ) {
+        let pending = self.pending_settlements.entry(exchange_id.to_owned()).or_default();
+        pending.steers.extend(steers);
+        pending.restarted_compaction_at = Some(started_at_ms);
     }
 }
 

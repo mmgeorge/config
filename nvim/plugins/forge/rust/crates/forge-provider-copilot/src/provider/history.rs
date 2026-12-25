@@ -37,7 +37,7 @@ impl CopilotProvider {
             result = proof => result,
             reason = context.interrupted() => Err(reason.failure(
                 OPERATION,
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Unchanged,
             )),
         }

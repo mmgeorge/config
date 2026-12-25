@@ -1,12 +1,12 @@
 mod submit;
 
-use super::error::{self, ToolContext};
+use super::error::{self, ToolErrorContext};
 use super::invocation::decode_arguments;
 use super::{
-    ControlToolInvocation, ControlToolResult, ControlToolRuntime, ControlTurnContext, ToolError,
+    ToolInvocation, ToolOutput, ToolRuntime, ToolContext, ToolError,
     ToolResult,
 };
-use crate::session::planning::PlanState;
+use crate::plan::PlanState;
 use crate::session::provider::PromptMode;
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
@@ -16,9 +16,9 @@ use forge_tools::plan::{CAPTURE, COMPLETE, Capture, STATUS, SUBMIT, Status};
 
 /// Dispatch an accepted plan call to its owning tool.
 pub(super) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     match invocation.request.name() {
         SUBMIT => submit::execute(runtime, invocation).await,
         COMPLETE => complete(runtime, invocation).await,
@@ -30,13 +30,13 @@ pub(super) async fn execute(
 
 /// Execute plan_complete within the current turn authority.
 async fn complete(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     require_running_execution(&runtime.context)?;
-    let execution = runtime
+    let plan_tools = runtime
         .context
-        .execution
+        .plan_tools
         .as_ref()
         .context("plan completion requires an active Implement task")?;
     let path = runtime
@@ -56,7 +56,7 @@ async fn complete(
     )
     .await?;
     let markdown = String::from_utf8(
-        crate::session::planning::review_source::read_source(&path)
+        crate::plan::review_source::read_source(&path)
             .with_context(|| format!("Write the required report at {}", path.display()))?,
     )
     .map_err(crate::error::HarnessError::from)
@@ -64,13 +64,13 @@ async fn complete(
     error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
     let scope = runtime
         .context
-        .question_invocation
+        .invocation
         .as_ref()
         .context("plan completion requires an authenticated invocation")?;
-    let response = execution
+    let response = plan_tools
         .send(
             scope,
-            crate::session::plan_execution::ExecutionOperation::Complete { markdown },
+            crate::session::plan_execution::PlanToolOperation::Complete { markdown },
         )
         .await?;
     runtime.terminal = true;
@@ -79,14 +79,14 @@ async fn complete(
         response.revision()
     );
     runtime.finished_plan = Some((invocation.request, message.clone()));
-    Ok(ControlToolResult::text(message))
+    Ok(ToolOutput::text(message))
 }
 
 /// Execute plan_status within the current turn authority.
 fn status(
-    runtime: &ControlToolRuntime,
-    invocation: &ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &ToolRuntime,
+    invocation: &ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let input: Status = decode_arguments(invocation)?;
     require_readable_plan(&runtime.context)?;
     let document = runtime
@@ -105,14 +105,14 @@ fn status(
         .plan_authoring
         .as_ref()
         .context("the task has no editable planning directory")?;
-    Ok(ControlToolResult::text(scope.status()?))
+    Ok(ToolOutput::text(scope.status()?))
 }
 
 /// Prepare the captured copy under the invocation's existing task and permission authority.
 async fn capture(
-    runtime: &mut ControlToolRuntime,
-    invocation: &ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: &ToolInvocation,
+) -> ToolResult<ToolOutput> {
     require_editable_plan(&runtime.context)?;
     let input: Capture = decode_arguments(invocation)?;
     let path = input.path.as_str();
@@ -151,7 +151,7 @@ async fn capture(
     } else {
         "planned deletion; the captured original was retained"
     };
-    Ok(ControlToolResult::text(format!(
+    Ok(ToolOutput::text(format!(
         "Proposal: {}\nRead-only original: {}\nState: {state}.",
         destination.display(),
         scope.baseline_path(path).display()
@@ -160,7 +160,7 @@ async fn capture(
 
 /// Authorize the files a planning tool reads or writes under the active invocation.
 async fn authorize(
-    runtime: &ControlToolRuntime,
+    runtime: &ToolRuntime,
     child: Option<&TurnAddress>,
     target_list: Vec<PermissionTarget>,
     reason: &str,
@@ -174,7 +174,7 @@ async fn authorize(
     };
     let invocation_scope = runtime
         .context
-        .question_invocation
+        .invocation
         .as_ref()
         .context("capture has no original invocation")?;
     let request = PermissionRequest {
@@ -201,7 +201,7 @@ async fn authorize(
     }
 }
 
-fn require_editable_plan(context: &ControlTurnContext) -> ToolResult<()> {
+fn require_editable_plan(context: &ToolContext) -> ToolResult<()> {
     if context.mode == PromptMode::ExecutePlan {
         require_running_execution(context)?;
     } else {
@@ -222,25 +222,25 @@ fn require_editable_plan(context: &ControlTurnContext) -> ToolResult<()> {
     Ok(())
 }
 
-/// Admit execution controls only while the dispatched execution runs.
+/// Admit plan tools while their Implement task is running.
 ///
 /// An implementation discussion carries the Implement task even while it is paused,
 /// blocked, or waiting for its first turn; reads stay available, and this refusal names
 /// the state and the user's way out instead of a mode the model cannot see.
-fn require_running_execution(context: &ControlTurnContext) -> ToolResult<()> {
+fn require_running_execution(context: &ToolContext) -> ToolResult<()> {
     error::ensure!(
         context.mode == PromptMode::ExecutePlan,
-        "plan controls require an active Implement task"
+        "plan tools require an active Implement task"
     );
     error::ensure!(
-        context.execution.is_some(),
+        context.plan_tools.is_some(),
         "the Implement task is not running. Use /task resume to continue a paused or blocked task"
     );
     let awaiting_review = match &context.tasks {
         Some(tasks) => tasks.current()?.is_some_and(|task| {
             matches!(
                 &task.workflow,
-                crate::session::tasks::WorkflowSnapshot::Implement { execution }
+                crate::task::WorkflowSnapshot::Implement { execution }
                     if execution.record.pending_revision_reason.is_some()
             )
         }),
@@ -253,7 +253,7 @@ fn require_running_execution(context: &ControlTurnContext) -> ToolResult<()> {
     Ok(())
 }
 
-fn require_readable_plan(context: &ControlTurnContext) -> ToolResult<()> {
+fn require_readable_plan(context: &ToolContext) -> ToolResult<()> {
     if context.mode == PromptMode::ExecutePlan {
         error::ensure!(
             context.plan_document.is_some(),
@@ -266,19 +266,19 @@ fn require_readable_plan(context: &ControlTurnContext) -> ToolResult<()> {
             context.mode,
             PromptMode::Plan | PromptMode::PlanDiscussion
         ),
-        "plan controls require a Plan or Implement task; no plan is active in this turn"
+        "plan tools require a Plan or Implement task; no plan is active in this turn"
     );
     error::ensure!(
         matches!(
             context.plan_state,
             Some(PlanState::Generating | PlanState::Revising | PlanState::AwaitingReview)
         ),
-        "plan controls require an active draft or submitted plan"
+        "plan tools require an active draft or submitted plan"
     );
     Ok(())
 }
 
-fn plan_version_message(context: &ControlTurnContext, prefix: &str) -> String {
+fn plan_version_message(context: &ToolContext, prefix: &str) -> String {
     format!(
         "{prefix}. Active canonical version is {}.",
         context

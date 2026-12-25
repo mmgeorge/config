@@ -166,15 +166,11 @@ struct ServiceState {
     failed_jobs: Vec<Arc<tokio::task::JoinError>>,
 }
 
-#[derive(Default)]
-struct DocumentPublication {
-    batched_start_pending: bool,
-}
-
 struct RetainedReview {
     workspace: Option<std::path::PathBuf>,
     document: Mutex<ReviewDocument>,
-    publication: tokio::sync::Mutex<DocumentPublication>,
+    /// Serialize draft edits and keep a failed batched-review start pending for retry.
+    draft_write: tokio::sync::Mutex<bool>,
     section_render: tokio::sync::Mutex<()>,
     merge_base: tokio::sync::Mutex<Option<file::LocalMergeBase>>,
     remote: Arc<dyn ReviewRemote>,
@@ -229,7 +225,7 @@ impl ReviewService {
     /// Show PR Overview while retaining any review draft on its document.
     pub async fn show_overview(&self, id: &DocumentId) -> Result<()> {
         let owner = self.owner(id)?;
-        let _publication = owner.publication.lock().await;
+        let _draft_write = owner.draft_write.lock().await;
         owner
             .document
             .lock()
@@ -244,14 +240,13 @@ impl ReviewService {
     pub async fn begin_batched(&self, id: &DocumentId) -> Result<BatchedReviewState> {
         let owner = self.owner(id)?;
         let resource = {
-            let mut publication = owner.publication.lock().await;
+            let mut batched_start_pending = owner.draft_write.lock().await;
             let (resource, patch) = {
                 let mut document = owner.document.lock().expect("review document poisoned");
                 if document.mode == ReviewMode::Overview && document.begin_batched()? {
-                    publication.batched_start_pending = true;
+                    *batched_start_pending = true;
                 }
-                let patch = publication
-                    .batched_start_pending
+                let patch = (*batched_start_pending)
                     .then(|| document.owned_patch(DraftOwner::Authored))
                     .transpose()?;
                 (pull_request_resource(&document.target), patch)
@@ -265,7 +260,7 @@ impl ReviewService {
                     Ok(fields.clone())
                 })
                 .await?;
-            publication.batched_start_pending = false;
+            *batched_start_pending = false;
             owner
                 .document
                 .lock()
@@ -299,7 +294,7 @@ impl ReviewService {
             .map_err(Into::into)
     }
 
-    /// Save the current fields and comments while the caller holds the publication lock.
+    /// Save the current fields and comments while the caller holds the draft write lock.
     async fn write_published_draft(
         &self,
         owner: &RetainedReview,
@@ -339,7 +334,7 @@ impl ReviewService {
     ) -> Result<crate::review::ReviewDraftUpdate> {
         let owner = self.owner(id)?;
         let applied = {
-            let _publication = owner.publication.lock().await;
+            let _draft_write = owner.draft_write.lock().await;
             let (edit, resource) = {
                 let document = owner.document.lock().expect("review document poisoned");
                 (
@@ -428,7 +423,7 @@ impl ReviewService {
         viewed: bool,
     ) -> Result<BatchedReviewState> {
         let owner = self.owner(id)?;
-        let _publication = owner.publication.lock().await;
+        let _draft_write = owner.draft_write.lock().await;
         let (reply, resource, patch) = {
             let mut document = owner.document.lock().expect("review document poisoned");
             document.set_viewed(&selection, viewed)?;
@@ -677,7 +672,7 @@ impl ReviewService {
                 let owner = Arc::new(RetainedReview {
                     workspace,
                     document: Mutex::new(document),
-                    publication: tokio::sync::Mutex::default(),
+                    draft_write: tokio::sync::Mutex::default(),
                     section_render: tokio::sync::Mutex::new(()),
                     merge_base: tokio::sync::Mutex::new(None),
                     remote,
@@ -720,7 +715,7 @@ impl ReviewService {
         let (sender, receiver) = oneshot::channel();
         self.spawn(async move {
             let _job = job;
-            let _publication = owner.publication.lock().await;
+            let _draft_write = owner.draft_write.lock().await;
             let result = async {
                 let (acknowledgement, target, patch) = {
                     let mut document = owner.document.lock().expect("review document poisoned");
@@ -741,7 +736,7 @@ impl ReviewService {
         })?;
         receiver
             .await
-            .context("review edit publication ended without collection")?
+            .context("review edit worker ended without a result")?
     }
 
     pub fn snapshot(&self, id: &DocumentId) -> Result<ReviewSnapshot> {
@@ -894,7 +889,7 @@ impl ReviewService {
             )
         };
         let Some((node_id, mutation, sequence, submitted)) = captured else {
-            let _publication = guard.owner.publication.lock().await;
+            let _draft_write = guard.owner.draft_write.lock().await;
             self.write_published_draft(&guard.owner, resource).await?;
             return Ok(ReviewSaveResult {
                 snapshot: guard
@@ -919,7 +914,7 @@ impl ReviewService {
                     .await
                     .map_err(forge_github::error::GithubError::from)?;
             }
-            let _publication = guard.owner.publication.lock().await;
+            let _draft_write = guard.owner.draft_write.lock().await;
             self.write_published_draft(&guard.owner, resource.clone())
                 .await
                 .map_err(forge_github::error::GithubError::from)
@@ -961,7 +956,7 @@ impl ReviewService {
             },
         };
         let settled = async {
-            let _publication = guard.owner.publication.lock().await;
+            let _draft_write = guard.owner.draft_write.lock().await;
             let outcome = match outcome {
                 Err(error) if remote_result.outcome == PullRequestOutcome::Rejected => {
                     let draft = {
@@ -1202,7 +1197,7 @@ impl ReviewService {
                             .await?,
                     );
                 }
-                let _publication = guard.owner.publication.lock().await;
+                let _draft_write = guard.owner.draft_write.lock().await;
                 let record = recovery.context("captured PR recovery record is unavailable")?;
                 ensure!(
                     record.state.is_terminal(),

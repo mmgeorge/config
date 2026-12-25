@@ -126,30 +126,35 @@ pub fn lifecycle(connection: &Connection, session_id: &str) -> Result<Vec<PlanLi
         .map(|row| Ok(codec::from_str(&row?)?))
         .collect()
 }
-pub fn latest_input(
+
+/// Load the newest revision request for the exact plan and review revisions.
+pub fn latest_revision_request(
     connection: &Connection,
     session_id: &str,
-    id: &str,
-    revision: u32,
-    kind: PlanNotice,
-    user_revision: Option<u32>,
-) -> Result<Option<std::sync::Arc<PlanLifecycleRecord>>> {
+    plan_id: &str,
+    model_revision: u32,
+    user_revision: u32,
+) -> Result<Option<PlanLifecycleRecord>> {
     let detail: Option<String> = connection
         .query_row(
             "SELECT detail_json FROM notice
                  WHERE session_id = ?1 AND plan_id = ?2 AND plan_revision = ?3 AND kind = ?4
                    AND detail_json IS NOT NULL
-                   AND (?5 IS NULL OR json_extract(detail_json, '$.user_revision') = ?5)
+                   AND json_extract(detail_json, '$.user_revision') = ?5
                  ORDER BY id DESC LIMIT 1",
-            params![session_id, id, revision, StateCode(kind), user_revision],
+            params![
+                session_id,
+                plan_id,
+                model_revision,
+                StateCode(PlanNotice::RevisionRequested),
+                user_revision
+            ],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(detail
-        .as_deref()
-        .map(|detail| codec::from_str(detail).map(std::sync::Arc::new))
-        .transpose()?)
+    Ok(detail.as_deref().map(codec::from_str).transpose()?)
 }
+
 pub fn anchor_revision(
     transaction: &Connection,
     session_id: &str,

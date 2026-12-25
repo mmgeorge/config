@@ -34,7 +34,7 @@ pub(super) async fn send_input(
     input: UserInput,
     receipt: Option<&Arc<dyn forge_provider_api::submission::InputReceipt>>,
     turn: InputSendContext<'_>,
-    observer: &mut tokio::sync::watch::Receiver<CommandState>,
+    command_state: &mut tokio::sync::watch::Receiver<CommandState>,
 ) -> Result<(), ProviderError> {
     let session_id = bound.thread.id();
     let sending = receipt
@@ -57,7 +57,7 @@ pub(super) async fn send_input(
         if let Some(send) = turn.send {
             send.confirm();
         }
-        let acknowledged = wait_for_command(observer, |state| state != CommandState::Other, operation);
+        let acknowledged = wait_for_command(command_state, |state| state != CommandState::Other, operation);
         tokio::pin!(acknowledged);
         tokio::select! {
             biased;

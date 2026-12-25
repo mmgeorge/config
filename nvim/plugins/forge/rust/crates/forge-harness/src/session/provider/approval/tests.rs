@@ -181,8 +181,8 @@ fn directory_request(
         provider_session_id: None,
         submission: None,
         pending_inputs: Default::default(),
-        pending_message_ids: Vec::new(),
-        control_context: None,
+        pending_message_ids: Default::default(),
+        check_shell: Default::default(),
     };
     let address = TurnAddress {
         scope: InvocationScope {
@@ -201,17 +201,17 @@ fn simultaneous_invocations_keep_distinct_directory_write_policies() -> Result<(
     let (request, address) = directory_request(root.path())?;
     let approvals =
         Approvals::load(root.path().join("permissions.toml"), root.path())?;
-    let _active = approvals.directories(None, &request, &address.scope)?;
+    let _active = approvals.directories(None, &request, &address.scope, None)?;
     let later_scope = InvocationScope::new(request.thread()?, "later-policy");
     let mut later = request.clone();
     later.access.write_access = crate::session::WriteScope::Off;
-    let other = approvals.directories(None, &later, &later_scope)?;
+    let other = approvals.directories(None, &later, &later_scope, None)?;
     assert!(approvals.writes_disabled(Some(&later_scope))?);
     assert!(!approvals.writes_disabled(Some(&address.scope))?);
     drop(other);
     assert!(
         approvals
-            .directories(None, &request, &address.scope)
+            .directories(None, &request, &address.scope, None)
             .is_err(),
         "live ownership was replaced"
     );
@@ -276,7 +276,7 @@ async fn directory_approval_persists_global_grants_before_releasing_requests() -
         PermissionDecision::Ask,
     )])?;
     let (request, turn) = directory_request(&workspace)?;
-    let directories = approvals.directories(Some(&settings_root), &request, &turn.scope)?;
+    let directories = approvals.directories(Some(&settings_root), &request, &turn.scope, None)?;
     let (sink, mut stream) = crate::session::provider::events::channel(turn.scope.clone());
     let address = Some(turn.clone());
     let permission = normalized_permission(
@@ -369,7 +369,7 @@ async fn directory_approval_persists_global_grants_before_releasing_requests() -
         ApprovalResolution::DenyPolicy
     );
     drop(directories);
-    let _reopened = approvals.directories(Some(&settings_root), &request, &turn.scope)?;
+    let _reopened = approvals.directories(Some(&settings_root), &request, &turn.scope, None)?;
     assert_eq!(ask(original).await?, ApprovalResolution::AllowOnce);
 
     let missing = normalized_permission(

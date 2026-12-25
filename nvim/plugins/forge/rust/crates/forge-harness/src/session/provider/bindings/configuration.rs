@@ -7,7 +7,7 @@ use forge_provider_api::{
     ProviderError, ProviderSessionId, SessionConfiguration,
     error::{ProviderErrorKind, ProviderOperation},
 };
-use forge_provider_bindings::observation::ObservationState;
+use forge_provider_bindings::binding_events::BindingEvents;
 
 use super::super as provider;
 use super::{
@@ -31,11 +31,6 @@ impl Provider {
     /// Remove the captured resource selection when the root thread closes.
     pub(crate) fn clear_startup_resources(&self, identity: &ThreadIdentity) {
         self.startup_resources.clear(identity);
-    }
-
-    /// Verify that the initial native open and session admission share the captured settings.
-    pub(crate) fn check_startup_resources(&self, identity: &ThreadIdentity) -> crate::error::Result<()> {
-        self.startup_resources.check(identity, self.descriptor())
     }
 
     /// Advance the captured version when the expected default is saved.
@@ -95,12 +90,12 @@ impl Provider {
             .map(ThreadSettings::Applied)
     }
 
-    /// Capture applied resources for settings confirmation and notice publication.
+    /// Capture applied resources for the settings reply and its event.
     pub(crate) async fn configuration_resources(
         &self,
         request: &provider::ProviderSessionSettings,
     ) -> crate::error::Result<ConfigurationResources> {
-        // Exclude publication while a retained open transfers its resource snapshot.
+        // Keep settings changes ordered with the resource snapshot returned by an open.
         let immutable_admission = if self.retains_resource_snapshot() {
             Some(self.resource_admission.write().await)
         } else {
@@ -153,7 +148,7 @@ impl Provider {
         if let Some(thread) = thread {
             thread.ensure_resource_admission()?;
             let capabilities = if thread.open_binding.get().is_some() {
-                thread.observation
+                thread.event_progress.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .capabilities()
@@ -197,17 +192,6 @@ impl Provider {
                 .map(Arc::new)
             })
             .transpose()
-    }
-
-    /// Keep opening selections when the native binding has no live resource mutation.
-    pub(super) fn retains_resource_snapshot(&self) -> bool {
-        use forge_provider_api::capability::CapabilityId;
-        let manifest =
-            forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone());
-        self.descriptor().capability.integration.native_resources
-            && [CapabilityId::SkillMutation, CapabilityId::McpMutation]
-                .into_iter()
-                .all(|id| !manifest.supports(id))
     }
 }
 
@@ -270,7 +254,7 @@ impl SettingsChange {
         let configured =
             configure_native(provider, identity, thread, bound, &context, configuration).await?;
         provider.wait_watermark(identity, configured.watermark).await?;
-        let after_history = publish_configuration(identity, thread, bound, &configured, &resources)?;
+        let after_history = update_thread_capabilities(identity, thread, bound, &configured, &resources)?;
         let change = Self {
             operation: context.id().clone(),
             identity: identity.clone(),
@@ -322,7 +306,7 @@ impl SettingsChange {
         &self,
         identity: &ThreadIdentity,
         read: impl FnOnce(
-            &ObservationState,
+            &BindingEvents,
             Option<&ProviderSessionId>,
         ) -> Result<T, ProviderError>,
     ) -> Result<T, ProviderError> {
@@ -331,7 +315,7 @@ impl SettingsChange {
             .open_binding
             .get()
             .expect("validated binding initialization cannot be removed");
-        let state = thread.observation.lock().map_err(|_| {
+        let state = thread.event_progress.state.lock().map_err(|_| {
             failure_with_source(
                 ProviderOperation::ThreadConfigure,
                 ProviderErrorKind::Runtime,
@@ -550,7 +534,7 @@ fn begin_configuration(
     bound: &NativeBinding,
     operation: &OperationId,
 ) -> Result<Option<ProviderSessionId>, ProviderError> {
-    let mut state = thread.observation.lock().map_err(|_| {
+    let mut state = thread.event_progress.state.lock().map_err(|_| {
         failure_with_source(
             ProviderOperation::ThreadConfigure,
             ProviderErrorKind::Runtime,
@@ -609,7 +593,7 @@ async fn configure_native(
     context: &OperationContext,
     configuration: SessionConfiguration,
 ) -> Result<ConfiguredSession, ProviderError> {
-    let result = provider::operation::observe(
+    let result = provider::operation::run(
         &provider.operations,
         ProviderOperation::ThreadConfigure,
         context,
@@ -637,7 +621,7 @@ async fn configure_native(
     result
 }
 
-fn publish_configuration(
+fn update_thread_capabilities(
     identity: &ThreadIdentity,
     thread: &ProviderThread,
     bound: &NativeBinding,
@@ -646,13 +630,13 @@ fn publish_configuration(
 ) -> Result<Option<ProviderSessionId>, ProviderError> {
     let history = {
         let mut state = thread
-            .observation
+            .event_progress.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.update_capabilities(configured.capabilities.clone());
         bound.history(&state).cloned()
     };
-    thread.sender
+    thread.event_progress.sender
         .send(Ok(QueueItem::Event(provider::HarnessEvent::Host {
             scope: EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(identity.clone()),

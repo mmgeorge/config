@@ -28,7 +28,7 @@ impl ClaudeProvider {
                 async move { provider.retract_input(&binding, request).await },
                 without_cleanup(
                     ProviderOperation::InputRetract,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )

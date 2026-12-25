@@ -31,7 +31,7 @@ impl ChildAgentBinding {
     }
 }
 
-/// Retain ownership throughout preparation, foreground completion, and late observations.
+/// Retain ownership throughout startup, turn completion, and late events.
 pub struct OwnershipRegistry {
     binding: BindingId,
     retired: bool,
@@ -257,7 +257,7 @@ impl OwnershipRegistry {
         );
         Ok(())
     }
-    /// Validate generation and all relationships before admitting this observation.
+    /// Validate generation and all relationships before admitting this provider event.
     pub fn resolve(
         &mut self,
         binding: &BindingId,

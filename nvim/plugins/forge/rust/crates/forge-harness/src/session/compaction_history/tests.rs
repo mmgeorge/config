@@ -1,6 +1,5 @@
 use super::*;
-use forge_exchange::RunningTurn;
-use forge_exchange::metrics::context::{ContextObservation, ContextTurn};
+use forge_exchange::metrics::context::{ContextSample, ContextTurn};
 
 fn progress(root: &ThreadIdentity) -> Compaction {
     Compaction {
@@ -67,7 +66,7 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
     let data = tempfile::tempdir()?;
     let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
     let root = ThreadIdentity::root(&live.info.id);
-    let mut exchange = crate::history::test::running_exchange("foreground");
+    let mut exchange = crate::history::test::running_exchange("request");
     exchange.session_id.clone_from(&live.info.id);
     exchange.agent_id = forge_thread_identity::primary_agent_id(&live.info.id);
     live
@@ -75,7 +74,8 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
         .save_allocated_exchange_opening(&mut exchange, None, None)?;
     let address = next_indexed_turn_address(&live.store, &exchange)?;
     seed_turn_request(&live.store, &address.scope, 39)?;
-    let start = crate::session::fixture::start(
+    crate::session::fixture::start(
+        &mut live.store,
         &mut exchange,
         &address.scope.clone().into(),
         &ProviderEvent::Turn {
@@ -83,29 +83,22 @@ async fn compaction_updates_context_only_after_commit_and_keeps_one_row() -> Res
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(40)),
         },
-    )?
-    .context("missing turn start")?;
-    assert!(
-        live
-            .store
-            .stage_root_native_turn_start(&mut exchange, &start, &[], None, None)?
-            .0
-    );
-    live.context_growth.observe(
+    )?;
+    live.context_growth.record_sample(
         ContextTurn {
             exchange_id: "prior".into(),
             turn_id: "prior".into(),
         },
         None,
-        ContextObservation::Measured(500),
+        ContextSample::Measured(500),
     );
     let measure = |exchange: &mut Exchange, live: &mut Session, used| {
-        RunningTurn::current(exchange, &address.scope, &address.thread_id)
-            .unwrap()
-            .observe_context(
-                &mut live.context_growth,
-                ContextObservation::Measured(used),
-            )
+        exchange.record_context_sample(
+            &address.scope,
+            &address.thread_id,
+            &mut live.context_growth,
+            ContextSample::Measured(used),
+        )
     };
     assert!(measure(&mut exchange, &mut live, 800));
     let mut active = ActiveExchange::new(exchange);

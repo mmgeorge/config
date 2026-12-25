@@ -209,7 +209,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
     assert_eq!(milestones.recv().await, Some("replay accepted"));
     let effort = if replay { "low" } else { "high" };
     {
-        let mut settings = test.client.observer();
+        let mut settings = Client::new(&test.client.service);
         let change = settings.rpc(owner, ConfigureSession::default().effort(effort)?);
         tokio::pin!(change);
         tokio::select! {
@@ -282,7 +282,7 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
         .await?;
     starts.recv().await.context("goal did not start")?;
     test.client.cancel_turn(&test.session).await?;
-    let mut attempt = test.client.observer();
+    let mut attempt = Client::new(&test.client.service);
     let (reply, stop) = tokio::join!(
         attempt.rpc_response(owner, SessionCommand::resume("unsent")),
         async {
@@ -587,7 +587,7 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
                     ProviderOperation::ThreadConfigure,
                     ProviderErrorKind::ResourceConflict,
                 )
-                .at_phase(ProviderPhase::Observation, disposition),
+                .at_phase(ProviderPhase::ReadingResult, disposition),
                 Some(message.into()),
             ))
         });

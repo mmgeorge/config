@@ -1023,7 +1023,7 @@ async fn native_child_records_only_linked_activity() {
     use forge_provider_api::{AgentEvent, AgentLifecycleEvent, AgentOutcome, FinishedItem, ItemEvent, ProviderEvent};
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
     let directory = tempfile::tempdir().unwrap();
-    state.enable_child_observation(directory.path());
+    state.enable_child_events(directory.path());
     let spawn = || FixtureEvent::SubagentSpawned { subagent_session_id: "orchard" };
     session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: "root" }).await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
@@ -1064,7 +1064,7 @@ async fn native_child_recovers_missing_answer_from_new_log() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    state.enable_child_observation(directory.path());
+    state.enable_child_events(directory.path());
     for (id, existing, streamed) in [
         ("71dcc5c5-f347-492a-b383-74251c18b313", false, false),
         ("22fbc3aa-5c09-4cf8-b9d8-693e1cc74bed", true, false),
@@ -1096,7 +1096,7 @@ async fn native_child_recovers_final_reply_after_tool_commentary() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    state.enable_child_observation(directory.path());
+    state.enable_child_events(directory.path());
     let id = "d6e5ad7b-56ac-4c4b-bb28-0439102b73df";
     session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: id }).await;
     let commentary = FixtureEvent::AgentMessageChunk { content: "Checking".into() };

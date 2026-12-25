@@ -256,7 +256,6 @@ impl BindingCollection {
     pub fn lost(&self) -> bool {
         self.lease.invalidated()
     }
-    /// Wait for confirmed provider-wide collection while retaining the sole stream.
     /// Wait for provider-wide collection or the loss of this instance.
     pub async fn wait_for_collection(&self) {
         loop {
@@ -272,7 +271,7 @@ impl BindingCollection {
 }
 
 /// Identify child traffic outside this binding's independent invocation authority.
-pub fn is_native_child_observation(owner: &ThreadIdentity, event: &ProviderEvent) -> bool {
+pub fn is_native_child_event(owner: &ThreadIdentity, event: &ProviderEvent) -> bool {
     let thread = match event {
         ProviderEvent::Agent {
             event: forge_provider_api::AgentEvent::Interaction(interaction),

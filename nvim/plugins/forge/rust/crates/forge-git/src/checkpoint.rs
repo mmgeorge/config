@@ -82,7 +82,7 @@ impl StagedSource {
 pub struct CheckpointSignature {
     status: Vec<u8>,
     index: Option<(u64, std::time::SystemTime)>,
-    observation: Vec<crate::snapshot::WorktreeStamp>,
+    path_stamps: Vec<crate::snapshot::WorktreeStamp>,
     paths: Vec<crate::snapshot::PathRecord>,
     listed: Vec<crate::RepositoryPath>,
     attributes: Vec<crate::snapshot::WorktreeStamp>,
@@ -175,7 +175,7 @@ pub fn signature(
         .filter(|name| !name.is_empty())
         .map(crate::snapshot::directory_entry_path)
         .collect::<Result<Vec<_>>>()?;
-    let observation = crate::snapshot::read_path_stamps(root, paths.iter(), check)?
+    let path_stamps = crate::snapshot::read_path_stamps(root, paths.iter(), check)?
         .into_iter()
         .map(|stamp| stamp.worktree)
         .collect();
@@ -210,7 +210,7 @@ pub fn signature(
     Ok(CheckpointSignature {
         status: output.stdout,
         index,
-        observation,
+        path_stamps,
         paths,
         listed,
         attributes,
@@ -239,11 +239,11 @@ pub fn sources(
     let mut staged = signature
         .paths
         .iter()
-        .zip(&signature.observation)
-        .filter_map(|(entry, observation)| {
+        .zip(&signature.path_stamps)
+        .filter_map(|(entry, path_stamps)| {
             use crate::snapshot::{ChangeKind, PathState, WorktreeStamp};
             let (PathState::Tracked { index, .. }, WorktreeStamp::File(stamp)) =
-                (&entry.state, observation)
+                (&entry.state, path_stamps)
             else {
                 return None;
             };
@@ -281,7 +281,7 @@ pub fn sources(
     let empty = std::array::from_fn(|_| gix::attrs::State::Unspecified);
     let mut excluded = BTreeSet::new();
     let mut missing = BTreeSet::new();
-    for (entry, stamp) in signature.paths.iter().zip(&signature.observation) {
+    for (entry, stamp) in signature.paths.iter().zip(&signature.path_stamps) {
         if matches!(stamp, crate::snapshot::WorktreeStamp::Missing) {
             let key = path_key(entry.path.raw());
             capture_paths.remove(&key);

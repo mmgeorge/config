@@ -114,7 +114,7 @@ impl CopilotProvider {
             .callbacks(&request.scope)
             .await
             .map_err(|cause| cause.for_operation(ProviderOperation::TurnSteer))?;
-        callbacks.control.before_send(&request.scope).await?;
+        callbacks.guard.before_send(&request.scope).await?;
         if let Some(shell) = state.callbacks.shell() {
             shell.interrupt_waits();
         }

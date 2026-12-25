@@ -358,7 +358,7 @@ impl Server {
     }
 }
 
-/// Hold the write ticket until the owner admits the mutation or routing ends.
+/// Wait for earlier requests on this session and release the next one at enqueue.
 async fn route_ordered(
     ticket: Option<request_queue::RequestTicket>,
     route: impl Future<Output = Result<()>>,
@@ -367,12 +367,12 @@ async fn route_ordered(
         return route.await;
     };
     ticket.wait().await;
-    let (admitted, admission) = oneshot::channel();
-    let routed = forge_harness::session::ordering::observe(Some(admitted), route);
+    let (enqueued, queued) = oneshot::channel();
+    let routed = forge_harness::session::ordering::with_enqueue_signal(Some(enqueued), route);
     tokio::pin!(routed);
     tokio::select! {
         result = &mut routed => result,
-        _ = admission => {
+        _ = queued => {
             drop(ticket);
             routed.await
         }

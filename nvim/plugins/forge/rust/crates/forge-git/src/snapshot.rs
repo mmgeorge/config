@@ -12,24 +12,22 @@ pub use collect::{
     HeadState, IndexFileStamp, IndexStamp, MetadataStamp, PathSnapshot, WorktreeStamp, read_worktree_stamp,
 };
 pub(crate) use collect::{
-    SettlementScope, collect_affected, collect_observation, metadata_stamp,
+    SettlementScope, collect_affected, collect_status, metadata_stamp,
     read_head, read_index_stamp, read_path_stamps,
 };
 pub(crate) use count_cache::LineStatsCache;
 pub(crate) use stats::collect as collect_line_stats;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct ObservationId(pub(crate) u64);
-
-/// Reports the bounded filesystem and Git phases used to establish one stable observation.
-#[derive(Clone, Debug, Default)]
-pub struct ObservationTiming {
+/// Reports the bounded filesystem and Git phases used to collect a repository snapshot.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct SnapshotTiming {
     pub queue_wait_ms: u128,
     pub head_and_index_ms: u128,
     pub initial_status_ms: u128,
     pub initial_metadata_ms: u128,
     pub verification_status_ms: u128,
     pub line_stats_ms: u128,
+    #[serde(flatten)]
     pub line_stats_detail: LineStatsTiming,
     pub verification_metadata_ms: u128,
     pub identity_verification_ms: u128,
@@ -41,41 +39,50 @@ pub struct ObservationTiming {
 }
 
 /// Aggregates line-statistics work without retaining paths or file contents.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LineStatsTiming {
+    #[serde(rename = "line_stats_skipped")]
     pub skipped: bool,
+    #[serde(rename = "line_stats_eligible_pairs")]
     pub eligible_pairs: usize,
+    #[serde(rename = "line_stats_skipped_pairs")]
     pub skipped_pairs: usize,
+    #[serde(rename = "line_stats_preparation_us")]
     pub conversion_setup_us: u128,
+    #[serde(rename = "line_stats_verification_us")]
     pub verification_us: u128,
+    #[serde(rename = "line_stats_source_reads")]
     pub source_reads: usize,
+    #[serde(rename = "line_stats_fast_count_pairs")]
     pub fast_count_pairs: usize,
+    #[serde(rename = "line_stats_cache_hits")]
     pub cache_hits: usize,
+    #[serde(rename = "line_stats_count_cache_hits")]
     pub count_cache_hits: usize,
+    #[serde(rename = "line_stats_count_metadata_us")]
     pub count_metadata_us: u128,
+    #[serde(rename = "line_stats_cache_retained")]
     pub cache_retained: usize,
+    #[serde(rename = "line_stats_cache_skipped")]
     pub cache_skipped: usize,
+    #[serde(rename = "line_stats_retained_entries")]
     pub retained_entries: usize,
+    #[serde(rename = "line_stats_retained_source_bytes")]
     pub retained_source_bytes: usize,
+    #[serde(rename = "line_stats_retained_result_bytes")]
     pub retained_result_bytes: usize,
+    #[serde(rename = "line_stats_staged_source_us")]
     pub staged_source_us: u128,
+    #[serde(rename = "line_stats_worktree_source_us")]
     pub worktree_source_us: u128,
+    #[serde(rename = "line_stats_diff_us")]
     pub diff_us: u128,
+    #[serde(rename = "line_stats_compared_pairs")]
     pub compared_pairs: usize,
+    #[serde(rename = "line_stats_unchanged_side_pairs")]
     pub unchanged_side_pairs: usize,
+    #[serde(rename = "line_stats_source_bytes")]
     pub source_bytes: usize,
-}
-
-#[derive(Debug)]
-/// Retains a full-worktree metadata observation, not exact file-content write preconditions.
-pub struct RepositoryObservation {
-    pub id: ObservationId,
-    pub generation: crate::repository::RepositoryGeneration,
-    pub worktree: crate::WorktreeId,
-    pub head: HeadState,
-    pub index: IndexStamp,
-    pub provider: crate::reader::StatusProvider,
-    pub path: Vec<PathSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

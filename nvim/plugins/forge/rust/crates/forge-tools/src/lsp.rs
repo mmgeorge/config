@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use crate::schema::{
     Schema, boolean, choices, input_schema, integer, nonempty, strict_object_input_schema,
     unique_list,
@@ -25,7 +25,7 @@ pub const WORKSPACE_LIST: &str = "lsp_workspace_list";
 pub(crate) const TOOLSET: &str = "lsp_*";
 
 /// List source-navigation tools.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     let mut tools = vec![
         overview(),
         symbols(),
@@ -68,12 +68,12 @@ pub(crate) fn query_operation(name: &str) -> Option<request::Operation> {
 }
 
 /// Describe calls queries and their accepted inputs.
-fn calls() -> ControlToolDefinition {
+fn calls() -> ToolDefinition {
     let (mut properties, mut required) = schema::base_schema("calls");
     let fields = &mut properties;
     fields.insert("direction", choices(&["incoming", "outgoing"], None));
     required.push("direction");
-    ControlToolDefinition {
+    ToolDefinition {
         name: CALLS,
         description: "Find one level of incoming callers or outgoing callees. Returns a symbol tree with aligned \
                 definition locations. The root is the selected symbol. Incoming children call the root. The root \
@@ -83,7 +83,7 @@ fn calls() -> ControlToolDefinition {
 }
 
 /// Describe context queries and their accepted inputs.
-fn context() -> ControlToolDefinition {
+fn context() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("context");
     let fields = &mut properties;
     fields.insert(
@@ -102,7 +102,7 @@ fn context() -> ControlToolDefinition {
         integer(Some(1), None, None)
             .describe("Continue at returned next_line, preserving the original target position."),
     );
-    ControlToolDefinition {
+    ToolDefinition {
         name: CONTEXT,
         description: "Read the containing declaration, source docs, and full body within token_budget. Optional \
                 semantic relationships are signature summaries. Live unsaved source is included.",
@@ -111,7 +111,7 @@ fn context() -> ControlToolDefinition {
 }
 
 /// Describe definition queries and their accepted inputs.
-fn definition() -> ControlToolDefinition {
+fn definition() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("definition");
     let fields = &mut properties;
     fields.insert(
@@ -121,7 +121,7 @@ fn definition() -> ControlToolDefinition {
             Some("definition"),
         ),
     );
-    ControlToolDefinition {
+    ToolDefinition {
         name: DEFINITION,
         description: "Find a symbol's definition, its type declaration, or its implementations. Use a symbol name or \
                 source position. Name lookup selects a declaration, while a position resolves that occurrence.",
@@ -130,7 +130,7 @@ fn definition() -> ControlToolDefinition {
 }
 
 /// Describe diagnostics queries and their accepted inputs.
-fn diagnostics() -> ControlToolDefinition {
+fn diagnostics() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("diagnostics");
     let fields = &mut properties;
     fields.insert(
@@ -140,7 +140,7 @@ fn diagnostics() -> ControlToolDefinition {
             Some("all"),
         ),
     );
-    ControlToolDefinition {
+    ToolDefinition {
         name: DIAGNOSTICS,
         description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
                 selected workspace, then return all matching push and pull diagnostics from its language server. \
@@ -150,11 +150,11 @@ fn diagnostics() -> ControlToolDefinition {
 }
 
 /// Describe overview queries and their accepted inputs.
-fn overview() -> ControlToolDefinition {
+fn overview() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("overview");
     let fields = &mut properties;
     fields.insert("declaration_depth", integer(Some(1), Some(8), Some(2)));
-    ControlToolDefinition {
+    ToolDefinition {
         name: OVERVIEW,
         description: "Map public declarations, members, and methods under a directory. Tree-sitter supplies source \
                 structure. Reuse returned positions with context and semantic tools.",
@@ -163,7 +163,7 @@ fn overview() -> ControlToolDefinition {
 }
 
 /// Describe paths queries and their accepted inputs.
-fn paths() -> ControlToolDefinition {
+fn paths() -> ToolDefinition {
     let (mut properties, mut required) = schema::base_schema("paths");
     let fields = &mut properties;
     let target = Schema::Generated(input_schema::<request::TargetWire>());
@@ -182,7 +182,7 @@ fn paths() -> ControlToolDefinition {
         ),
     );
     required.extend(["from", "to"]);
-    ControlToolDefinition {
+    ToolDefinition {
         name: PATHS,
         description: "Find bounded static call paths from one symbol to another. Returns complete aligned symbol trees. \
                 Cycles are excluded. Partial searches are explicit. This does not prove runtime reachability.",
@@ -191,11 +191,11 @@ fn paths() -> ControlToolDefinition {
 }
 
 /// Describe references queries and their accepted inputs.
-fn references() -> ControlToolDefinition {
+fn references() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("references");
     let fields = &mut properties;
     fields.insert("include_declaration", boolean(Some(false)));
-    ControlToolDefinition {
+    ToolDefinition {
         name: REFERENCES,
         description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
                 after each occurrence. Matching rows use >.",
@@ -204,20 +204,20 @@ fn references() -> ControlToolDefinition {
 }
 
 /// Describe symbol and resource renames without exposing arbitrary server commands.
-fn rename() -> Vec<ControlToolDefinition> {
+fn rename() -> Vec<ToolDefinition> {
     let (mut fields, _) = schema::base_schema("definition");
     fields.remove("limit");
     fields.remove("offset");
     fields.remove("token_budget");
     fields.insert("new_name", nonempty());
     vec![
-        ControlToolDefinition {
+        ToolDefinition {
             name: SYMBOL,
             description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Requires existing write permission for every affected path; fails without prompting on denied access or unsaved affected buffers.",
             input_schema: strict_object_input_schema(fields, &["workspace", "new_name"])
                 .into_schema(),
         },
-        ControlToolDefinition {
+        ToolDefinition {
             name: FILE,
             description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, existing read/write permission on all affected paths, and clean affected buffers. No permission prompts or plain filesystem fallback.",
             input_schema: strict_object_input_schema(
@@ -237,7 +237,7 @@ pub fn is_mutation(name: &str) -> bool {
     matches!(name, SYMBOL | FILE)
 }
 /// Describe source_symbols queries and their accepted inputs.
-fn source_symbols() -> ControlToolDefinition {
+fn source_symbols() -> ToolDefinition {
     let (mut properties, required) = schema::base_schema("source_symbols");
     properties.remove("scope");
     let fields = &mut properties;
@@ -245,7 +245,7 @@ fn source_symbols() -> ControlToolDefinition {
         "query",
         nonempty().describe("Optional source declaration name filter."),
     );
-    ControlToolDefinition {
+    ToolDefinition {
         name: SOURCE_SYMBOLS,
         description: "Search parsed source declarations without starting an LSP.",
         input_schema: strict_object_input_schema(properties, &required).into_schema(),
@@ -253,10 +253,10 @@ fn source_symbols() -> ControlToolDefinition {
 }
 
 /// Describe status queries and their accepted inputs.
-fn status() -> ControlToolDefinition {
+fn status() -> ToolDefinition {
     let (properties, required) = schema::base_schema("status");
 
-    ControlToolDefinition {
+    ToolDefinition {
         name: STATUS,
         description: "Inspect project language servers, roots, readiness, and supported capabilities. Normal queries \
                 already wait for initialization.",
@@ -265,7 +265,7 @@ fn status() -> ControlToolDefinition {
 }
 
 /// Describe symbols queries and their accepted inputs.
-fn symbols() -> ControlToolDefinition {
+fn symbols() -> ToolDefinition {
     let (mut properties, mut required) = schema::base_schema("symbols");
     required.push("query");
     let fields = &mut properties;
@@ -273,7 +273,7 @@ fn symbols() -> ControlToolDefinition {
         "query",
         nonempty().describe("Symbol name query sent to the single selected workspace LSP."),
     );
-    ControlToolDefinition {
+    ToolDefinition {
         name: SYMBOLS,
         description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
                 identifier positions, without bodies.",
@@ -282,10 +282,10 @@ fn symbols() -> ControlToolDefinition {
 }
 
 /// Describe workspace_list queries and their accepted inputs.
-fn workspace_list() -> ControlToolDefinition {
+fn workspace_list() -> ToolDefinition {
     let (properties, required) = schema::base_schema("workspace_list");
 
-    ControlToolDefinition {
+    ToolDefinition {
         name: WORKSPACE_LIST,
         description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
         input_schema: strict_object_input_schema(properties, &required).into_schema(),

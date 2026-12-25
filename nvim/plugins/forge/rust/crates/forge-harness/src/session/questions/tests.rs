@@ -1,11 +1,12 @@
 use super::*;
+use crate::protocol::question::{AnswerBatch, DecisionAction, QuestionDecision};
 use forge_history::question;
 
-fn decision(id: &QuestionId, revision: u64, text: &str) -> batch::QuestionDecision {
-    batch::QuestionDecision {
+fn decision(id: &QuestionId, revision: u64, text: &str) -> QuestionDecision {
+    QuestionDecision {
         question_id: id.clone(),
         revision,
-        action: batch::DecisionAction::Answer {
+        action: DecisionAction::Answer {
             answer: QuestionAnswer::Other { text: text.into() },
         },
         attachments: Vec::new(),
@@ -70,14 +71,15 @@ async fn partial_wait_answers_survive_rollback_and_session_close() -> Result<()>
             None,
             None,
         )?;
-        let ids = wait.question_ids().to_vec();
-        let batch = QuestionBatch::try_from(batch::AnswerBatch {
+        let registration = wait.wait.as_mut().context("missing question registration")?;
+        let ids = registration.ids.clone();
+        let batch = QuestionBatch::try_from(AnswerBatch {
             operation_id: "wait-answers".into(),
             answers: ids[..2].iter().map(|id| decision(id, 1, "Yes")).collect(),
         })?;
         questions.apply_batch(batch)?;
         assert!(questions.pending_replies()?.is_empty());
-        let mut pending = Box::pin(wait.wait.as_mut().unwrap().answers());
+        let mut pending = Box::pin(registration.answers());
         assert!(futures_util::poll!(pending.as_mut()).is_pending());
         if session_closed {
             drop(pending);
@@ -122,7 +124,7 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
         ],
     )?;
     let before = questions.snapshot();
-    let batch = QuestionBatch::try_from(batch::AnswerBatch {
+    let batch = QuestionBatch::try_from(AnswerBatch {
         operation_id: "stale-batch".into(),
         answers: vec![
             decision(&ids[0], 1, "first"),
@@ -171,7 +173,7 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
         1
     );
     assert_eq!(questions.pending_replies()?.len(), 1);
-    let resolved = questions.apply_batch(QuestionBatch::try_from(batch::AnswerBatch {
+    let resolved = questions.apply_batch(QuestionBatch::try_from(AnswerBatch {
         operation_id: "finish-batch".into(),
         answers: vec![decision(&ids[1], 1, "second")],
     })?)?;
@@ -202,7 +204,7 @@ fn draft(requirement: QuestionRequirement) -> QuestionDraft {
         header: "Layout".into(),
         question: "Which layout?".into(),
         requirement,
-        options: vec![crate::session::planning::PlanQuestionOption {
+        options: vec![crate::plan::PlanQuestionOption {
             recommended: true,
             label: "Tabs".into(),
             description: "Compact navigation".into(),

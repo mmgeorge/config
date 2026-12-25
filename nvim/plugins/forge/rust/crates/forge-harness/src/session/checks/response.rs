@@ -624,7 +624,7 @@ fn result_detail(
     let end = start.saturating_add(100).min(count);
 
     // Advance across collections and commands without duplicating metadata collections.
-    let continuation = if end < count {
+    let next_page = if end < count {
         Some((command_index, collection, end))
     } else {
         let collections = ResultCollection::collections(result);
@@ -651,7 +651,7 @@ fn result_detail(
                     })
             })
     };
-    let next = continuation.map(|(index, collection, offset)| DetailCursor {
+    let next = next_page.map(|(index, collection, offset)| DetailCursor {
         command_index: index,
         offset: u64::try_from(offset).expect("result offset fits u64"),
         result: Some(ResultPageCursor {

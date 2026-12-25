@@ -1,4 +1,4 @@
-//! Define control tools and validate their inputs without acquiring execution authority.
+//! Define Forge tools and validate their inputs without acquiring execution authority.
 
 pub mod checks;
 pub mod compact;
@@ -17,8 +17,8 @@ mod schema;
 pub mod session;
 pub mod toolsets;
 
-pub use failure::{ControlToolArgumentError, ControlToolViolation, Expectation, ExpectedType};
-pub use forge_provider_api::control::ControlToolDefinition;
+pub use failure::{ToolArgumentError, ToolViolation, Expectation, ExpectedType};
+pub use forge_provider_api::host_tools::ToolDefinition;
 pub use invocation::{ArgumentError, LspDecodeError, ToolRequest, decode_arguments};
 pub use registry::{Catalog, Eligibility, allows_discussion_tool, is_read_only};
 

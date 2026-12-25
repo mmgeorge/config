@@ -6,11 +6,14 @@ use crate::session::{Exchange, ExchangeChange, ExchangeOpening, ExchangeOutcome,
 use forge_exchange::TerminalCompactionPolicy;
 pub use forge_exchange::agent::AgentState;
 use forge_exchange::agent::{ChildSummary, task_label};
-use forge_history::timeline::children::AgentDestination;
+use forge_history::{
+    exchange::agent::AgentRecord,
+    timeline::children::{AgentDestination, SavedChild, SavedChildTurn},
+};
 use forge_provider_api::agent::{AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentProfile};
 use forge_provider_api::turn::TurnOutcome;
 use forge_provider_api::{
-    BindingId, CompletedTurn, EventSequence, ProviderEvent, ThreadId, TurnAddress, TurnEvent, TurnId,
+    BindingId, CompletedTurn, EventSequence, ExchangeId, ProviderEvent, ThreadId, TurnAddress, TurnEvent, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,7 +74,7 @@ crate::error::external_sources!(AgentIdentityError);
 
 /// Record the child's metadata and latest event independently of its exchanges.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct AgentInfo {
+struct AgentInfo {
     key: AgentKey,
     parent_scope: InvocationScope,
     parent_agent_id: Option<AgentId>,
@@ -92,7 +95,7 @@ pub(crate) struct AgentInfo {
 #[serde(try_from = "StoredAgent")]
 pub struct Agent {
     #[serde(flatten)]
-    pub(crate) info: AgentInfo,
+    info: AgentInfo,
     exchanges: Vec<Exchange>,
     #[serde(skip)]
     turn_positions: HashMap<TurnId, usize>,
@@ -142,6 +145,61 @@ impl Agent {
             last_event: None,
         };
         Self::from_parts(info, Vec::new()).map_err(Into::into)
+    }
+
+    /// Restore a child from the selected exchange's saved rows without an active provider binding.
+    pub(in crate::session) fn from_saved(
+        saved: SavedChild,
+        key: &super::ChildHistoryKey,
+        exchange: &ExchangeId,
+    ) -> HarnessResult<Self> {
+        let info: AgentInfo = serde_json::from_str(&saved.identity_json)?;
+        ensure!(info.key.history_key() == *key, "native child changed identity");
+
+        let mut exchanges = Vec::with_capacity(saved.turns.len());
+        let mut positions = HashMap::with_capacity(saved.turns.len());
+        let mut terminal = Vec::with_capacity(saved.turns.len());
+        for turn in saved.turns {
+            let SavedChildTurn { id, address, started_at_ms, result_json, host_changes_json } = turn;
+            let position = exchanges.len();
+            let ordinal = u64::try_from(position)? + 1;
+            exchanges.push(info.open_turn_exchange(address, ordinal, started_at_ms)?);
+            positions.insert(id, position);
+            terminal.push((result_json, host_changes_json));
+        }
+        restore_items(&mut exchanges, &positions, saved.messages, saved.tools)?;
+        for (exchange, (result, host_changes)) in exchanges.iter_mut().zip(terminal) {
+            restore_terminal(exchange, result.as_deref(), host_changes.as_deref())?;
+        }
+
+        let mut agent = Self::from_parts(info, exchanges)?;
+        ensure!(
+            &agent.parent_scope().exchange_id == exchange,
+            "native child crossed its original invocation"
+        );
+        agent.retire();
+        Ok(agent)
+    }
+
+    /// Borrow retained turns and encode child metadata for the parent transaction.
+    pub(in crate::session) fn settlement_record<'a>(
+        &'a self,
+        summary: &'a ChildSummary,
+        parent_key: Option<super::ChildHistoryKey>,
+        origin_turn_id: i64,
+    ) -> HarnessResult<AgentRecord<'a>> {
+        Ok(AgentRecord {
+            summary,
+            parent_key,
+            origin_turn_id,
+            binding_id: self.key().binding_id(),
+            native_id: self.key().agent_id(),
+            thread_id: self.thread_id(),
+            identity_json: serde_json::to_string(&self.info)?,
+            description: self.description(),
+            exchanges: self.exchanges(),
+            updated_at_ms: self.updated_at_ms(),
+        })
     }
 
     /// Apply an event in sequence to the matching child or its turn.
@@ -254,7 +312,7 @@ impl Agent {
         let Some(exchange) = self.exchange_at_mut(position) else {
             return Ok(false);
         };
-        Ok(exchange.observe_approval(scope, event, now_ms)?)
+        Ok(exchange.record_approval(scope, event, now_ms)?)
     }
 
     /// Record a host file change on its matching child turn for live display.
@@ -399,7 +457,7 @@ impl Agent {
     }
 
     /// Assemble a complete child from one committed read snapshot.
-    pub(crate) fn from_parts(
+    fn from_parts(
         info: AgentInfo,
         exchanges: Vec<Exchange>,
     ) -> Result<Self, AgentIdentityError> {
@@ -579,11 +637,6 @@ impl AgentInfo {
         Ok(())
     }
 
-    /// Get the stable timeline identity of this binding-qualified child.
-    pub(crate) fn storage_id(&self) -> String {
-        self.key.history_key().0
-    }
-
     /// Get the provider timestamp used when child activity stops.
     fn last_event_at_ms(&self) -> i64 {
         self.last_event
@@ -592,7 +645,7 @@ impl AgentInfo {
     }
 
     /// Start a child exchange with the stored identity shared by live and saved turns.
-    pub(crate) fn open_turn_exchange(
+    fn open_turn_exchange(
         &self,
         address: TurnAddress,
         ordinal: u64,
@@ -779,8 +832,66 @@ impl TryFrom<StoredAgent> for Agent {
     }
 }
 
-/// Settle the child's turn and exchange from one terminal provider result.
-pub(crate) fn finish_child_exchange(
+fn restore_items(
+    exchanges: &mut [Exchange],
+    positions: &HashMap<i64, usize>,
+    messages: Vec<forge_history::message::SavedMessageRow>,
+    tools: Vec<forge_history::tool::runtime::SavedTool>,
+) -> HarnessResult<()> {
+    let mut messages = messages.into_iter().peekable();
+    for tool in tools {
+        // Both queries sort by display time and row ID. Messages come first on ties.
+        while messages
+            .peek()
+            .is_some_and(|row| row.message.opened_at_ms() <= tool.display_at_ms)
+        {
+            let row = messages.next().expect("message was peeked");
+            let position = positions.get(&row.turn_id).context("saved message has no child turn")?;
+            exchanges[*position].restore_saved_message(0, row.message)?;
+        }
+        let position = positions.get(&tool.turn_id).context("saved tool has no child turn")?;
+        if let Some(snapshot) = tool.snapshot {
+            exchanges[*position].restore_saved_tool(
+                0,
+                &tool.item_id,
+                snapshot.tool,
+                snapshot.execution,
+            )?;
+        }
+    }
+    for row in messages {
+        let position = positions.get(&row.turn_id).context("saved message has no child turn")?;
+        exchanges[*position].restore_saved_message(0, row.message)?;
+    }
+    Ok(())
+}
+
+fn restore_terminal(
+    exchange: &mut Exchange,
+    result: Option<&str>,
+    host_changes: Option<&str>,
+) -> HarnessResult<()> {
+    if let Some(json) = host_changes {
+        let (approvals, files): (
+            Vec<forge_exchange::approval::PermissionApprovalEvent>,
+            Vec<forge_exchange::HostFileChange>,
+        ) = serde_json::from_str(json)?;
+        for event in approvals {
+            exchange.retain_approval_terminal(&event)?;
+        }
+        for file in files {
+            exchange.record_host_file_change(&file)?;
+        }
+    }
+    if let Some(json) = result {
+        let completed: CompletedTurn = serde_json::from_str(json)?;
+        let address = exchange.turn[0].provider().clone();
+        finish_child_exchange(exchange, &address, &completed, completed.result().completed_at_ms())?;
+    }
+    Ok(())
+}
+
+fn finish_child_exchange(
     exchange: &mut Exchange,
     address: &TurnAddress,
     completed: &CompletedTurn,
@@ -856,7 +967,7 @@ fn lifecycle(event: &AgentLifecycleEvent) -> (&AgentDescription, AgentState) {
 mod tests {
     use super::*;
     use forge_provider_api::agent::AgentActiveState;
-    use forge_provider_api::control::ToolCallId;
+    use forge_provider_api::host_tools::ToolCallId;
     use forge_provider_api::turn::TurnStarted;
     use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
     use std::sync::Arc;

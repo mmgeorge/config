@@ -117,7 +117,7 @@ impl ReviewService {
                         }
                         _ => crate::error::bail!("comment outcome remains unresolved"),
                     };
-                    let _publication = guard.owner.publication.lock().await;
+                    let _draft_write = guard.owner.draft_write.lock().await;
                     let draft = guard
                         .owner
                         .document
@@ -147,7 +147,7 @@ impl ReviewService {
                     let PreparedComment::Snapshot(snapshot) = prepared else {
                         unreachable!("recovery and remote comments returned above");
                     };
-                    let _publication = guard.owner.publication.lock().await;
+                    let _draft_write = guard.owner.draft_write.lock().await;
                     service.write_published_draft(&guard.owner, resource).await?;
                     return Ok(ReviewCommentResult {
                         snapshot,
@@ -213,7 +213,7 @@ impl ReviewService {
                             message: failure.to_string(),
                         }),
                     }?;
-                    let _publication = guard.owner.publication.lock().await;
+                    let _draft_write = guard.owner.draft_write.lock().await;
                     if let Ok(record) = &outcome
                         && matches!(
                             record.state,
@@ -277,7 +277,7 @@ impl ReviewService {
                     .github
                     .comment(guard.owner.remote.clone(), target, operation)
                     .await?;
-                let _publication = guard.owner.publication.lock().await;
+                let _draft_write = guard.owner.draft_write.lock().await;
                 if let Some(record) = recovery
                     && let CommentSettlement::Reconcile { comment, .. } = &settlement
                 {
@@ -332,7 +332,7 @@ impl ReviewService {
         owner: Arc<RetainedReview>,
         mut result: ReviewCommentResult,
     ) -> Result<ReviewCommentResult> {
-        let _publication = owner.publication.lock().await;
+        let _draft_write = owner.draft_write.lock().await;
         let materialized = owner
             .document
             .lock()

@@ -388,7 +388,7 @@ impl GitWriteService {
             return Ok(());
         }
         repository.invalidate()?;
-        repository.observe_inventory(&self.store).await?;
+        repository.status_paths(&self.store).await?;
         self.store.writes.reconciled(&operation);
         for operation in operation {
             self.acknowledge(operation);

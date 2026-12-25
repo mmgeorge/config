@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Retain one validated token or timing observation without assigning lifecycle authority.
+/// Retain one validated report of token counts or timing.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "ReportWire")]
 pub struct TurnUsageReport {
@@ -32,12 +32,12 @@ struct ReportWire {
     completed_at_ms: Option<i64>,
 }
 
-/// Reject accounting without any observed measurement.
+/// Report invalid or inconsistent usage measurements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum UsageReportError {
-    /// No token or timing measurement was observed.
+    /// The report contains no token counts or timing.
     #[error("usage report contains no token or timing observation")]
-    EmptyObservation,
+    EmptyReport,
     /// Reported native timing endpoints are reversed.
     #[error("usage report completion precedes its start")]
     ReversedInterval,
@@ -256,7 +256,7 @@ impl TryFrom<ReportWire> for TurnUsageReport {
             && started_at_ms.is_none()
             && completed_at_ms.is_none()
         {
-            return Err(UsageReportError::EmptyObservation);
+            return Err(UsageReportError::EmptyReport);
         }
         let report = Self {
             report_id,

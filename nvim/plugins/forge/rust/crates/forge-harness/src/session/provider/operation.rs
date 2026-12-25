@@ -19,7 +19,7 @@ use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
         exchange_id = scope.invocation().map(|scope| scope.exchange_id.as_str()),
     )
 )]
-pub(crate) async fn observe<T>(
+pub(crate) async fn run<T>(
     core: &OperationRegistry,
     operation: ProviderOperation,
     context: &OperationContext,
@@ -29,6 +29,21 @@ pub(crate) async fn observe<T>(
 ) -> Result<T, ProviderError> {
     core.register(context.id().clone(), scope, binding)?;
     trace(operation, work).await
+}
+
+/// Shut down the instance with a fresh deadline or confirm that recovery has already retired it.
+pub(super) async fn shutdown_instance(
+    instance: &forge_provider_api::registry::ProviderLease,
+) -> Result<(), ProviderError> {
+    if instance.invalidated() {
+        return instance.confirm_recovery().await;
+    }
+    let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
+    trace(
+        ProviderOperation::Shutdown,
+        instance.shutdown_instance(context),
+    )
+    .await
 }
 
 /// Record the operation outcome without requiring either protocol body to implement Debug.

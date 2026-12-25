@@ -73,11 +73,11 @@ struct BridgeFixtureProvider {
     terminal_release: tokio::sync::Notify,
     open_blocked: std::sync::atomic::AtomicBool,
     /// Report an interrupted open provisionally until native shutdown joins its worker, as an
-    /// adapter whose retained operation store publishes its interruption observation first does.
+    /// adapter whose retained operation store returns its interruption error first does.
     open_provisional_until_shutdown: std::sync::atomic::AtomicBool,
     /// Report an interrupted open as possibly applied, before and after native shutdown, as the
     /// Codex adapter does once its `thread/start` request was written: the retained operation
-    /// completes with that uncertain observation and repeats it to every later collector.
+    /// completes with that uncertain result and repeats it to every later collector.
     open_uncertain_after_send: std::sync::atomic::AtomicBool,
     open_started: tokio::sync::Notify,
     open_failure: Mutex<Option<ProviderError>>,
@@ -200,7 +200,7 @@ impl NativeProvider for BridgeFixtureProvider {
                     ProviderErrorKind::Transport,
                 )
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 )
                 .into());
@@ -210,7 +210,7 @@ impl NativeProvider for BridgeFixtureProvider {
             self.fork_started.notify_one();
             return Err(context.interrupted().await.failure(
                 ProviderOperation::ThreadFork,
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ));
         }
@@ -245,7 +245,7 @@ impl NativeProvider for BridgeFixtureProvider {
                 ProviderErrorKind::Transport,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             )
             .into());
@@ -286,7 +286,7 @@ impl NativeProvider for BridgeFixtureProvider {
                 ProviderErrorKind::Cancelled,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             )
             .into());
@@ -347,7 +347,7 @@ impl NativeProvider for BridgeFixtureProvider {
             return Err(if uncertain {
                 reason.failure(
                     ProviderOperation::ThreadOpen,
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 )
             } else if provisional {
@@ -599,8 +599,8 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
         provider_session_id: None,
         submission: None,
         pending_inputs: Default::default(),
-        pending_message_ids: Vec::new(),
-        control_context: None,
+        pending_message_ids: Default::default(),
+        check_shell: Default::default(),
     }
 }
 
@@ -638,11 +638,11 @@ fn admit_turn_start(
     exchange.agent_id = identity.agent_id().as_str().to_owned();
     exchange.ordinal = store.next_exchange_ordinal(session)?;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    store.record_provider_turn(
+    crate::session::fixture::allocate_turn(
+        &mut store,
         request,
         provider.as_str(),
         exchange.id.into(),
-        None,
         exchange.created_at_ms,
     )
 }
@@ -670,7 +670,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         let first_thread = request.thread()?;
         let mut original_events = provider.session_events(first_thread.clone()).await?.stream;
         let observing = provider.clone();
-        let observer = tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             while let Some(event) = original_events.recv().await? {
                 if let QueueItem::Event(HarnessEvent::Native { source, .. }) = event {
                     observing.event_consumed(&source).await?;
@@ -756,7 +756,6 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             context.configure(
                 first_thread.clone(),
                 crate::session::ApprovalMode::Allow,
-                root.path().display().to_string(),
                 Some(sink),
             )?;
             context
@@ -858,7 +857,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
         provider.shutdown().await?;
         assert_eq!(native.terminate_calls.load(Ordering::Acquire), 1);
         assert_eq!(native.retire_calls.load(Ordering::Acquire), 0);
-        observer.await??;
+        listener.await??;
         native.shutdown_failed.store(false, Ordering::Release);
         *stage.lock().unwrap() = "second shutdown";
         provider.shutdown().await?;
@@ -883,7 +882,7 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
     .await
 }
 
-/// Verify collection, foreground admission and the returned proof for a native refusal.
+/// Verify collection, request admission and the returned proof for a native refusal.
 async fn assert_native_rejection(
     rejection: ProviderError,
     unconsumed: bool,
@@ -909,7 +908,7 @@ async fn assert_native_rejection(
         &bridge.descriptor().kind,
         "native-rejection",
     )?;
-    let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
+    let error = bridge.turn_start(super::super::ProviderPrompt::new(request), scope.clone()).await.unwrap_err();
     match rejection {
         ProviderError::Failure {
             failure, message, ..
@@ -940,7 +939,7 @@ async fn assert_native_rejection(
         .get(&scope.turn_id)
         .cloned()
         .unwrap();
-    assert_eq!(report.foreground_pending(), !unconsumed);
+    assert_eq!(report.call_pending(), !unconsumed);
     assert_eq!(
         native.sinks.lock().unwrap().len(),
         1,
@@ -957,7 +956,7 @@ async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<(
         ProviderErrorKind::WrongInvocation,
     );
     let reading_event = failure.at_phase(
-        forge_provider_api::ProviderPhase::Observation,
+        forge_provider_api::ProviderPhase::ReadingResult,
         forge_provider_api::FailureDisposition::Unchanged,
     );
     for (cause, released) in [
@@ -977,9 +976,9 @@ async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<(
 async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> crate::error::Result<()>
 {
     use crate::session::approvals::document::{CATEGORY_TOOL, PermissionDecision};
-    use crate::session::provider::approval_view::ApprovalAnswer;
-    use crate::session::tools::control_endpoint::{BindingControl, ControlEndpoint};
-    use forge_provider_api::control::ProviderTools;
+    use crate::protocol::approval::ApprovalAnswer;
+    use crate::session::tools::mcp_endpoint::{BindingTools, McpEndpoint};
+    use forge_provider_api::host_tools::ProviderTools;
 
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
@@ -1007,11 +1006,11 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     let thread = bridge.thread(identity.clone()).await;
     let bound = thread.open_binding.get().unwrap();
     let scope = forge_provider_api::InvocationScope::new(identity.clone(), "settled-test-turn");
-    let sink = super::super::HarnessEventSink::new(scope.clone().into(), thread.sender.clone());
+    let sink = super::super::HarnessEventSink::new(scope.clone().into(), thread.event_progress.sender.clone());
     let definitions = forge_tools::Catalog.definition_list();
-    let endpoint = Arc::new(BindingControl::new(definitions.clone(), false));
+    let endpoint = Arc::new(BindingTools::new(definitions.clone(), false));
     let mut context =
-        crate::session::tools::ControlTurnContext::inactive(super::super::PromptMode::Chat);
+        crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat);
     let (_task_root, _task_store, tasks) =
         crate::session::tasks::SessionTasks::test_goal();
     context.bind_test_tasks(tasks);
@@ -1026,7 +1025,6 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     permissions.configure(
         identity.clone(),
         crate::session::ApprovalMode::Ask,
-        root.path().to_string_lossy().into_owned(),
         Some(sink.clone()),
     )?;
     let invocation = Arc::new(
@@ -1041,7 +1039,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
                 provider_id: bridge.descriptor().kind.clone(),
                 permissions: permissions.clone(),
                 directories: None,
-                binding_control: Some(endpoint.clone()),
+                binding_tools: Some(endpoint.clone()),
                 events: sink,
                 skills: None,
             },
@@ -1049,24 +1047,24 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     );
     invocation.request_native_input()?;
     let refused = endpoint
-        .call(forge_provider_api::control::ToolCall::new(
-            forge_provider_api::control::ToolCallId::new("mcp-denied")?,
+        .call(forge_provider_api::host_tools::ToolCall::new(
+            forge_provider_api::host_tools::ToolCallId::new("mcp-denied")?,
             "harness_config",
             crate::session::tools::mcp::Empty {},
         )?)
         .await?;
     assert_eq!(
         refused.outcome,
-        forge_provider_api::control::ToolOutcome::Failed
+        forge_provider_api::host_tools::ToolOutcome::Failed
     );
     assert!(
-        refused.message.contains("saved permission rule"),
+        refused.text.contains("saved permission rule"),
         "{}",
-        refused.message
+        refused.text
     );
     assert!(bridge.permissions.pending_list()?.is_empty());
-    let call = forge_provider_api::control::ToolCall::new(
-        forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
+    let call = forge_provider_api::host_tools::ToolCall::new(
+        forge_provider_api::host_tools::ToolCallId::new("mcp-live-goal")?,
         "goal_complete",
         forge_tools::goals::GoalSummary {
             summary: "completed goal".into(),
@@ -1102,7 +1100,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
         result = pending.as_mut() => panic!("mutation replied before the session committed it: {result:?}"),
     };
     assert_eq!(callback.call_id, call.id);
-    assert!(callback.batch.report().goal_control.is_some());
+    assert!(callback.batch.report().goal_request.is_some());
     assert!(!callback.batch.report().can_replay());
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     assert!(futures_util::poll!(concurrent.as_mut()).is_pending());
@@ -1117,11 +1115,11 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
             crate::error::HarnessError::Rejected("callback lost its commit waiter".to_owned())
         })?;
     let reply = pending.await?;
-    assert_eq!(concurrent.await?.message, reply.message);
+    assert_eq!(concurrent.await?.text, reply.text);
     invocation.cancel();
     assert!(endpoint.call(call.clone()).await.is_err());
     let replay = invocation.call_http_reply(&scope, call).await?;
-    assert_eq!(reply.message, replay.text);
+    assert_eq!(reply.text, replay.text);
     assert!(live_receiver.try_recv().is_err());
     let _ = bridge.shutdown().await;
     Ok(())
@@ -1419,11 +1417,11 @@ async fn close_stops_waiting_when_the_session_refuses_an_event_or_drops_its_rece
         ))
         .await?;
         let source = loop {
-            let observation = events
+            let item = events
                 .recv()
                 .await?
                 .expect("the native event reaches the session");
-            if let QueueItem::Event(HarnessEvent::Native { source, .. }) = observation {
+            if let QueueItem::Event(HarnessEvent::Native { source, .. }) = item {
                 break source;
             }
         };
@@ -1517,7 +1515,7 @@ async fn restart_after_forced_stop_with_a_streamed_event(
     // Stop revokes the actor first; joining it proves its event receiver is gone.
     engine.begin_forced_stop();
     engine.close().await?;
-    assert!(thread.sender.is_closed());
+    assert!(thread.event_progress.sender.is_closed());
 
     // The provider streams one more event before the termination reaches the bridge.
     sink.capabilities_changed(forge_provider_api::CapabilityManifest::from_descriptor(

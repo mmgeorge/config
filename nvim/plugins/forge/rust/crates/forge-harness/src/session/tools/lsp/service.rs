@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{Context, Result, ensure};
-use crate::protocol::lsp::{Analysis, Declaration};
+use crate::protocol::lsp::{Analysis, Declaration, Reply};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, oneshot, watch};
 
@@ -15,7 +15,6 @@ use crate::session::approvals::{
 use forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound::MessageSender};
 
 use super::mutation_error::{self, MutationError};
-use super::render::Reply;
 use super::request::Arguments;
 use super::transaction::Prepared;
 
@@ -34,8 +33,7 @@ impl Default for Selection {
 }
 
 struct Pending {
-    session: String,
-    scope: Arc<LspScope>,
+    access: Arc<LspAccess>,
     result: PendingReply,
     lifetime: watch::Sender<()>,
     upload: Option<AnalysisUpload>,
@@ -265,11 +263,9 @@ impl LspService {
             .or_default()
             .clone();
         let generation = selection.0.borrow().generation;
-        let scope = Arc::new(LspScope {
-            service: self.clone(),
+        let access = Arc::new(LspAccess {
             session,
             interaction,
-            root,
             workspace,
             policy,
             mutation_policy: std::sync::RwLock::new(None),
@@ -280,7 +276,12 @@ impl LspService {
             selection,
             generation,
         });
-        (scope.clone(), LspLease(scope))
+        let scope = Arc::new(LspScope {
+            service: self.clone(),
+            root,
+            access: access.clone(),
+        });
+        (scope, LspLease(access))
     }
 
     /// Authorize target paths before the editor reads their contents.
@@ -290,22 +291,22 @@ impl LspService {
         id: &str,
         paths: Vec<String>,
     ) -> Result<std::collections::BTreeMap<String, bool>> {
-        let (scope, mutation) = {
+        let (access, mutation) = {
             let pending = self.pending.lock().unwrap();
             let request = pending.get(id).context("LSP request is no longer active")?;
             ensure!(
-                request.session == session,
+                request.access.session == session,
                 "LSP response belongs to another session"
             );
             (
-                request.scope.clone(),
+                request.access.clone(),
                 matches!(request.result, PendingReply::Mutation(_)),
             )
         };
         let mut allowed = std::collections::BTreeMap::new();
         for path in paths {
             let permitted = if mutation {
-                let policy = scope
+                let policy = access
                     .mutation_policy
                     .read()
                     .map_err(|_| {
@@ -313,14 +314,14 @@ impl LspService {
                     })?
                     .clone();
                 policy.is_some_and(|policy| {
-                    super::transaction::authorize(&scope, &policy, &path, false).is_ok()
+                    super::transaction::authorize(&access, &policy, &path, false).is_ok()
                 })
             } else {
-                scope.authorize(&path).await.is_ok()
+                access.authorize(&path).await.is_ok()
             };
             allowed.insert(path, permitted);
         }
-        scope.check()?;
+        access.check()?;
         Ok(allowed)
     }
 
@@ -337,24 +338,24 @@ impl LspService {
         let Some((offset, total)) = position else {
             return self.analyze(session, id, path, source, syntax).await;
         };
-        let scope = {
+        let access = {
             let pending = self.pending.lock().unwrap();
             let request = pending
                 .get(id)
                 .context("cancelled: LSP request is no longer active.")?;
             ensure!(
-                request.session == session,
+                request.access.session == session,
                 "invalid_request: LSP session mismatch."
             );
-            request.scope.clone()
+            request.access.clone()
         };
-        scope.authorize(path).await?;
+        access.authorize(path).await?;
         let assembled = {
             let mut pending = self.pending.lock().unwrap();
             let request = pending
                 .get_mut(id)
                 .context("cancelled: LSP request is no longer active.")?;
-            scope.check()?;
+            access.check()?;
             if offset == 0 {
                 ensure!(
                     request.upload.is_none(),
@@ -400,16 +401,16 @@ impl LspService {
         source: String,
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<Analysis> {
-        let (scope, mut lifetime) = {
+        let (access, mut lifetime) = {
             let pending = self.pending.lock().unwrap();
             let request = pending.get(id).context("LSP request is no longer active")?;
             ensure!(
-                request.session == session,
+                request.access.session == session,
                 "LSP request belongs to another session"
             );
-            (request.scope.clone(), request.lifetime.subscribe())
+            (request.access.clone(), request.lifetime.subscribe())
         };
-        scope.authorize(path).await?;
+        access.authorize(path).await?;
         let language = forge_syntax::syntax::SyntaxLanguage::for_path(path)
             .context("unsupported source language")?;
         ensure!(
@@ -429,10 +430,10 @@ impl LspService {
         tokio::pin!(analysis);
         let handle = tokio::select! {
             result = &mut analysis => result.map_err(crate::error::HarnessError::from)?,
-            failure = scope.invalidated() => return Err(failure),
+            failure = access.invalidated() => return Err(failure),
             _ = lifetime.changed() => crate::error::bail!("LSP request is no longer active"),
         };
-        scope.check()?;
+        access.check()?;
         let declarations = handle
             .declarations()
             .iter()
@@ -474,10 +475,10 @@ impl LspService {
         };
         let request = entry.get();
         ensure!(
-            request.session == session,
+            request.access.session == session,
             "LSP response belongs to another session"
         );
-        request.scope.check()?;
+        request.access.check()?;
         let transfer = if failure.is_none() {
             frame.decode_params::<UploadHeader<'_>>()?.result
         } else {
@@ -544,12 +545,10 @@ impl LspService {
     }
 }
 
-/// Limits LSP access to one authenticated live interaction and preference generation.
-pub(crate) struct LspScope {
-    pub(super) service: Arc<LspService>,
-    pub(super) session: String,
+/// Limits path and tool access to one live interaction and preference generation.
+pub(super) struct LspAccess {
+    session: String,
     pub(super) interaction: String,
-    pub(super) root: PathBuf,
     pub(super) workspace: PathBuf,
     pub(super) policy: Arc<CompiledPermissionDocument>,
     pub(super) protected_path: std::sync::RwLock<Option<PathBuf>>,
@@ -562,12 +561,8 @@ pub(crate) struct LspScope {
     generation: u64,
 }
 
-impl LspScope {
-    /// Reports whether this scope can advertise and invoke editor intelligence.
-    pub(crate) fn available(&self) -> bool {
-        self.check().is_ok() && self.service.sender.lock().unwrap().is_some()
-    }
-
+impl LspAccess {
+    /// Check cancellation, callback scope and the selected LSP configuration.
     pub(super) fn check(&self) -> Result<()> {
         ensure!(
             *self.active.borrow() && !*self.cancelled.borrow(),
@@ -647,6 +642,20 @@ impl LspScope {
         self.check()?;
         Ok(absolute)
     }
+}
+
+/// Send LSP requests for one authenticated interaction.
+pub(crate) struct LspScope {
+    pub(super) service: Arc<LspService>,
+    pub(super) root: PathBuf,
+    pub(super) access: Arc<LspAccess>,
+}
+
+impl LspScope {
+    /// Report whether this scope can advertise and invoke editor intelligence.
+    pub(crate) fn available(&self) -> bool {
+        self.access.check().is_ok() && self.service.sender.lock().unwrap().is_some()
+    }
 
     /// Bind effective directory access before the provider advertises mutating tools.
     pub(crate) fn bind_mutation_policy(
@@ -655,11 +664,13 @@ impl LspScope {
         protected_path: PathBuf,
     ) -> Result<()> {
         *self
+            .access
             .protected_path
             .write()
             .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? =
             Some(protected_path);
         *self
+            .access
             .mutation_policy
             .write()
             .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? =
@@ -669,7 +680,7 @@ impl LspScope {
 
     /// Register an authorized request and keep admission until its caller returns.
     fn start_flight(
-        self: &Arc<Self>,
+        &self,
         id: String,
         result: PendingReply,
     ) -> Result<(tokio::sync::SemaphorePermit<'_>, Flight)> {
@@ -688,8 +699,7 @@ impl LspScope {
         self.service.pending.lock().unwrap().insert(
             id.clone(),
             Pending {
-                session: self.session.clone(),
-                scope: self.clone(),
+                access: self.access.clone(),
                 result,
                 lifetime: watch::channel(()).0,
                 upload: None,
@@ -700,7 +710,7 @@ impl LspScope {
             slot,
             Flight {
                 service: self.service.clone(),
-                session: self.session.clone(),
+                session: self.access.session.clone(),
                 id,
                 sender,
             },
@@ -709,21 +719,21 @@ impl LspScope {
 
     /// Exchange one correlated mutation phase with the editor.
     pub(super) async fn mutation_request(
-        self: &Arc<Self>,
+        &self,
         id: &str,
         mutation: forge_tools::lsp::rename::Request,
     ) -> mutation_error::Result<Prepared> {
-        self.check().map_err(MutationError::Service)?;
+        self.access.check().map_err(MutationError::Service)?;
         let (complete, result) = oneshot::channel();
         let (_slot, flight) = self
             .start_flight(id.into(), PendingReply::Mutation(complete))
             .map_err(MutationError::Service)?;
         let event = SessionEvent::new(
-            self.session.clone(),
+            self.access.session.clone(),
             SessionEventName::LspMutation,
             Mutation {
                 id,
-                workspace: &self.workspace,
+                workspace: &self.access.workspace,
                 mutation,
             },
         )?;
@@ -731,7 +741,7 @@ impl LspScope {
             flight.sender.send_event(event).await.map_err(|error| MutationError::Service(error.into()))?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor closed during rename.").map_err(MutationError::Service)?,
-                failure = self.invalidated() => Err(MutationError::Service(failure)),
+                failure = self.access.invalidated() => Err(MutationError::Service(failure)),
             }
         })
         .await
@@ -745,11 +755,11 @@ impl LspScope {
         if let Some(sender) = self.service.sender.lock().unwrap().clone() {
             let _ = sender.send_control(forge_protocol::message::Message::Event(
                 SessionEvent::new(
-                    self.session.clone(),
+                    self.access.session.clone(),
                     SessionEventName::LspMutation,
                     Mutation {
                         id,
-                        workspace: &self.workspace,
+                        workspace: &self.access.workspace,
                         mutation: MutationControl::Release { committed },
                     },
                 )
@@ -759,19 +769,20 @@ impl LspScope {
     }
 
     /// Run a decoded query under the live editor scope and read policy.
-    pub(super) async fn query(self: &Arc<Self>, arguments: Arguments) -> Result<String> {
+    pub(super) async fn query(&self, arguments: Arguments) -> Result<String> {
         self.query_with_diagnostics(arguments, Vec::new()).await
     }
 
     /// Refresh authorized changed documents before collecting workspace diagnostics.
     pub(super) async fn query_with_diagnostics(
-        self: &Arc<Self>,
+        &self,
         mut arguments: Arguments,
         diagnostic_paths: Vec<PathBuf>,
     ) -> Result<String> {
-        self.check()?;
+        let access = &self.access;
+        access.check()?;
         if let Some(selection) = &mut arguments.input.workspace {
-            let path = self.authorize(selection.path()).await?;
+            let path = access.authorize(selection.path()).await?;
             ensure!(
                 path.is_dir(),
                 "workspace path must be an existing directory"
@@ -784,7 +795,7 @@ impl LspScope {
         }
         if let Some(path) = &arguments.input.path {
             arguments.input.path = Some(
-                self.authorize(path)
+                access.authorize(path)
                     .await?
                     .to_string_lossy()
                     .trim_start_matches("\\\\?\\")
@@ -796,7 +807,7 @@ impl LspScope {
             .flatten()
         {
             if let Some(path) = target.path_mut() {
-                *path = self
+                *path = access
                     .authorize(path)
                     .await?
                     .to_string_lossy()
@@ -811,18 +822,18 @@ impl LspScope {
         if arguments.operation == crate::session::tools::lsp::request::Operation::Diagnostics {
             for path in diagnostic_paths {
                 paths.push(
-                    self.authorize(path.to_str().context("diagnostic path is not UTF-8")?)
+                    access.authorize(path.to_str().context("diagnostic path is not UTF-8")?)
                         .await?,
                 );
             }
         }
         let editor_arguments = diagnostic_arguments(&arguments, paths);
         let event = SessionEvent::new(
-            self.session.clone(),
+            access.session.clone(),
             SessionEventName::LspRequest,
             EditorQuery {
                 id: &id,
-                workspace: &self.workspace,
+                workspace: &access.workspace,
                 arguments: editor_arguments,
             },
         )?;
@@ -836,25 +847,25 @@ impl LspScope {
             flight.sender.send_event(event).await?;
             tokio::select! {
                 result = result => result.context("disconnected: Editor connection closed during LSP request.")?,
-                failure = self.invalidated() => Err(failure),
+                failure = access.invalidated() => Err(failure),
             }
         }).await.context("timeout: Editor did not complete LSP startup and query within its deadline.").and_then(|result| result);
         drop(flight);
-        self.check()?;
+        access.check()?;
         let reply = received?;
         for row in reply.rows.iter().chain(&reply.omitted_visibility) {
-            self.authorize(&row.path).await?;
+            access.authorize(&row.path).await?;
             if let Some(path) = &row.excerpt_path {
-                self.authorize(path).await?;
+                access.authorize(path).await?;
             }
         }
-        self.check()?;
-        super::render::render(reply, &arguments, &self.workspace)
+        access.check()?;
+        super::render::render(reply, &arguments, &access.workspace)
     }
 }
 
 /// Revoke the scope when the turn stops waiting for the provider.
-pub(crate) struct LspLease(Arc<LspScope>);
+pub(crate) struct LspLease(Arc<LspAccess>);
 impl Drop for LspLease {
     fn drop(&mut self) {
         self.0.active.send_replace(false);
@@ -877,37 +888,6 @@ fn diagnostic_arguments(arguments: &Arguments, paths: Vec<PathBuf>) -> Diagnosti
         arguments,
         diagnostic_paths,
     }
-}
-
-pub(super) fn display_path(path: &str, workspace: &Path) -> String {
-    let path = path.trim_start_matches("\\\\?\\").replace('\\', "/");
-    let root = workspace
-        .to_string_lossy()
-        .trim_start_matches("\\\\?\\")
-        .replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    let prefix_matches = path.get(..root.len()).is_some_and(|prefix| {
-        if cfg!(windows) {
-            prefix.eq_ignore_ascii_case(root)
-        } else {
-            prefix == root
-        }
-    });
-    if prefix_matches && path.len() == root.len() {
-        ".".into()
-    } else if prefix_matches && path.as_bytes().get(root.len()) == Some(&b'/') {
-        path[root.len() + 1..].into()
-    } else {
-        path
-    }
-}
-pub(super) fn single_line(text: &str, maximum: usize) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(maximum)
-        .collect()
 }
 
 #[cfg(test)]
@@ -934,7 +914,7 @@ mod tests {
                 language: "rust",
             },
         };
-        use forge_provider_api::control::{ToolCall, ToolCallId};
+        use forge_provider_api::host_tools::{ToolCall, ToolCallId};
         let call = ToolCall::new(
             ToolCallId::new("diagnostic-refresh").unwrap(),
             forge_tools::lsp::DIAGNOSTICS,

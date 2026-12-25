@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use crate::error::{Context, Result, ensure};
-use crate::session::tools::ControlToolResult;
+use crate::session::tools::ToolOutput;
 use forge_diff::engine::DiffEngine;
 use forge_git::RepositoryPath;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
@@ -39,7 +39,8 @@ struct RepositoryPage<'a> {
     items: &'a [RepositoryRecord],
     total: usize,
     next_offset: Option<usize>,
-    fresh_observation: bool,
+    #[serde(rename = "fresh_observation")]
+    fresh: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -238,8 +239,8 @@ impl RepositoryToolScope {
     pub(crate) async fn invoke(
         &self,
         name: &str,
-        invocation: &crate::session::tools::ControlToolInvocation,
-    ) -> Result<ControlToolResult> {
+        invocation: &crate::session::tools::ToolInvocation,
+    ) -> Result<ToolOutput> {
         self.check()?;
         ensure!(
             matches!(
@@ -275,7 +276,7 @@ impl RepositoryToolScope {
         self.read(name, input).await
     }
 
-    async fn read(&self, name: &str, input: Inspection) -> Result<ControlToolResult> {
+    async fn read(&self, name: &str, input: Inspection) -> Result<ToolOutput> {
         let selected_path = input
             .path_hex
             .as_deref()
@@ -332,7 +333,7 @@ impl RepositoryToolScope {
                 items,
                 total: selected.len(),
                 next_offset,
-                fresh_observation: true,
+                fresh: true,
             };
             let capacity = MAX_REPLY_BYTES
                 .saturating_sub(forge_tools::encoded_size(&page(&[], Some(selected.len())))? + 1);
@@ -365,15 +366,15 @@ impl RepositoryToolScope {
             self.check()?;
             let end = (input.offset + result.len()).min(selected.len());
             let value = page(&result, (end < selected.len()).then_some(end));
-            Ok::<_, crate::error::HarnessError>(ControlToolResult::structured(value)?)
+            Ok::<_, crate::error::HarnessError>(ToolOutput::structured(value)?)
         };
         self.collect(operation).await
     }
 
     async fn collect(
         &self,
-        operation: impl std::future::Future<Output = Result<ControlToolResult>>,
-    ) -> Result<ControlToolResult> {
+        operation: impl std::future::Future<Output = Result<ToolOutput>>,
+    ) -> Result<ToolOutput> {
         self.check()?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), operation)
             .await

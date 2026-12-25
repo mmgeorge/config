@@ -202,12 +202,12 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     let second_identity: forge_provider_api::ProviderSessionId =
         "configured-history-1".to_owned().try_into()?;
     let is_identity =
-        |observation: &crate::session::provider::events::QueueItem,
+        |item: &crate::session::provider::events::QueueItem,
          expected: &forge_provider_api::ProviderSessionId| {
             if let crate::session::provider::events::QueueItem::Event(HarnessEvent::Native {
                 event,
                 ..
-            }) = observation
+            }) = item
             {
                 matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
             } else {
@@ -217,7 +217,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     let mut retained = Vec::new();
     async {
         loop {
-            retained.extend(live.observer.session_events().drain()?);
+            retained.extend(live.provider_events.current().drain()?);
             if [&first_identity, &second_identity]
                 .iter()
                 .all(|expected| retained.iter().any(|event| is_identity(event, expected)))
@@ -239,7 +239,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         .find(|event| is_identity(event, &second_identity))
         .context("current identity frame missing")?
         .clone();
-    live.observe_session_event(prior_identity)?;
+    live.apply_session_event(prior_identity)?;
     assert_eq!(
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
@@ -258,7 +258,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
     );
-    live.observe_session_event(current_identity)?;
+    live.apply_session_event(current_identity)?;
     let mut exchange = live
         .test_open_exchange("Preserve configured identity", 100)
         .await?;
@@ -297,7 +297,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         live.info.provider_session_id.as_deref(),
         Some("configured-history-1")
     );
-    assert!(!live.observer.session_cache.configuration_is_uncertain());
+    assert!(!live.view.session_cache.configuration_is_uncertain());
     runtime.collect_cleanup().await?;
     thread.close().await?;
     fixture.provider_handle().shutdown().await?;
@@ -334,7 +334,7 @@ async fn configuration_commit_failure_recovers_after_host_write() -> Result<()> 
             .pending_configuration_intent(&live.info.id)?
             .is_some()
     );
-    assert!(live.observer.session_cache.configuration_is_uncertain());
+    assert!(live.view.session_cache.configuration_is_uncertain());
     assert!(
         live
             .store

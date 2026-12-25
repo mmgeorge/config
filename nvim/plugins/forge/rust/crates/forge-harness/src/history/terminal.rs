@@ -11,7 +11,7 @@ pub(crate) type TerminalDisposition = receipt_store::TerminalDisposition<Termina
 pub(crate) enum TerminalResult {
     ApprovedExecution {
         approved: bool,
-        execution_task_id: crate::session::tasks::TaskId,
+        execution_task_id: crate::task::TaskId,
         execution_started: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         revision: Option<u32>,
@@ -20,9 +20,9 @@ pub(crate) enum TerminalResult {
     Execution(forge_plan::ExecutionStatus),
     Goal(
         Box<(
-            crate::session::tasks::GoalSnapshot,
-            crate::session::goals::ContinuationDecision,
-            crate::session::goals::GoalRecord,
+            crate::task::GoalSnapshot,
+            crate::task::GoalDecision,
+            crate::task::GoalRecord,
         )>,
     ),
 }
@@ -42,7 +42,7 @@ impl HistoryStore {
         &mut self,
         session: &str,
         id: &str,
-        task: Option<&crate::session::tasks::TaskId>,
+        task: Option<&crate::task::TaskId>,
         intent: &impl Serialize,
         event: Option<forge_exchange::timeline::SessionEventRecord>,
     ) -> Result<()> {
@@ -54,15 +54,15 @@ impl HistoryStore {
         &mut self,
         session: &str,
         id: &str,
-        selection: &crate::session::command::PlanExecutionSelection,
-        request: &crate::session::tasks::command::ExecuteSelection,
+        selection: &crate::task_selection::PlanExecutionSelection,
+        request: &crate::task::ExecuteSelection,
         event: Option<forge_exchange::timeline::SessionEventRecord>,
     ) -> Result<()> {
         let key = acceptance_key(selection)?;
         self.record_terminal_receipt(
             session,
             id,
-            selection.prior().map(|task| task.id()),
+            selection.prior().map(|task| &task.id),
             &(selection, request),
             event,
             Some(&key),
@@ -73,8 +73,8 @@ impl HistoryStore {
     pub(crate) fn committed_plan_acceptance(
         &self,
         session: &str,
-        selection: &crate::session::command::PlanExecutionSelection,
-    ) -> Result<Option<crate::session::command::CommandId>> {
+        selection: &crate::task_selection::PlanExecutionSelection,
+    ) -> Result<Option<forge_exchange::input::CommandId>> {
         let id = receipt_store::committed_plan_acceptance(
             &self.connection,
             session,
@@ -84,7 +84,7 @@ impl HistoryStore {
             let id = id
                 .strip_prefix("plan_acceptance:")
                 .context("committed acceptance has an invalid receipt identity")?;
-            Ok(crate::session::command::CommandId::new(id)?)
+            Ok(forge_exchange::input::CommandId::new(id)?)
         })
         .transpose()
     }
@@ -134,14 +134,14 @@ impl HistoryStore {
             },
         )?;
         transaction.commit()?;
-        self.publish_terminal_disposition(session, id, detail)
+        self.update_cached_terminal(session, id, detail)
     }
 
     fn record_terminal_receipt(
         &mut self,
         session: &str,
         id: &str,
-        task: Option<&crate::session::tasks::TaskId>,
+        task: Option<&crate::task::TaskId>,
         intent: &impl Serialize,
         event: Option<forge_exchange::timeline::SessionEventRecord>,
         acceptance: Option<&str>,
@@ -162,7 +162,7 @@ impl HistoryStore {
         }
         transaction.commit()?;
         if inserted && let Some(event) = event {
-            self.publish_task_notice(event)?;
+            self.cache_task_notice(event)?;
         }
         Ok(())
     }
@@ -180,7 +180,7 @@ pub(super) fn commit_indexed(
     let detail = HistoryStore::refresh_terminal_notice(transaction, session, &id, &next)?;
     Ok(Some(TerminalNoticeChange { id, detail }))
 }
-fn acceptance_key(selection: &crate::session::command::PlanExecutionSelection) -> Result<String> {
+fn acceptance_key(selection: &crate::task_selection::PlanExecutionSelection) -> Result<String> {
     let source = selection.source();
     Ok(forge_plan::digest_serialized(&(
         source.id().as_str(),

@@ -26,7 +26,8 @@ struct Attached<Snapshot> {
 #[derive(serde::Serialize)]
 struct Baseline {
     request_id: String,
-    publication: crate::session::publication::LivePublication,
+    #[serde(rename = "publication")]
+    event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
     input: crate::session::input::InputSnapshot,
     document: crate::session::timeline::OpenedTranscript,
     execution_ready: bool,
@@ -46,14 +47,14 @@ impl HarnessHost {
         let mut snapshot = response
             .decode_result::<Value>()?
             .context("missing initial session")?;
-        let publication = serde_json::from_value(
+        let event_cursor = serde_json::from_value(
             snapshot
                 .as_object_mut()
                 .and_then(|fields| fields.remove("opening_publication"))
                 .context("missing session opening boundary")?,
         )?;
         handle
-            .send_attached(response.id, publication, snapshot, Some(attachment), sink)
+            .send_attached(response.id, event_cursor, snapshot, Some(attachment), sink)
             .await
     }
 }
@@ -64,7 +65,7 @@ impl SessionHandle {
     pub(super) async fn send_attached(
         self: &Arc<Self>,
         id: u64,
-        publication: crate::session::publication::LivePublication,
+        event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
         snapshot: impl serde::Serialize,
         attachment: Option<&Value>,
         sink: &MessageSender,
@@ -78,14 +79,15 @@ impl SessionHandle {
             !request.editor_instance_id.is_empty() && !request.request_id.is_empty(),
             "attachment identity is empty"
         );
+        self.attach_editor(sink)?;
         let mut outcome = self
-            .provider_startup_outcome(sink)
+            .provider_startup_outcome()
             .await
             .context("session closed during provider startup")?;
         let request_id = request.request_id.clone();
         // The cursor must precede the earliest snapshot read. A later cursor can
-        // acknowledge notifications that neither the snapshot nor the editor saw.
-        let mut baseline = self.open_attachment(request, publication)?;
+        // acknowledge events that neither the snapshot nor the editor saw.
+        let mut baseline = self.open_attachment(request, event_cursor)?;
         let ready = matches!(*outcome.borrow(), Some(Ok(())));
         baseline.execution_ready = ready;
         let reply = Attached {
@@ -96,9 +98,9 @@ impl SessionHandle {
         if ready {
             return Ok(());
         }
-        let session = self.services.observer.session_id().to_owned();
-        let runtime_epoch = self.services.observer.runtime_epoch().to_owned();
-        let sink = sink.clone();
+        let session = self.services.view.session_id().to_owned();
+        let runtime_epoch = self.services.view.runtime_epoch().to_owned();
+        let sink = sink.for_events();
         // The startup watch closes with the session. Never reopen it on behalf of this view.
         tokio::spawn(async move {
             let result = match outcome.wait_for(Option::is_some).await {
@@ -126,9 +128,9 @@ impl SessionHandle {
     fn open_attachment(
         &self,
         request: Attachment,
-        publication: crate::session::publication::LivePublication,
+        event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
     ) -> Result<Baseline> {
-        let observer = &self.services.observer;
+        let view = &self.services.view;
         let mut prepared = None;
         // Ordinary streaming is merged at installation. Only saved-history changes require
         // another read. Confirm the session is open before each attempt.
@@ -138,7 +140,7 @@ impl SessionHandle {
                 "session is closing"
             );
             let started = std::time::Instant::now();
-            let mut timeline = observer.timeline
+            let mut timeline = view.timeline
                 .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
             let wait_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -152,11 +154,11 @@ impl SessionHandle {
                 tracing::info!(
                     event_name = "startup.presentation_lock",
                     phase = "capture",
-                    session_id = observer.session_id(),
+                    session_id = view.session_id(),
                     wait_ms,
                     hold_ms = held.elapsed().as_secs_f64() * 1000.0
                 );
-                let history = crate::history::ReadStore::current(&observer.data_root)?;
+                let history = crate::history::ReadStore::current(&view.data_root)?;
                 prepared = Some(capture.read(&history)?);
                 continue;
             }
@@ -172,13 +174,13 @@ impl SessionHandle {
             tracing::info!(
                 event_name = "startup.presentation_lock",
                 phase = "install",
-                session_id = observer.session_id(),
+                session_id = view.session_id(),
                 wait_ms,
                 hold_ms = held.elapsed().as_secs_f64() * 1000.0
             );
             return Ok(Baseline {
                 request_id: request.request_id,
-                publication,
+                event_cursor,
                 input,
                 document,
                 execution_ready: false,
@@ -192,7 +194,7 @@ impl SessionHandle {
         timeline: &mut crate::session::timeline::SessionTimeline,
     ) -> Result<crate::session::input::InputSnapshot> {
         let admitted = self.sender.admitted_prompts()?;
-        let input = self.services.observer.input.snapshot()?;
+        let input = self.services.view.input.snapshot()?;
         let route = self.automatic_prompt_status_route()?;
         let steering = self
             .parent_input

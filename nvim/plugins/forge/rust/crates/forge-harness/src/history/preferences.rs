@@ -6,7 +6,7 @@ use std::path::Path;
 pub(super) fn apply_configuration(
     root: &Path,
     intent: &super::configuration::ConfigurationIntent,
-    preference: &crate::session::HarnessPreference,
+    preference: &crate::session_info::HarnessPreference,
 ) -> Result<()> {
     forge_history::preferences::apply_configuration(
         root,

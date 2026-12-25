@@ -263,7 +263,7 @@ impl DraftStore {
             .context("review draft publication is busy")?;
         let mut current = self.read_owned()?.unwrap_or_default();
         let result = apply(&mut current)?;
-        crate::publication::publish_json(&self.path, &current)?;
+        crate::json_file::write_json(&self.path, &current)?;
         Ok(result)
     }
 }

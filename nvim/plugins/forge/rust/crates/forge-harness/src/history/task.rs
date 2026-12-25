@@ -1,7 +1,7 @@
 use crate::error::{Context, Result, ensure};
 use rusqlite::TransactionBehavior;
 
-use crate::session::tasks::{Task, TaskRevision, WorkflowSnapshot};
+use crate::task::{Task, TaskRevision, WorkflowSnapshot};
 
 use super::{HistoryStore, question_cache, session_cache::SessionCache};
 
@@ -15,39 +15,39 @@ pub(crate) struct PlanAcceptance {
 #[derive(Default)]
 pub(crate) struct TaskRecords<'exchange> {
     pub terminal_commit: Option<super::TerminalCommit>,
-    /// Revalidate captured workflow and question revisions before reserving continuation input.
-    pub continuation_guard: Option<crate::session::command::WorkflowContinuationRequest>,
+    /// Revalidate the selected workflow and question revisions in the transaction.
+    pub workflow: Option<crate::task_selection::WorkflowSelection>,
     /// Replace provider/session identity and exact history atomically with task retirement.
     pub rollback: Option<Box<super::rollback::PreparedRollback>>,
-    /// Publish the command state only after the task transaction commits.
-    pub command: Option<crate::session::command_records::PendingCommandState>,
+    /// Record whether this continuation clears its selected exchange's waiting questions.
+    pub clears_waiting_questions: bool,
     pub plan_guard: Option<PlanArtifactGuard>,
     /// Saved plan selected by the command and checked again before commit.
-    pub source_plan: Option<crate::session::command::PlanSourceGuard>,
-    pub plan: Vec<crate::session::planning::PlanRecord>,
-    pub execution: Vec<crate::session::planning::PlanExecutionRecord>,
-    pub lifecycle: Vec<crate::session::planning::PlanLifecycleRecord>,
+    pub source_plan: Option<crate::task_selection::PlanSourceGuard>,
+    pub plan: Vec<crate::plan::PlanRecord>,
+    pub execution: Vec<crate::plan::PlanExecutionRecord>,
+    pub lifecycle: Vec<crate::plan::PlanLifecycleRecord>,
     pub plan_submission: Option<PlanSubmissionHistory<'exchange>>,
     pub plan_amendment: Option<PlanAmendmentHistory<'exchange>>,
     pub implementation_report: Option<ImplementationReportHistory<'exchange>>,
     pub event: Vec<forge_exchange::timeline::SessionEventRecord>,
-    pub exchange: Option<Box<crate::session::Exchange>>,
+    pub exchange: Option<Box<forge_exchange::Exchange>>,
     /// Persist an exchange retained by the live session.
-    pub borrowed_exchange: Option<&'exchange crate::session::Exchange>,
-    pub checkpoint: Vec<crate::session::checkpoints::CheckpointRecord>,
+    pub borrowed_exchange: Option<&'exchange forge_exchange::Exchange>,
+    pub checkpoint: Vec<forge_checkpoint::CheckpointRecord>,
 }
 
 /// Retain the checkpoint that closes this exchange.
-pub(crate) struct ForegroundCloseCheckpoint<'exchange> {
-    pub(crate) checkpoint: &'exchange crate::session::checkpoints::CheckpointRecord,
+pub(crate) struct ClosingCheckpoint<'exchange> {
+    pub(crate) checkpoint: &'exchange forge_checkpoint::CheckpointRecord,
     pub(crate) previous_before: Option<&'exchange str>,
     pub(crate) previous_after: Option<&'exchange str>,
 }
 
-pub(crate) struct ForegroundClose<'exchange> {
-    exchange: &'exchange crate::session::Exchange,
-    checkpoint: Option<ForegroundCloseCheckpoint<'exchange>>,
-    children: &'exchange [super::SettledChild],
+pub(crate) struct ExchangeClose<'exchange> {
+    exchange: &'exchange forge_exchange::Exchange,
+    checkpoint: Option<ClosingCheckpoint<'exchange>>,
+    children: &'exchange [forge_history::exchange::agent::AgentRecord<'exchange>],
 }
 
 pub(crate) use forge_history::plan::{PlanAmendmentHistory, PlanSubmissionHistory};
@@ -63,13 +63,13 @@ pub(crate) struct PlanArtifactGuard {
 /// Distinguish an exact mutation contract from attribution across a legal phase handoff.
 pub(crate) enum TaskFence<'permit> {
     Revision(Option<&'permit TaskRevision>),
-    Turn(&'permit crate::session::tasks::TaskPermit),
+    Turn(&'permit crate::task::TaskPermit),
     /// Close the exchange and update the current task in the same transaction.
-    Close(ForegroundClose<'permit>),
+    Close(ExchangeClose<'permit>),
 }
 
-impl<'permit> From<Option<&'permit crate::session::tasks::TaskPermit>> for TaskFence<'permit> {
-    fn from(permit: Option<&'permit crate::session::tasks::TaskPermit>) -> Self {
+impl<'permit> From<Option<&'permit crate::task::TaskPermit>> for TaskFence<'permit> {
+    fn from(permit: Option<&'permit crate::task::TaskPermit>) -> Self {
         permit.map_or(Self::Revision(None), Self::Turn)
     }
 }
@@ -78,7 +78,7 @@ impl TaskFence<'_> {
     fn validate(&self, active: Option<&Task>) -> Result<()> {
         match self {
             Self::Revision(expected) if active.map(|task| &task.revision) != *expected => {
-                Err(crate::session::tasks::StaleTaskError.into())
+                Err(crate::task::StaleTaskError.into())
             }
             Self::Turn(permit) => permit.validate_turn(active),
             Self::Revision(_) | Self::Close(_) => Ok(()),
@@ -87,26 +87,15 @@ impl TaskFence<'_> {
 }
 
 impl HistoryStore {
-    /// Commit the pending task decision together with this exact foreground close.
-    pub(crate) fn exchange_close_commit(
+    /// Close an exchange and save the caller's task transition under the same mutation gate.
+    pub(crate) fn exchange_close_commit<'exchange>(
         &mut self,
-        exchange: &crate::session::Exchange,
-        checkpoint: Option<ForegroundCloseCheckpoint<'_>>,
-        approval: Option<crate::session::tasks::ApprovedPlanClose>,
-        phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-    ) -> Result<Option<crate::session::tasks::TaskKind>> {
-        self.exchange_close_commit_with_children(exchange, checkpoint, approval, phase, &[])
-    }
-
-    /// Commit the pending task decision together with this exact foreground close and child summaries.
-    pub(crate) fn exchange_close_commit_with_children(
-        &mut self,
-        exchange: &crate::session::Exchange,
-        checkpoint: Option<ForegroundCloseCheckpoint<'_>>,
-        approval: Option<crate::session::tasks::ApprovedPlanClose>,
-        phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-        children: &[super::SettledChild],
-    ) -> Result<Option<crate::session::tasks::TaskKind>> {
+        exchange: &forge_exchange::Exchange,
+        checkpoint: Option<ClosingCheckpoint<'_>>,
+        children: &[forge_history::exchange::agent::AgentRecord<'_>],
+        change: impl FnOnce(&mut Option<Task>, Option<bool>)
+            -> Result<(Option<forge_exchange::task::TaskKind>, TaskRecords<'exchange>)>,
+    ) -> Result<Option<forge_exchange::task::TaskKind>> {
         self.verify_committed_exchange(exchange)?;
         let now_ms = exchange
             .completed_at_ms()
@@ -115,7 +104,7 @@ impl HistoryStore {
         let workspace_changed = checkpoint.as_ref().map(|_| {
             exchange.checkpoint_diff_text.as_deref().is_some_and(|diff| !diff.is_empty())
         });
-        let close = ForegroundClose {
+        let close = ExchangeClose {
             exchange,
             checkpoint,
             children,
@@ -128,28 +117,17 @@ impl HistoryStore {
                 TaskFence::Close(close),
                 now_ms,
                 None,
-                |active| crate::session::tasks::task_outcome_apply(
-                    active, exchange, workspace_changed, approval, phase,
-                ),
+                |active| change(active, workspace_changed),
+                std::convert::identity,
             )
         })?;
         self.pending_settlements.remove(&exchange.id);
         if output.is_none() {
-            // A prior commit can survive a lost acknowledgement. Restore its task publication.
+            // A prior commit can survive a lost acknowledgement. Reload its committed task state.
             self.refresh_session_cache(&exchange.session_id)?;
         }
-        self.publish_exchange_membership(exchange)?;
+        self.update_exchange_cache(exchange)?;
         Ok(output.flatten())
-    }
-
-    /// Check whether the task's saved turn completed before resuming the session.
-    pub(super) fn read_continuation_source_complete(
-        &self,
-        session_id: &str,
-        turn: &crate::session::tasks::TaskTurnId,
-    ) -> Result<bool> {
-        forge_history::task::continuation_source_complete(&self.connection, session_id, turn)
-            .map_err(crate::HarnessError::from)
     }
 
     /// Commit a task change while its selected revision remains current.
@@ -169,9 +147,9 @@ impl HistoryStore {
     pub(crate) fn commit_task_document<'exchange, Output>(
         &mut self,
         session_id: &str,
-        permit: &crate::session::tasks::TaskPermit,
+        permit: &crate::task::TaskPermit,
         now_ms: i64,
-        document: crate::session::planning::WorkingDocumentGuard<'_>,
+        document: crate::plan::WorkingDocumentGuard<'_>,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskRecords<'exchange>)>,
     ) -> Result<Output> {
         let cache = self.session_cache(session_id)?;
@@ -188,6 +166,7 @@ impl HistoryStore {
                         permit.validate(active.as_ref())?;
                         change(active)
                     },
+                    std::convert::identity,
                 )
                 .map(|output| output.expect("task edits always produce a result"))
             })
@@ -202,22 +181,35 @@ impl HistoryStore {
         now_ms: i64,
         change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskRecords<'exchange>)>,
     ) -> Result<Output> {
+        self.commit_task_and_publish(session_id, fence, now_ms, change, std::convert::identity)
+    }
+
+    /// Apply a change, then publish its result after the task cache reflects the commit.
+    pub(crate) fn commit_task_and_publish<'exchange, Staged, Output>(
+        &mut self,
+        session_id: &str,
+        fence: TaskFence<'_>,
+        now_ms: i64,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Staged, TaskRecords<'exchange>)>,
+        publish: impl FnOnce(Staged) -> Output,
+    ) -> Result<Output> {
         let cache = self.session_cache(session_id)?;
         cache.with_task_mutation(|| {
-            self.write_task(&cache, session_id, fence, now_ms, None, change)
+            self.write_task(&cache, session_id, fence, now_ms, None, change, publish)
                 .map(|output| output.expect("only an exchange close can reuse its result"))
         })
     }
 
     /// Commit under the task mutation gate. A repeated exchange close may reuse its saved result.
-    fn write_task<'exchange, Output>(
+    fn write_task<'exchange, Staged, Output>(
         &mut self,
         cache: &SessionCache,
         session_id: &str,
         fence: TaskFence<'_>,
         now_ms: i64,
-        document: Option<&crate::session::planning::WorkingDocumentCommit<'_>>,
-        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskRecords<'exchange>)>,
+        document: Option<&crate::plan::WorkingDocumentCommit<'_>>,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Staged, TaskRecords<'exchange>)>,
+        publish: impl FnOnce(Staged) -> Output,
     ) -> Result<Option<Output>> {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
@@ -234,9 +226,9 @@ impl HistoryStore {
         if let Some(rollback) = &records.rollback {
             rollback.validate_lease(self, session_id)?;
         }
-        let answered_exchange = records.continuation_guard.as_ref()
-            .filter(|_| records.command.as_ref().is_some_and(|command| command.reserves_workflow_input()))
-            .and_then(|request| request.question_exchange())
+        let answered_exchange = records.workflow.as_ref()
+            .filter(|_| records.clears_waiting_questions)
+            .and_then(|target| target.question_exchange())
             .map(|source| source.id.as_str());
         if let Some(id) = answered_exchange {
             ensure!(
@@ -346,7 +338,7 @@ impl HistoryStore {
                 }
                 return Err(error);
             }
-            let rollback_publication = records
+            let rollback_changes = records
                 .rollback
                 .as_ref()
                 .map(|rollback| {
@@ -354,8 +346,8 @@ impl HistoryStore {
                     rollback.apply(&transaction, writer.as_ref())
                 })
                 .transpose()?;
-            if let Some(guard) = &records.continuation_guard {
-                Self::validate_task_continuation(
+            if let Some(guard) = &records.workflow {
+                Self::validate_workflow_selection(
                     &transaction,
                     &artifacts,
                     session_id,
@@ -365,12 +357,7 @@ impl HistoryStore {
             }
             if let Some(exchange) = answered_exchange {
                 ensure!(
-                    super::question::interaction::consume(
-                        &transaction,
-                        session_id,
-                        exchange,
-                        now_ms
-                    )?,
+                    super::question::interaction::consume(&transaction, session_id, exchange)?,
                     "interaction question changed before continuation"
                 );
             }
@@ -404,7 +391,7 @@ impl HistoryStore {
             if let Some(selection) = &records.source_plan {
                 let source =
                     Self::read_plan(&transaction, &artifacts, selection.id().as_str())?
-                        .ok_or(crate::session::command::TaskCommandError::PlanMissing)?;
+                        .ok_or(crate::task_selection::TaskCommandError::PlanMissing)?;
                 selection.validate(&source)?;
             }
             if let Some(guard) = &records.plan_guard {
@@ -496,7 +483,7 @@ impl HistoryStore {
                     "execution belongs to another session"
                 );
                 let predecessor = previous.as_ref().and_then(|task| match &task.workflow {
-                    crate::session::tasks::WorkflowSnapshot::Implement { execution }
+                    crate::task::WorkflowSnapshot::Implement { execution }
                         if execution.record.id == record.id =>
                     {
                         Some(&execution.record)
@@ -588,10 +575,10 @@ impl HistoryStore {
                 if receipt.id.starts_with("plan_acceptance:")
                     && let Some(task) = &active
                 {
-                    let executing = task.kind() == crate::session::tasks::TaskKind::Implement
+                    let executing = task.kind() == crate::task::TaskKind::Implement
                         && !previous.as_ref().is_some_and(|previous| {
                             previous.id == task.id
-                                && previous.kind() == crate::session::tasks::TaskKind::Implement
+                                && previous.kind() == crate::task::TaskKind::Implement
                         });
                     let super::TerminalResult::PlanAcceptance(acceptance) = receipt.result else {
                         crate::error::bail!("expected a plan acceptance receipt");
@@ -608,8 +595,8 @@ impl HistoryStore {
                 None
             };
             let mut question_refreshes = Vec::new();
-            if let Some(publication) = &rollback_publication {
-                let mut question_sessions: std::collections::BTreeSet<_> = publication
+            if let Some(changes) = &rollback_changes {
+                let mut question_sessions: std::collections::BTreeSet<_> = changes
                     .question_sessions
                     .iter()
                     .map(String::as_str)
@@ -657,9 +644,9 @@ impl HistoryStore {
                     pending_inputs.remove(&id);
                 }
             }
-            if let Some(publication) = rollback_publication {
-                self.publish_rollback_input_removal(publication.removed_inputs);
-                cache.retire_task_notices(publication.retired_notices)?;
+            if let Some(changes) = rollback_changes {
+                super::rollback::remove_queued_inputs(changes.removed_inputs);
+                cache.retire_task_notices(changes.retired_notices)?;
             }
             for refresh in question_refreshes {
                 refresh.publish();
@@ -668,12 +655,12 @@ impl HistoryStore {
                 self.refresh_cached_exchanges(session_id)?;
             }
             for exchange in records.exchange.as_deref().into_iter().chain(records.borrowed_exchange) {
-                self.publish_exchange_membership(exchange)?;
+                self.update_exchange_cache(exchange)?;
             }
             cache.retire_task_question_gates(&retired_questions.exchanges)?;
-            cache.publish_task(
+            cache.update_task(
                 active,
-                super::session_cache::TaskPlanPublication {
+                super::session_cache::CommittedPlans {
                     execution_plan,
                     committed: &committed_plans,
                     lifecycle: &records.lifecycle,
@@ -682,10 +669,7 @@ impl HistoryStore {
                 &records.event,
                 terminal,
             )?;
-            if let Some(state) = records.command.take() {
-                state.publish();
-            }
-            Ok(Some(()))
+            Ok(Some(publish(output)))
         })();
         for id in claimed {
             let committed = if matches!(&result, Ok(Some(_))) {
@@ -705,12 +689,12 @@ impl HistoryStore {
         }
         if result.is_ok() {
             for record in &records.plan {
-                if record.state == crate::session::planning::PlanState::Rejected {
+                if record.state == crate::plan::PlanState::Rejected {
                     let _ = artifacts.authoring_remove(session_id, &record.id);
                 }
             }
         }
-        Ok(result?.map(|()| output))
+        result
     }
 }
 
@@ -718,7 +702,7 @@ impl HistoryStore {
 mod tests {
     use super::*;
 
-    use crate::session::continuation::ContinuationBudget;
+    use crate::task::TurnBudget;
 
     #[test]
     fn reopening_pauses_a_goal_without_rewriting_it() -> Result<()> {
@@ -728,7 +712,7 @@ mod tests {
         store.save_session(&session)?;
         store.lock_session(&session.id, "owner")?;
         let cache = store.session_cache(&session.id)?;
-        let goal = Task::goal("Finish one goal".into(), ContinuationBudget::default(), 1);
+        let goal = Task::goal("Finish one goal".into(), TurnBudget::default(), 1);
         store.commit_task_change(&session.id, None, 1, |active| {
             *active = Some(goal.clone());
             Ok(())
@@ -762,13 +746,13 @@ mod tests {
         assert_ne!(recovered.revision, goal.revision);
         assert_eq!(
             recovered.status(),
-            crate::session::tasks::TaskStatus::Paused
+            crate::task::TaskStatus::Paused
         );
         let stored = store
             .load_active_task(&session.id)?
             .context("stored goal was lost")?;
         assert_eq!(stored.revision, goal.revision);
-        assert_eq!(stored.status(), crate::session::tasks::TaskStatus::Running);
+        assert_eq!(stored.status(), crate::task::TaskStatus::Running);
         assert_eq!(
             store.pending_terminal_requests(&session.id)?,
             vec![("goal-completion".into(), Some(goal.id.as_str().into()))]
@@ -786,7 +770,7 @@ mod tests {
             .load_active_task(&session.id)?
             .context("resumed goal was lost")?;
         assert_eq!(resumed.id, recovered.id);
-        assert_eq!(resumed.status(), crate::session::tasks::TaskStatus::Running);
+        assert_eq!(resumed.status(), crate::task::TaskStatus::Running);
         Ok(())
     }
 }

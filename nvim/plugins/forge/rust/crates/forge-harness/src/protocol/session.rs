@@ -1,6 +1,6 @@
 //! Editor requests for creating a conversation and reading its initial settings.
 
-use crate::session::SessionInfo;
+use crate::session_info::SessionInfo;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -96,7 +96,7 @@ pub struct SessionSnapshot {
     /// Identity of the live session owner.
     pub runtime_epoch: String,
     /// Access choices before applying provider limits.
-    pub access_preference: crate::session::AccessPolicy,
+    pub access_preference: forge_provider_api::access::AccessPolicy,
     /// Explicit sandbox selection for this conversation.
     #[serde(default)]
     pub sandbox_override: Option<bool>,
@@ -388,7 +388,7 @@ pub struct ForkSnapshot<T = SessionSnapshot> {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ForkPerformance {
     pub total_ms: f64,
-    pub timing: Vec<crate::session::provider::ProviderTimingRecord>,
+    pub timing: Vec<forge_provider_api::ProviderTimingRecord>,
     pub provider_pending: bool,
 }
 

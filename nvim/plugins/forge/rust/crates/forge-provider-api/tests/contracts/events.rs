@@ -146,6 +146,29 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
     (sink, stream, address)
 }
 
+/// Keep native start evidence even when the host cannot receive the start event.
+#[tokio::test]
+async fn native_start_is_recorded_when_event_stream_is_closed() -> Result<(), TestError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (sink, stream, address) = fixture();
+    let recorded = Arc::new(AtomicBool::new(false));
+    let callback = Arc::clone(&recorded);
+    let start = sink
+        .turn_publisher(address)?
+        .start_handle()
+        .on_start_recorded(move || callback.store(true, Ordering::Release));
+    drop(stream);
+
+    assert!(start.publish_started(1).await.is_err());
+    assert!(recorded.load(Ordering::Acquire));
+    assert!(!start.is_started());
+    Ok(())
+}
+
 /// Preserve each live explanation on its own event while keeping saved data facts-only.
 #[tokio::test]
 async fn provider_error_message_survives_only_in_live_events() -> Result<(), TestError> {

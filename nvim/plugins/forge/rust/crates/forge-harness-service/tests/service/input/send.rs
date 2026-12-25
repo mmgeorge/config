@@ -374,7 +374,7 @@ fn failing_provider(
                         ProviderOperation::TurnStart,
                         ProviderErrorKind::Quota,
                     )
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
                     return Ok(forge_provider_api::TurnResult::new(
                         TurnOutcome::Failed {
                             error: failure,
@@ -393,7 +393,7 @@ fn failing_provider(
                         ProviderOperation::TurnStart,
                         ProviderErrorKind::Quota,
                     )
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged),
                     retry: RetryDecision::NotAllowed,
                 },
                 _ => normal_turn_outcome(),

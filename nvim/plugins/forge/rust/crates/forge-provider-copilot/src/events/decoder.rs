@@ -236,7 +236,7 @@ impl CopilotEventDecoder {
         self
     }
 
-    /// Keep exact callback routing alive with the retained decoder after the foreground finishes.
+    /// Keep exact callback routing alive with the retained decoder after the turn finishes.
     pub(crate) fn with_callbacks(
         mut self,
         callbacks: std::sync::Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
@@ -245,7 +245,7 @@ impl CopilotEventDecoder {
         self
     }
 
-    /// Get exact native tool ownership after its item publication succeeds.
+    /// Get exact native tool ownership after its item event is sent.
     pub(crate) fn callback_address(&self, event: &SessionEvent) -> Option<TurnAddress> {
         if !self.event_digests.contains_key(&event.id) {
             return None;
@@ -301,7 +301,7 @@ impl CopilotEventDecoder {
                 forge_provider_api::error::ProviderErrorKind::Protocol,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
         )
@@ -404,13 +404,13 @@ impl CopilotEventDecoder {
         Ok(())
     }
 
-    async fn observation_warning(sink: &AdapterActivityWriter, detail: &'static str) {
+    async fn event_warning(sink: &AdapterActivityWriter, detail: &'static str) {
         if let Err(error) = Self::diagnostic(sink, detail).await {
-            tracing::debug!(%error, "Could not deliver Copilot observation warning");
+            tracing::debug!(%error, "Could not deliver Copilot event warning");
         }
     }
 
-    /// Normalize a fixture observation at its local receipt boundary.
+    /// Normalize a fixture event at its local receipt boundary.
     #[cfg(test)]
     pub async fn decode(
         &mut self,
@@ -812,7 +812,7 @@ impl CopilotEventDecoder {
                     })
                     .await?;
                 } else {
-                    Self::observation_warning(sink, "Copilot sent an invalid context usage snapshot. Kept the last known usage.").await;
+                    Self::event_warning(sink, "Copilot sent an invalid context usage snapshot. Kept the last known usage.").await;
                 }
             }
             "assistant.usage" => {
@@ -886,7 +886,7 @@ impl CopilotEventDecoder {
             if let Some(model) = model.0 {
                 self.pending_model.insert(thread.to_owned(), model);
             } else {
-                Self::observation_warning(sink, "Copilot sent an invalid model identity. Kept the last known model.").await;
+                Self::event_warning(sink, "Copilot sent an invalid model identity. Kept the last known model.").await;
             }
         }
         let Some(turn) = self.turn.get_mut(thread) else { return Ok(()) };
@@ -913,7 +913,7 @@ impl CopilotEventDecoder {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         let Ok(model_call_id) = model_call_id(event) else {
-            Self::observation_warning(sink, "Copilot sent an invalid model-call identity. Skipped the timing report.").await;
+            Self::event_warning(sink, "Copilot sent an invalid model-call identity. Skipped the timing report.").await;
             return Ok(());
         };
         let report_id = UsageReportId::new(format!("copilot:call-end:{}", event.id))
@@ -933,7 +933,7 @@ impl CopilotEventDecoder {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         let Ok(model_call_id) = model_call_id(event) else {
-            Self::observation_warning(sink, "Copilot sent an invalid model-call identity. Skipped the usage report.").await;
+            Self::event_warning(sink, "Copilot sent an invalid model-call identity. Skipped the usage report.").await;
             return Ok(());
         };
         let (usage, duration, invalid_measurement) = call_measurements(fields(&event.data));
@@ -943,14 +943,14 @@ impl CopilotEventDecoder {
         let Ok(report) = forge_provider_api::TurnUsageReport::call(
             report_id, model_call_id, received_at_ms, Some(usage), duration,
         ) else {
-            Self::observation_warning(sink, "Copilot sent an invalid usage report. Kept the last known usage.").await;
+            Self::event_warning(sink, "Copilot sent an invalid usage report. Kept the last known usage.").await;
             return Ok(());
         };
         if invalid_measurement {
-            Self::observation_warning(sink, "Copilot sent invalid usage measurements. Kept the other measurements.").await;
+            Self::event_warning(sink, "Copilot sent invalid usage measurements. Kept the other measurements.").await;
         }
         let Some(turn) = self.turn.get(thread) else {
-            Self::observation_warning(sink, "Copilot sent usage before turn start. Skipped the report.").await;
+            Self::event_warning(sink, "Copilot sent usage before turn start. Skipped the report.").await;
             return Ok(());
         };
         sink.send_wait(turn_activity(turn.address.clone(), TurnMetadataEvent::Usage(report))).await?;
@@ -1025,7 +1025,7 @@ impl CopilotEventDecoder {
         };
         let text = if event.event_type == "assistant.message_delta" {
             let Some(text) = body.delta_content else {
-                Self::observation_warning(sink, "Copilot sent a malformed message fragment. Skipped the fragment.").await;
+                Self::event_warning(sink, "Copilot sent a malformed message fragment. Skipped the fragment.").await;
                 return Ok(());
             };
             Some(text)
@@ -1036,7 +1036,7 @@ impl CopilotEventDecoder {
         };
         let phase = CopilotPhaseMetadata::parse(body.phase);
         if let CopilotPhaseMetadata::Unknown(_) = &phase {
-            Self::observation_warning(sink, "Copilot sent an unknown assistant message phase. Ignored the phase.").await;
+            Self::event_warning(sink, "Copilot sent an unknown assistant message phase. Ignored the phase.").await;
         }
         let key = (thread.into(), id.into());
         if (self.settlement.is_some() && self.started_source.as_deref() == Some(thread)
@@ -1044,7 +1044,7 @@ impl CopilotEventDecoder {
             && !self.message_address.contains_key(&key)
         {
             return Err(Self::protocol(
-                "new foreground message follows native completion",
+                "new turn message follows native completion",
             ));
         }
         let address = if let Some(address) = self.message_address.get(&key) {
@@ -1060,7 +1060,7 @@ impl CopilotEventDecoder {
         };
         let message = self
             .message
-            .observe(thread, id, phase, event.agent_id.is_none())
+            .update(thread, id, phase, event.agent_id.is_none())
             .map_err(|error| Self::protocol(error.to_string()))?;
         let Some(text) = text else {
             return Ok(());
@@ -1148,7 +1148,7 @@ impl CopilotEventDecoder {
         let complete = event.event_type == "assistant.reasoning";
         let body: Text = fields(&event.data);
         let Some(text) = (if complete { body.content } else { body.delta_content }) else {
-            Self::observation_warning(sink, "Copilot sent malformed reasoning text. Skipped the observation.").await;
+            Self::event_warning(sink, "Copilot sent malformed reasoning text. Skipped the observation.").await;
             return Ok(());
         };
         let key = (thread.into(), id.into());
@@ -1157,7 +1157,7 @@ impl CopilotEventDecoder {
             && !self.reasoning_address.contains_key(&key)
         {
             return Err(Self::protocol(
-                "new foreground reasoning follows native completion",
+                "new reasoning follows native completion",
             ));
         }
         let address = if let Some(address) = self.reasoning_address.get(&key) {
@@ -1173,7 +1173,7 @@ impl CopilotEventDecoder {
         };
         let message = self
             .reasoning
-            .observe(thread, id, CopilotPhaseMetadata::Missing, false)
+            .update(thread, id, CopilotPhaseMetadata::Missing, false)
             .map_err(|error| Self::protocol(error.to_string()))?;
         if complete {
             CopilotMessageStore::complete(message, text)
@@ -1241,14 +1241,14 @@ impl CopilotEventDecoder {
         }
         if self.tools.has_unfinished(&self.scope.thread_id) {
             return Err(Self::protocol(
-                "Copilot became idle before completing a foreground tool",
+                "Copilot became idle before completing a turn-bound tool",
             ));
         }
         if self
             .message
             .has_unfinished_text(self.started_source.as_deref())
         {
-            Self::observation_warning(sink, "Copilot became idle with incomplete message text. Kept the partial message.").await;
+            Self::event_warning(sink, "Copilot became idle with incomplete message text. Kept the partial message.").await;
             self.interrupt_messages(sink).await?;
         }
         let thread = self
@@ -1256,7 +1256,7 @@ impl CopilotEventDecoder {
             .clone()
             .ok_or_else(|| Self::protocol("Copilot completed without a root conversation"))?;
         if self.reasoning.has_unfinished_text(Some(&thread)) {
-            Self::observation_warning(sink, "Copilot became idle with an incomplete reasoning summary. Kept the partial summary.").await;
+            Self::event_warning(sink, "Copilot became idle with an incomplete reasoning summary. Kept the partial summary.").await;
             self.interrupt_reasoning(sink).await?;
         }
         // Non-phased models can finish with ordinary message text. Classify the original
@@ -1335,7 +1335,7 @@ impl CopilotEventDecoder {
         self.tools.interrupt(&self.scope.thread_id, sink).await
     }
 
-    /// Close native foreground content before callback collection can delay its deadlines.
+    /// Close turn-bound content before callback collection can delay its deadlines.
     pub(crate) async fn finish_native(
         &mut self,
         outcome: TurnOutcome,
@@ -1483,7 +1483,7 @@ fn turn_status(event: &SessionEvent) -> Option<Option<SanitizedMessage>> {
 /// Explain why the decoder's event dispatch does not apply a native notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnmappedDisposition {
-    /// Another retained adapter observer consumes this notification from the same stream.
+    /// Another adapter reader consumes this notification from the same stream.
     OwnedElsewhere,
     /// The pinned SDK defines this notification as presentation, catalog, or configuration
     /// metadata that has no normalized provider event.
@@ -1496,7 +1496,7 @@ enum UnmappedDisposition {
 /// Classify Copilot SDK 1.0.26 notifications that the main decoder dispatch does not map.
 ///
 /// The prompt driver owns idle, abort, todo changes, and turn-boundary evidence; the terminal
-/// observer owns background inventory; the SDK handle and turn evidence own input ancestry; the
+/// terminal monitor owns background inventory; the SDK handle and turn evidence own input ancestry; the
 /// retraction request owns history truncation; and the permission callback owns permission
 /// requests. Unknown types remain `Unsupported`.
 fn unmapped_disposition(event_type: &str) -> UnmappedDisposition {

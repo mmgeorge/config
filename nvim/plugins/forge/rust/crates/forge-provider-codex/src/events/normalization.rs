@@ -42,7 +42,7 @@ pub(crate) fn terminal_outcome(
                 ProviderOperation::TurnStart,
                 failure.map_or(ProviderErrorKind::Unknown, Failure::terminal_kind),
             )
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
         },
         Some(_) | None => TurnOutcome::Unknown,
@@ -88,7 +88,7 @@ fn addressed_notice(message: &NativeMessage) -> (&str, NativeAddress<'_>) {
 enum ErrorDetails<'a> {
     Nested {
         #[serde(borrow)]
-        error: Observation<Failure<'a>>,
+        error: OptionalField<Failure<'a>>,
     },
     Direct(#[serde(borrow)] Failure<'a>),
 }
@@ -125,7 +125,7 @@ impl<'a> NativeFailure<'a> {
 pub(crate) fn protocol_error(diagnostic: &'static str) -> ProviderError {
     ProviderError::from_failure(
         ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
         Some(diagnostic.to_owned()),
     )
     .with_source(ProtocolViolationError { diagnostic })
@@ -158,8 +158,8 @@ pub(crate) fn decode_failure(error: CodexDecodeError) -> ProviderError {
     }
 }
 
-/// Preserve the admitted turn and report only the rejected observation, without native values.
-pub(crate) fn observation_warning(address: &TurnAddress, detail: &'static str) -> AdapterActivity {
+/// Preserve the admitted turn and report only the rejected event, without native values.
+pub(crate) fn invalid_event_warning(address: &TurnAddress, detail: &'static str) -> AdapterActivity {
     AdapterActivity::Warning(ProviderWarning {
         severity: ProviderNoticeSeverity::Warning,
         scope: WarningScope::Turn {
@@ -226,7 +226,7 @@ pub(crate) struct BackgroundItemAddress {
 /// Preserve positive native unified-exec ownership separately from independent lifetime proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum NativeItemLifetime {
-    Foreground,
+    TurnBound,
     UnifiedExec { process_id: String },
     Background,
     NativeExited,
@@ -261,7 +261,7 @@ impl NativeItem {
             text: String::new(),
             completed: None,
             tool_outcome: None,
-            lifetime: NativeItemLifetime::Foreground,
+            lifetime: NativeItemLifetime::TurnBound,
             descriptor: None,
             changes: Default::default(),
         }
@@ -543,7 +543,7 @@ impl CodexNormalization {
                     .map(|code| format!("Codex error code: {code}"))
             });
         let error = ProviderOperationError::new(ProviderOperation::TurnStart, kind)
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
         let activity = match error_identity(params.turn_fields())? {
             Some(turn)
                 if !self
@@ -637,7 +637,7 @@ impl CodexNormalization {
             .map(Some)
     }
 
-    /// Identify retained background work without reopening completed foreground items.
+    /// Identify retained background work without reopening completed turn items.
     pub fn has_pending_background_tools(&self) -> bool {
         self.items
             .values()
@@ -690,7 +690,7 @@ impl CodexNormalization {
     /// Get command items that the terminal list must omit as foreground work.
     ///
     /// Codex can list commands still running from an interrupted turn. Keep those items
-    /// associated with their original foreground interaction. A command that outlasted a
+    /// associated with their original turn. A command that outlasted a
     /// normally completed turn can become a background terminal.
     pub(crate) fn thread_foreground_command_items(
         &self,
@@ -708,7 +708,7 @@ impl CodexNormalization {
                 turns.contains(&turn)
                     && *part == ItemPart::Tool
                     && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
-                    && item.lifetime == NativeItemLifetime::Foreground
+                    && item.lifetime == NativeItemLifetime::TurnBound
                     && (item.completed.is_none()
                         || item.has_synthetic_finish()
                             && matches!(
@@ -795,7 +795,7 @@ impl CodexNormalization {
             return Ok(Vec::new());
         }
         if let Some(notice) = notice::decode(message) {
-            return Ok(self.observe_notice(params, notice));
+            return Ok(self.normalize_notice(params, notice));
         }
         if !is_execution_event(method) {
             return Ok(self.unsupported_notification(message, params).into_iter().collect());
@@ -929,7 +929,7 @@ impl CodexNormalization {
             return None;
         }
         let Some(model_id) = model.text().and_then(|value| ModelId::new(value).ok()) else {
-            return Some(observation_warning(
+            return Some(invalid_event_warning(
                 address,
                 "Codex reported an invalid model ID. Kept the previous model.",
             ));
@@ -937,7 +937,7 @@ impl CodexNormalization {
         self.resolve_model(address, ResolvedModel { model_id, confirmed_at_ms: now_ms() })
     }
 
-    fn observe_notice(&mut self, params: &NativeAddress<'_>, notice: Notice) -> Vec<AdapterActivity> {
+    fn normalize_notice(&mut self, params: &NativeAddress<'_>, notice: Notice) -> Vec<AdapterActivity> {
         let address = self.address(params);
         let scope = self.notice_scope(params, address.as_ref());
         let live_address = address.filter(|address| !self.terminal.contains_key(&address.turn_id));

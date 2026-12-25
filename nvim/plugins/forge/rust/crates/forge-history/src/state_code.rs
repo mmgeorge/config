@@ -86,14 +86,14 @@ pub enum OpeningKind {
     /// A task started in the exchange.
     TaskStarted,
     /// A task advanced through a new exchange.
-    TaskContinuation,
+    TaskFollowUp,
 }
 
 stored_state!(OpeningKind {
     User = 0,
     Delegated = 1,
     TaskStarted = 2,
-    TaskContinuation = 3,
+    TaskFollowUp = 3,
 });
 
 stored_state!(TaskKind {

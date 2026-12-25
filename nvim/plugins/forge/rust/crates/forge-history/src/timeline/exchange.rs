@@ -48,7 +48,7 @@ pub enum Opening {
     Prompt { input_id: Option<String> },
     AnsweredQuestions { set_id: String, count: u64 },
     TaskStarted(TaskStart),
-    TaskContinuation { reason: String },
+    TaskFollowUp { reason: String },
 }
 
 /// Retain the source identities and ordering of one visible opening.
@@ -361,7 +361,7 @@ fn read_opening(row: &Row<'_>) -> Result<Opening> {
             kind: row.get::<_, StateCode<TaskKind>>("opening_task_kind")?.0,
             title: row.get("opening_task_title")?,
         }),
-        OpeningKind::TaskContinuation => Opening::TaskContinuation {
+        OpeningKind::TaskFollowUp => Opening::TaskFollowUp {
             reason: row.get("opening_task_title")?,
         },
     })

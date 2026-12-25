@@ -352,7 +352,7 @@ impl WalkthroughService {
             (
                 Arc::clone(&document.repository),
                 document
-                    .observation
+                    .snapshot
                     .path
                     .iter()
                     .find(|snapshot| snapshot.change.path == change.path)

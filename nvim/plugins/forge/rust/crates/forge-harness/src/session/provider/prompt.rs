@@ -1,120 +1,53 @@
-use super::{HARNESS_SYSTEM_MESSAGE, PromptMode, ProviderRequest};
+//! Combine the provider request with the tools and history available to this prompt.
 
-use super::accepted_context::{StandingSections, StandingTask};
-use forge_provider_api::forge::{
-    ExecuteTask, GoalTask, PausedTask, Permissions, PlanTask, ReadAccess, Task, WriteAccess,
-};
+use std::sync::Arc;
 
-/// Workflow material for an active task, delivered as the `<task>` section.
-///
-/// The session state resolves it from durable task state when it builds a request, because the prompt
-/// builder cannot read the plan or goal stores itself.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TaskInstructions {
-    /// A Plan task's original request; the authoring scope supplies its paths.
-    Plan { request: String },
-    /// An Execute task's phase instructions and accepted design.
-    Execute(ExecuteTask),
-    /// A Goal task's objective.
-    Goal(GoalTask),
-    /// The session's task while it is paused, whatever the turn's mode.
-    Paused(PausedTask),
+use forge_provider_api::forge::{Permissions, ReadAccess, Task, WriteAccess};
+
+use super::accepted_context::StandingSections;
+use super::{PromptMode, ProviderRequest};
+
+/// Keep tool permissions and the fork handoff with the prompt through retries.
+#[derive(Clone, Debug)]
+pub(crate) struct ProviderPrompt {
+    pub(crate) request: ProviderRequest,
+    pub(crate) tools: crate::session::tools::ToolContext,
+    pub(crate) handoff: Option<Arc<forge_provider_api::forge::Handoff>>,
 }
 
-impl ProviderRequest {
-    /// Build the instructions a conversation receives once, when it opens or resumes.
-    ///
-    /// They hold only text that stays true for the whole conversation: the Harness overview, check
-    /// and LSP guidance, the check shell, and the `<forge>` protocol worded for the provider's
-    /// context `channel`. Everything that can change travels as standing sections from
-    /// [`Self::standing_sections`].
-    pub(crate) fn open_instructions(
-        &self,
-        channel: forge_provider_api::forge::ContextChannel,
-    ) -> String {
-        if self.mode == PromptMode::Background {
-            return super::BACKGROUND_SYSTEM_MESSAGE.to_owned();
+impl ProviderPrompt {
+    #[cfg(test)]
+    pub(crate) fn new(request: ProviderRequest) -> Self {
+        let tools = crate::session::tools::ToolContext::inactive(request.mode);
+        Self { request, tools, handoff: None }
+    }
+
+    /// Extend provider access only while the session allows plan amendments.
+    pub(super) fn access(&self) -> crate::session::AccessPolicy {
+        let mut access = self.request.access.clone();
+        if let Some(scope) = self.tools.amendment() {
+            scope.include_amendment(&mut access);
         }
-        let shell = self
-            .control_context
-            .as_ref()
-            .map_or(Default::default(), |context| context.check_shell);
-        let interpreter = match shell {
-            crate::session::CheckShell::Nushell => "Nushell",
-            crate::session::CheckShell::System if cfg!(windows) => "PowerShell 7 (pwsh)",
-            crate::session::CheckShell::System => "the system login shell",
-        };
-        format!(
-            "{}\n\nSaved project checks run in {interpreter}, so setup commands must target that shell.\n\n{}\n\n{}",
-            HARNESS_SYSTEM_MESSAGE.trim_end(),
-            include_str!("../../prompts/lsp.md").trim_end(),
-            forge_provider_api::forge::overview(channel)
-        )
+        access
     }
 
     /// Build the current standing sections for this turn.
     ///
     /// Summarize the same catalog the invocation accepts, including on providers that
     /// register a stable superset of tools when the thread opens.
-    pub(crate) fn standing_sections(
+    pub(super) fn standing_sections(
         &self,
-        tools: &[crate::session::tools::ControlToolDefinition],
+        tools: &[forge_tools::ToolDefinition],
+        access: &crate::session::AccessPolicy,
     ) -> StandingSections<'_> {
-        if self.mode == PromptMode::Background {
+        if self.request.mode == PromptMode::Background {
             return StandingSections::default();
         }
         StandingSections {
-            permissions: Some(self.permissions(tools)),
-            aside: self
-                .control_context
-                .as_ref()
-                .and_then(|context| context.aside.as_ref())
-                .map(|scope| scope.section()),
-            task: Some(self.task()),
-            // The session state resolves the handoff into the control context only while the continued
-            // chat still owes it.
-            handoff: self
-                .control_context
-                .as_ref()
-                .and_then(|context| context.handoff.as_deref()),
-        }
-    }
-
-    /// Describe the active task, or the absence of a task.
-    ///
-    /// A paused task is named as paused in every mode, so a message sent while it is paused
-    /// never reads as a session without a task. Otherwise the turn's interaction mode selects
-    /// the task: planning and plan discussion use the editable planning directory and contract,
-    /// Execute and Goal turns use the instructions the session state resolved, and every other turn has
-    /// no task.
-    fn task(&self) -> StandingTask<'_> {
-        let context = self.control_context.as_ref();
-        let instructions = context.and_then(|context| context.task_instructions.as_ref());
-        if let Some(TaskInstructions::Paused(paused)) = instructions {
-            return StandingTask::Paused(paused);
-        }
-        if matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
-            && let Some(scope) = context.and_then(|context| context.plan_authoring.as_ref())
-        {
-            let request = match instructions {
-                Some(TaskInstructions::Plan { request }) => request.clone(),
-                _ => String::new(),
-            };
-            return StandingTask::Owned(Task::Plan(PlanTask {
-                plan_id: scope.plan_id().to_owned(),
-                directory: scope.directory().display().to_string(),
-                request,
-                contract: crate::session::planning::PlanPrompt::planning_contract().to_owned(),
-            }));
-        }
-        match (self.mode, instructions) {
-            (PromptMode::ExecutePlan, Some(TaskInstructions::Execute(task))) => {
-                StandingTask::Execute(task)
-            }
-            (PromptMode::GoalContinuation, Some(TaskInstructions::Goal(task))) => {
-                StandingTask::Goal(task)
-            }
-            _ => StandingTask::Owned(Task::None),
+            permissions: Some(self.permissions(tools, access)),
+            aside: self.tools.aside.as_ref().map(|scope| scope.section()),
+            task: Some(self.tools.prompt_task.as_deref().unwrap_or(&Task::None)),
+            handoff: self.handoff.as_deref(),
         }
     }
 
@@ -122,9 +55,12 @@ impl ProviderRequest {
     /// for this turn.
     ///
     /// An invocation-only write root such as the planning directory replaces the workspace.
-    fn permissions(&self, tools: &[crate::session::tools::ControlToolDefinition]) -> Permissions {
+    fn permissions(
+        &self,
+        tools: &[forge_tools::ToolDefinition],
+        access: &crate::session::AccessPolicy,
+    ) -> Permissions {
         use forge_provider_api::access::{DirectoryScope, WriteScope};
-        let access = self.provider_access();
         let read = match access.read_access {
             DirectoryScope::Full => ReadAccess::Full,
             DirectoryScope::Workspace => {
@@ -150,7 +86,7 @@ impl ProviderRequest {
             },
         };
         Permissions {
-            approval: self.approval_mode,
+            approval: self.request.approval_mode,
             read,
             write,
             toolsets: forge_tools::toolsets::list(tools),

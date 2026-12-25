@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::{
     test_support::running_exchange,
-    turn::test_support::{self, ObserveEvent},
+    turn::test_support,
 };
 use forge_harness::error::Result;
 use forge_harness::session::Exchange;
@@ -73,7 +73,7 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
                 event: ToolItemEvent::Output(TextUpdate::Append("\nnew-output".into())),
             },
         );
-        exchange.observe_event(&update, 3)?;
+        exchange.apply_event(&update, 3)?;
         let collapsed = render(
             EntrySource::standalone(&exchange),
             &WidthProfile::default(),
@@ -315,7 +315,7 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
             },
         )),
     ] {
-        exchange.observe_event(&test_support::item_event(&address, "native-echo", event), 1)?;
+        exchange.apply_event(&test_support::item_event(&address, "native-echo", event), 1)?;
     }
     assert_eq!(exchange.turn[0].messages().len(), 1);
     let rendered = render_exchange_at(&exchange, 2)?;
@@ -331,7 +331,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
     use forge_harness::error::Context;
     let (mut exchange, address) = steering_turn()?;
     let early = forge_provider_api::SubmissionId::try_from("early".to_owned())?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::item_event(
             &address,
             "early-echo",
@@ -386,13 +386,13 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
         ("update", AgentMessageRole::Commentary),
         ("answer", AgentMessageRole::Response),
     ] {
-        exchange.observe_event(&test_support::message(&address, item, Some(role), item), 1)?;
+        exchange.apply_event(&test_support::message(&address, item, Some(role), item), 1)?;
         for file in ["one", "two"] {
             let read = TurnEvent::InstructionRead(InstructionRead {
                 path: format!("/{item}/{file}/AGENTS.md"),
                 file_name: "AGENTS.md".into(),
             });
-            exchange.observe_event(&test_support::turn_event(&address, read), 2)?;
+            exchange.apply_event(&test_support::turn_event(&address, read), 2)?;
         }
         let text = format!("Explain {item}");
         exchange.append_input(
@@ -462,7 +462,7 @@ fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
     use forge_provider_api::{AgentMessageRole, ItemStart, ToolStatus};
 
     let (mut exchange, address) = steering_turn()?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "progress",
@@ -609,7 +609,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
     use forge_provider_api::ItemStart;
     use forge_provider_api::ToolStatus;
     let (mut exchange, address) = started_exchange("stopping", "primary", "Inspect")?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "commentary",
@@ -780,7 +780,7 @@ fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
     let mut exchange = running_exchange("goal-start");
     exchange.opening = forge_harness::session::ExchangeOpening::TaskStarted {
         start: forge_harness::session::TaskStart {
-            kind: forge_harness::session::tasks::TaskKind::Goal,
+            kind: forge_harness::task::TaskKind::Goal,
             title: "Create notes/d.txt".into(),
         },
     };

@@ -258,7 +258,7 @@ pub(super) async fn handle_native_request(
                         ProviderErrorKind::ResourceConflict,
                     )
                     .at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::ProviderPhase::ReadingResult,
                         forge_provider_api::FailureDisposition::Uncertain,
                     ),
                 )
@@ -279,7 +279,7 @@ pub(super) async fn handle_native_request(
                 // Best effort: the declined item still shows the reason to the user, and a
                 // runtime that refuses the message must not turn the decline into a failure.
                 let _ = session
-                    .turn_context
+                    .developer_messages
                     .lock()
                     .await
                     .inject(&rpc, &thread, &[declined_call_note(reason)], || {})

@@ -120,8 +120,10 @@ pub struct StatusOpenTarget {
 pub struct StatusOpenTiming {
     pub admission_ms: u128,
     pub repository_discovery_ms: u128,
-    pub repository_observation_ms: u128,
-    pub repository_observation: StatusObservationTiming,
+    #[serde(rename = "repository_observation_ms")]
+    pub repository_scan_ms: u128,
+    #[serde(rename = "repository_observation")]
+    pub repository_scan: forge_git::snapshot::SnapshotTiming,
     pub context_collection_ms: u128,
     pub ignored_paths_ms: u128,
     pub document_build_ms: u128,
@@ -130,87 +132,6 @@ pub struct StatusOpenTiming {
     pub total_ms: u128,
     pub changed_path_count: usize,
     pub file_count: usize,
-}
-
-/// Repository timing fields reported by Status open.
-#[derive(Debug, Serialize)]
-pub struct StatusObservationTiming {
-    pub queue_wait_ms: u128,
-    pub head_and_index_ms: u128,
-    pub initial_status_ms: u128,
-    pub initial_metadata_ms: u128,
-    pub verification_status_ms: u128,
-    pub line_stats_ms: u128,
-    pub line_stats_skipped: bool,
-    pub line_stats_eligible_pairs: usize,
-    pub line_stats_skipped_pairs: usize,
-    #[serde(rename = "line_stats_preparation_us")]
-    pub line_stats_conversion_setup_us: u128,
-    pub line_stats_verification_us: u128,
-    pub line_stats_source_reads: usize,
-    pub line_stats_fast_count_pairs: usize,
-    pub line_stats_cache_hits: usize,
-    pub line_stats_count_cache_hits: usize,
-    pub line_stats_count_metadata_us: u128,
-    pub line_stats_cache_retained: usize,
-    pub line_stats_cache_skipped: usize,
-    pub line_stats_retained_entries: usize,
-    pub line_stats_retained_source_bytes: usize,
-    pub line_stats_retained_result_bytes: usize,
-    pub line_stats_staged_source_us: u128,
-    pub line_stats_worktree_source_us: u128,
-    pub line_stats_diff_us: u128,
-    pub line_stats_compared_pairs: usize,
-    pub line_stats_unchanged_side_pairs: usize,
-    pub line_stats_source_bytes: usize,
-    pub verification_metadata_ms: u128,
-    pub identity_verification_ms: u128,
-    pub collection_total_ms: u128,
-    pub retry_ms: u128,
-    pub retry_reason: Option<String>,
-    pub overall_ms: u128,
-    pub attempt_count: usize,
-}
-
-impl From<forge_git::snapshot::ObservationTiming> for StatusObservationTiming {
-    fn from(timing: forge_git::snapshot::ObservationTiming) -> Self {
-        Self {
-            queue_wait_ms: timing.queue_wait_ms,
-            head_and_index_ms: timing.head_and_index_ms,
-            initial_status_ms: timing.initial_status_ms,
-            initial_metadata_ms: timing.initial_metadata_ms,
-            verification_status_ms: timing.verification_status_ms,
-            line_stats_ms: timing.line_stats_ms,
-            line_stats_skipped: timing.line_stats_detail.skipped,
-            line_stats_eligible_pairs: timing.line_stats_detail.eligible_pairs,
-            line_stats_skipped_pairs: timing.line_stats_detail.skipped_pairs,
-            line_stats_conversion_setup_us: timing.line_stats_detail.conversion_setup_us,
-            line_stats_verification_us: timing.line_stats_detail.verification_us,
-            line_stats_source_reads: timing.line_stats_detail.source_reads,
-            line_stats_fast_count_pairs: timing.line_stats_detail.fast_count_pairs,
-            line_stats_cache_hits: timing.line_stats_detail.cache_hits,
-            line_stats_count_cache_hits: timing.line_stats_detail.count_cache_hits,
-            line_stats_count_metadata_us: timing.line_stats_detail.count_metadata_us,
-            line_stats_cache_retained: timing.line_stats_detail.cache_retained,
-            line_stats_cache_skipped: timing.line_stats_detail.cache_skipped,
-            line_stats_retained_entries: timing.line_stats_detail.retained_entries,
-            line_stats_retained_source_bytes: timing.line_stats_detail.retained_source_bytes,
-            line_stats_retained_result_bytes: timing.line_stats_detail.retained_result_bytes,
-            line_stats_staged_source_us: timing.line_stats_detail.staged_source_us,
-            line_stats_worktree_source_us: timing.line_stats_detail.worktree_source_us,
-            line_stats_diff_us: timing.line_stats_detail.diff_us,
-            line_stats_compared_pairs: timing.line_stats_detail.compared_pairs,
-            line_stats_unchanged_side_pairs: timing.line_stats_detail.unchanged_side_pairs,
-            line_stats_source_bytes: timing.line_stats_detail.source_bytes,
-            verification_metadata_ms: timing.verification_metadata_ms,
-            identity_verification_ms: timing.identity_verification_ms,
-            collection_total_ms: timing.collection_total_ms,
-            retry_ms: timing.retry_ms,
-            retry_reason: timing.retry_reason,
-            overall_ms: timing.overall_ms,
-            attempt_count: timing.attempt_count,
-        }
-    }
 }
 
 /// Owns at most eight status documents and reuses the host's repository and analysis services.
@@ -361,14 +282,14 @@ impl StatusService {
             .context("status path has no Git repository")?;
         let repository_discovery_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let (observation, repository_observation) = timeout(
+        let repository_snapshot = timeout(
             OPEN_STAGE_DEADLINE,
-            repository.observe_inventory(&self.store),
+            repository.status_paths(&self.store),
         )
         .await
-        .context("status open timed out while observing repository state")??;
-        let repository_observation_ms = stage_started.elapsed().as_millis();
-        let changed_path_count = observation.path.len();
+        .context("status open timed out while scanning repository status")??;
+        let repository_scan_ms = stage_started.elapsed().as_millis();
+        let changed_path_count = repository_snapshot.path.len();
         let stage_started = Instant::now();
         let context = timeout(
             OPEN_STAGE_DEADLINE,
@@ -384,7 +305,7 @@ impl StatusService {
         let mut document = StatusDocument::new(
             id.clone(),
             repository,
-            &observation,
+            &repository_snapshot,
             admission,
             context,
             ignored,
@@ -402,8 +323,8 @@ impl StatusService {
             StatusOpenTiming {
                 admission_ms,
                 repository_discovery_ms,
-                repository_observation_ms,
-                repository_observation: repository_observation.into(),
+                repository_scan_ms,
+                repository_scan: repository_snapshot.timing,
                 context_collection_ms,
                 ignored_paths_ms,
                 document_build_ms,
@@ -551,7 +472,7 @@ impl StatusService {
             Vec::new()
         } else {
             match repository.count_headers(&self.store, paths).await {
-                Err(error) if forge_git::repository::transient_observation_failure(&error) => {
+                Err(error) if forge_git::repository::can_retry_snapshot(&error) => {
                     return Ok(Vec::new());
                 }
                 result => result?.value,
@@ -885,12 +806,12 @@ impl StatusService {
         }
         let path = forge_git::RepositoryPath::new(raw)?;
         forge_git::resolve_argument(&path)?;
-        let observation = repository.observe(&self.store).await?;
+        let snapshot = repository.status_with_counts(&self.store).await?;
         let ignored = self.load_ignored(&repository).await?;
         let mut document = StatusDocument::local(
             id.clone(),
             repository,
-            &observation,
+            &snapshot,
             path,
             admission,
             ignored,
@@ -917,7 +838,7 @@ impl StatusService {
             .open(workspace)
             .await?
             .context("comparison has no repository")?;
-        let mut observation = forge_git::revision::comparison::observe(
+        let mut snapshot = forge_git::revision::comparison::compare(
             &self.store,
             Arc::clone(&repository),
             request.clone(),
@@ -926,17 +847,17 @@ impl StatusService {
         .value;
         let title = request.reference.clone();
         if !request.worktree {
-            request.reference = observation.commit.to_string();
+            request.reference = snapshot.commit.to_string();
         }
         let review = if request.worktree {
-            self.restore_review(&repository, &mut observation).await?
+            self.restore_review(&repository, &mut snapshot).await?
         } else {
             Default::default()
         };
         let mut document = StatusDocument::comparison(
             id.clone(),
             repository,
-            &observation,
+            &snapshot,
             request,
             admission,
             title,
@@ -986,7 +907,7 @@ impl StatusService {
         let reading = Instant::now();
         if let Some(comparison) = comparison {
             let generation = repository.generation();
-            let mut observation = forge_git::revision::comparison::observe(
+            let mut snapshot = forge_git::revision::comparison::compare(
                 &self.store,
                 Arc::clone(&repository),
                 comparison,
@@ -995,8 +916,8 @@ impl StatusService {
             .value;
             timing("comparison_read", reading);
             let mut document = document_handle.lock().await;
-            let review = if observation.worktree {
-                self.restore_review(&repository, &mut observation).await?
+            let review = if snapshot.worktree {
+                self.restore_review(&repository, &mut snapshot).await?
             } else {
                 Default::default()
             };
@@ -1008,15 +929,15 @@ impl StatusService {
             let delta = crate::reconcile::reconcile(
                 &mut document,
                 &forge_git::snapshot::HeadState::Detached {
-                    target: observation.commit,
+                    target: snapshot.commit,
                 },
-                &observation.path,
+                &snapshot.path,
                 None,
                 Default::default(),
             )?;
             crate::review::attach(&mut document, &review);
-            let checkout_changed = document.comparison_checkout != observation.checkout;
-            document.comparison_checkout = observation.checkout;
+            let checkout_changed = document.comparison_checkout != snapshot.checkout;
+            document.comparison_checkout = snapshot.checkout;
             if checkout_changed {
                 if delta.is_none() {
                     document.revision = document.revision.next()?;
@@ -1026,10 +947,10 @@ impl StatusService {
             return Ok(delta);
         }
         let local_path = document_handle.lock().await.local_path.clone();
-        let observation = if local_path.is_some() {
-            repository.observe(&self.store).await?
+        let snapshot = if local_path.is_some() {
+            repository.status_with_counts(&self.store).await?
         } else {
-            repository.observe_inventory(&self.store).await?.0
+            repository.status_paths(&self.store).await?
         };
         timing("status_read", reading);
         let ignored = self.load_ignored(&repository).await?;
@@ -1038,7 +959,7 @@ impl StatusService {
             if mutations.has_pending() {
                 return Ok(None);
             }
-            let path_snapshots: Vec<_> = observation
+            let path_snapshots: Vec<_> = snapshot
                 .path
                 .iter()
                 .filter(|snapshot| snapshot.change.affects(&path))
@@ -1046,12 +967,12 @@ impl StatusService {
                 .collect();
             let mut document = document_handle.lock().await;
             ensure!(
-                observation.generation == repository.generation(),
+                snapshot.generation == repository.generation(),
                 "status refresh was invalidated"
             );
             return crate::reconcile::reconcile(
                 &mut document,
-                &observation.head,
+                &snapshot.head,
                 &path_snapshots,
                 None,
                 ignored,
@@ -1067,13 +988,13 @@ impl StatusService {
         }
         let mut document = document_handle.lock().await;
         ensure!(
-            observation.generation == repository.generation(),
+            snapshot.generation == repository.generation(),
             "status refresh was invalidated"
         );
         crate::reconcile::reconcile(
             &mut document,
-            &observation.head,
-            &observation.path,
+            &snapshot.head,
+            &snapshot.path,
             Some(context),
             ignored,
         )
@@ -1339,7 +1260,7 @@ impl StatusService {
                     file.context_requested = true;
                     syntax_diagnostic = diagnostic;
                 }
-                Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::transient_observation_failure(source)) =>
+                Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::can_retry_snapshot(source)) =>
                 {
                     file.source_state = crate::document::SourceLoadState::Deferred;
                 }

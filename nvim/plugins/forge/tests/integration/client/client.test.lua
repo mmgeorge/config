@@ -238,151 +238,73 @@ T["forced_shutdown_reports_taskkill_exit_without_stderr"] = function()
   eq(diagnostics:messages()[2], "Forge forced shutdown failed: taskkill exited with code 5 (signal 0)")
 end
 
-T["publication_replay"] = function()
+T["reconnect resumes live events after a sequence gap"] = function()
   local client = require("forge.client")
-  local snapshot = require("forge.views.harness.snapshot")
-  local received = {}
-  local snapshot_request
-  local host = mock_host(function(request)
-    if request.method == "session.active.state.get" then snapshot_request = request end
-  end)
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  local function event(sequence, name, payload, session_id)
-    payload = payload or { revision = sequence }
-    payload._publication = { sequence = sequence }
-    return { session_id = session_id or "replay", event = name or "input_changed", payload = payload }
-  end
-  local function page(state, revision, high_water, events)
-    local entries = {}
-    for _, message in ipairs(events or {}) do
-      entries[#entries + 1] = { sequence = message.payload._publication.sequence, event = message }
-    end
-    return { session = state.session, runtime_epoch = state.runtime_epoch, snapshot_revision = revision,
-      owner_publication = { receipt_id = "page-" .. revision, high_water = high_water,
-        after = state.publication_cursor, through = high_water, more = false, events = entries } }
-  end
-  -- The transport replays a page's retained events when the response carrying it arrives, before
-  -- the caller adopts the snapshot, so each response takes both steps in that order.
-  local function deliver(target, result)
-    client.replay_publication(result)
-    return snapshot.apply(target, result)
-  end
+  local host = mock_host(function() end)
   local ready = false
-  client.host_start(function(_, error) assert(not error) ready = true end)
+  client.host_start(function(_, failure) assert(not failure) ready = true end)
   wait_until(function() return ready end, "mock host did not finish starting")
-  local emit = host.emit
-  client.session_events_subscribe(function(name, payload, session_id)
-    received[#received + 1] = { name = name, sequence = payload._publication and payload._publication.sequence,
-      session_id = session_id }
+  local delivered = {}
+  client.session_events_subscribe(function(name, payload, id)
+    delivered[#delivered + 1] = { id, name, payload.revision }
   end)
-  local state = { session = { id = "replay" }, runtime_epoch = "first", publication_cursor = 3 }
-  local historical_error = event(4, "background_error", { error = "historical failure" })
-  local initial_page = page(state, 1, 5, { historical_error })
-  initial_page.owner_publication.more, initial_page.owner_publication.through = true, 4
-  assert(deliver(state, initial_page))
-  assert(#errors == 0 and #received == 0, "initial attachment replayed historical one-shot effects")
-  assert(state.publication_cursor == 3, "consumption advanced the durable acknowledgement cursor")
-  emit(event(6))
-  wait_until(function() return #received == 1 end, "live publication 6 was not delivered")
-  assert(deliver(state, page(state, 2, 5, { event(5) })))
-  assert(#received == 1, "later initial page replayed history or hid a new live event")
-  local command_result = event(7, "command_completed", { id = "missed-command", revision = 1 })
-  local consumed
-  local session = require("forge.session")
-  local initiating = session.new_harness_state()
-  initiating.session = state.session
-  session.register_harness(state.session.id, initiating)
-  session.select_harness(initiating)
-  require("forge.rpc").active.state_get(state.session.id, {}, function(result, failure)
-    -- A consumer can discard a stale snapshot. The receipt must reach its subscribers either way.
-    consumed = { sequence = received[2] and received[2].sequence, has_result = result ~= nil, failure = failure,
-      selected = session.harness }
-  end)
-  wait_until(function() return snapshot_request or consumed end, "mock host did not receive the snapshot request")
-  assert(snapshot_request, consumed and consumed.failure)
-  local selected = session.new_harness_state()
-  session.select_harness(selected)
-  host.emit({ id = snapshot_request.id, result = page(state, 3, 7, { event(6), command_result }) })
-  wait_until(function() return consumed end, "snapshot callback did not run")
-  eq(consumed.selected == selected, true)
-  eq(consumed.failure, nil)
-  eq(consumed.has_result, true)
-  eq(consumed.sequence, 7)
-  assert(#received == 2 and received[2].sequence == 7 and received[2].name == "command_completed",
-    "live/page duplication or missed command result recovery failed")
-  emit(command_result)
-  emit(event(9))
-  wait_until(function() return #received == 3 end, "live publication 9 was not delivered")
-  assert(deliver(state, page(state, 4, 9, { event(8), event(9) })))
-  assert(#received == 4 and received[4].sequence == 8, "out-of-order live event swallowed a missing publication")
-  -- Runtime changes preserve the session-wide sequence; final canonical state wins over replay.
-  local final_state_seen
-  client.session_events_subscribe(function(name, payload)
-    if name == "input_changed" and payload.revision == 10 then
-      final_state_seen = state.runtime_epoch
-      state.status = { kind = "replayed" }
-    end
-  end)
-  local replacement = page(state, 1, 10, { event(9), event(10) })
-  replacement.runtime_epoch, replacement.status = "replacement", { kind = "idle" }
-  assert(deliver(state, replacement))
-  assert(#received == 5 and final_state_seen == "first" and state.status.kind == "idle"
-    and state.runtime_epoch == "replacement", "runtime replay did not precede its final canonical snapshot")
-  -- A host generation change starts a fresh baseline without historical notifications.
-  client._client.generation = client._client.generation + 1
-  emit = function(message) client._client.receiver.options.handle_message(message) end
-  assert(deliver(state, page(state, 2, 12, { event(11, "background_error", { error = "old host failure" }), event(12) })))
-  assert(#received == 5 and #errors == 0, "new host replayed historical notifications")
-  emit(event(13))
-  wait_until(function() return #received == 6 end, "replacement host publication 13 was not delivered")
-  assert(received[6].sequence == 13)
-  local other = { session = { id = "other" }, runtime_epoch = "other" }
-  assert(deliver(other, page(other, 1, 2, { event(2, nil, nil, "other") })))
-  emit(event(3, nil, nil, "other"))
-  wait_until(function() return #received == 7 end, "other session's publication 3 was not delivered")
-  assert(received[7].session_id == "other", "sessions shared a publication sequence gate")
-
-  local function live(sequence, epoch, retained_sequence)
-    local message = event(retained_sequence)
-    message.payload._live_publication = { epoch = epoch, sequence = sequence }
-    emit(message)
-  end
-  local function install(epoch, sequence)
-    client.adopt_live_publication({ session = state.session, live_publication = {
+  local function adopt(id, epoch, sequence)
+    client.adopt_event_cursor({ session = { id = id }, live_publication = {
       epoch = epoch, sequence = sequence,
     } })
   end
-  install("owner-a", 1)
-  live(3, "owner-a", 14)
-  live(4, "owner-a", 15)
-  assert(#received == 8 and received[8].name == "state_invalidated")
-  install("owner-a", 3)
-  assert(#received == 9 and received[9].sequence == 15)
-  install("owner-b", 0)
-  live(5, "owner-a", 16)
-  live(1, "owner-b", 17)
-  assert(#received == 10 and received[10].sequence == 17, "superseded owner changed the view")
+  local function update(id, epoch, sequence, revision)
+    host.emit({ session_id = id, event = "input_changed", payload = {
+      revision = revision, _live_publication = { epoch = epoch, sequence = sequence },
+    } })
+  end
 
-  local current_tab = vim.api.nvim_get_current_tabpage()
-  state.timeline_tab = current_tab
+  adopt("orchard", "spring", 1)
+  adopt("greenhouse", "summer", 0)
+  update("orchard", "spring", 3, 3)
+  update("orchard", "spring", 4, 4)
+  update("greenhouse", "summer", 1, 1)
+  wait_until(function() return #delivered >= 2 end, "session updates did not arrive")
+  eq(delivered, {
+    { "orchard", "state_invalidated" },
+    { "greenhouse", "input_changed", 1 },
+  })
+
+  adopt("orchard", "spring", 3)
+  eq(delivered[3], { "orchard", "input_changed", 4 })
+  adopt("orchard", "autumn", 0)
+  update("orchard", "spring", 5, 5)
+  update("orchard", "autumn", 1, 6)
+  wait_until(function() return delivered[#delivered][3] == 6 end, "new session update did not arrive")
+  eq(#delivered, 4)
+  eq(delivered[4], { "orchard", "input_changed", 6 })
+end
+
+T["background errors appear only in the selected visible session"] = function()
+  local client = require("forge.client")
+  local session = require("forge.session")
+  local host = mock_host(function() end)
+  local ready = false
+  client.host_start(function(_, failure) assert(not failure) ready = true end)
+  wait_until(function() return ready end, "mock host did not finish starting")
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local state = session.new_harness_state()
+  state.session = { id = "orchard" }
+  state.timeline_tab = vim.api.nvim_get_current_tabpage()
   session.select_harness(state)
-  emit(event(4, "background_error", { error = "other session failure" }, "other"))
-  emit(event(18, "background_error", { error = "viewed session failure" }))
-  state.timeline_tab = nil
-  emit(event(19, "background_error", { error = "hidden session failure" }))
-  state.timeline_tab = current_tab
-  local retained = event(20, "background_error", { error = "retained session failure" })
-  assert(deliver(state, page(state, 3, 20, { retained })))
-  MiniTest.expect.equality(errors:messages(), { "viewed session failure" })
-  MiniTest.expect.equality(#received, 10)
 
-  local delayed = event(21, "background_error", { error = "queued session failure" })
-  delayed.payload._live_publication = { epoch = "owner-b", sequence = 3 }
-  emit(delayed)
-  install("owner-b", 2)
-  MiniTest.expect.equality(errors:messages(), { "viewed session failure" })
-  MiniTest.expect.equality(received[11].name, "state_invalidated")
-  MiniTest.expect.equality(#received, 11)
+  host.emit({ session_id = "greenhouse", event = "background_error", payload = { error = "Irrigation failed" } })
+  host.emit({ session_id = "orchard", event = "background_error", payload = { error = "Harvest failed" } })
+  wait_until(function() return #errors > 0 end, "visible background error did not arrive")
+  eq(errors:messages(), { "Harvest failed" })
+
+  state.timeline_tab = nil
+  local delivered
+  client.session_events_subscribe(function(name) delivered = name end)
+  host.emit({ session_id = "orchard", event = "background_error", payload = { error = "Pruning failed" } })
+  host.emit({ session_id = "orchard", event = "input_changed", payload = { revision = 1 } })
+  wait_until(function() return delivered == "input_changed" end, "session input update did not arrive")
+  eq(errors:messages(), { "Harvest failed" })
 end
 
 T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] = function()
@@ -402,13 +324,13 @@ T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] =
     revision = 3, _live_owner_epoch = "meadow-owner",
   } })
   wait_until(function() return #delivered == 2 end, "pre-attachment pushes did not arrive")
-  client.adopt_live_publication({ session = { id = "orchard" },
+  client.adopt_event_cursor({ session = { id = "orchard" },
     live_publication = { epoch = "orchard-owner", sequence = 1 }, timeline_revision = 0 })
   eq(delivered[3], { "state_invalidated", "orchard", true })
-  client.adopt_live_publication({ session = { id = "orchard" },
+  client.adopt_event_cursor({ session = { id = "orchard" },
     live_publication = { epoch = "orchard-owner", sequence = 2 }, timeline_revision = 0 })
   eq(#delivered, 3)
-  client.adopt_live_publication({ session = { id = "meadow" },
+  client.adopt_event_cursor({ session = { id = "meadow" },
     live_publication = { epoch = "meadow-owner", sequence = 0 }, timeline_revision = 3 })
   eq(#delivered, 3)
 end
@@ -575,18 +497,22 @@ T["command_reconciliation"] = function()
   assert(requests[2].method == "session.active.command.status.get", "unknown response replayed the mutation")
   requests[2].callback({ state = "active" })
   assert(#requests == 2 and #outcome == 0, "running work was polled or marked complete")
+  broker:publish("publication_confirmed", { runtime_epoch = "orchard" }, "session")
+  eq(#requests, 3)
+  eq(requests[3].method, "session.active.command.status.get")
+  requests[3].callback({ state = "active" })
   broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
-  assert(#requests == 3 and requests[3].method == "session.active.command.status.get")
-  requests[3].callback({ state = "completed", response = { result = { name = "New name" } } })
+  assert(#requests == 4 and requests[4].method == "session.active.command.status.get")
+  requests[4].callback({ state = "completed", response = { result = { name = "New name" } } })
   assert(#outcome == 1 and outcome[1].result.name == "New name")
   requests[1].callback({ name = "New name" })
   broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
-  assert(#outcome == 1 and #requests == 3 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
+  assert(#outcome == 1 and #requests == 4 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
   command.send(client, transport, "session", "session.active.rename", { name = "Uncertain" },
     function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
   broker.generation = 2
-  requests[4].callback(nil, "host stopped")
-  assert(#requests == 4 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
+  requests[5].callback(nil, "host stopped")
+  assert(#requests == 5 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
   command.send(client, transport, "session", "session.active.question.answer", {
     command = { operation_id = "question-intent", question_id = "question", revision = 1, action = { kind = "skip" } },
   }, function() end)

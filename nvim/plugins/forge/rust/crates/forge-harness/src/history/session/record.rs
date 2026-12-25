@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::{Result, ensure};
 use rusqlite::Connection;
 
-use crate::session::AsideOrigin;
+use crate::session_info::AsideOrigin;
 
 pub(in crate::history) use forge_history::session::SessionParent;
 

@@ -1,6 +1,7 @@
 //! Handle editor requests against the session's open transcript.
 use super::*;
 use super::pages::exclude_live_exchanges;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -152,13 +153,13 @@ pub enum ViewRequest {
     /// Complete an on-demand project-LSP lookup against the originating review action.
     PlanDefinition {
         input: DocumentInput,
-        source: crate::session::planning::WorkspaceDefinition,
-        target: crate::session::planning::DefinitionLocation,
+        source: crate::plan::WorkspaceDefinition,
+        target: crate::plan::DefinitionLocation,
     },
     PlanSaveAnnotations {
         document: DocumentId,
         saved_source_digest: String,
-        annotation: Vec<crate::session::planning::ReviewAnnotation>,
+        annotation: Vec<crate::plan::ReviewAnnotation>,
     },
     PlanView {
         document: DocumentId,

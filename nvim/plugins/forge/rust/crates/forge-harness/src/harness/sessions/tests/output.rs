@@ -16,7 +16,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    /// Drain the channel concurrently so publications never wait on a full output.
+    /// Drain the channel concurrently so events never wait on a full output.
     pub(super) fn start(mut output: MessageReceiver) -> Self {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let received = frames.clone();
@@ -60,7 +60,7 @@ pub(in crate::harness::sessions) fn diagnostic(event: &SessionEvent) -> Option<D
     }
 }
 
-/// Read the matching response, skipping interleaved publication events.
+/// Read the matching response, skipping interleaved session events.
 pub(super) async fn response_for(output: &mut MessageReceiver, id: u64) -> Result<Response> {
     loop {
         let frame = output.recv().await?.context("response stream closed")?;

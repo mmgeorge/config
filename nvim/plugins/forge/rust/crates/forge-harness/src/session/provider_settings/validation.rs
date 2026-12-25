@@ -273,7 +273,7 @@ impl Session {
         params: &SettingsFields,
         defaults: Option<&crate::settings::PortableSettings>,
     ) -> Result<Option<crate::session::AccessPolicy>> {
-        configured.approval_timeout = self.observer.approvals.approval_timeout(&self.info.id)?;
+        configured.approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
         let access = params.access.clone()
             .map(crate::session::AccessPolicy::validate)
             .transpose()
@@ -347,7 +347,7 @@ impl Session {
         let enabled = match selection.value {
             Some(value) => value,
             None => {
-                crate::settings::SettingsStore::read_only(&self.observer.data_root)?
+                crate::settings::SettingsStore::read_only(&self.view.data_root)?
                     .through_scope(
                         &self.info.workspace,
                         crate::settings::SettingScope::Workspace,
@@ -373,7 +373,7 @@ impl Session {
         let Some(revision) = params.settings_revision else {
             return Ok(None);
         };
-        let settings = crate::settings::SettingsStore::read_only(&self.observer.data_root)?.get(
+        let settings = crate::settings::SettingsStore::read_only(&self.view.data_root)?.get(
             &self.info.workspace,
             &self.info.id,
             &self.info.provider,

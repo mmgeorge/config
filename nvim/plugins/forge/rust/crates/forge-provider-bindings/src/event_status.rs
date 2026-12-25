@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Distinguish a deliberate close from a lost event stream.
 #[derive(Clone, Debug)]
-pub enum ObservationEnd {
+pub enum EventStreamEnd {
     Closed,
     Lost {
         failure: ExecutionError,
@@ -34,7 +34,7 @@ pub struct BindingEventStatus {
 
 #[derive(Default)]
 struct EventState {
-    end: Option<ObservationEnd>,
+    end: Option<EventStreamEnd>,
     failure_reported: bool,
     retired_binding: Option<BindingId>,
     availability: Option<NativeAvailability>,
@@ -42,7 +42,7 @@ struct EventState {
 
 impl BindingEventStatus {
     /// Get the cause of the end of the event stream.
-    pub fn end(&self) -> Option<ObservationEnd> {
+    pub fn end(&self) -> Option<EventStreamEnd> {
         self.state().end.clone()
     }
 
@@ -68,21 +68,21 @@ impl BindingEventStatus {
 
     /// Mark an explicit close and preserve any earlier failure.
     pub fn closed(&self) {
-        self.state().end.get_or_insert(ObservationEnd::Closed);
+        self.state().end.get_or_insert(EventStreamEnd::Closed);
     }
 
     /// Keep the first failure, even when the stream was closed deliberately.
     pub fn fail(&self, failure: ExecutionError) {
         let mut state = self.state();
-        if !matches!(state.end, Some(ObservationEnd::Lost { .. })) {
-            state.end = Some(ObservationEnd::Lost { failure });
+        if !matches!(state.end, Some(EventStreamEnd::Lost { .. })) {
+            state.end = Some(EventStreamEnd::Lost { failure });
         }
     }
 
     /// Get the first failure for cleanup reporting.
     pub fn failure(&self) -> Option<ExecutionError> {
         match &self.state().end {
-            Some(ObservationEnd::Lost { failure }) => Some(failure.clone()),
+            Some(EventStreamEnd::Lost { failure }) => Some(failure.clone()),
             _ => None,
         }
     }
@@ -90,7 +90,7 @@ impl BindingEventStatus {
     /// Report the first failure after the accepted events drain.
     pub fn report_failure(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().map_err(|_| event_queue_poisoned())?;
-        let Some(ObservationEnd::Lost { failure }) = &state.end else {
+        let Some(EventStreamEnd::Lost { failure }) = &state.end else {
             return Ok(());
         };
         let failure = failure.clone();
@@ -101,13 +101,13 @@ impl BindingEventStatus {
     /// Check whether the event stream failed.
     pub fn failed(&self) -> Result<bool, ProviderError> {
         let state = self.state.lock().map_err(|_| event_queue_poisoned())?;
-        Ok(matches!(state.end, Some(ObservationEnd::Lost { .. })))
+        Ok(matches!(state.end, Some(EventStreamEnd::Lost { .. })))
     }
 
     /// Allow replacement after the caller has received any failure.
     pub fn failure_settled(&self) -> Result<bool, ProviderError> {
         let state = self.state.lock().map_err(|_| event_queue_poisoned())?;
-        Ok(!matches!(state.end, Some(ObservationEnd::Lost { .. })) || state.failure_reported)
+        Ok(!matches!(state.end, Some(EventStreamEnd::Lost { .. })) || state.failure_reported)
     }
 
     /// Record only accepted events that release deferred configuration.

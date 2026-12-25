@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 
 use crate::error::{Context, Result, ensure};
+use forge_exchange::{Exchange, ExchangeOutcome, ExchangeState};
 use forge_history::{
     exchange::{
+        agent::AgentRecord,
         lifecycle::{hide_exchange, save_elapsed_time, write_close_cause, write_close_intent},
         stop::settle_stopped_exchange,
     },
@@ -12,10 +14,9 @@ use forge_history::{
 
 use crate::{
     history::{
-        ExchangeCloseIntent, SettledChild, HistoryStore,
+        ExchangeCloseIntent, HistoryStore,
         writer::{HistoryTransaction, HistoryWriter},
     },
-    session::{Exchange, ExchangeOutcome, ExchangeState},
 };
 use super::ExchangeKey;
 
@@ -57,7 +58,7 @@ impl HistoryStore {
             })?;
         }
         self.pending_settlements.remove(&exchange.id);
-        self.publish_exchange_membership(exchange)
+        self.update_exchange_cache(exchange)
     }
 
     /// Remove the check results a collected exchange still owes before a new admission
@@ -89,7 +90,7 @@ impl HistoryStore {
         exchange: &Exchange,
         pending_message_ids: &[String],
         defer_close: bool,
-        children: &[SettledChild],
+        children: &[AgentRecord<'_>],
     ) -> Result<()> {
         ensure!(
             exchange.state() == ExchangeState::Cancelled && exchange.cancellation_requested,
@@ -143,7 +144,7 @@ impl HistoryStore {
             },
         )?;
         self.pending_settlements.remove(&exchange.id);
-        self.publish_exchange_membership(exchange)
+        self.update_exchange_cache(exchange)
     }
 
     /// Record the native rewind checkpoint returned when a stopped turn's interrupt settles.

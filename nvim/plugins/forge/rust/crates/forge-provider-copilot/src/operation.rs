@@ -46,7 +46,7 @@ impl NativeOperation {
             fence();
         }
     }
-    /// Poll owned work under its immutable operation context without inheriting an observer lifetime.
+    /// Poll owned work under its immutable operation context independently of the caller waiting for it.
     pub(super) async fn scope<T>(self: Arc<Self>, work: impl Future<Output = T>) -> T {
         CURRENT.scope(self, work).await
     }
@@ -144,7 +144,7 @@ pub(super) async fn wait<T>(work: impl Future<Output = T>) -> Result<T, Provider
                     forge_provider_api::ProviderErrorKind::Timeout,
                 )
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
             )

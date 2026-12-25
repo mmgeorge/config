@@ -24,7 +24,7 @@ const ROLE: &str = "host_file_change";
 #[derive(Deserialize, Serialize)]
 struct Attribution {
     scope: forge_provider_api::InvocationScope,
-    call_id: forge_provider_api::control::ToolCallId,
+    call_id: forge_provider_api::host_tools::ToolCallId,
     native_item_id: Option<forge_provider_api::ItemId>,
     paths: BTreeSet<String>,
 }

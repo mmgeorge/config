@@ -148,7 +148,7 @@ fn acknowledgement_failure(
 ) -> ProviderError {
     ProviderError::from_failure(
         forge_provider_api::ProviderOperationError::new(operation, kind).at_phase(
-            forge_provider_api::ProviderPhase::Observation,
+            forge_provider_api::ProviderPhase::ReadingResult,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
         message.map(str::to_owned),

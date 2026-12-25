@@ -2656,7 +2656,11 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
     let record = file(&snapshot, "sample.txt", None);
     assert_eq!(record.change, "modified");
     assert_eq!(record.stats, StatusStatistics::Unknown);
-    assert_eq!(timing.repository_observation.line_stats_source_reads, 0);
+    let wire_timing = serde_json::to_value(timing).unwrap();
+    let scan = &wire_timing["repository_observation"];
+    assert_eq!(scan["line_stats_source_reads"], 0);
+    assert!(scan["line_stats_preparation_us"].is_number());
+    assert!(wire_timing["repository_observation_ms"].is_number());
     let target = forge_status::protocol::CountTarget {
         id: record.id,
         generation: record.generation,
@@ -2726,7 +2730,7 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
         )
         .await
         .unwrap();
-    assert_eq!(timing.repository_observation.line_stats_source_reads, 0);
+    assert_eq!(timing.repository_scan.line_stats_detail.source_reads, 0);
     let target = |section| {
         let file = file(&inventory, "sample.txt", Some(section));
         CountTarget {

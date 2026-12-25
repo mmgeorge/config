@@ -159,7 +159,7 @@ impl CopilotThread {
         }
     }
 
-    /// Interrupt foreground generation while preserving independently owned shell tasks.
+    /// Interrupt the running turn while preserving independently owned shell tasks.
     pub async fn abort(&self) -> Result<(), ProviderError> {
         self.ensure_healthy()?;
         let result = crate::transport::request::typed(
@@ -589,7 +589,7 @@ impl CopilotThread {
         if result.is_err() || self.first_input_after(after).await?.is_some() {
             return Err(ProviderError::from_failure(
                 forge_provider_api::ProviderOperationError::new(OPERATION, ProviderErrorKind::Transport)
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
                 result
                     .as_ref()
                     .err()

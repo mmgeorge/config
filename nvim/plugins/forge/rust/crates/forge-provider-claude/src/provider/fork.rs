@@ -34,7 +34,7 @@ impl ClaudeProvider {
                 async move { provider.copy_thread_history(worker_context, request).await },
                 without_cleanup(
                     ProviderOperation::ThreadFork,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Uncertain,
                 ),
             )
@@ -237,7 +237,7 @@ impl ClaudeProvider {
             operation_failure(
                 ProviderOperation::ThreadFork,
                 &error,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Uncertain,
             )
         })?;

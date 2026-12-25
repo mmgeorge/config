@@ -22,7 +22,6 @@ pub struct ProviderEventSink {
     failure: std::sync::Arc<std::sync::Mutex<Option<EventSendError>>>,
     send_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     published: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    observer: Vec<std::sync::Arc<dyn EventObserver>>,
     turns: std::sync::Arc<std::sync::Mutex<TurnRegistry>>,
 }
 
@@ -34,7 +33,7 @@ struct TurnRegistry {
     claimed: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
     registered: std::collections::HashMap<crate::TurnId, crate::TurnAddress>,
     started: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
-    /// Either a native end or a published result closes a turn to foreground item updates.
+    /// Either a native end or a published result closes a turn to turn-bound item updates.
     closed: std::collections::HashSet<(crate::ThreadId, crate::TurnId)>,
     not_started: std::collections::HashMap<crate::TurnId, ProviderError>,
     resolution_changed: std::sync::Arc<tokio::sync::Notify>,
@@ -148,7 +147,7 @@ enum QueueFrame {
 #[derive(serde::Deserialize)]
 struct ReceivedEnvelope {
     #[serde(flatten)]
-    observation: BoundProviderEvent,
+    event: BoundProviderEvent,
     failure_message: Option<String>,
     native_tool_wait_offsets_ns: Option<Vec<(i64, i64)>>,
 }
@@ -157,7 +156,7 @@ struct ReceivedEnvelope {
 #[derive(serde::Serialize)]
 struct QueueEnvelope<'a> {
     #[serde(flatten)]
-    observation: &'a BoundProviderEvent,
+    event: &'a BoundProviderEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_message: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,9 +164,9 @@ struct QueueEnvelope<'a> {
 }
 
 impl<'a> QueueEnvelope<'a> {
-    /// Bind the explanation to the exact observation that supplied it.
-    fn new(observation: &'a BoundProviderEvent) -> Self {
-        let failure_message = match &observation.event {
+    /// Keep the failure explanation with the event that reported it.
+    fn new(bound: &'a BoundProviderEvent) -> Self {
+        let failure_message = match &bound.event {
             ProviderEvent::Thread {
                 event: crate::ThreadEvent::Error { message, .. },
                 ..
@@ -187,9 +186,9 @@ impl<'a> QueueEnvelope<'a> {
             | ProviderEvent::Agent { .. } => None,
         };
         Self {
-            observation,
+            event: bound,
             failure_message,
-            native_tool_wait_offsets_ns: native_wait_offsets(&observation.event),
+            native_tool_wait_offsets_ns: native_wait_offsets(&bound.event),
         }
     }
 }
@@ -303,7 +302,7 @@ fn native_wait_offsets(event: &ProviderEvent) -> Option<Vec<(i64, i64)>> {
 /// Restore the live failure and timing evidence carried outside durable event fields.
 fn decode_envelope(value: ReceivedEnvelope) -> Result<BoundProviderEvent, EventSendError> {
     let ReceivedEnvelope {
-        observation: mut envelope,
+        event: mut envelope,
         failure_message,
         native_tool_wait_offsets_ns: offsets,
     } = value;
@@ -379,7 +378,7 @@ impl fmt::Debug for EventSendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Execution(failure) => {
-                formatter.debug_tuple("Observation").field(failure).finish()
+                formatter.debug_tuple("Execution").field(failure).finish()
             }
             Self::Closed => formatter.write_str("Closed"),
             Self::OwnershipMismatch { expected, received } => formatter
@@ -430,7 +429,7 @@ impl fmt::Display for EventSendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Execution(failure) => {
-                write!(formatter, "provider observation failed: {failure}")
+                write!(formatter, "provider execution failed: {failure}")
             }
             Self::Closed => formatter.write_str("provider event delivery closed"),
             Self::OwnershipMismatch { expected, received } => write!(
@@ -485,7 +484,6 @@ pub fn channel(
             failure: failure.clone(),
             send_lock: Default::default(),
             published: std::sync::Arc::clone(&published),
-            observer: Vec::new(),
             turns: std::sync::Arc::clone(&turns),
         },
         ProviderEventStream {
@@ -548,12 +546,6 @@ impl ProviderEventSink {
             sequence,
             event,
         })
-    }
-
-    /// Attach a host observer to the same ordered event stream.
-    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EventObserver>) -> Self {
-        self.observer.push(observer);
-        self
     }
 
     pub fn scope(&self) -> &EventScope {
@@ -636,34 +628,23 @@ impl ProviderEventSink {
     pub async fn unavailable_because(
         &self,
         failure: crate::ProviderOperationError,
-        observation: crate::ExecutionError,
+        execution_error: crate::ExecutionError,
     ) {
-        self.fence_unavailable(failure, observation, None, None);
-    }
-
-    /// Fence idle native observation loss while preserving its exact first stream cause.
-    pub async fn observation_unavailable(&self, observation: crate::ExecutionError) {
-        let kind = observation.provider_kind();
-        let failure = crate::ProviderOperationError::new(crate::ProviderOperation::TurnStart, kind)
-            .at_phase(
-                crate::ProviderPhase::Observation,
-                crate::FailureDisposition::Invalidated,
-            );
-        self.fence_unavailable(failure, observation, None, None);
+        self.fence_unavailable(failure, execution_error, None, None);
     }
 
     /// Attempt the availability notification without depending on transport capacity for fencing.
     fn fence_unavailable(
         &self,
         failure: crate::ProviderOperationError,
-        observation: crate::ExecutionError,
+        execution_error: crate::ExecutionError,
         detail: Option<&str>,
         cause: Option<Box<ProviderError>>,
     ) {
         let message = crate::SanitizedMessage::new(
             detail
                 .filter(|text| !text.trim().is_empty())
-                .unwrap_or("Provider observation or foreground collection failed"),
+                .unwrap_or("Could not read the provider result or clean up the turn"),
         )
         .expect("a missing or blank message uses the nonempty fallback");
         let _ = self.send_immediately(
@@ -676,7 +657,7 @@ impl ProviderEventSink {
             },
             SendContention::Report,
         );
-        self.fail(EventSendError::Execution(observation));
+        self.fail(EventSendError::Execution(execution_error));
     }
 
     /// Publish changes to the connection's capabilities.
@@ -1041,11 +1022,6 @@ impl ProviderEventSink {
     async fn send_wait(&self, event: ProviderEvent) -> Result<(), EventSendError> {
         self.validate_scope(&event)
             .inspect_err(|error| self.fail(error.clone()))?;
-        for observer in &self.observer {
-            observer
-                .before_send(&event)
-                .inspect_err(|error| self.fail(error.clone()))?;
-        }
         let _send_guard = self.send_lock.lock().await;
         if !self.record_event(&event).inspect_err(|error| self.fail(error.clone()))? {
             return Ok(());
@@ -1162,11 +1138,6 @@ impl ProviderEventSink {
         })?;
         if !self.record_event(&event).inspect_err(|error| self.fail(error.clone()))? {
             return Ok(());
-        }
-        for observer in &self.observer {
-            observer
-                .before_send(&event)
-                .inspect_err(|error| self.fail(error.clone()))?;
         }
         self.send_immediate(event).inspect_err(|error| {
             if contention == SendContention::Fence {
@@ -1477,11 +1448,6 @@ impl ProviderEventStream {
 const OUTPUT_WINDOW: Duration = Duration::from_millis(16);
 
 impl ProviderEvent {
-    /// Report whether this event only appends message or tool output text.
-    pub fn is_output_delta(&self) -> bool {
-        batchable(self)
-    }
-
     /// Report the UTF-8 length of this output delta's text, or `None` for any other event.
     ///
     /// Diagnostics record this length to measure delta batching without recording the text.
@@ -1586,14 +1552,6 @@ pub async fn failed(sink: Option<&ProviderEventSink>) -> EventSendError {
     match sink {
         Some(sink) => sink.failed().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Check host policy before a provider event enters the queue.
-pub trait EventObserver: Send + Sync {
-    /// Inspect the event before sending it.
-    fn before_send(&self, _event: &ProviderEvent) -> Result<(), EventSendError> {
-        Ok(())
     }
 }
 
@@ -1840,6 +1798,7 @@ pub struct NativeTurnStart {
     started: std::sync::Arc<tokio::sync::Mutex<Option<i64>>>,
     started_changed: std::sync::Arc<tokio::sync::Notify>,
     start_published: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_start_recorded: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TurnPublisher {
@@ -1851,13 +1810,14 @@ impl TurnPublisher {
             started: self.started.clone(),
             started_changed: self.started_changed.clone(),
             start_published: self.start_published.clone(),
+            on_start_recorded: None,
         }
     }
     /// Check whether positively attributed native work began.
     pub async fn has_started(&self) -> bool {
         self.start_published.load(std::sync::atomic::Ordering::Acquire)
     }
-    /// Seal foreground activity at the native boundary before resource collection can wait.
+    /// Stop accepting turn-bound events at the native boundary before resource collection can wait.
     pub async fn native_ended(&self) {
         let _send_guard = self.sink.send_lock.lock().await;
         self.sink
@@ -1885,7 +1845,7 @@ impl TurnPublisher {
                 crate::ProviderErrorKind::Protocol,
             )
             .at_phase(
-                crate::ProviderPhase::Observation,
+                crate::ProviderPhase::ReadingResult,
                 crate::FailureDisposition::Invalidated,
             );
             self.sink.unavailable(failure, None).await;
@@ -1935,8 +1895,8 @@ impl TurnPublisher {
         failure: crate::ProviderOperationError,
         cause: &ProviderError,
     ) {
-        let observation = match cause.primary_cause().outcome() {
-            ProviderError::Execution(observation) => observation.clone(),
+        let execution_error = match cause.primary_cause().outcome() {
+            ProviderError::Execution(execution_error) => execution_error.clone(),
             _ => crate::ExecutionError::ResultUnconfirmed,
         };
         let detail = cause
@@ -1945,7 +1905,7 @@ impl TurnPublisher {
             .unwrap_or_else(|| cause.to_string());
         self.sink.fence_unavailable(
             failure,
-            observation,
+            execution_error,
             Some(&detail),
             Some(Box::new(cause.clone())),
         );
@@ -1953,6 +1913,12 @@ impl TurnPublisher {
 }
 
 impl NativeTurnStart {
+    /// Call the fixture when native start is recorded, before the start event enters the queue.
+    pub fn on_start_recorded(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_start_recorded = Some(std::sync::Arc::new(callback));
+        self
+    }
+
     /// Get whether positive native start has crossed its ordered publication boundary.
     pub fn is_started(&self) -> bool {
         self.start_published.load(std::sync::atomic::Ordering::Acquire)
@@ -1994,22 +1960,22 @@ impl NativeTurnStart {
 
     async fn publish_start(
         &self,
-        observation: crate::turn::TurnStarted,
+        start: crate::turn::TurnStarted,
     ) -> Result<(), ProviderError> {
         let mut started = self.started.lock().await;
         if started.is_some() {
             return Ok(());
         }
         let _send_guard = self.sink.send_lock.lock().await;
-        let started_at_ms = observation.started_at_ms;
+        let started_at_ms = start.started_at_ms;
         let event = ProviderEvent::Turn {
             thread_id: self.address.thread_id.clone(),
             turn_id: self.address.turn_id.clone(),
-            event: crate::TurnEvent::Started(observation),
+            event: crate::TurnEvent::Started(start),
         };
         self.sink.record_event(&event)?;
-        for observer in &self.sink.observer {
-            observer.before_send(&event)?;
+        if let Some(callback) = &self.on_start_recorded {
+            callback();
         }
         self.sink
             .send_encoded(event)
@@ -2037,9 +2003,6 @@ impl NativeTurnStart {
                 turn_id: self.address.turn_id.clone(),
                 event: crate::TurnEvent::ModelResolved(model),
             };
-            for observer in &self.sink.observer {
-                observer.before_send(&event)?;
-            }
             self.sink
                 .send_encoded(event)
                 .await
@@ -2059,7 +2022,7 @@ mod tests {
         let scope = InvocationScope::new(crate::testing::root_thread("owner"), "exchange");
         let thread_id = scope.thread_id.clone();
         let (_, mut stream) = channel(BindingId::new("binding").unwrap(), scope);
-        let observation = |sequence| BoundProviderEvent {
+        let event = |sequence| BoundProviderEvent {
             binding_id: BindingId::new("binding").unwrap(),
             sequence: crate::EventSequence::new(sequence),
             event: ProviderEvent::Thread {
@@ -2069,7 +2032,7 @@ mod tests {
                 ),
             },
         };
-        let encoded = serde_json::to_string(&observation(1)).unwrap();
+        let encoded = serde_json::to_string(&event(1)).unwrap();
         let split = encoded.find('€').unwrap();
         let part = |sequence, payload: &str| {
             serde_json::to_vec(&EventPart {
@@ -2088,7 +2051,7 @@ mod tests {
         assert!(matches!(
             stream
                 .input
-                .accept(&serde_json::to_vec(&observation(2)).unwrap()),
+                .accept(&serde_json::to_vec(&event(2)).unwrap()),
             Err(EventSendError::IncompleteTransfer {
                 received_parts: 1,
                 ..
@@ -2099,7 +2062,7 @@ mod tests {
         assert_eq!(
             stream
                 .input
-                .accept(&serde_json::to_vec(&observation(2)).unwrap())
+                .accept(&serde_json::to_vec(&event(2)).unwrap())
                 .unwrap()
                 .unwrap()
                 .sequence,

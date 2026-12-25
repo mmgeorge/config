@@ -6,7 +6,7 @@ use super::thread_open::ThreadOpenOptions;
 use super::terminal::CopilotTerminalMonitor;
 use super::turn::TurnLedger;
 use crate::failure::{Context, Result};
-use forge_provider_api::control::ControlToolDefinition;
+use forge_provider_api::host_tools::ToolDefinition;
 use forge_provider_api::session::{McpLaunch, ResourceLease};
 use forge_provider_api::terminal::TerminalInventory;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
@@ -43,7 +43,7 @@ pub struct ThreadSelection {
     /// Override the native context tier for the selected model.
     pub context_tier: Option<String>,
     /// Require this tool catalog, or retain the catalog on inspection-only calls.
-    pub tools: Option<Vec<ControlToolDefinition>>,
+    pub tools: Option<Vec<ToolDefinition>>,
     /// Choose whether compatible native history may stay attached.
     pub reuse: ThreadReuse,
 }
@@ -81,7 +81,7 @@ struct ThreadBinding {
     thread: Arc<CopilotThread>,
     history: HistoryUse,
     repair: Option<HistoryRepair>,
-    tool_schema: Vec<ControlToolDefinition>,
+    tool_schema: Vec<ToolDefinition>,
     compaction: Option<CompactionMonitor>,
     _mcp_startup: McpStartup,
     _lease: Option<Arc<dyn ResourceLease>>,
@@ -411,7 +411,7 @@ impl ThreadRegistry {
             .clone()
     }
 
-    /// Bind background compaction observations before creating a native session.
+    /// Attach the compaction event sink before creating a native session.
     pub async fn subscribe(&self, key: ThreadId, sink: ProviderEventSink) {
         self.subscriptions
             .lock()
@@ -463,29 +463,29 @@ impl ThreadRegistry {
     }
 
     /// Attach native terminal notifications before publishing a new or configured binding.
-    pub async fn observe_terminals(
+    pub async fn subscribe_terminals(
         &self,
-        publication: super::terminal::TerminalPublication,
+        subscription: super::terminal::TerminalSubscription,
     ) -> Result<()> {
         let session = self
-            .active(&publication.owner)
+            .active(&subscription.owner)
             .await
             .context("terminal session is not attached")?;
         session
             .events
-            .bind(publication.sink.activity_writer())
+            .bind(subscription.sink.activity_writer())
             .await?;
         let mut monitors = self.terminals.lock().await;
-        if let Some(monitor) = monitors.get_mut(&publication.owner) {
-            if monitor.observes(&session) {
+        if let Some(monitor) = monitors.get_mut(&subscription.owner) {
+            if monitor.matches_thread(&session) {
                 return Ok(());
             }
             monitor.shutdown().await?;
-            *publication.registry.lock().await = super::terminal::TerminalRegistry::default();
+            *subscription.registry.lock().await = super::terminal::TerminalRegistry::default();
         }
         monitors.insert(
-            publication.owner.clone(),
-            CopilotTerminalMonitor::new(&session, publication),
+            subscription.owner.clone(),
+            CopilotTerminalMonitor::new(&session, subscription),
         );
         Ok(())
     }
@@ -514,8 +514,8 @@ impl ThreadRegistry {
         Ok(())
     }
 
-    /// Join every retained observation reader, preserving failed handles for a subsequent cleanup.
-    pub async fn close_observers(&self) -> Result<(), ProviderError> {
+    /// Join the binding's event readers, preserving failed handles for a subsequent cleanup.
+    pub async fn close_event_readers(&self) -> Result<(), ProviderError> {
         let mut failures = Vec::new();
         {
             let mut terminals = self.terminals.lock().await;
@@ -660,7 +660,7 @@ impl ThreadRegistry {
             .into_iter()
             .map(|(_, error)| error)
             .collect();
-        if let Err(error) = self.close_observers().await {
+        if let Err(error) = self.close_event_readers().await {
             failures.push(error);
         }
         for key in keys {
@@ -913,7 +913,7 @@ impl ThreadRegistry {
         Ok(())
     }
 
-    /// Create an observer for the current native binding, if the host subscribed.
+    /// Start the compaction event reader, if the host subscribed.
     async fn monitor_compaction(
         &self,
         selection: &ThreadSelection,
@@ -933,7 +933,7 @@ impl ThreadRegistry {
             })
     }
 
-    /// Join old observers and retire its native router while retaining every unfinished handle.
+    /// Join the old event readers and retire its native router while retaining every unfinished handle.
     async fn disconnect(&self, key: &ThreadId, active: &mut Option<ThreadBinding>) -> Result<()> {
         let Some(binding) = active.as_mut() else {
             return Ok(());

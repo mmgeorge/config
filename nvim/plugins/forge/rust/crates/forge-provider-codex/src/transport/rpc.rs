@@ -22,7 +22,7 @@ mod routing;
 pub(crate) use reply::MethodReply;
 pub(crate) use routing::{McpStatuses, ThreadEventBuffer, ThreadRoutes};
 use reply::{decode_reply, failure};
-use routing::{SocketRouting, ThreadCloseSignal, ThreadCloseWatches, observe_close};
+use routing::{SocketRouting, ThreadCloseSignal, ThreadCloseWatches, record_thread_closed};
 
 #[derive(Serialize)]
 struct Request<'a, P> {
@@ -179,7 +179,7 @@ impl NativeRpc {
         Self::start_reader(connection, Some(runtime))
     }
 
-    /// Keep native replies and bounded closure watches without accumulating broadcast observations.
+    /// Keep native replies and bounded closure watches without accumulating unrelated events.
     pub(crate) fn control(connection: CodexConnection) -> Self {
         Self::start_reader(connection, None)
     }
@@ -237,7 +237,7 @@ impl NativeRpc {
         }
     }
 
-    /// Retain early binding events during a native open or foreground turn.
+    /// Retain early binding events during thread or turn startup.
     pub(crate) fn buffer_thread_events(&self) -> Option<ThreadEventBuffer> {
         self.route.as_ref().map(SocketRouting::buffer_thread_events)
     }
@@ -297,7 +297,7 @@ impl NativeRpc {
         Ok(crate::catalog::parse_model_catalog(response))
     }
 
-    /// Get observations from this thread's native connection, even before its first turn.
+    /// Read events from this thread's native connection, even before its first turn.
     pub(crate) async fn mcp_status(&self, thread: &str) -> Arc<McpStatuses> {
         self.mcp
             .lock()
@@ -397,7 +397,7 @@ impl NativeRpc {
         let context = crate::operation::current();
         if let Some(context) = context {
             // These identity-addressed mutations retain late acknowledgement so an expired
-            // observer cannot authorize blind creation of another fork or terminal action.
+            // caller cannot authorize blind creation of another fork or terminal action.
             if matches!(
                 method,
                 "thread/fork" | "thread/backgroundTerminals/terminate"
@@ -408,7 +408,7 @@ impl NativeRpc {
                 result = response => result,
                 reason = context.context.interrupted() => {
                     self.abandon_response(id).await;
-                    Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::Observation, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged }))
+                    Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::ReadingResult, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged }))
                 }
             }
         } else {
@@ -438,7 +438,7 @@ impl NativeRpc {
             .remove(&id)
             .ok_or_else(|| failure(operation, ProviderErrorKind::Protocol))?;
         let method = self.methods.lock().await.remove(&id).unwrap_or_default();
-        // The retained operation owns any observation deadline. Native acknowledgements
+        // The retained operation owns the caller's deadline. Native acknowledgements
         // may arrive at turn end, and cleanup must retain correlation until collection.
         let response = receiver.await;
         self.waiters.lock().await.remove(&id);
@@ -567,7 +567,7 @@ impl NativeRpc {
         match crate::operation::current() {
             Some(context) => tokio::select! {
                 result = receive => result,
-                reason = context.context.interrupted() => Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::Observation, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged })),
+                reason = context.context.interrupted() => Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::ReadingResult, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged })),
             },
             None => receive.await,
         }
@@ -588,7 +588,7 @@ impl NativeRpc {
         })
     }
 
-    /// Reject a native server request when no foreground invocation owns its callbacks.
+    /// Reject a native server request when no invocation owns its callbacks.
     pub(crate) async fn reject_request(&self, id: &CallbackId) -> Result<(), ProviderError> {
         let encoded = serde_json::to_string(&Rejection {
             id,
@@ -620,7 +620,7 @@ impl NativeRpc {
         &self,
         connection: impl Future<Output = Result<(), tokio::task::JoinError>>,
     ) -> Result<(), ProviderError> {
-        // Observation owners must wake before the reader is aborted, including explicit close.
+        // Waiting requests must wake before the reader is aborted, including explicit close.
         let error = failure(ProviderOperation::ThreadClose, ProviderErrorKind::BindingClosed);
         fail_waiters(&self.waiters, &error).await;
         self.retire_routes();
@@ -734,7 +734,7 @@ impl RpcReader {
         if let Some(route) = &self.route {
             route.route(frame);
         } else if method == Some("thread/closed") {
-            observe_close(value, &self.thread_closures, &self.mcp);
+            record_thread_closed(value, &self.thread_closures, &self.mcp);
         }
         Ok(())
     }

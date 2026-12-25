@@ -9,7 +9,7 @@ fn a_compaction_heads_the_stopped_turn_until_it_restarts() -> Result<()> {
     let address = crate::session::turn_fixtures::address(&exchange, "turn");
     exchange.start_turn(address, 0)?;
     exchange.pause_for_restart(1_000)?;
-    exchange.observe_compaction(
+    exchange.record_compaction(
         root_compaction(
             crate::session::provider::CompactionState::Running,
             Default::default(),
@@ -29,7 +29,7 @@ fn a_compaction_heads_the_stopped_turn_until_it_restarts() -> Result<()> {
         }
     );
     assert_periodic_compaction_heading(exchange.clone())?;
-    exchange.observe_compaction(
+    exchange.record_compaction(
         root_compaction(
             crate::session::provider::CompactionState::Completed,
             crate::session::provider::CompactionResult {

@@ -37,7 +37,7 @@ pub struct TemporaryGenerationOperations {
 /// [`ProviderErrorKind::OperationResultTaken`] without allocating another binding.
 ///
 /// An operation future establishes its documented completion boundary. Stream observations
-/// establish execution history; native settlement additionally proves foreground collection.
+/// establish execution history; native settlement additionally confirms that turn cleanup finished.
 /// Publish required observations before resolving watermark-bearing results. The owner must
 /// consume through each returned watermark; early stream closure is observation failure.
 /// Native settlement does not await Harness-owned exchange jobs. Background terminals have
@@ -190,7 +190,7 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Revoke admission and callback authority before transport waits, then collect the entire binding.
-    /// Collect foreground workers, callbacks, readers, profiles, and owned terminals while retaining
+    /// Collect turn workers, callbacks, readers, profiles, and owned terminals while retaining
     /// durable history. Success also deletes temporary history. Preserve the first failure and all
     /// unfinished ownership for later collection; failure never restores admission or touches a
     /// replacement generation. No caller fence, cancel, or cleanup preamble is required.
@@ -206,7 +206,7 @@ pub trait Provider: Send + Sync + 'static {
     /// can outlive this instance. Preserve native history and allow cleanup retries.
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError>;
 
-    /// Interrupt the exact invocation and await its retained native foreground settlement.
+    /// Interrupt the exact invocation and await its retained native result and cleanup.
     /// Leave the binding reusable only after successful collection, preserving independent background
     /// terminals. A completed target keeps its true terminal outcome; repeats observe that same
     /// invocation and cannot stop a successor. A stop acknowledgement alone is insufficient, and
@@ -244,7 +244,7 @@ pub trait Provider: Send + Sync + 'static {
     /// steering rejects before sending or changing provider history.
     /// A completed target rejected before delivery is not uncertain delivery. Preserve its
     /// Admission/Unchanged cause, or use InputNotConsumed for a positively rejected native send;
-    /// malformed acknowledgement after dispatch remains Observation/Uncertain.
+    /// malformed acknowledgement after dispatch remains uncertain while reading the result.
     async fn turn_steer(
         &self,
         context: OperationContext,
@@ -400,7 +400,7 @@ pub trait Provider: Send + Sync + 'static {
         Err(UnsupportedCapabilityError(ProviderFeature::Todos).into())
     }
 
-    /// Read shells owned by the exact binding independently of foreground execution.
+    /// Read shells owned by the exact binding independently of the running turn.
     /// Normal settlement and cancellation leave surviving terminals listable. A missing binding
     /// rejects instead of implicitly opening or restarting a session; unsupported inventory is explicit.
     async fn terminal_list(

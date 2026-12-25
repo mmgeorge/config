@@ -11,11 +11,11 @@ use crate::error::{Context, Result, ensure};
 use crate::{
     RepositoryIdentity,
     revision::branches::BranchCache,
-    snapshot::{ObservationId, ObservationTiming, RepositoryObservation, collect_observation},
+    snapshot::{SnapshotTiming, collect_status},
     store::RepositoryStore,
 };
 
-const OBSERVATION_ATTEMPTS: usize = 3;
+const STATUS_SCAN_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy)]
 enum SnapshotKind {
@@ -24,19 +24,18 @@ enum SnapshotKind {
 }
 
 /// Identifies concurrent repository changes that require collecting fresh read inputs.
-pub fn transient_observation_failure(failure: &crate::GitError) -> bool {
+pub fn can_retry_snapshot(failure: &crate::GitError) -> bool {
     matches!(
         failure.kind(),
-        crate::GitError::StatusProviderChangedDuringObservation
-            | crate::GitError::StatusChangedDuringObservation
-            | crate::GitError::WorktreeMetadataChangedDuringObservation
-            | crate::GitError::RenameOriginChangedDuringObservation
-            | crate::GitError::IndexChangedDuringObservation
-            | crate::GitError::HeadChangedDuringObservation
+        crate::GitError::StatusProviderChangedDuringScan
+            | crate::GitError::StatusChangedDuringScan
+            | crate::GitError::WorktreeMetadataChangedDuringScan
+            | crate::GitError::RenameOriginChangedDuringScan
+            | crate::GitError::IndexChangedDuringScan
+            | crate::GitError::HeadChangedDuringScan
             | crate::GitError::SnapshotInvalidated
             | crate::GitError::RepositoryReadSupersededByInvalidation
             | crate::GitError::ContentAcquisitionInvalidated
-            | crate::GitError::ObservationInvalidated
             | crate::GitError::ConfigurationChangedDuringCanonicalConversion
             | crate::GitError::IndexChangedDuringCanonicalConversion
             | crate::GitError::AttributesChangedDuringCanonicalConversion
@@ -55,8 +54,7 @@ pub struct RepositoryState {
     pub identity: RepositoryIdentity,
     repository: Mutex<RepositoryHandle>,
     generation: AtomicU64,
-    observation: Mutex<ObservationState>,
-    observation_collection: tokio::sync::Mutex<()>,
+    status_scan: tokio::sync::Mutex<()>,
     status_refresh: tokio::sync::Mutex<()>,
     pub(crate) branches: Mutex<BranchCache>,
     pub(crate) line_stats: crate::snapshot::LineStatsCache,
@@ -67,18 +65,7 @@ struct RepositoryHandle {
     generation: RepositoryGeneration,
 }
 
-#[derive(Default)]
-struct ObservationState {
-    requested: u64,
-    current: Option<Arc<RepositoryObservation>>,
-}
-
-#[derive(Clone, Copy)]
-struct ObservationRequest {
-    id: ObservationId,
-    generation: RepositoryGeneration,
-}
-
+/// Repository state and timings from one worktree scan.
 #[derive(Clone, Debug)]
 pub struct RepositorySnapshot {
     pub generation: RepositoryGeneration,
@@ -87,7 +74,7 @@ pub struct RepositorySnapshot {
     pub index: crate::snapshot::IndexStamp,
     pub provider: crate::reader::StatusProvider,
     pub path: Vec<crate::snapshot::PathSnapshot>,
-    pub timing: ObservationTiming,
+    pub timing: SnapshotTiming,
 }
 
 impl RepositoryState {
@@ -133,8 +120,7 @@ impl RepositoryState {
                 generation: RepositoryGeneration(0),
             }),
             generation: AtomicU64::new(0),
-            observation: Mutex::new(ObservationState::default()),
-            observation_collection: tokio::sync::Mutex::new(()),
+            status_scan: tokio::sync::Mutex::new(()),
             status_refresh: tokio::sync::Mutex::new(()),
             branches: Mutex::new(BranchCache::default()),
             line_stats: crate::snapshot::LineStatsCache::default(),
@@ -146,10 +132,6 @@ impl RepositoryState {
     }
 
     pub fn invalidate(&self) -> Result<RepositoryGeneration> {
-        let mut observation = self
-            .observation
-            .lock()
-            .expect("repository observation lock");
         let mut branches = self.branches.lock().expect("branch cache lock");
         let previous = self
             .generation
@@ -158,109 +140,75 @@ impl RepositoryState {
             })
             .ok()
             .context("repository generation exhausted")?;
-        let previous_observation = observation.current.take();
         let previous_branches = branches.current.take();
         self.line_stats.invalidate();
         drop(branches);
-        drop(observation);
-        drop(previous_observation);
         drop(previous_branches);
         Ok(RepositoryGeneration(previous + 1))
     }
 
-    /// Collects and adopts a full status observation without holding the state lock during I/O.
-    ///
-    /// Retry detected HEAD, index, and content changes up to three times.
-    /// Display inventory uses a single status scan; later edits appear on refresh.
-    /// Concurrent callers collect in sequence so independent documents cannot supersede each other.
-    /// Invalidation prevents adoption of an older result. Native checks use a
-    /// 30-second cooperative deadline. Filesystem waits can outlive that deadline. Accepted metadata
-    /// is not an exact content precondition for a later mutation.
-    pub async fn observe(
+    /// Scan status paths and compute line counts when available.
+    pub async fn status_with_counts(
         self: &Arc<Self>,
         store: &RepositoryStore,
-    ) -> Result<Arc<RepositoryObservation>> {
-        let (observation, _) = self.observe_with_timing(store).await?;
-        Ok(observation)
+    ) -> Result<RepositorySnapshot> {
+        self.scan_status(store, SnapshotKind::Display).await
     }
 
-    /// Collects and adopts an observation while reporting queue, retry, Git, and filesystem costs.
-    pub async fn observe_with_timing(
+    /// Scan status paths and metadata without loading blobs for line counts.
+    pub async fn status_paths(
         self: &Arc<Self>,
         store: &RepositoryStore,
-    ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
-        self.observe_for(store, SnapshotKind::Display).await
+    ) -> Result<RepositorySnapshot> {
+        self.scan_status(store, SnapshotKind::Inventory).await
     }
 
-    /// Enumerate status paths and sample metadata without reading blobs for header counts.
-    pub async fn observe_inventory(
-        self: &Arc<Self>,
-        store: &RepositoryStore,
-    ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
-        self.observe_for(store, SnapshotKind::Inventory).await
-    }
-
-    async fn observe_for(
+    /// Serialize status scans and retry concurrent changes. Mutations still
+    /// need to validate the captured sources.
+    async fn scan_status(
         self: &Arc<Self>,
         store: &RepositoryStore,
         kind: SnapshotKind,
-    ) -> Result<(Arc<RepositoryObservation>, ObservationTiming)> {
+    ) -> Result<RepositorySnapshot> {
         let started = Instant::now();
-        let _collection = self.observation_collection.lock().await;
+        let _scan = self.status_scan.lock().await;
         let queue_wait_ms = started.elapsed().as_millis();
         let mut transient = None;
         let mut retry_ms = 0;
-        for attempt in 0..OBSERVATION_ATTEMPTS {
+        let mut attempt_count = 1;
+        loop {
             let attempt_started = Instant::now();
-            let result = async {
-                let request = self.begin_observation()?;
-                let snapshot = self.snapshot_for(store, kind).await?;
-                if snapshot.generation != request.generation {
-                    return Err(crate::GitError::ObservationInvalidated);
+            let generation = self.generation();
+            let result = self.snapshot_for(store, kind).await.and_then(|snapshot| {
+                if snapshot.generation != generation || generation != self.generation() {
+                    return Err(crate::GitError::SnapshotInvalidated);
                 }
-                let mut timing = snapshot.timing;
-                let observation = self.adopt(RepositoryRead {
-                    generation: snapshot.generation,
-                    value: RepositoryObservation {
-                        id: request.id,
-                        generation: snapshot.generation,
-                        worktree: snapshot.worktree,
-                        head: snapshot.head,
-                        index: snapshot.index,
-                        provider: snapshot.provider,
-                        path: snapshot.path,
-                    },
-                })?;
-                timing.queue_wait_ms = queue_wait_ms;
-                timing.attempt_count = attempt + 1;
-                timing.retry_ms = retry_ms;
-                timing.retry_reason = transient.as_ref().map(|failure: &crate::GitError| {
-                    failure
-                        .chain()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(": ")
-                });
-                timing.overall_ms = started.elapsed().as_millis();
-                Ok((observation, timing))
-            }
-            .await;
+                ensure!(
+                    Some(&snapshot.worktree) == self.identity.worktree.as_ref(),
+                    "snapshot belongs to another worktree"
+                );
+                Ok(snapshot)
+            });
             match result {
-                Ok(observation) => return Ok(observation),
-                Err(failure)
-                    if attempt + 1 < OBSERVATION_ATTEMPTS
-                        && transient_observation_failure(&failure) =>
-                {
+                Ok(mut snapshot) => {
+                    snapshot.timing.queue_wait_ms = queue_wait_ms;
+                    snapshot.timing.attempt_count = attempt_count;
+                    snapshot.timing.retry_ms = retry_ms;
+                    snapshot.timing.retry_reason = transient.map(|failure: crate::GitError| {
+                        failure.chain().map(ToString::to_string).collect::<Vec<_>>().join(": ")
+                    });
+                    snapshot.timing.overall_ms = started.elapsed().as_millis();
+                    return Ok(snapshot);
+                }
+                Err(failure) if attempt_count < STATUS_SCAN_ATTEMPTS && can_retry_snapshot(&failure) => {
                     retry_ms += attempt_started.elapsed().as_millis();
                     transient = Some(failure);
+                    attempt_count += 1;
                     tokio::task::yield_now().await;
                 }
                 Err(failure) => return Err(failure),
             }
         }
-        Err(transient
-            .expect("transient observation failure recorded")
-            .context("repository observation did not stabilize after three attempts"))
     }
 
     pub async fn snapshot(self: &Arc<Self>, store: &RepositoryStore) -> Result<RepositorySnapshot> {
@@ -379,7 +327,7 @@ impl RepositoryState {
                         );
                         Ok(())
                     };
-                    let mut collected = collect_observation(
+                    let mut collected = collect_status(
                         &local,
                         &worker.identity,
                         &analysis,
@@ -410,63 +358,6 @@ impl RepositoryState {
             .await?;
         Ok(result.value)
     }
-
-    pub fn current_observation(&self) -> Option<Arc<RepositoryObservation>> {
-        self.observation
-            .lock()
-            .expect("repository observation lock")
-            .current
-            .clone()
-    }
-
-    pub fn adopt(
-        &self,
-        result: RepositoryRead<RepositoryObservation>,
-    ) -> Result<Arc<RepositoryObservation>> {
-        let mut state = self
-            .observation
-            .lock()
-            .expect("repository observation lock");
-        ensure!(
-            result.generation == result.value.generation && result.generation == self.generation(),
-            "observation generation was superseded"
-        );
-        ensure!(
-            Some(&result.value.worktree) == self.identity.worktree.as_ref(),
-            "observation belongs to another worktree"
-        );
-        ensure!(
-            result.value.id.0 == state.requested,
-            "observation request was superseded"
-        );
-        ensure!(
-            state
-                .current
-                .as_ref()
-                .is_none_or(|current| current.id < result.value.id),
-            "observation was already adopted"
-        );
-        let observation = Arc::new(result.value);
-        let previous = state.current.replace(Arc::clone(&observation));
-        drop(state);
-        drop(previous);
-        Ok(observation)
-    }
-
-    fn begin_observation(&self) -> Result<ObservationRequest> {
-        let mut state = self
-            .observation
-            .lock()
-            .expect("repository observation lock");
-        state.requested = state
-            .requested
-            .checked_add(1)
-            .context("observation sequence exhausted")?;
-        Ok(ObservationRequest {
-            id: ObservationId(state.requested),
-            generation: self.generation(),
-        })
-    }
 }
 
 /// Tags a read with its repository generation for the caller's final generation check.
@@ -478,26 +369,20 @@ pub struct RepositoryRead<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        GitError,
-        reader::StatusProvider,
-        snapshot::{HeadState, IndexStamp},
-        test_support::init_repository,
-    };
+    use crate::GitError;
 
     #[test]
-    fn transient_observation_failures_use_typed_kinds() {
+    fn snapshot_retry_uses_typed_errors() {
         let transient = [
-            GitError::StatusProviderChangedDuringObservation,
-            GitError::StatusChangedDuringObservation,
-            GitError::WorktreeMetadataChangedDuringObservation,
-            GitError::RenameOriginChangedDuringObservation,
-            GitError::IndexChangedDuringObservation,
-            GitError::HeadChangedDuringObservation,
+            GitError::StatusProviderChangedDuringScan,
+            GitError::StatusChangedDuringScan,
+            GitError::WorktreeMetadataChangedDuringScan,
+            GitError::RenameOriginChangedDuringScan,
+            GitError::IndexChangedDuringScan,
+            GitError::HeadChangedDuringScan,
             GitError::SnapshotInvalidated,
             GitError::RepositoryReadSupersededByInvalidation,
             GitError::ContentAcquisitionInvalidated,
-            GitError::ObservationInvalidated,
             GitError::ConfigurationChangedDuringCanonicalConversion,
             GitError::IndexChangedDuringCanonicalConversion,
             GitError::AttributesChangedDuringCanonicalConversion,
@@ -508,96 +393,23 @@ mod tests {
         ];
         for failure in transient {
             assert!(
-                transient_observation_failure(&failure),
+                can_retry_snapshot(&failure),
                 "{} should request a retry",
                 failure
             );
         }
 
-        let contextual = GitError::WorktreeMetadataChangedDuringObservation
-            .context("repository observation did not stabilize after three attempts");
-        assert!(transient_observation_failure(&contextual));
+        let contextual = GitError::WorktreeMetadataChangedDuringScan
+            .context("repository scan did not stabilize after three attempts");
+        assert!(can_retry_snapshot(&contextual));
 
         let formerly_classified_by_message =
-            GitError::Rejected("worktree metadata changed during observation".into());
-        assert!(!transient_observation_failure(
+            GitError::Rejected("worktree metadata changed during scan".into());
+        assert!(!can_retry_snapshot(
             &formerly_classified_by_message
         ));
-        assert!(!transient_observation_failure(&GitError::Rejected(
+        assert!(!can_retry_snapshot(&GitError::Rejected(
             "unrelated failure".into()
         )));
-    }
-
-    #[test]
-    fn repository_refresh_rejects_stale_and_duplicate_results() {
-        let fixture = tempfile::tempdir().unwrap();
-        init_repository(fixture.path());
-        let (identity, shared) = crate::identity::discover_repository(fixture.path())
-            .unwrap()
-            .unwrap();
-        let repository = RepositoryState::new(identity, shared);
-        let older = repository.begin_observation().unwrap();
-        let newer = repository.begin_observation().unwrap();
-        let error = repository.adopt(result(&repository, older)).unwrap_err();
-        assert!(error.to_string().contains("request was superseded"));
-        assert!(repository.current_observation().is_none());
-        let current = repository.adopt(result(&repository, newer)).unwrap();
-        assert_eq!(current.id, newer.id);
-        assert!(
-            repository
-                .adopt(result(&repository, newer))
-                .unwrap_err()
-                .to_string()
-                .contains("already adopted")
-        );
-        assert!(Arc::ptr_eq(
-            &current,
-            &repository.current_observation().unwrap()
-        ));
-    }
-
-    #[test]
-    fn invalidation_rejects_pending_results_and_clears_current_observation() {
-        let fixture = tempfile::tempdir().unwrap();
-        init_repository(fixture.path());
-        let (identity, shared) = crate::identity::discover_repository(fixture.path())
-            .unwrap()
-            .unwrap();
-        let repository = RepositoryState::new(identity, shared);
-        let current = repository.begin_observation().unwrap();
-        repository.adopt(result(&repository, current)).unwrap();
-        let pending = repository.begin_observation().unwrap();
-        repository.invalidate().unwrap();
-        assert!(repository.current_observation().is_none());
-        assert!(
-            repository
-                .adopt(result(&repository, pending))
-                .unwrap_err()
-                .to_string()
-                .contains("generation was superseded")
-        );
-    }
-
-    fn result(
-        repository: &RepositoryState,
-        request: ObservationRequest,
-    ) -> RepositoryRead<RepositoryObservation> {
-        RepositoryRead {
-            generation: request.generation,
-            value: RepositoryObservation {
-                id: request.id,
-                generation: request.generation,
-                worktree: repository.identity.worktree.clone().unwrap(),
-                head: HeadState::Unborn {
-                    reference: b"refs/heads/main".to_vec(),
-                },
-                index: IndexStamp {
-                    index: None,
-                    shared: Vec::new(),
-                },
-                provider: StatusProvider::Gix,
-                path: Vec::new(),
-            },
-        }
     }
 }

@@ -154,20 +154,8 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    /// Record the first context usage reading after confirmed completion.
-    pub fn observe_context_usage(&mut self, used: u64) -> bool {
-        if self.result.context_tokens_before.is_none()
-            || self.state != CompactionState::Completed
-            || self.result.context_tokens_after.is_some()
-        {
-            return false;
-        }
-        self.result.context_tokens_after = Some(used);
-        true
-    }
-
     /// Merge lifecycle replays without moving the row or reopening terminal history.
-    pub fn observe(&mut self, mut update: Self, now_ms: i64) {
+    pub fn merge_update(&mut self, mut update: Self, now_ms: i64) {
         if self.id != update.id || self.thread_id != update.thread_id {
             return;
         }

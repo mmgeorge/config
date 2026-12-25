@@ -2,33 +2,9 @@
 
 use super::*;
 
-/// Distinguish unconfirmed or invalid evidence from a provider-reported compaction failure.
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum CompactionEvidenceError {
-    /// The task or provider binding changed before the result returned.
-    #[error("compaction task or binding authority changed")]
-    SessionChanged,
-    /// Evidence for another conversation cannot mutate this compaction or its session.
-    #[error("compaction evidence belongs to a different conversation")]
-    ThreadChanged,
-    /// Returning from the native request does not establish completed context replacement.
-    #[error("context compaction was not confirmed")]
-    Unconfirmed,
-    /// The provider declined the request in its own sanitized words.
-    #[error("context was not compacted: {explanation}")]
-    Declined {
-        explanation: forge_provider_api::SanitizedMessage,
-    },
-    /// Preserve the normalized failure category without copying native error text.
-    #[error("context compaction failed ({kind:?})")]
-    Failed {
-        kind: forge_provider_api::ProviderErrorKind,
-    },
-}
-
 struct ManualCompaction {
     provider_session_id: forge_provider_api::ProviderSessionId,
-    task: Option<crate::session::tasks::TaskPermit>,
+    task: Option<crate::task::TaskPermit>,
     events: Arc<crate::session::provider::threads::EventQueue>,
     compaction: crate::session::provider::Compaction,
     record: CompactionRow,
@@ -63,7 +39,7 @@ impl CompactionJob {
                         forge_provider_api::ProviderErrorKind::Runtime,
                     )
                     .at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::ProviderPhase::ReadingResult,
                         forge_provider_api::FailureDisposition::Uncertain,
                     ),
                 ))
@@ -129,7 +105,7 @@ impl Session {
             request: self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
         };
         let interrupted = if let Some(id) = interrupted {
-            let current = SessionTimeline::lock(&self.observer.timeline)?.unfinished_exchange().cloned();
+            let current = SessionTimeline::lock(&self.view.timeline)?.unfinished_exchange().cloned();
             if let Some(exchange) = current.filter(|exchange| {
                 exchange.id == id.as_str()
                     && exchange.state() == crate::session::ExchangeState::Running
@@ -163,7 +139,7 @@ impl Session {
         let mut state = ManualCompaction {
             provider_session_id,
             task,
-            events: self.observer.session_events(),
+            events: self.provider_events.current(),
             compaction,
             record,
         };
@@ -234,7 +210,7 @@ impl Session {
         }
         .and_then(|()| {
             crate::error::ensure!(
-                Arc::ptr_eq(&state.events, &self.observer.session_events())
+                Arc::ptr_eq(&state.events, &self.provider_events.current())
                     && self.info.provider_session_id.as_deref()
                         == Some(state.provider_session_id.as_str()),
                 "provider thread changed during compaction"
@@ -256,12 +232,12 @@ impl Session {
         }
         self.apply_compaction_context(&compaction)?;
         let (snapshot, patch) = match self
-            .publish_standalone_compaction(&compaction.thread_id, &compaction.id)?
+            .update_standalone_compaction(&compaction.thread_id, &compaction.id)?
         {
-            Some(publication) => publication,
+            Some(change) => change,
             None => {
                 let patch = self.render_manual_compaction(state)?;
-                (self.observer.publish_live(self)?, patch)
+                (self.live_snapshot()?, patch)
             }
         };
         let pending_updates = self.pending_updates(vec![
@@ -357,7 +333,7 @@ impl Session {
                 self.render_standalone_compaction(&state.compaction.thread_id, &state.compaction.id)
             }
             CompactionRow::Exchange(id) => {
-                match self.publish_restart_compaction(id.as_str(), None)? {
+                match self.refresh_restart_compaction(id.as_str(), None)? {
                     Some(patch) => Ok(patch),
                     None => self.reconcile_timeline(),
                 }

@@ -7,8 +7,7 @@ use std::{
 };
 
 use crate::error::Result;
-use forge_protocol::outbound::MessageSender;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::FutureExt;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -17,78 +16,85 @@ use super::command::{
     Command, CommandError, CommandId, CommandOutcome, CommandRequest, ConfigurationError,
     ExecuteCommandError, InputId, InputRevision,
 };
-use super::failure::OperationError;
-use super::input_command::{
-    AttachmentAvailability, InputCommandError, InputCommandRun, apply_input,
-};
+use super::failure::{OperationError, StopError};
 use super::input::send::{
     InputCleanup, InputSendEvent, InputSendProgress, InputSend, SteeringRoute,
 };
 use super::input::submissions::{InputOutcome, InputSubmissions, SubmissionUpdate};
-use super::command_records::{CommandRecordError, CommandState};
 use super::native_command::NativeCommandProgress;
-use super::command_queue::{CommandAdmission, CommandQueue};
 use super::recovery::{BlockReason, Recovery};
 use super::rollback_run::{RollbackProgress, RollbackRecovery};
 use super::services::SessionServices;
 use super::task_command::TaskCommandProgress;
-use super::exchange_stop::{StoppedWork, StopError, TurnStatus};
+use super::exchange_stop::{StoppedWork, TurnStatus};
 use crate::session::input::{ScheduleError, ScheduleResult};
 use crate::session::provider::ThreadScope;
 use crate::session::{
-    ForegroundAction, ForegroundJob, ForegroundResult, ForegroundSignal, Session,
-    ForegroundTurn, TurnPublication,
+    ExchangeAction, ExchangeResult, ExchangeEvent, Session,
+    InputRequest,
 };
 
-mod active_turn;
-use active_turn::{
-    ActiveTurn, ForegroundInput, ForegroundProgress,
-    QueuedTurn, TurnSend, TurnReply,
-};
-mod stop_turn;
-use stop_turn::{ForegroundRetirement, StopCollection, collect_failed_foreground};
+mod scheduled_input;
+use scheduled_input::{ScheduledInput, PromptSend, drain_stop_events};
+use super::exchange::jobs::{ExchangeJobs, ExchangeProgress, ExchangeWake};
+mod stop_provider;
+use stop_provider::{StopCleanupMode, StopResult, stop_request};
 mod scheduling;
 mod approval_timeout;
+mod editor_updates;
+use editor_updates::flush_visual_batch;
 mod events;
-mod provider_state;
 mod handlers;
 mod messages;
-mod jobs;
 mod step;
 mod stop;
 mod storage_failure;
 mod wake;
 use super::session_queue::{
-    SESSION_QUEUE_CAPACITY, SessionEvent, SessionQueue, ProviderObservationError, QuestionUpdatePermit,
+    SESSION_QUEUE_CAPACITY, SessionEvent, SessionQueue, ProviderEventError,
 };
-use provider_state::ProviderState;
-use jobs::{FailedWork, RunningTasks};
-use super::publication::PublicationSender;
 use super::shutdown::SessionShutdown;
 use step::StepGate;
-use wake::WakeEnd;
 
 const EVENT_BUDGET: usize = 32;
+const SESSION_FAILED: &str =
+    "Session execution failed. Select the session in /sessions and press Enter to reopen it.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderState {
+    /// Execution may start.
+    Ready,
+    /// A stop is collecting native and host work; execution reopens when it proves the provider
+    /// idle, or the provider restarts when it cannot.
+    Stopping,
+    /// Explicit Stop committed. The retired provider still owns cleanup and replacement.
+    Retiring,
+    /// The provider is restarting after a failure left its state unknown.
+    Restarting,
+    /// Storage or provider restart failed. The session must be reopened.
+    Failed(String),
+}
+
+impl ProviderState {
+    fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason),
+            Self::Ready | Self::Stopping | Self::Retiring | Self::Restarting => None,
+        }
+    }
+}
 
 /// Mutable work scheduled for one session, confined to its update loop.
 struct SessionLoop {
     queue: SessionQueue,
     /// The next turn holds its provider permit while waiting to start.
-    staged_turn: Option<QueuedTurn>,
+    queued_input: Option<ScheduledInput>,
     /// The active provider turn.
-    foreground: Option<ActiveTurn>,
+    scheduled_input: Option<ScheduledInput>,
     /// The single caller command the session is executing.
     command: Option<ActiveCommand>,
-    /// The transport that receives command and publication output.
-    command_messages: Option<MessageSender>,
-    /// Send session events to the attached editor in order.
-    publication_sender: PublicationSender,
-    /// When the session next retries opening publication storage.
-    publication_recovery_at: Option<tokio::time::Instant>,
     /// Wakes the session when a write-behind save fails anywhere in the state root.
     history_failures: watch::Receiver<u64>,
-    /// Publications the transport has not accepted yet.
-    deferred_publications: DeferredPublications,
     /// Background jobs that must finish before a restart or shutdown.
     tasks: RunningTasks,
     /// Drained input work kept alive until the session exits.
@@ -112,8 +118,6 @@ struct SessionLoop {
         tokio::sync::mpsc::Receiver<crate::session::checks::tool_runs::CheckRequest>,
     /// Check runs that tools started.
     check_runs: crate::session::checks::tool_runs::ToolCheckRuns,
-    /// The invocation whose tool checks the session currently admits.
-    check_scope: Option<crate::session::provider::InvocationScope>,
     /// Check requests waiting for the provider turn to start.
     pending_checks: VecDeque<crate::session::checks::tool_runs::CheckRequest>,
     /// Checks and edits can finish after the turn that requested them.
@@ -121,7 +125,6 @@ struct SessionLoop {
     /// Updates from work that outlives a single turn.
     session_updates: crate::session::updates::SessionUpdateStream,
     provider_state: ProviderState,
-    failure_reason: Option<String>,
     configuration_attempt: Option<ConfigurationAttempt>,
     deferred_configuration: Option<DeferredConfiguration>,
     /// Exchange to close when a failed restart leaves no turn to resume it.
@@ -129,13 +132,65 @@ struct SessionLoop {
     /// Input requests and the provider responses they are waiting for.
     inputs: Inputs,
     question_inputs: super::question_input::QuestionInputs,
-    question_waits: super::question_wait::QuestionWaits,
-    question_tools: VecDeque<super::question_tool::QuestionTool>,
+    question_waits: super::questions::QuestionWaits,
+    question_tools: VecDeque<super::question_event::QuestionTool>,
     pending_approval_timeout: Option<u64>,
     /// Replacement work for the selected provider binding.
-    restart: super::observation_recovery::Restart,
+    restart: super::provider::recovery::ProviderRecovery,
     reconnect_requests:
         VecDeque<oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>>,
+}
+
+/// Own the background jobs whose results the session must collect before it restarts the provider
+/// or shuts down.
+#[derive(Default)]
+struct RunningTasks {
+    /// Collection jobs for turns that failed.
+    failed_turns: JoinSet<CleanupResult>,
+    /// Native collection and host drain jobs for command stops.
+    stops: JoinSet<CollectedCancellation>,
+    /// Recovery jobs for rollback commands.
+    rollbacks: JoinSet<(CommandId, RollbackRecovery)>,
+    /// Native collection and host drain jobs for input stops.
+    input_stops: JoinSet<CollectedInput>,
+}
+
+impl RunningTasks {
+    /// Collect a stopped turn in a task. A panic leaves the provider result unknown,
+    /// so the session must restart the provider.
+    fn collect_stop(
+        &mut self,
+        command_id: CommandId,
+        mut retained: StoppedWork,
+        services: &SessionServices,
+    ) {
+        let resources = services.stop_resources();
+        self.stops.spawn(async move {
+            let outcome = std::panic::AssertUnwindSafe(retained.collect(&resources))
+                .catch_unwind()
+                .await
+                .unwrap_or(Err(
+                    crate::session::provider::ProviderError::MutationUnconfirmed,
+                ));
+            CollectedCancellation {
+                command_id,
+                retained,
+                update: StopUpdate::Native(outcome),
+            }
+        });
+    }
+}
+
+/// Record work whose failure left provider state unknown, while the restart that replaces its
+/// provider generation runs.
+enum FailedWork {
+    /// An idle stream closed without invalidating any queued prompt.
+    StreamClosed,
+    /// A failed turn's collected runtime, kept so its native handles outlive the old generation.
+    Turn(Box<ScheduledInput>),
+    /// A stop that could not prove the provider idle, or a collection task that ended without
+    /// reporting its result.
+    Unknown,
 }
 
 /// Resources shared with operations that can outlive an individual turn.
@@ -143,6 +198,13 @@ struct SessionContext {
     live: Arc<Mutex<Session>>,
     session_id: String,
     services: Arc<SessionServices>,
+}
+
+impl Drop for SessionContext {
+    fn drop(&mut self) {
+        // A registry handle can outlive the loop, including when its task is aborted.
+        self.services.editor.close();
+    }
 }
 
 struct FailedRestart {
@@ -218,14 +280,10 @@ impl Session {
         let (session_update_sink, session_updates) = crate::session::updates::channel();
         let mut session = SessionLoop {
             queue,
-            staged_turn: None,
-            foreground: None,
+            queued_input: None,
+            scheduled_input: None,
             command: None,
-            command_messages: None,
-            publication_sender: PublicationSender::default(),
-            publication_recovery_at: None,
             history_failures: services.history.failed(),
-            deferred_publications: DeferredPublications::default(),
             tasks: RunningTasks::default(),
             retained_inputs: Vec::new(),
             retained_cancellation: None,
@@ -234,18 +292,16 @@ impl Session {
             steering_ready: None,
             shutdown: None,
             pending_wake: None,
-            question_changes: services.observer.questions.changed.subscribe(),
+            question_changes: services.view.questions.changed.subscribe(),
             check_events,
             check_runs: crate::session::checks::tool_runs::ToolCheckRuns::new(
-                services.observer.check_runner.clone(),
+                services.view.check_runner.clone(),
                 session_update_sink.clone(),
             ),
-            check_scope: None,
             session_update_sink,
             session_updates,
             pending_checks: VecDeque::new(),
             provider_state: ProviderState::Ready,
-            failure_reason: None,
             configuration_attempt: None,
             deferred_configuration: None,
             failed_restart: None,
@@ -256,22 +312,22 @@ impl Session {
                 submissions: InputSubmissions::default(),
             },
             question_inputs: super::question_input::QuestionInputs::default(),
-            question_waits: super::question_wait::QuestionWaits::default(),
+            question_waits: super::questions::QuestionWaits::default(),
             question_tools: VecDeque::new(),
             pending_approval_timeout: None,
             restart: Default::default(),
             reconnect_requests: VecDeque::new(),
         };
         if let Err(error) = services
-            .observer
+            .view
             .check_runner
-            .install_routes(check_sender, services.publications.clone())
+            .install_routes(check_sender, services.editor.clone())
         {
             session.fail_startup(&services, "Register check commands", &error);
         }
         let context = SessionContext {
             live,
-            session_id: services.observer.session_id().to_owned(),
+            session_id: services.view.session_id().to_owned(),
             services,
         };
         tokio::spawn(session.process(context))
@@ -286,7 +342,9 @@ impl SessionLoop {
         let mut step = 0_u64;
         match super::task_input::restore_pending_entry(services) {
             Ok(Some(update)) => {
-                publish_input_update(&update, services, session_id, step);
+                if let Err(error) = services.editor.send_input_update(&update) {
+                    tracing::warn!(session_id, step, %error, "could not send input queue change");
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -294,7 +352,11 @@ impl SessionLoop {
             }
         }
         match super::task_input::retire_queue_copies(services) {
-            Ok(Some(update)) => publish_input_update(&update, services, session_id, step),
+            Ok(Some(update)) => {
+                if let Err(error) = services.editor.send_input_update(&update) {
+                    tracing::warn!(session_id, step, %error, "could not send input queue change");
+                }
+            }
             Ok(None) => {}
             Err(error) => {
                 self.fail_startup(services, "Retire old task queue copies", &error.into())
@@ -320,21 +382,6 @@ impl SessionLoop {
         reject_waiters
     }
 
-    /// Apply collection decisions before polling the foreground for native events.
-    fn collect_signals(&mut self) {
-        let Some(runtime) = self.foreground.as_mut() else {
-            return;
-        };
-        if let Some(command) = self.command.as_mut() {
-            collection_signals_move(Some(&mut *runtime), || {
-                command.take_collection_signal()
-            });
-        }
-        if let Some(shutdown) = self.shutdown.as_mut() {
-            collection_signals_move(Some(runtime), || shutdown.take_collection_signal());
-        }
-    }
-
     /// Apply intake and ready wakes in order until the next numbered step can start.
     async fn update(
         &mut self,
@@ -351,13 +398,11 @@ impl SessionLoop {
         let mut continuing_ready_events = false;
         loop {
             self.begin_step(env, step);
-            let foreground_at_entry = self.foreground.is_some();
+            let had_request = self.scheduled_input.is_some();
             let received = self
                 .receive_events(env, step, continuing_ready_events)
                 .await;
-            self.flush_updates(env, step).await;
             flush_visual_batch(services, session_id, step);
-            self.handle_history_error(env, step);
             self.handle_storage_error(env, step).await;
             self.deliver_updates(env, step).await;
             // Apply requests already in the queue before polling more ready events.
@@ -369,7 +414,7 @@ impl SessionLoop {
             if continuing_ready_events {
                 event_budget = event_budget.saturating_sub(1);
             }
-            if ready_wake.is_none() && self.deferred_publications.updates.is_empty() {
+            if ready_wake.is_none() {
                 self.restart_provider(env, step).await;
                 self.start_command(env, step, command_at_step_entry)
                     .await;
@@ -377,12 +422,12 @@ impl SessionLoop {
                 // in this step can yield, so a status read after its start sees it waiting.
                 self.show_pending_compaction(env, step).await;
                 self.start_question_tools(env);
-                self.start_checks(env, step, &mut waiting_for_state);
+                self.start_checks(env, &mut waiting_for_state);
                 if let Err(error) = self.start_approval_timeout(env, step, &mut waiting_for_state).await {
                     tracing::warn!(session = %env.session_id, step, %error, "could not start approval timeout turn");
                 }
                 self.retry_configuration(env, step, &mut waiting_for_state).await;
-                self.advance_turn(env, step, foreground_at_entry)
+                self.advance_turn(env, step, had_request)
                     .await;
                 self.close_interrupted_turn(env, step).await;
                 if let Err(error) = self.send_pending_check_result(env, step).await {
@@ -394,7 +439,6 @@ impl SessionLoop {
                 StepGate::Restart => return ControlFlow::Continue(()),
                 StepGate::Exit => return ControlFlow::Break(()),
             }
-            self.collect_signals();
             let Some(wake) = ready_wake else {
                 self.wait_for_wake(env, step, waiting_for_state)
                     .await;
@@ -406,63 +450,13 @@ impl SessionLoop {
             self.show_pending_compaction(env, step).await;
             if matches!(wake_end, WakeEnd::Finished) {
                 if command_wake {
-                    services.observer.input.changed.notify_one();
+                    services.view.input.changed.notify_one();
                 }
                 tokio::task::yield_now().await;
             }
             if !continuing_ready_events {
                 return ControlFlow::Continue(());
             }
-        }
-    }
-
-    /// Commands that collect session work wait for check workers as well as foreground work.
-    fn collection_status(&self) -> TurnStatus {
-        self.work_status(!self.check_runs.is_empty())
-    }
-
-    /// Allow prompts to proceed while unrelated checks are running.
-    fn turn_status(&self) -> TurnStatus {
-        self.work_status(false)
-    }
-
-    fn work_status(&self, checks_active: bool) -> TurnStatus {
-        let scope = match self
-            .foreground
-            .as_ref()
-            .map_or(Ok(None), |runtime| runtime.transaction.invocation_scope())
-        {
-            Ok(scope) => scope,
-            Err(_) => return TurnStatus::Blocked,
-        };
-        let has_work = self.foreground.is_some()
-            || self.staged_turn.is_some()
-            || !self.inputs.steering.is_empty()
-            || !self.tasks.input_stops.is_empty()
-            || checks_active;
-        match self.provider_state {
-            ProviderState::Ready if has_work => {
-                scope.map_or(TurnStatus::Local, TurnStatus::Running)
-            }
-            // Stop collects the foreground in the background. Wait for outstanding input
-            // cleanup before shutdown, even if the provider is already retiring.
-            ProviderState::Retiring if has_work && self.foreground.is_none() => TurnStatus::Local,
-            // Input cleanup and provider recovery both wait for the turn to end.
-            // Blocking them after it settles would leave each waiting for the other.
-            ProviderState::Ready
-            | ProviderState::Stopping
-            | ProviderState::Retiring
-            | ProviderState::Restarting
-            | ProviderState::Failed
-                if !has_work =>
-            {
-                TurnStatus::Idle
-            }
-            ProviderState::Ready
-            | ProviderState::Stopping
-            | ProviderState::Retiring
-            | ProviderState::Restarting
-            | ProviderState::Failed => TurnStatus::Blocked,
         }
     }
 
@@ -489,10 +483,8 @@ impl SessionLoop {
             let result = tokio::task::spawn_blocking(move || {
                 super::reconnect::capture(
                     || match capture_state.try_lock() {
-                        Ok(live) => capture_services
-                            .observer
-                            .publish_client_snapshot(&live),
-                        Err(_) => capture_services.observer.client_snapshot(),
+                        Ok(live) => live.snapshot_and_cache_metadata(super::view::SnapshotSource::ClientState),
+                        Err(_) => capture_services.view.client_snapshot(),
                     },
                     &capture_services,
                 )
@@ -507,8 +499,8 @@ impl SessionLoop {
             });
             if matches!(
                 &result,
-                Err(super::ReconnectError::Publication(
-                    super::publication::PublicationError::OutputBusy
+                Err(super::ReconnectError::Editor(
+                    super::editor::EditorError::OutputBusy
                 ))
             ) {
                 self.reconnect_requests.push_front(request);
@@ -521,7 +513,7 @@ impl SessionLoop {
     }
 
     /// Bound tool callbacks independently of caller command admission and preserve every rejected response.
-    fn stage_question_tool(&mut self, request: super::question_tool::QuestionTool) {
+    fn stage_question_tool(&mut self, request: super::question_event::QuestionTool) {
         if self.question_tools.len() >= SESSION_QUEUE_CAPACITY {
             request.reject();
         } else {
@@ -529,132 +521,59 @@ impl SessionLoop {
         }
     }
 
-    /// Apply the input change and publish its result.
-    async fn finish_input(
-        &mut self,
-        run: InputCommandRun,
-        prepared: AttachmentAvailability,
-        env: &SessionContext,
-        step: u64,
-    ) {
-        let SessionContext {
-            live,
-            services,
-            session_id: session,
-        } = env;
-        if self.queue.commands.storage_unavailable() {
-            let mut command = run.command;
-            self.queue
-                .commands
-                .lose_observation(&mut command, session, step);
-            return;
-        }
-        if let Err(error) = self.inputs.submissions.record_acceptance(services) {
-            services.provider_slot.close();
-            self.queue.commands.fail_unrecorded(
-                run.command,
-                CommandRecordError::InputFailure(Box::new(error)),
-                session,
-                step,
-            );
-            return;
-        }
-        match apply_input(&run, &prepared, &services.observer) {
-            Ok(update) => {
-                if update.error.is_none()
-                    || update.error_code
-                        == Some(crate::session::input::InputRejectedError::MissingContent)
-                {
-                    for warning in prepared.warnings {
-                        let _ = retain_publication(
-                            forge_protocol::message::SessionEvent::new(
-                                session.into(),
-                                forge_protocol::contract::SessionEventName::ProviderEvent,
-                                crate::session::notification::ProviderDiagnostic {
-                                    code: None,
-                                    text: &warning,
-                                    data: Some(crate::session::notification::Severity::Warning),
-                                },
-                            )
-                            .expect("provider diagnostic is serializable"),
-                            services,
-                            session,
-                            step,
-                        );
-                    }
-                }
-                if run.command.request.command.submission().is_some_and(|message| {
-                    matches!(message.kind, super::input::InputKind::Clarification { .. })
-                }) {
-                    self.question_inputs.request();
-                    let _ = super::question_input::refresh_question_rows(&services.observer);
-                }
-                publish_input_update(&update, services, session, step);
-                // Changing the queue can also change which prompt the idle status shows next.
-                refresh_idle_status(
-                    &mut *live.lock().await,
-                    services,
-                    session,
-                    step,
-                    run.command.request.id.as_str(),
-                );
-                services.observer.input.changed.notify_one();
-                match self
-                    .queue
-                    .commands
-                    .record(&run.command.request.id)
-                {
-                    Some(record) if matches!(record.state, CommandState::Finished { .. }) => {
-                        self.queue.commands.complete(run.command, record, session, step);
-                    }
-                    _ => {
-                        let Command::Input { action, .. } =
-                            &run.command.request.command
-                        else {
-                            unreachable!("input changes require an input command");
-                        };
-                        let outcome = super::command_records::input_outcome(action, &update);
-                        self.queue
-                            .commands
-                            .finish(run.command, outcome, session, step);
-                    }
-                }
-            }
-            Err(InputCommandError::Rejected(error)) => {
-                self.queue
-                    .commands
-                    .finish(run.command, Err(error), session, step)
-            }
-            Err(error) => {
-                self.queue.commands.fail_unrecorded(
-                    run.command,
-                    CommandRecordError::InputFailure(Box::new(error)),
-                    session,
-                    step,
-                );
-            }
+    /// Pause execution admission while a stop collects its work.
+    ///
+    /// A restart already holds admission, and a failed session stays closed.
+    fn begin_stop(&mut self, services: &SessionServices) {
+        services.provider_slot.pause();
+        if self.provider_state == ProviderState::Ready {
+            self.provider_state = ProviderState::Stopping;
         }
     }
-}
 
-/// Retry only if the provider left settings unchanged because a turn was active.
-fn configuration_waits_for_turn(error: &crate::session::provider::ProviderError) -> bool {
-    match error.outcome() {
-        crate::session::provider::ProviderError::Failure { failure, .. } => {
-            failure.operation() == forge_provider_api::ProviderOperation::ThreadConfigure
-                && failure.kind() == forge_provider_api::ProviderErrorKind::ExecutionActive
-                && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
+    /// Fence execution after Stop without keeping the retired work visible as busy.
+    fn retire_provider(&mut self, services: &SessionServices) {
+        services.provider_slot.pause();
+        self.provider_state = ProviderState::Retiring;
+    }
+
+    /// Pause execution admission while the provider restarts.
+    fn begin_restart(&mut self, services: &SessionServices) {
+        services.provider_slot.pause();
+        if !matches!(
+            self.provider_state,
+            ProviderState::Failed(_) | ProviderState::Retiring
+        ) {
+            self.provider_state = ProviderState::Restarting;
         }
-        crate::session::provider::ProviderError::InputNotConsumed(Some(source)) => {
-            configuration_waits_for_turn(source)
+    }
+
+    /// Resume execution after a stop proved the provider idle or a restart succeeded.
+    fn resume_provider(&mut self, services: &SessionServices) {
+        if matches!(self.provider_state, ProviderState::Failed(_)) {
+            return;
         }
-        crate::session::provider::ProviderError::Combined { primary, secondary } => {
-            configuration_waits_for_turn(primary)
-                && secondary
-                    .iter()
-                    .all(crate::session::ProviderSettingsUpdate::unchanged_failure)
+        self.provider_state = ProviderState::Ready;
+        services.provider_slot.resume();
+        services.view.input.changed.notify_one();
+    }
+
+    /// Close execution for the session's lifetime.
+    fn fail_session(&mut self, services: &SessionServices, reason: impl Into<String>) {
+        services.provider_slot.close();
+        if !matches!(self.provider_state, ProviderState::Failed(_)) {
+            self.provider_state = ProviderState::Failed(reason.into());
         }
-        _ => false,
+    }
+
+    /// Preserve the first startup failure for UI status and rejected commands.
+    fn fail_startup(
+        &mut self,
+        services: &SessionServices,
+        stage: &str,
+        error: &crate::error::HarnessError,
+    ) {
+        self.fail_session(services, format!("{stage}: {}", error.display_message()));
     }
 }
 
@@ -663,34 +582,14 @@ enum InputSendTarget {
     Steering(InputId),
 }
 
-/// Observe one steering stage without consuming any ready sibling's join handle.
-async fn next_steering(
-    runs: &mut HashMap<InputId, InputSend>,
-    foreground: TurnStatus,
-) -> (InputId, InputSendEvent) {
-    let mut waiting = futures_util::stream::FuturesUnordered::new();
-    for (id, run) in runs {
-        let foreground = foreground.clone();
-        waiting.push(async move { (id, run.next(foreground).await) });
-    }
-    match waiting.next().await {
-        Some((id, event)) => (id.clone(), event),
-        None => std::future::pending().await,
-    }
-}
-
-type PublicationJobResult = Option<
-    Result<(uuid::Uuid, Result<(), super::publication::PublicationError>), tokio::task::JoinError>,
->;
-
 #[allow(
     clippy::large_enum_variant,
     reason = "Each driver step consumes a single wake directly from the select loop without allocating another envelope."
 )]
 enum Wake {
     Recheck,
-    Restart(super::observation_recovery::RecoveryEvent),
-    SessionUpdate(std::io::Result<Option<crate::session::updates::SessionUpdate>>),
+    Restart(super::provider::recovery::RecoveryEvent),
+    SessionUpdate(Box<crate::session::updates::SessionUpdate>),
     ShutdownRetry,
     Shutdown(super::shutdown::ShutdownEvent),
     CheckEvent(Option<crate::session::checks::tool_runs::CheckRequest>),
@@ -699,9 +598,8 @@ enum Wake {
     InputCollected(Option<Result<CollectedInput, tokio::task::JoinError>>),
     Submission(SubmissionUpdate),
     Event(Box<Option<SessionEvent>>),
-    Foreground(ForegroundInput),
-    PublicationResult(PublicationJobResult),
-    TurnSendResult(
+    Exchange(ExchangeWake),
+    PromptSendResult(
         (
             uuid::Uuid,
             Result<
@@ -713,7 +611,15 @@ enum Wake {
     Command(CommandEvent),
     StopFinished(Option<Result<CollectedCancellation, tokio::task::JoinError>>),
     RollbackCollected(Option<Result<(CommandId, RollbackRecovery), tokio::task::JoinError>>),
-    FailedForeground(Option<Result<FailedForeground, tokio::task::JoinError>>),
+    CleanupResult(Option<Result<CleanupResult, tokio::task::JoinError>>),
+}
+
+/// Report whether the session finishes this step or restarts it without the step tail.
+enum WakeEnd {
+    /// Run the step tail: notify input admission and yield.
+    Finished,
+    /// Start the next step immediately.
+    RestartStep,
 }
 
 /// Keep input resources alive until the session applies the stop result.
@@ -730,156 +636,6 @@ enum StopUpdate {
     },
 }
 
-/// Publish task state even if its command's caller disconnected.
-async fn publish_task_state(env: &SessionContext, command: &CommandId, step: u64) {
-    if let Err(error) = publish_session_snapshot(env).await {
-        tracing::warn!(step, command = command.as_str(), %error, "task state publication failed");
-    }
-}
-
-/// Publish task state that native input acceptance committed outside any caller command.
-async fn publish_task_snapshot(env: &SessionContext, step: u64) {
-    if let Err(error) = publish_session_snapshot(env).await {
-        tracing::warn!(step, %error, "task snapshot publication failed");
-    }
-}
-
-/// Publish the committed session snapshot with any timeline patch it implies.
-async fn publish_session_snapshot(env: &SessionContext) -> Result<()> {
-    let services = &env.services;
-    let observer = &services.observer;
-    let session = &env.session_id;
-    let (snapshot, patch) = {
-        let live = env.live.lock().await;
-        let mut snapshot = observer.publish_live(&live)?;
-        let patch = observer
-            .timeline
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected(
-                    "session timeline lock poisoned".to_owned(),
-                )
-            })?
-            .publish_task_notices(
-                &observer.session_cache,
-                snapshot.status.clone(),
-                snapshot.check_status.take(),
-                snapshot.status_thoughts,
-            )?;
-        (snapshot, patch)
-    };
-    let mut events = vec![
-        forge_protocol::message::SessionEvent::new(
-            session.clone(),
-            forge_protocol::contract::SessionEventName::SessionChanged,
-            crate::session::notification::Notification::Session {
-                snapshot: &snapshot,
-            },
-        )
-        .expect("session notification is serializable"),
-    ];
-    events.extend(patch.document_event()?);
-    services.publications.publish_batch(events)?;
-    Ok(())
-}
-
-/// Publish committed internal input events without inventing a caller command identity.
-fn publish_input_events(
-    events: Vec<forge_protocol::message::SessionEvent>,
-    services: &SessionServices,
-    session: &str,
-    input: &InputRevision,
-    step: u64,
-) {
-    if let Err(error) = services.publications.publish_batch(events) {
-        tracing::warn!(session, step, revision = input.revision, %error, "input publication failed");
-    }
-}
-
-/// Publish an input queue change even when the request's caller disconnected.
-fn publish_input_update(
-    update: &crate::session::input::InputUpdate,
-    services: &SessionServices,
-    session: &str,
-    step: u64,
-) {
-    let published = (|| -> Result<()> {
-        retain_publication(
-            forge_protocol::message::SessionEvent::new(
-                session.into(),
-                forge_protocol::contract::SessionEventName::InputChanged,
-                update,
-            )?,
-            services,
-            session,
-            step,
-        )?;
-        Ok(())
-    })();
-    if let Err(error) = published {
-        tracing::warn!(session, step, %error, "input receipt publication failed");
-    }
-}
-
-/// Re-project an idle status after a committed input change and publish what changed.
-///
-/// Between turns the status predicts the next queued turn as already `Working`. A change that
-/// settles or withdraws that message without an exchange event, such as an input command or a
-/// turn that failed before it started, leaves the prediction standing unless the status is
-/// rendered again.
-pub(super) fn refresh_idle_status(
-    live: &mut Session,
-    services: &SessionServices,
-    session: &str,
-    step: u64,
-    source: &str,
-) {
-    let published = live
-        .refresh_idle_status()
-        .and_then(|events| {
-            if !events.is_empty() {
-                services.publications.publish_batch(events)?;
-            }
-            Ok(())
-        });
-    if let Err(error) = published {
-        tracing::warn!(session, step, source, %error, "idle status publication failed");
-    }
-}
-
-/// Record session activity for snapshots and notify the attached view.
-fn publish_activity(
-    phase: super::ActivityPhase,
-    foreground_id: Option<uuid::Uuid>,
-    reason: Option<String>,
-    services: &SessionServices,
-) {
-    let observer = &services.observer;
-    let session = observer.session_id();
-    let previous = observer
-        .activity
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let Some(activity) = previous.changed(phase, foreground_id, reason) else {
-        return;
-    };
-    let event = forge_protocol::message::SessionEvent::new(
-        session.into(),
-        forge_protocol::contract::SessionEventName::ActivityChanged,
-        crate::session::notification::Notification::Activity {
-            runtime_epoch: observer.runtime_epoch(),
-            activity: &activity,
-        },
-    )
-    .expect("session notification is serializable");
-    *observer
-        .activity
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = activity;
-    services.publications.publish_refreshable(event);
-}
-
 /// Retain late cleanup facts and resources independently of the completed caller wait.
 struct CollectedCancellation {
     command_id: CommandId,
@@ -887,259 +643,14 @@ struct CollectedCancellation {
     update: StopUpdate,
 }
 
-/// Flush transcript edits whose batching deadline has passed.
-fn flush_visual_batch(services: &SessionServices, session: &str, step: u64) {
-    if !services
-        .publications
-        .document_deadline()
-        .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
-    {
-        return;
-    }
-    let result = services
-        .observer
-        .timeline
-        .lock()
-        .map_err(|_| {
-            crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-        })
-        .and_then(|mut timeline| {
-            services
-                .publications
-                .flush_document(&mut timeline, false)
-        });
-    if let Err(error) = result {
-        tracing::warn!(session, step, %error, "document flush failed");
-    }
-}
-
-/// Publish committed control observations without retaining the mutable session state guard.
-fn publish_control<'a>(
-    mut events: Vec<forge_protocol::message::SessionEvent>,
-    input: impl IntoIterator<Item = &'a crate::session::input::InputUpdate>,
-    services: &SessionServices,
-    step: u64,
-    command: &CommandId,
-) {
-    let session = services.observer.session_id();
-    let published = (|| -> Result<()> {
-        for input in input {
-            events.push(forge_protocol::message::SessionEvent::new(
-                session.into(),
-                forge_protocol::contract::SessionEventName::InputChanged,
-                input,
-            )?);
-        }
-        services.publications.publish_batch(events)?;
-        Ok(())
-    })();
-    if let Err(error) = published {
-        tracing::warn!(session, step, command = command.as_str(), %error, "control publication failed");
-    }
-}
-
-struct FailedForeground {
+struct CleanupResult {
     recovery: Recovery,
-    runtime: Option<ActiveTurn>,
+    runtime: Option<ScheduledInput>,
     original: crate::error::HarnessError,
     cleanup: Result<(), crate::session::provider::ProviderError>,
     catalog: Option<Box<crate::session::provider::ProviderSessionSettings>>,
-    unpublished: Vec<crate::session::updates::SessionUpdate>,
-    stop: Option<StopCollection>,
+    updates: Vec<crate::session::updates::SessionUpdate>,
+    stop: Option<StopResult>,
     /// Why a Stop's native interrupt did not settle, worded for the user.
     stop_failure: Option<(&'static str, String)>,
-    stopped_settlement: Option<Arc<crate::session::provider::threads::SettlementCell>>,
-}
-
-/// Retain committed update payloads until publication storage accepts their ordered prefix.
-#[derive(Default)]
-struct DeferredPublications {
-    updates: VecDeque<DeferredUpdate>,
-    retry_at: Option<tokio::time::Instant>,
-}
-
-/// Preserve the original publication identity together with its deterministic encoded source.
-struct DeferredUpdate {
-    id: Option<String>,
-    update: crate::session::updates::SessionUpdate,
-    metadata_applied: bool,
-}
-
-/// Apply committed metadata and retain failed publication work instead of discarding its payload.
-async fn publish_updates(
-    deferred: &mut DeferredPublications,
-    commands: &mut CommandQueue,
-    updates: Vec<crate::session::updates::SessionUpdate>,
-    services: &SessionServices,
-    step: u64,
-) {
-    let session = services.observer.session_id();
-    deferred
-        .updates
-        .extend(updates.into_iter().map(|update| DeferredUpdate {
-            id: None,
-            update,
-            metadata_applied: false,
-        }));
-    if deferred
-        .retry_at
-        .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
-    {
-        return;
-    }
-    deferred.retry_at = None;
-    for _ in 0..EVENT_BUDGET {
-        let Some(DeferredUpdate {
-            id,
-            update,
-            metadata_applied,
-        }) = deferred.updates.front_mut()
-        else {
-            break;
-        };
-        if !*metadata_applied {
-            if update.wakes_input() {
-                services.observer.input.changed.notify_one();
-            }
-            if let crate::session::updates::SessionUpdate::Configuration {
-                catalog,
-                ..
-            } = &*update
-            {
-                services.provider.publish(catalog.as_ref().clone()).await;
-            }
-            *metadata_applied = true;
-        }
-        if update.is_observation() {
-            match crate::session::updates::encode_session_event(session, update) {
-                Ok(event) => services.publications.publish_refreshable(event),
-                Err(error) => {
-                    tracing::warn!(session, step, %error, "session observation encoding failed");
-                }
-            }
-            deferred.updates.pop_front();
-            continue;
-        }
-        let publication = (|| {
-            let event = crate::session::updates::encode_session_event(session, update)?;
-            services.publications.publish_once(
-                super::publication::PublicationOrigin::DeferredUpdate(
-                    id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone(),
-                ),
-                event,
-            )?;
-            // A document wake has no sequence and no retained row to report.
-            Ok::<(), crate::error::HarnessError>(())
-        })();
-        if publication.is_err() {
-            commands.retention_failed(session, step);
-            services.provider_slot.close();
-            deferred.retry_at =
-                Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
-            return;
-        }
-        deferred.updates.pop_front();
-    }
-    if !deferred.updates.is_empty() {
-        deferred.retry_at = Some(tokio::time::Instant::now());
-    }
-}
-
-/// Retain the session event even when the editor cannot receive it immediately.
-fn retain_publication(
-    event: forge_protocol::message::SessionEvent,
-    services: &SessionServices,
-    session: &str,
-    step: u64,
-) -> Result<(), super::publication::PublicationError> {
-    let Some(publication) = services.publications.publish(event)? else {
-        return Ok(());
-    };
-    tracing::debug!(session, step, sequence = publication.sequence().get(), state = ?publication.state(), event = %publication.event().event, "retained publication");
-    Ok(())
-}
-
-
-/// Collect a stopped turn in a task. A panic leaves the provider result unknown,
-/// so the session must restart the provider.
-fn stop_collect_spawn(
-    running_stops: &mut JoinSet<CollectedCancellation>,
-    command_id: CommandId,
-    mut retained: StoppedWork,
-    services: &SessionServices,
-) {
-    let resources = services.stop_resources();
-    running_stops.spawn(async move {
-        let outcome = std::panic::AssertUnwindSafe(retained.collect(&resources))
-            .catch_unwind()
-            .await
-            .unwrap_or(Err(
-                crate::session::provider::ProviderError::MutationUnconfirmed,
-            ));
-        CollectedCancellation {
-            command_id,
-            retained,
-            update: StopUpdate::Native(outcome),
-        }
-    });
-}
-
-/// Reject a queued turn when the session can no longer start it.
-fn staged_turn_reject(
-    staged_turn: &mut Option<QueuedTurn>,
-    reason: &'static str,
-    session: &str,
-    step: u64,
-) {
-    if let Some(queued) = staged_turn.take() {
-        notify(
-            queued.reply,
-            queued.id,
-            Err(crate::error::HarnessError::Rejected((reason).to_string())),
-            session,
-            step,
-        );
-    }
-}
-
-/// Move every stop decision a source yields into the active turn, before it reads native events.
-///
-/// Without an active turn the decisions have no reader, so the source is still drained and the
-/// decisions are dropped.
-fn collection_signals_move(
-    mut active: Option<&mut ActiveTurn>,
-    mut next: impl FnMut() -> Option<ForegroundSignal>,
-) {
-    while let Some(signal) = next() {
-        if let Some(turn) = active.as_deref_mut() {
-            turn.collection_signals.push_back(signal);
-        }
-    }
-}
-
-/// Resolve an observer without treating a dropped waiter as an execution failure.
-fn notify(
-    reply: TurnReply,
-    id: uuid::Uuid,
-    outcome: Result<ForegroundResult>,
-    session_id: &str,
-    step: u64,
-) {
-    let settled = outcome.is_ok();
-    let response_succeeded = outcome
-        .as_ref()
-        .is_ok_and(|result| result.response.is_ok());
-    let answered = match reply {
-        TurnReply::Caller(reply) => reply.send(outcome).is_ok(),
-        TurnReply::Retained { publications } => {
-            if let Ok(result) = outcome
-                && let Err(error) = publications.publish_batch(result.event)
-            {
-                tracing::warn!(session_id, step, %id, %error, "failed to publish turn events");
-            }
-            true
-        }
-        TurnReply::Notified => false,
-    };
-    tracing::debug!(session_id, step, %id, settled, response_succeeded, answered, "turn finished");
 }

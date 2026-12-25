@@ -45,9 +45,10 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         assert_matches_full_reduction(&metrics)?;
     }
     let mut replayed = metrics.clone();
-    let (changes, mutation) =
-        metrics.usage_report(&second, &cumulative_report("second", 20, 20)?)?;
-    let (_, _, replayed_changes) = replayed.apply_usage(mutation.unwrap()).unwrap();
+    let report = cumulative_report("second", 20, 20)?;
+    let mutation = replayed.prepare_usage_report(&second, &report)?.unwrap();
+    let changes = metrics.usage_report(&second, &report)?;
+    let (_, _, replayed_changes) = replayed.apply_usage(mutation).unwrap();
     assert_eq!(replayed.usage(), metrics.usage());
     assert_matches_full_reduction(&replayed)?;
     assert_eq!(
@@ -117,7 +118,7 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     let valid = cumulative("middle", 20, 15, 10)?;
     metrics.usage_report(&middle, &valid)?;
     assert_eq!(metrics.turn_usage(&last).unwrap().cached_input, Some(1));
-    assert!(metrics.usage_report(&middle, &valid)?.1.is_none());
+    assert!(metrics.prepare_usage_report(&middle, &valid)?.is_none());
     assert_matches_full_reduction(&metrics)?;
 
     // This counter reset repairs the successor interval when admitted with the first report.
@@ -137,15 +138,12 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     let mut replayed = before;
     let result = turn_result(Some(23), vec![invalid_alone, reset])?;
     let update = batch.prepare_turn_usage(&middle, &result)?;
-    let totals = batch.updated_usage_measurements(&update);
-    assert_eq!(update.records().count(), 2);
-    assert_eq!(update.duration(), Some((0, Some(23))));
     assert!(batch.turn_usage(&middle).is_none());
     assert!(replayed.apply_turn_usage(&update).is_some());
     assert!(replayed.apply_turn_usage(&update).is_none());
     assert!(batch.apply_turn_usage(&update).is_some());
-    assert_eq!(totals.tokens, batch.usage());
-    assert_eq!(totals.response_duration_ms, batch.reported_response_ms);
+    assert_eq!(batch.accounting.settled_turn_duration(&middle), Some(Some(23)));
+    assert_eq!(replayed.reported_response_ms, batch.reported_response_ms);
     assert_eq!(replayed.usage(), batch.usage());
     assert_matches_full_reduction(&replayed)?;
     assert_eq!(batch.turn_usage(&last).unwrap().cached_input, Some(1));

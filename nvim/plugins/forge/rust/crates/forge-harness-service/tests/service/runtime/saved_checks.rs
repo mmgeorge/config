@@ -60,7 +60,6 @@ fn running_checks(session: &str, ordinal: usize) -> CheckRun {
         cancelled_run_id: None,
         state: CheckState::Running,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands: vec![
@@ -167,7 +166,7 @@ struct DiagnosticPage {
 
 #[derive(Deserialize)]
 #[serde(tag = "collection", rename_all = "snake_case")]
-enum Continuation {
+enum ResultPage {
     Targets {
         targets: Vec<TargetResult>,
         next_cursor: DetailCursor,
@@ -234,7 +233,7 @@ async fn verify_pages(turn: &PromptRequest) -> Result<()> {
         .collect::<std::collections::BTreeSet<_>>();
     loop {
         match detail(turn, &args).await? {
-            Continuation::Targets {
+            ResultPage::Targets {
                 targets,
                 next_cursor,
             } => {
@@ -247,7 +246,7 @@ async fn verify_pages(turn: &PromptRequest) -> Result<()> {
                 }
                 args.cursor = next_cursor;
             }
-            Continuation::Artifacts {
+            ResultPage::Artifacts {
                 artifacts,
                 next_cursor,
             } => {

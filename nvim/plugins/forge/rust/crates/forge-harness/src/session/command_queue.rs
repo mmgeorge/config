@@ -5,25 +5,18 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::oneshot;
 
 use super::command::{
-    Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError, InputControl,
+    Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError, ExpectedPauseRevision,
 };
 use super::command_records::{CommandRecord, CommandRecordError, CommandRecords, CommandState};
 
-/// Resolve one observer independently of the command's lifetime and retained result.
+/// Send the recorded command result to one caller.
 pub(super) type CommandReply = oneshot::Sender<Result<CommandResult, ExecuteCommandError>>;
 
-/// Bind a stop to the driver foreground and the native invocation known at admission.
+/// Bind a stop to the session operation and the native invocation known at admission.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct CapturedTurn {
-    pub(super) foreground: uuid::Uuid,
+pub(super) struct StopTargetId {
+    pub(super) operation_id: uuid::Uuid,
     pub(super) invocation: Option<forge_provider_api::InvocationScope>,
-}
-
-/// Keep an admitted request with its reply channel.
-pub(super) struct CommandAdmission {
-    pub(super) request: Arc<CommandRequest>,
-    pub(super) stop_target: Option<CapturedTurn>,
-    pub(super) reply: CommandReply,
 }
 
 /// Schedule live-session commands in admission order and notify their waiters.
@@ -31,7 +24,7 @@ pub(super) struct CommandQueue {
     records: CommandRecords,
     pending: BTreeMap<u64, QueuedCommand>,
     availability: tokio::sync::watch::Sender<QueueAvailability>,
-    publications: std::sync::Arc<super::publication::SessionPublications>,
+    editor: std::sync::Arc<super::editor::SessionEditor>,
 }
 
 impl CommandQueue {
@@ -48,10 +41,10 @@ impl CommandQueue {
         use super::input::{InputAction, InputKind};
         use forge_provider_api::forge::TurnKind;
         let discard = |(&sequence, command): (&u64, &QueuedCommand)| {
-            let Command::Input { action, control } = &command.request.command else {
+            let Command::Input { action, expected_revision } = &command.request.command else {
                 return None;
             };
-            if matches!(control, InputControl::Revision { after: Some(after), .. } if after == &stop.request.id) {
+            if matches!(expected_revision, ExpectedPauseRevision::Exact { after: Some(after), .. } if after == &stop.request.id) {
                 return None;
             }
             let input_id = match action {
@@ -95,26 +88,15 @@ impl CommandQueue {
         self.availability.subscribe()
     }
 
-    /// Release live observers when the session can no longer report a result.
-    pub(super) fn lose_observation(
-        &mut self,
-        command: &mut QueuedCommand,
-        session: &str,
-        step: u64,
-    ) {
-        tracing::warn!(session, step, "command lost observation");
-        command.lose_observation();
-    }
-
-    /// Fence admission and terminate pending observers when committed output cannot be retained.
+    /// Fence admission and fail pending reply waiters when committed output cannot be retained.
     pub(super) fn retention_failed(&mut self, session: &str, step: u64) {
-        tracing::error!(session, step, "command retention failed");
         if matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
         ) {
             return;
         }
+        tracing::error!(session, step, "command retention failed");
         self.availability
             .send_replace(QueueAvailability::StorageUnavailable);
         self.fail_pending(ExecuteCommandError::OutcomeUncommitted);
@@ -122,29 +104,26 @@ impl CommandQueue {
     /// Start the FIFO with the command records shared with intake.
     pub(super) fn new(
         records: CommandRecords,
-        publications: std::sync::Arc<super::publication::SessionPublications>,
+        editor: std::sync::Arc<super::editor::SessionEditor>,
     ) -> Self {
         Self {
             records,
             pending: BTreeMap::new(),
             availability: tokio::sync::watch::channel(QueueAvailability::Open).0,
-            publications,
+            editor,
         }
     }
 
     /// Attach to an existing command or append the live FIFO admission.
     pub(super) fn admit(
         &mut self,
-        admission: CommandAdmission,
+        id: &CommandId,
+        stop_target: Option<StopTargetId>,
+        reply: CommandReply,
         active: Option<&mut QueuedCommand>,
         session: &str,
         step: u64,
     ) {
-        let CommandAdmission {
-            request,
-            reply,
-            stop_target,
-        } = admission;
         if self.storage_unavailable() {
             self.retention_failed(session, step);
             let _ = reply.send(Err(ExecuteCommandError::OutcomeUncommitted));
@@ -154,19 +133,16 @@ impl CommandQueue {
             let _ = reply.send(Err(ExecuteCommandError::SessionClosed));
             return;
         }
-        let id = &request.id;
         let Some(record) = self.records.lookup(id) else {
             self.reject_missing_record(reply);
             return;
         };
-        if let Some(outcome) = record.result() {
+        if record.is_finished() {
+            let outcome = record.into_result().expect("finished command has a result");
             let _ = reply.send(outcome.map_err(ExecuteCommandError::Failed));
             return;
         }
-        let destination = match active {
-            Some(active) if &active.request.id == id => Some(active),
-            _ => self.pending.get_mut(&record.sequence),
-        };
+        let destination = active.or_else(|| self.pending.get_mut(&record.sequence));
         if let Some(command) = destination {
             command.waiters.push(reply);
             return;
@@ -193,10 +169,10 @@ impl CommandQueue {
     }
 
     /// Find the earliest queued stop targeting a dispatch that is blocking the head.
-    pub(super) fn stop_for(&self, foreground_id: uuid::Uuid) -> Option<u64> {
+    pub(super) fn stop_for(&self, operation_id: uuid::Uuid) -> Option<u64> {
         self.pending.values().find_map(|queued| {
             queued.stop_target.as_ref()
-                .filter(|target| target.foreground == foreground_id)
+                .filter(|target| target.operation_id == operation_id)
                 .map(|_| queued.sequence)
         })
     }
@@ -252,7 +228,7 @@ impl CommandQueue {
     ) {
         if self.storage_unavailable() {
             let mut command = command;
-            self.lose_observation(&mut command, session, step);
+            command.fail_waiters(ExecuteCommandError::OutcomeUncommitted);
             return;
         }
         match self.records.finish(&command.request.id, outcome) {
@@ -264,13 +240,14 @@ impl CommandQueue {
     /// Notify a result already committed by a domain transaction without another write.
     pub(super) fn complete(
         &mut self,
-        mut command: QueuedCommand,
+        command: QueuedCommand,
         record: CommandRecord,
         session: &str,
         step: u64,
     ) {
         if self.storage_unavailable() {
-            self.lose_observation(&mut command, session, step);
+            let mut command = command;
+            command.fail_waiters(ExecuteCommandError::OutcomeUncommitted);
             return;
         }
         self.notify_result(command, record, session, step);
@@ -284,28 +261,28 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
-        if let Err(error) = self.publications.publish_batch(vec![
+        if let Err(error) = self.editor.send_batch(vec![
             forge_protocol::message::SessionEvent::new(
                 session.into(),
                 forge_protocol::contract::SessionEventName::CommandCompleted,
-                crate::session::notification::Notification::Command {
+                crate::session::event::EventDetails::Command {
                     id: record.request.id.as_str(),
                     revision: record.state.revision(),
                 },
             )
-            .expect("session notification is serializable"),
+            .expect("session event is serializable"),
         ]) {
-            tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "failed to publish command result");
+            tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "failed to send command result");
         }
         if command.notify(record).is_err() {
             self.retention_failed(session, step);
         }
     }
 
-    /// Terminate live observation after a failed write; never require a second failing write.
+    /// Fail the command's waiters after a failed result write.
     pub(super) fn fail_unrecorded(
         &mut self,
-        command: QueuedCommand,
+        mut command: QueuedCommand,
         error: CommandRecordError,
         session: &str,
         step: u64,
@@ -314,7 +291,7 @@ impl CommandQueue {
             .send_replace(QueueAvailability::StorageUnavailable);
         tracing::error!(session, step, %error, "command outcome could not be committed");
         let failure = ExecuteCommandError::OutcomeUncommittedWithCause(std::sync::Arc::new(error));
-        command.fail_observers(failure.clone());
+        command.fail_waiters(failure.clone());
         self.fail_pending(failure);
     }
 
@@ -357,7 +334,7 @@ impl CommandQueue {
         matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
-        ) || self.publications.retention_failed()
+        ) || self.editor.retention_failed()
     }
 
     /// Close admission if an accepted command lost its record or active queue entry.
@@ -373,8 +350,8 @@ impl CommandQueue {
 
     /// Consume every queued resolver while retaining evidence for work that has already committed.
     fn fail_pending(&mut self, error: ExecuteCommandError) {
-        for command in std::mem::take(&mut self.pending).into_values() {
-            command.fail_observers(error.clone());
+        for mut command in std::mem::take(&mut self.pending).into_values() {
+            command.fail_waiters(error.clone());
         }
     }
 }
@@ -386,33 +363,32 @@ pub(super) struct QueuedCommand {
     sequence: u64,
     /// Monotonic active-command admission; FIFO waiting does not consume its response budget.
     pub(super) admitted_at: tokio::time::Instant,
-    /// Foreground invocation selected for Stop or steering collection.
-    pub(super) stop_target: Option<CapturedTurn>,
+    /// Prompt invocation selected for Stop or steering collection.
+    pub(super) stop_target: Option<StopTargetId>,
     waiters: Vec<CommandReply>,
 }
 
 impl QueuedCommand {
-    /// End live observation while retaining the command and its in-flight resource ownership.
-    fn lose_observation(&mut self) {
-        for waiter in self.waiters.drain(..) {
-            let _ = waiter.send(Err(ExecuteCommandError::OutcomeUncommitted));
-        }
-    }
-    /// Notify each attached observer after recording the result.
-    fn notify(self, record: CommandRecord) -> Result<(), CommandRecordError> {
-        let Some(result) = record.result() else {
-            self.fail_observers(ExecuteCommandError::ReplyLost);
+    /// Reply to each waiter after recording the result.
+    fn notify(mut self, record: CommandRecord) -> Result<(), CommandRecordError> {
+        let Some(result) = record.into_result() else {
+            self.fail_waiters(ExecuteCommandError::ReplyLost);
             return Err(CommandRecordError::NotActive);
         };
-        for reply in self.waiters {
-            let _ = reply.send(result.clone().map_err(ExecuteCommandError::Failed));
+        let result = result.map_err(ExecuteCommandError::Failed);
+        let mut waiters = self.waiters;
+        if let Some(last) = waiters.pop() {
+            for reply in waiters {
+                let _ = reply.send(result.clone());
+            }
+            let _ = last.send(result);
         }
         Ok(())
     }
 
-    /// Release observers after storage failure without repeating the failed lookup for each waiter.
-    fn fail_observers(self, error: ExecuteCommandError) {
-        for reply in self.waiters {
+    /// Fail reply waiters while retaining any resources held by the request.
+    pub(super) fn fail_waiters(&mut self, error: ExecuteCommandError) {
+        for reply in self.waiters.drain(..) {
             let _ = reply.send(Err(error.clone()));
         }
     }

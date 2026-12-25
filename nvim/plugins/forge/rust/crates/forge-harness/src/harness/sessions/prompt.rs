@@ -6,7 +6,7 @@ use crate::session::command::{
     CommandId, CommandRequest, CommandResult, ExecuteCommandError, InputId,
 };
 use crate::session::input::{InputDraft, InputIntent, InputKind};
-use crate::session::SessionObserver;
+use crate::session::SessionView;
 use forge_buffer::identity::DocumentId;
 
 #[derive(serde::Serialize)]
@@ -46,14 +46,14 @@ struct PendingComposerSubmission {
 }
 
 impl PendingComposerSubmission {
-    fn begin(observer: &SessionObserver, document: DocumentId, token: u64, text: &str) -> Result<Self> {
-        observer
+    fn begin(session_view: &SessionView, document: DocumentId, token: u64, text: &str) -> Result<Self> {
+        session_view
             .timeline
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
             .begin_submission(&document, token, text)?;
         Ok(Self {
-            timeline: observer.timeline.clone(),
+            timeline: session_view.timeline.clone(),
             document,
             token,
         })
@@ -101,9 +101,9 @@ pub(super) async fn apply(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    let observer = &handle.services.observer;
+    let session_view = &handle.services.view;
     let (command, composer) =
-        normalize(observer.session_id(), request.decode_params()?)?;
+        normalize(session_view.session_id(), request.decode_params()?)?;
     let input = command.command.submission().expect("prompt submits user input");
     let input_id = input.id.clone();
     // Retries already admitted by the session must leave the composer alone.
@@ -125,7 +125,7 @@ pub(super) async fn apply(
     });
     let composer = composer
         .map(|(document, token)| {
-            PendingComposerSubmission::begin(observer, document, token, &input.text)
+            PendingComposerSubmission::begin(session_view, document, token, &input.text)
         })
         .transpose()?;
     let handle = Arc::clone(handle);
@@ -133,10 +133,10 @@ pub(super) async fn apply(
     let (finished, request_finished) = tokio::sync::oneshot::channel();
     let (settled, settlement) = tokio::sync::oneshot::channel();
     workers.settlements.push(settlement);
-    let caller_admission = crate::session::ordering::take_notification();
+    let enqueued = crate::session::ordering::take_enqueue_signal();
     workers.tasks.push(tokio::spawn(async move {
-        let result = crate::session::ordering::observe(
-            caller_admission,
+        let result = crate::session::ordering::with_enqueue_signal(
+            enqueued,
             handle.execute_command(command, &sink),
         )
         .await;
@@ -181,16 +181,16 @@ fn prompt_reply(
     composer: Option<PendingComposerSubmission>,
     result: Result<CommandResult, ExecuteCommandError>,
 ) -> Result<(Option<SessionEvent>, Response)> {
-    let observer = &handle.services.observer;
+    let session_view = &handle.services.view;
     let event = match composer {
-        Some(composer) => composer.resolve(observer.session_id(), result.is_ok())?,
+        Some(composer) => composer.resolve(session_view.session_id(), result.is_ok())?,
         None => None,
     };
     let response = match result {
         Ok(command_result) => Response::success(
             request_id,
             AcceptedPrompt {
-                snapshot: observer.snapshot().ok(),
+                snapshot: session_view.snapshot().ok(),
                 input_id,
                 accepted: true,
                 command_result,
@@ -236,7 +236,7 @@ fn normalize(
         !text.trim().is_empty() || !attachments.is_empty(),
         "prompt requires text or an attachment"
     );
-    crate::protocol::validate_root_control(target.as_ref())?;
+    crate::protocol::validate_root_target(target.as_ref())?;
     let intent = match (queued, intent) {
         (true, Some(InputIntent::Auto)) => {
             crate::error::bail!("queued prompt conflicts with automatic input intent")

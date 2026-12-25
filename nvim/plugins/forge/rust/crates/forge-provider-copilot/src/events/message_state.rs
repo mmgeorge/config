@@ -101,7 +101,7 @@ impl CopilotMessageStore {
             .collect()
     }
 
-    pub fn observe(
+    pub fn update(
         &mut self,
         thread: &str,
         id: &str,
@@ -182,7 +182,7 @@ mod tests {
     fn interruption_preserves_text_and_checks_late_end_events()
     -> Result<(), CopilotMessageStateError> {
         let mut store = CopilotMessageStore::default();
-        let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
+        let message = store.update("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
         CopilotMessageStore::append(message, "α reply")?;
         message.published = true;
 
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(text.as_str(), "α reply");
         assert!(store.interrupt_open(Some("thread")).is_empty());
 
-        let retained = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
+        let retained = store.update("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
         CopilotMessageStore::complete(retained, "α reply")?;
         assert!(CopilotMessageStore::complete(retained, "conflicting reply").is_err());
         Ok(())

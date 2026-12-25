@@ -1,17 +1,17 @@
-//! Retain terminal turn evidence and settle the remaining foreground items.
+//! Retain terminal turn evidence and settle the remaining turn-bound items.
 
 use super::messages::finish_message;
 use super::tools::finish_tool;
 use super::{
-    CodexNormalization, NativeItemKind, NativeItemLifetime, Result, observation_warning,
+    CodexNormalization, NativeItemKind, NativeItemLifetime, Result, invalid_event_warning,
     protocol_error, terminal_outcome,
 };
-use crate::events::decode::{NativeAddress, NativeField, Observation};
+use crate::events::decode::{NativeAddress, NativeField, OptionalField};
 use forge_provider_api::{AdapterActivity, MessageOutcome, ToolOutcome, TurnAddress};
 use forge_provider_runtime::error::now_ms;
 use std::collections::hash_map::Entry;
 
-/// Retain the first turn outcome and close its foreground items.
+/// Retain the first turn outcome and close its turn-bound items.
 pub(super) fn turn_end(
     state: &mut CodexNormalization,
     params: &NativeAddress<'_>,
@@ -23,11 +23,11 @@ pub(super) fn turn_end(
         .as_ref()
         .ok_or_else(|| protocol_error("turn completion omitted its terminal payload"))?;
     let failure = match &turn.error {
-        Some(Observation::Known(failure)) => Some(failure),
+        Some(OptionalField::Known(failure)) => Some(failure),
         _ => None,
     };
     if failure.is_some_and(|failure| matches!(failure.message, NativeField::Invalid(_))) {
-        events.push(observation_warning(
+        events.push(invalid_event_warning(
             address,
             "Codex reported a malformed failure message. Omitted the message.",
         ));
@@ -68,7 +68,7 @@ pub(super) fn turn_end(
         {
             continue;
         }
-        // Native interruption closes the foreground interaction. Codex owns any
+        // Native interruption ends the turn. Codex owns any
         // command process that outlives it.
         if !matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted)
             && matches!(

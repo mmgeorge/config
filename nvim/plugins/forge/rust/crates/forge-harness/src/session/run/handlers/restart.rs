@@ -6,12 +6,12 @@ use crate::session::provider_lifecycle::ProviderLifecycleError;
 impl SessionLoop {
     /// Apply one provider restart fact.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::run) async fn observation_recovery_wake(
+    pub(in crate::session::run) async fn listener_recovered(
         &mut self,
         env: &SessionContext,
         step: u64,
-        wake: crate::session::observation_recovery::RecoveryEvent,
-    ) -> WakeEnd {
+        wake: crate::session::provider::recovery::RecoveryEvent,
+    ) {
         let SessionContext {
             live,
             services,
@@ -20,7 +20,7 @@ impl SessionLoop {
         if self.queue.commands.storage_unavailable() {
             self.restart
                 .block(ProviderLifecycleError::StateUnavailable);
-            self.fail_session(services);
+            self.fail_session(services, SESSION_FAILED);
         }
         let result = {
             let mut live = live.lock().await;
@@ -44,7 +44,6 @@ impl SessionLoop {
             Ok(false) => {}
             Err(error) => self.restart_failed(env, step, error),
         }
-        WakeEnd::Finished
     }
 
     /// Release collected work, block on storage loss, or replace an unsafe provider.
@@ -69,21 +68,22 @@ impl SessionLoop {
             target: "forge::record", event_name = "provider.recovery.decision",
             session_id, step, ?recovery, state = ?self.provider_state,
         );
-        if recovery == Recovery::Block(BlockReason::Storage) {
-            self.failure_reason.get_or_insert_with(|| {
-                "Forge could not confirm the saved outcome. Work may have run. Check the workspace and reopen the session from /sessions.".into()
-            });
-            self.queue.commands.retention_failed(session_id, step);
-        }
-        if recovery == Recovery::Block(BlockReason::Host) {
-            let reason = self.failure_reason.get_or_insert_with(|| {
-                "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.".into()
-            });
-            self.restart
-                .block(ProviderLifecycleError::SessionUnavailable(reason.clone()));
-        }
-        if recovery == Recovery::Block(BlockReason::Host)
-            || self.provider_state == ProviderState::Failed
+        let block_reason = match recovery {
+            Recovery::Block(BlockReason::Storage) => {
+                self.queue.commands.retention_failed(session_id, step);
+                Some("Forge could not confirm the saved outcome. Work may have run. Check the workspace and reopen the session from /sessions.")
+            }
+            Recovery::Block(BlockReason::Host) => {
+                let reason = "Forge could not verify host cleanup. Work may have run. Check the workspace, then reopen the session from /sessions.";
+                let failure = self.provider_state.failure_reason().unwrap_or(reason);
+                self.restart
+                    .block(ProviderLifecycleError::SessionUnavailable(failure.to_owned()));
+                Some(reason)
+            }
+            Recovery::Keep | Recovery::Interrupt | Recovery::ReplaceSession => None,
+        };
+        if block_reason.is_some()
+            || matches!(self.provider_state, ProviderState::Failed(_))
             || self.queue.commands.storage_unavailable()
         {
             self.retain_failed_work(failed);
@@ -93,28 +93,20 @@ impl SessionLoop {
                 ?recovery,
                 "provider recovery blocked by owner failure"
             );
-            self.fail_session(services);
+            self.fail_session(services, block_reason.unwrap_or(SESSION_FAILED));
             return;
         }
         let Recovery::ReplaceSession = recovery else {
             drop(failed);
-            if self.provider_state == ProviderState::Stopping
-                && self.tasks.stops.is_empty()
-                && self.tasks.input_stops.is_empty()
-                && self.tasks.rollbacks.is_empty()
-                && self.tasks.failed_turns.is_empty()
-            {
+            if self.provider_state == ProviderState::Stopping && self.cleanup_idle() {
                 self.resume_provider(services);
             }
             return;
         };
         if self.retain_failed_work(failed) && !services.binding_lost() {
-            staged_turn_reject(
-                &mut self.staged_turn,
-                "the provider is restarting after a failure",
-                &env.session_id,
-                step,
-            );
+            if let Some(input) = self.queued_input.take() {
+                input.reject("the provider is restarting after a failure", &env.session_id, step);
+            }
         }
         self.request_recovery(env, step);
     }
@@ -140,7 +132,7 @@ impl SessionLoop {
         }
         if let Some(first) = self
             .restart
-            .request_after_failure(services.observer.session_events(), step)
+            .request_after_failure(services.provider_events.current(), step)
         {
             tracing::debug!(
                 target: "forge::record", event_name = "provider.recovery.joined",
@@ -154,7 +146,7 @@ impl SessionLoop {
         );
         // An affected turn still owns its local settlement while the old instance is disposed.
         // The lost binding already prevents new provider work.
-        if !services.observer.session_events().binding_lost() || self.foreground.is_none() {
+        if !services.provider_events.current().binding_lost() || self.scheduled_input.is_none() {
             self.begin_restart(services);
         } else {
             services.provider_slot.pause();
@@ -202,14 +194,11 @@ impl SessionLoop {
             error,
             crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed
         ) {
-            staged_turn_reject(
-                &mut self.staged_turn,
-                "the session closed",
-                &env.session_id,
-                step,
-            );
+            if let Some(input) = self.queued_input.take() {
+                input.reject("the session closed", &env.session_id, step);
+            }
             self.restart.finish(Err(error));
-            self.fail_session(&env.services);
+            self.fail_session(&env.services, SESSION_FAILED);
             return;
         }
         let SessionContext {
@@ -217,35 +206,31 @@ impl SessionLoop {
             services,
             ..
         } = env;
-        services.observer.session_cache.mark_configuration_uncertain();
+        services.view.session_cache.mark_configuration_uncertain();
         // Prompts waiting on this recovery, and every later command and prompt, fail with this
         // cause rather than a generic one.
         let reason = format!(
             "The provider stopped and could not be restarted ({error}). Select the session in /sessions and press Enter to reopen it."
         );
-        staged_turn_reject(
-            &mut self.staged_turn,
-            "the provider could not be restarted",
-            &env.session_id,
-            step,
-        );
+        if let Some(input) = self.queued_input.take() {
+            input.reject("the provider could not be restarted", &env.session_id, step);
+        }
         self.restart.finish(Err(
             crate::session::provider_lifecycle::ProviderLifecycleError::SessionUnavailable(
                 reason.clone(),
             ),
         ));
-        self.failure_reason.get_or_insert_with(|| reason.clone());
-        self.fail_session(services);
         let event = forge_protocol::message::SessionEvent::new(
             session_id.clone(),
             forge_protocol::contract::SessionEventName::ProviderEvent,
-            crate::session::notification::ProviderDiagnostic {
+            crate::session::event::ProviderDiagnostic {
                 code: Some("provider_restart_failed"),
                 text: &reason,
                 data: None,
             },
         )
         .expect("provider diagnostic is serializable");
-        let _ = services.publications.publish(event);
+        self.fail_session(services, reason);
+        let _ = services.editor.send(event);
     }
 }

@@ -201,24 +201,24 @@ pub enum GitError {
     ConfigValue(#[source] Box<gix::config::value::Error>),
     #[error("{0}")]
     Persist(#[from] tempfile::PersistError),
-    /// The selected status provider changed between observation scans.
-    #[error("status provider changed during observation")]
-    StatusProviderChangedDuringObservation,
+    /// The selected status provider changed between status scans.
+    #[error("status provider changed during the status scan")]
+    StatusProviderChangedDuringScan,
     /// The list of changed paths differed between status scans.
-    #[error("status changed during observation")]
-    StatusChangedDuringObservation,
-    /// A worktree path's metadata changed during observation.
-    #[error("worktree metadata changed during observation")]
-    WorktreeMetadataChangedDuringObservation,
-    /// A rename source changed during observation.
-    #[error("rename origin changed during observation")]
-    RenameOriginChangedDuringObservation,
-    /// The index changed during observation.
-    #[error("index changed during observation")]
-    IndexChangedDuringObservation,
-    /// HEAD changed during observation.
-    #[error("HEAD changed during observation")]
-    HeadChangedDuringObservation,
+    #[error("status changed during the status scan")]
+    StatusChangedDuringScan,
+    /// A worktree path's metadata changed during the status scan.
+    #[error("worktree metadata changed during the status scan")]
+    WorktreeMetadataChangedDuringScan,
+    /// A rename source changed during the status scan.
+    #[error("rename origin changed during the status scan")]
+    RenameOriginChangedDuringScan,
+    /// The index changed during the status scan.
+    #[error("index changed during the status scan")]
+    IndexChangedDuringScan,
+    /// HEAD changed during the status scan.
+    #[error("HEAD changed during the status scan")]
+    HeadChangedDuringScan,
     /// The repository generation changed while collecting a snapshot.
     #[error("snapshot was invalidated")]
     SnapshotInvalidated,
@@ -228,9 +228,6 @@ pub enum GitError {
     /// The repository generation changed while acquiring content.
     #[error("content acquisition was invalidated")]
     ContentAcquisitionInvalidated,
-    /// The repository generation changed while collecting an observation.
-    #[error("observation was invalidated")]
-    ObservationInvalidated,
     /// Repository configuration changed during canonical conversion.
     #[error("configuration changed during canonical conversion")]
     ConfigurationChangedDuringCanonicalConversion,

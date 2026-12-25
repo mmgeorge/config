@@ -71,7 +71,7 @@ impl AcpBinding {
             .map(access)
     }
 
-    /// Get the publication gate of the active invocation when it is exactly `scope`.
+    /// Get the input cancellation handle when it is exactly `scope`.
     fn active_cancellation(
         &self,
         scope: &forge_provider_api::InvocationScope,
@@ -95,13 +95,13 @@ impl AcpBinding {
         self.active.lock_unpoisoned().is_some()
     }
 
-    /// Fence prompt publication and prevent any successor from acquiring this binding.
+    /// Prevent further prompt sends and prevent any successor from acquiring this binding.
     fn close_prompt_admission(&self) {
         let active = self.active.lock_unpoisoned();
         if let Some(active) = active.as_ref() {
             active.cancellation.stop();
         }
-        // Root admission takes this same lock before installing the next publication gate.
+        // Root admission takes this same lock before installing the next prompt cancellation handle.
         self.native.callbacks().close_admission();
     }
 
@@ -135,7 +135,7 @@ impl AcpBinding {
             return Err(operation_failure(
                 operation,
                 &error,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Invalidated,
             ));
         }
@@ -149,7 +149,7 @@ impl AcpBinding {
                 let error = ProviderError::from_failure(
                     failure
                         .for_operation(operation)
-                        .at_phase(ProviderPhase::Observation, failure.disposition()),
+                        .at_phase(ProviderPhase::ReadingResult, failure.disposition()),
                     message,
                 );
                 Err(source.map_or(error.clone(), |source| error.with_source(source)))

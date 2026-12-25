@@ -4,6 +4,7 @@ mod event_queue;
 mod settlement;
 mod thread;
 
+use crate::session::provider::lifecycle_error::turn_protocol_error;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,8 @@ use tokio::sync::{OnceCell, oneshot};
 use super::{Provider, ProviderError, SessionId, ThreadIdentity};
 use crate::session::checkpoints::CheckpointCaptureError;
 
-pub(crate) use event_queue::{EventQueue, ForegroundClaim, NativeAvailability, ObservationEnd};
+pub(crate) use crate::error::SettlementError;
+pub(crate) use event_queue::{EventQueue, EventQueueClaim, NativeAvailability, EventStreamEnd};
 pub(crate) use forge_provider_bindings::cleanup::{CleanupJoinError, CleanupWorkKind};
 pub(crate) use forge_provider_bindings::invocations::{InvocationLedger, SendState, SettlementStatus};
 pub(crate) use settlement::{
@@ -22,8 +24,7 @@ pub(crate) use settlement::{
     TurnMutationId, TurnMutationKind,
 };
 pub(crate) use thread::{
-    ContinuationAttempt, ExchangeCollection, NativeReady, SettlementError, SettlementTicket,
-    ThreadHandle,
+    PromptResult, ExchangeCollection, NativeReady, SettlementTicket, ThreadHandle,
 };
 
 /// Report the phase and concrete cause of cleanup failure.
@@ -31,75 +32,31 @@ pub(crate) type CleanupError = cleanup::CleanupError<CleanupWorkError>;
 /// Share retained cleanup failures with the registry and its callers.
 pub(crate) type RetainedCleanupError = cleanup::RetainedCleanupError<CleanupWorkError>;
 
-crate::error::external_sources!(CleanupError, RetainedCleanupError);
+crate::error::external_sources!(CleanupError, RetainedCleanupError, RegistryError);
 
 /// Preserve native and retained-work failures at the registry boundary.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
-    Provider(ProviderError),
+    /// The provider rejected the requested operation.
+    #[error("{0}")]
+    Provider(#[from] ProviderError),
     /// The old binding failed orderly retirement while a replacement was requested.
-    Retirement(ProviderError),
-    RetainedWork(RetainedCleanupError),
-}
-
-impl std::fmt::Display for RegistryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Provider(error) | Self::Retirement(error) => {
-                std::fmt::Display::fmt(error, formatter)
-            }
-            Self::RetainedWork(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl std::error::Error for RegistryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Provider(error) | Self::Retirement(error) => Some(error),
-            Self::RetainedWork(error) => Some(error),
-        }
-    }
-}
-
-impl From<ProviderError> for RegistryError {
-    fn from(error: ProviderError) -> Self {
-        Self::Provider(error)
-    }
+    #[error("{0}")]
+    Retirement(#[source] ProviderError),
+    /// Retained work failed while releasing provider resources.
+    #[error("{0}")]
+    RetainedWork(#[source] RetainedCleanupError),
 }
 
 /// Preserve the concrete result produced by an owned cleanup operation.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CleanupWorkError {
-    Provider(ProviderError),
-    Checkpoint(CheckpointCaptureError),
-}
-
-impl From<ProviderError> for CleanupWorkError {
-    /// Preserve provider recovery classification while transferring retained work.
-    fn from(error: ProviderError) -> Self {
-        Self::Provider(error)
-    }
-}
-
-impl std::fmt::Display for CleanupWorkError {
-    /// Describe a retained worker's original cause.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Provider(error) => std::fmt::Display::fmt(error, f),
-            Self::Checkpoint(error) => std::fmt::Display::fmt(error, f),
-        }
-    }
-}
-
-impl std::error::Error for CleanupWorkError {
-    /// Retain the original provider or checkpoint failure.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Provider(error) => Some(error),
-            Self::Checkpoint(error) => Some(error),
-        }
-    }
+    /// A provider operation failed during cleanup.
+    #[error("{0}")]
+    Provider(#[from] ProviderError),
+    /// A checkpoint operation failed during cleanup.
+    #[error("{0}")]
+    Checkpoint(#[source] CheckpointCaptureError),
 }
 
 /// Share one native provider and retain a root thread slot for each session.
@@ -304,12 +261,12 @@ impl ProviderRuntime {
         let thread = old.handle.get();
         if let Some(thread) = thread {
             if thread.is_healthy().await {
-                return Err(protocol("healthy provider thread cannot be replaced").into());
+                return Err(turn_protocol_error().into());
             }
             thread.close().await?;
         }
         if !old.events.ready_for_replacement()? {
-            return Err(protocol("events from the previous binding have not been consumed").into());
+            return Err(turn_protocol_error().into());
         }
         old.events.retire()?;
 
@@ -337,7 +294,7 @@ impl ProviderRuntime {
             .await?;
             slot.handle
                 .set(Arc::new(replacement))
-                .map_err(|_| protocol("replacement provider thread was already initialized"))?;
+                .map_err(|_| turn_protocol_error())?;
         }
         self.lock_slots()?.insert(session.clone(), Arc::new(slot));
         Ok(events)
@@ -459,7 +416,7 @@ impl ProviderRuntime {
 
     fn get_or_create_slot(&self, session: &SessionId) -> Result<Arc<ThreadSlot>, ProviderError> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(protocol("thread registry is closed"));
+            return Err(turn_protocol_error());
         }
         Ok(self.lock_slots()?
             .entry(session.clone())
@@ -482,7 +439,7 @@ impl ProviderRuntime {
             .existing_slot(session)?
             .is_some_and(|current| Arc::ptr_eq(&current, slot))
         {
-            return Err(protocol("provider thread changed while opening"));
+            return Err(turn_protocol_error());
         }
         Ok(guard)
     }
@@ -492,14 +449,9 @@ impl ProviderRuntime {
     ) -> Result<std::sync::MutexGuard<'_, HashMap<SessionId, Arc<ThreadSlot>>>, ProviderError> {
         self.slots
             .lock()
-            .map_err(|_| protocol("thread registry poisoned"))
+            .map_err(|_| turn_protocol_error())
     }
 }
-
-/// Losing the binding did not confirm that its host tools stopped.
-#[derive(Debug, thiserror::Error)]
-#[error("host tool collection could not be confirmed after binding loss")]
-pub(crate) struct UnconfirmedToolError;
 
 struct ThreadSlot {
     lifecycle: tokio::sync::Mutex<()>,
@@ -567,9 +519,3 @@ fn root_thread(session: &SessionId) -> Result<ThreadIdentity, ProviderError> {
     ThreadIdentity::try_root(session.as_str()).map_err(Into::into)
 }
 
-fn protocol(_message: &str) -> ProviderError {
-    ProviderError::failure(
-        forge_provider_api::ProviderOperation::TurnStart,
-        forge_provider_api::ProviderErrorKind::Protocol,
-    )
-}

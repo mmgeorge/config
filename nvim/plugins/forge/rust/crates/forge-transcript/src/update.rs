@@ -671,16 +671,15 @@ fn apply_edits(
     Ok(())
 }
 
-/// Fill a vacant reply slot without redrawing preceding activity.
-/// Preserve the expanded diff branch. Its existing refresh path compares the new source on sync.
-pub fn refresh_reported_edits(
+/// Refresh the edits heading in place. An expanded diff updates on the next sync.
+pub fn refresh_edits(
     open: &mut Transcript,
     timeline: &TimelineView<'_>,
     base_revision: u64,
     exchange_id: &str,
-    edits: &forge_exchange::change::replay::ReportedEdits,
+    edits: &forge_exchange::change::replay::Edits,
 ) -> Result<bool> {
-    use crate::render::workspace::{self, Checkpoint, Edits};
+    use crate::render::workspace::{self, Checkpoint, EditHeading};
 
     let target = TargetId(format!("{exchange_id}:results:edits"));
     if edits.stats.file_count == 0 || edits.patch.is_empty() {
@@ -702,7 +701,7 @@ pub fn refresh_reported_edits(
     let Some(row) = workspace::rows(
         row_width,
         exchange_id,
-        Some(Edits::live(edits)),
+        Some(EditHeading::live(edits)),
         Checkpoint::Absent,
     )?
     .pop() else {

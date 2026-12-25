@@ -10,7 +10,7 @@ use forge_diff::{DiffVisibility, edit::EditDirection};
 use forge_git::{
     RepositoryPath,
     repository::RepositoryState,
-    revision::comparison::ComparisonObservation,
+    revision::comparison::ComparisonSnapshot,
     snapshot::{PathSnapshot, PathRecord, PathState},
 };
 use forge_syntax::source::SourceVersion;
@@ -314,13 +314,13 @@ impl StatusService {
             {
                 move_complete(&mut document, &previous, &changes, destination, &mut delta);
             } else {
-                let observation = changes
+                let snapshot = changes
                     .values()
                     .map(|(_, path)| path.clone())
                     .collect::<Vec<_>>();
                 let old_ids: Vec<_> = previous.iter().map(|id| document.file[id].id).collect();
                 let (edits, targets) =
-                    crate::reconcile::paths(&mut document, &previous, &observation)?;
+                    crate::reconcile::paths(&mut document, &previous, &snapshot)?;
                 delta.section_edit = edits;
                 delta.removed = old_ids
                     .into_iter()
@@ -348,15 +348,15 @@ impl StatusService {
     pub(crate) async fn restore_review(
         &self,
         repository: &Arc<RepositoryState>,
-        observation: &mut ComparisonObservation,
+        snapshot: &mut ComparisonSnapshot,
     ) -> Result<ReviewPaths> {
-        let checkout = observation
+        let checkout = snapshot
             .checkout
             .as_deref()
             .context("comparison has no checkout")?;
-        let marks = load(&storage_path(repository, observation.commit, checkout))?;
+        let marks = load(&storage_path(repository, snapshot.commit, checkout))?;
         let mut published = HashMap::new();
-        for path_snapshot in &mut observation.path {
+        for path_snapshot in &mut snapshot.path {
             let path = path_snapshot.change.path.clone();
             let mut mark = marks.get(&STANDARD.encode(path.raw()));
             if let Some(saved) = mark

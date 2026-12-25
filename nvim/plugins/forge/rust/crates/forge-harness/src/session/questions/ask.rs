@@ -5,7 +5,7 @@ use crate::session::provider::ThreadScope;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnswerRoute, AskingTool, ChatContinuation, QuestionContent, QuestionId, QuestionOption,
+    AnswerRoute, AskingTool, QuestionFollowUp, QuestionContent, QuestionId, QuestionOption,
     QuestionRecord, QuestionReplayError, QuestionRequirement, QuestionResolution, SessionQuestions,
     next_revision,
 };
@@ -18,15 +18,15 @@ pub(crate) struct QuestionDraft {
     #[serde(default)]
     pub(crate) requirement: QuestionRequirement,
     #[serde(default)]
-    pub(crate) options: Vec<crate::session::planning::PlanQuestionOption>,
+    pub(crate) options: Vec<crate::plan::PlanQuestionOption>,
 }
 
 /// Distinguish work that can resume from a read-only question discussion.
 pub(crate) enum QuestionOrigin<'task> {
     Chat,
-    Task(&'task crate::session::tasks::Task),
-    Discussion(Option<&'task crate::session::tasks::Task>),
-    Tool(Option<&'task crate::session::tasks::Task>),
+    Task(&'task crate::task::Task),
+    Discussion(Option<&'task crate::task::Task>),
+    Tool(Option<&'task crate::task::Task>),
 }
 
 impl SessionQuestions {
@@ -88,7 +88,7 @@ impl SessionQuestions {
                 "question tool changed its original exchange"
             );
         }
-        let now = crate::session::provider::retry::now_ms();
+        let now = crate::clock::now_ms();
         for question in &questions {
             transaction.add_question(question, now)?;
             if let Some((call, item)) = tool {
@@ -111,9 +111,9 @@ impl SessionQuestions {
         if matches!(origin, QuestionOrigin::Chat)
             && questions.iter().any(|question| question.requirement == QuestionRequirement::Required)
         {
-            self.runtime().chat_continuation
+            self.runtime().follow_ups
                 .entry(exchange_id.into())
-                .or_insert(ChatContinuation::Waiting);
+                .or_insert(QuestionFollowUp::Pending);
         }
         self.committed().append(revision, questions);
         self.changed.send_replace(revision);
@@ -185,7 +185,7 @@ impl QuestionOrigin<'_> {
                 id: QuestionId::for_operation(operation_id, index),
                 exchange_id: exchange_id.into(),
                 task_id: task.map(|task| task.id.as_str().into()),
-                phase: task.map(crate::session::tasks::Task::phase),
+                phase: task.map(crate::task::Task::phase),
                 requirement: draft.requirement,
                 answer_route,
                 content: draft.into_content(1)?,
@@ -197,8 +197,8 @@ impl QuestionOrigin<'_> {
         Ok(questions)
     }
 
-    /// Get task attribution without granting discussion a continuation.
-    fn task(&self) -> Option<&crate::session::tasks::Task> {
+    /// Get task attribution without allowing a follow-up for discussion.
+    fn task(&self) -> Option<&crate::task::Task> {
         match self {
             Self::Chat => None,
             Self::Task(task) => Some(task),

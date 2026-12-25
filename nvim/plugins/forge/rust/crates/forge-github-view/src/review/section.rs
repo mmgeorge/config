@@ -82,7 +82,9 @@ pub(crate) struct SectionMeasurement {
     pub(crate) admission_us: u64,
     pub(crate) remote_us: u64,
     pub(crate) analysis_us: u64,
-    pub(crate) publication_wait_us: u64,
+    /// Time waiting to acquire the section render lock.
+    #[serde(rename = "publication_wait_us")]
+    pub(crate) section_render_lock_wait_us: u64,
     pub(crate) total_us: u64,
 }
 

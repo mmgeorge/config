@@ -61,7 +61,7 @@ impl TurnOutcome {
                 crate::ProviderErrorKind::Unknown,
             )
             .at_phase(
-                crate::ProviderPhase::Observation,
+                crate::ProviderPhase::ReadingResult,
                 crate::FailureDisposition::Uncertain,
             ),
             retry: RetryDecision::NotAllowed,
@@ -69,7 +69,7 @@ impl TurnOutcome {
     }
 
     /// Permit automatic continuation only after a normal native completion.
-    pub fn permits_automatic_continuation(self) -> bool {
+    pub fn allows_follow_up(self) -> bool {
         match self {
             Self::Completed {
                 stop_reason: TurnEndReason::Normal,

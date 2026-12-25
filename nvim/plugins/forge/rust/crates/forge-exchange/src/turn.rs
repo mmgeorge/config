@@ -593,11 +593,11 @@ impl Turn {
     }
 
     /// Block automatic follow-up when a native terminal reason requires explicit user action.
-    pub fn requires_explicit_continuation(&self) -> bool {
+    pub fn requires_user_input(&self) -> bool {
         match self.state {
             TurnState::Finished {
                 outcome: outcome @ TurnOutcome::Completed { .. },
-            } => !outcome.permits_automatic_continuation(),
+            } => !outcome.allows_follow_up(),
             TurnState::Finished {
                 outcome: TurnOutcome::Unknown,
             } => true,

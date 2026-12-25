@@ -131,7 +131,7 @@ fn render_opening(
         ExchangeOpening::TaskStarted { start } => {
             renderer.task_notice(&format!("{id}:start"), &start.heading(), &exchange.prompt)
         }
-        ExchangeOpening::TaskContinuation { reason } => {
+        ExchangeOpening::TaskFollowUp { reason } => {
             if let Some(request) = layout.opening.iter().find(|node| {
                 matches!(
                     node, ExchangeNode::PlanEvent { event } if matches!(
@@ -146,7 +146,7 @@ fn render_opening(
             }
             renderer.task_notice(
                 &format!("{id}:origin"),
-                blocks::continuation_heading(reason),
+                blocks::task_follow_up_heading(reason),
                 &exchange.prompt,
             )
         }

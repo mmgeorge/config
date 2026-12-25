@@ -1,5 +1,6 @@
 mod ask_model;
 mod catalog;
+pub(crate) mod checks;
 mod import;
 mod model_selection;
 mod provider_features;

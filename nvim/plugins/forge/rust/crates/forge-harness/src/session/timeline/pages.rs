@@ -1,5 +1,6 @@
 //! Capture, read and install saved history without duplicating live entries.
 use super::*;
+use crate::session::agents::Agent;
 use std::sync::{Mutex, MutexGuard};
 use crate::clock::{Clock as _, SystemClock};
 use forge_transcript::history::entry::{HistoryView, fork_divider};
@@ -445,7 +446,8 @@ impl SessionTimeline {
                     .context("saved history is not open")?.root.clone();
                 drop(timeline);
                 let agent = crate::history::ReadStore::current(&root)?
-                    .load_child(&session_id, &child.key.0, child.parent_id.as_str());
+                    .load_child(&session_id, &child.key, &child.parent_id)
+                    .and_then(|rows| Agent::from_saved(rows, &child.key, &child.parent_id));
                 timeline = Self::lock_document(timeline_lock, &lifetime)?;
                 if !timeline.document(&document)?.selection_is_newer(sequence) {
                     return Ok(());

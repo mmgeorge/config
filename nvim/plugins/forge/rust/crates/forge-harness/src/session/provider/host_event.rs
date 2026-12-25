@@ -1,4 +1,4 @@
-//! Host policy notifications kept outside native provider observations.
+//! Host policy events from Harness.
 pub use forge_exchange::approval::{
     ApprovalCancellationReason, ApprovalChoiceError, ApprovalChoiceId, ApprovalDecisionSource,
     ApprovalSource, ApprovalRequestId, ApprovalRuleCategory, ApprovalRulePattern,
@@ -42,9 +42,9 @@ pub enum HostEvent {
     /// queued manifest from a generation that retired before the session state observed it.
     ///
     /// `history` carries the native history identity that a binding open reported in its
-    /// result. Adapters do not restate that identity as `Thread.IdentityResolved`, so this
-    /// publication is the only ordered point at which the session state can retain it. Configuration
-    /// results leave it empty because a replacement history arrives as `IdentityResolved`.
+    /// result. Adapters do not restate that identity as `Thread.IdentityResolved`. Carry it with
+    /// this event so the session applies it in order. Configuration leaves it empty because
+    /// replacement history arrives as `IdentityResolved`.
     CapabilitiesNegotiated {
         binding_id: forge_provider_api::BindingId,
         manifest: forge_provider_api::CapabilityManifest,

@@ -1,41 +1,397 @@
 //! Wait for committed answers and release registrations when tools leave.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
+
+use crate::session::question_event::QuestionEventError;
 
 use super::{
     AskingTool, QuestionDraft, QuestionId, QuestionMessageKind, QuestionOrigin, QuestionRecord,
     QuestionRuntime, SessionQuestions, pending_replies,
 };
 
+/// Production limit on concurrently registered waits in one session.
+const MAX_WAITS: usize = 1024;
+const FINISH_BUDGET: usize = 32;
+
+type AnswerReply = oneshot::Sender<Result<Vec<QuestionRecord>, QuestionWaitError>>;
+
+/// Identify one process-local wait registration, independently of its persistent question identities.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct WaitId(uuid::Uuid);
+
+/// Keep shutdown and the callback from ending the same wait twice.
+enum WaitStatus {
+    Open,
+    Submitted,
+    Closed,
+}
+
+/// Wait for the registered answers and report them to the session queue.
+#[must_use = "dropping the question wait releases its answer channel"]
+pub(crate) struct QuestionWait {
+    wait: WaitingQuestions,
+    answer_sender: Option<oneshot::Sender<ReturnedAnswers>>,
+    session_closed: watch::Receiver<bool>,
+    status: Arc<Mutex<WaitStatus>>,
+}
+
+impl QuestionWait {
+    /// Get the registered question identities.
+    #[cfg(test)]
+    pub(crate) fn question_ids(&self) -> &[QuestionId] {
+        &self.wait.ids
+    }
+
+    /// Report the returned answers before releasing the wait.
+    pub(crate) async fn answers(
+        mut self,
+    ) -> std::result::Result<Vec<QuestionRecord>, QuestionWaitError> {
+        let answers = tokio::select! {
+            biased;
+            _ = self.session_closed.wait_for(|closed| *closed) => return Err(QuestionWaitError::SessionClosed),
+            answers = self.wait.answers() => answers?,
+        };
+        self.return_answers(answers).await
+    }
+
+    /// Record the answers before returning them to the tool callback.
+    async fn return_answers(
+        &mut self,
+        questions: Vec<QuestionRecord>,
+    ) -> Result<Vec<QuestionRecord>, QuestionWaitError> {
+        let (reply, receipt) = oneshot::channel();
+        {
+            let mut status = self
+                .status
+                .lock()
+                .map_err(|_| QuestionWaitError::RegistryUnavailable)?;
+            match *status {
+                WaitStatus::Open => {}
+                WaitStatus::Closed => return Err(QuestionWaitError::SessionClosed),
+                WaitStatus::Submitted => return Err(QuestionWaitError::AnswerMismatch),
+            }
+            let sender = self.answer_sender.take().ok_or(QuestionWaitError::AnswerMismatch)?;
+            if sender
+                .send(ReturnedAnswers { questions, reply })
+                .is_err()
+            {
+                *status = WaitStatus::Closed;
+                return Err(QuestionWaitError::SessionClosed);
+            }
+            *status = WaitStatus::Submitted;
+        }
+        tokio::select! {
+            biased;
+            result = receipt => result.map_err(|_| QuestionWaitError::WaitEnded)?,
+            _ = self.session_closed.wait_for(|closed| *closed) => Err(QuestionWaitError::SessionClosed),
+        }
+    }
+}
+
+impl Drop for QuestionWait {
+    /// Close the answer channel before shutdown can end this wait.
+    fn drop(&mut self) {
+        if let Ok(mut status) = self.status.lock() {
+            if matches!(*status, WaitStatus::Open) {
+                *status = WaitStatus::Submitted;
+            }
+            drop(self.answer_sender.take());
+        }
+    }
+}
+
+/// Carry the answers and the channel that confirms they were recorded.
+struct ReturnedAnswers {
+    questions: Vec<QuestionRecord>,
+    reply: AnswerReply,
+}
+
+/// Keep the question IDs until the session finishes the wait.
+struct Registration {
+    questions: Vec<QuestionId>,
+    status: Arc<Mutex<WaitStatus>>,
+}
+
+impl Registration {
+    fn close(&self, id: WaitId) -> Result<Option<FinishedWait>, PendingQuestionError> {
+        let mut status = self.status.lock().map_err(|_| PendingQuestionError {
+            wait_id: id.0,
+            error: QuestionWaitError::RegistryUnavailable,
+        })?;
+        if !matches!(*status, WaitStatus::Open) {
+            return Ok(None);
+        }
+        *status = WaitStatus::Closed;
+        Ok(Some(FinishedWait {
+            id,
+            end: QuestionWaitEnd::SessionClosed,
+            reply: None,
+        }))
+    }
+}
+
+/// Keep a finished wait available across failed writes.
+struct FinishedWait {
+    id: WaitId,
+    end: QuestionWaitEnd,
+    reply: Option<AnswerReply>,
+}
+
+impl FinishedWait {
+    /// Keep answers eligible for the outbox if the tool stopped waiting for them.
+    fn abandon_if_callback_closed(&mut self) {
+        if matches!(self.end, QuestionWaitEnd::Returned(_))
+            && self.reply.as_ref().is_some_and(oneshot::Sender::is_closed)
+        {
+            self.end = QuestionWaitEnd::Abandoned;
+            self.reply = None;
+        }
+    }
+
+    /// Report the error to the callback while keeping the wait available for retry.
+    fn fail_callback(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(QuestionWaitError::StateUnavailable));
+        }
+    }
+}
+
+/// Identify the wait whose retirement failed.
+#[derive(Debug, thiserror::Error)]
+#[error("question wait {wait_id} retirement failed: {error}")]
+pub(in crate::session) struct PendingQuestionError {
+    wait_id: uuid::Uuid,
+    #[source]
+    error: QuestionWaitError,
+}
+
+impl PendingQuestionError {
+    /// Get the cause of the retirement failure.
+    pub(in crate::session) fn error(&self) -> &QuestionWaitError {
+        &self.error
+    }
+}
+
+/// Track live question waits and finish them in order.
+pub(in crate::session) struct QuestionWaits {
+    policy: QuestionWaitPolicy,
+    active: HashMap<WaitId, Registration>,
+    outcomes: FuturesUnordered<BoxFuture<'static, FinishedWait>>,
+    pending: VecDeque<FinishedWait>,
+    session_closed: watch::Sender<bool>,
+    retry_at: Option<Instant>,
+}
+
+impl Default for QuestionWaits {
+    /// Create an empty list of question waits.
+    fn default() -> Self {
+        Self {
+            policy: QuestionWaitPolicy::Live,
+            active: HashMap::new(),
+            outcomes: FuturesUnordered::new(),
+            pending: VecDeque::new(),
+            session_closed: watch::channel(false).0,
+            retry_at: None,
+        }
+    }
+}
+
+impl QuestionWaits {
+    /// Check whether another tool can wait for answers.
+    pub(in crate::session) fn has_capacity(&self) -> bool {
+        self.active.len() < MAX_WAITS
+    }
+
+    /// Reject new or replayed waits when registration is unavailable.
+    pub(in crate::session) fn check_registration(&self) -> Result<(), QuestionEventError> {
+        if matches!(self.policy, QuestionWaitPolicy::Closing) {
+            return Err(QuestionEventError::SessionClosed);
+        }
+        if !self.has_capacity() {
+            return Err(QuestionEventError::WaitCapacity);
+        }
+        Ok(())
+    }
+
+    /// Finish ready waits before another event can send their answers.
+    pub(in crate::session) fn update(
+        &mut self,
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
+        if self
+            .retry_at
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Ok(());
+        }
+        self.retry_at = None;
+        let result = self.finish_pending(questions);
+        if result.is_err() {
+            self.retry_at = Some(Instant::now() + std::time::Duration::from_millis(250));
+        }
+        result
+    }
+
+    /// Finish ready waits in order and retain the first failed write for retry.
+    fn finish_pending(
+        &mut self,
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
+        for _ in 0..FINISH_BUDGET {
+            if self.pending.is_empty() {
+                let Some(wait) = self.next_finished()? else {
+                    break;
+                };
+                self.pending.push_back(wait);
+            }
+            self.finish_first(questions)?;
+        }
+        Ok(())
+    }
+
+    fn finish_first(
+        &mut self,
+        questions: &SessionQuestions,
+    ) -> Result<(), PendingQuestionError> {
+        let wait = self.pending.front_mut().expect("a finished wait is queued");
+        wait.abandon_if_callback_closed();
+        let Some(registration) = self.active.get(&wait.id) else {
+            self.pending.pop_front();
+            return Ok(());
+        };
+        let answers = match questions.retire_wait(&registration.questions, &wait.end, self.policy) {
+            Ok(answers) => answers,
+            Err(error) => {
+                // Retry the write without keeping the tool callback blocked.
+                wait.fail_callback();
+                return Err(PendingQuestionError {
+                    wait_id: wait.id.0,
+                    error,
+                });
+            }
+        };
+        self.active.remove(&wait.id);
+        if let Some(wait) = self.pending.pop_front()
+            && let Some(reply) = wait.reply
+        {
+            let _ = reply.send(answers.ok_or(QuestionWaitError::AnswerMismatch));
+        }
+        Ok(())
+    }
+
+    fn next_finished(&mut self) -> Result<Option<FinishedWait>, PendingQuestionError> {
+        if let Some(Some(wait)) = self.outcomes.next().now_or_never() {
+            return Ok(Some(wait));
+        }
+        if matches!(self.policy, QuestionWaitPolicy::Closing) {
+            for (&id, registration) in &self.active {
+                if let Some(wait) = registration.close(id)? {
+                    return Ok(Some(wait));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wake when a wait finishes or a retry is due.
+    pub(in crate::session) async fn next(&mut self) {
+        if let Some(deadline) = self.retry_at {
+            tokio::time::sleep_until(deadline).await;
+            return;
+        }
+        if !self.pending.is_empty()
+            || matches!(self.policy, QuestionWaitPolicy::Closing) && !self.active.is_empty()
+        {
+            tokio::task::yield_now().await;
+            return;
+        }
+        if self.outcomes.is_empty() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        if let Some(wait) = self.outcomes.next().await {
+            self.pending.push_back(wait);
+        }
+    }
+
+    /// Close live waits immediately and queue their results.
+    pub(in crate::session) fn close(&mut self) {
+        self.policy = QuestionWaitPolicy::Closing;
+        for (&id, registration) in &self.active {
+            if let Ok(Some(wait)) = registration.close(id) {
+                self.pending.push_back(wait);
+            }
+        }
+        self.session_closed.send_replace(true);
+    }
+
+    /// Check whether the session finished all accepted waits.
+    pub(in crate::session) fn is_idle(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    /// Register a wait and hand the tool its answer channel.
+    pub(in crate::session) fn register(&mut self, mut local: LocalQuestionWait) -> QuestionWait {
+        let id = WaitId(uuid::Uuid::new_v4());
+        let wait = local
+            .wait
+            .take()
+            .expect("the local question wait holds its registration");
+        let questions = wait.ids.clone();
+        let (answer_sender, returned) = oneshot::channel::<ReturnedAnswers>();
+        let status = Arc::new(Mutex::new(WaitStatus::Open));
+        self.active.insert(
+            id,
+            Registration {
+                questions,
+                status: status.clone(),
+            },
+        );
+        self.outcomes.push(
+            async move {
+                match returned.await {
+                    Ok(answers) => FinishedWait {
+                        id,
+                        end: QuestionWaitEnd::Returned(answers.questions),
+                        reply: Some(answers.reply),
+                    },
+                    Err(_) => FinishedWait {
+                        id,
+                        end: QuestionWaitEnd::Abandoned,
+                        reply: None,
+                    },
+                }
+            }
+            .boxed(),
+        );
+        QuestionWait {
+            wait,
+            answer_sender: Some(answer_sender),
+            session_closed: self.session_closed.subscribe(),
+            status,
+        }
+    }
+}
+
+impl Drop for QuestionWaits {
+    /// Wake callbacks if the session drops its wait list.
+    fn drop(&mut self) {
+        self.session_closed.send_replace(true);
+    }
+}
+
 /// Release a question registration if it never reaches the session queue.
 pub(crate) struct LocalQuestionWait {
     pub(super) wait: Option<WaitingQuestions>,
-}
-
-impl LocalQuestionWait {
-    /// Get the question identities registered by this one guard.
-    pub(crate) fn question_ids(&self) -> &[QuestionId] {
-        &self
-            .wait
-            .as_ref()
-            .expect("local question wait retains its registration")
-            .ids
-    }
-
-    /// Hand the registration to the session queue.
-    pub(crate) fn into_owned(
-        mut self,
-        retirement: crate::session::QuestionWaitRetirement,
-    ) -> QuestionWait {
-        QuestionWait {
-            wait: self
-                .wait
-                .take()
-                .expect("local question wait transfers its registration once"),
-            retirement,
-        }
-    }
 }
 
 impl Drop for LocalQuestionWait {
@@ -50,14 +406,14 @@ impl Drop for LocalQuestionWait {
 /// Wait for changes to the registered questions.
 pub(super) struct WaitingQuestions {
     questions: Arc<SessionQuestions>,
-    ids: Vec<QuestionId>,
+    pub(super) ids: Vec<QuestionId>,
     changed: tokio::sync::watch::Receiver<u64>,
     result: Option<Arc<[QuestionRecord]>>,
 }
 
 impl WaitingQuestions {
     /// Read the answers for these registered questions.
-    pub(super) async fn answers(&mut self) -> std::result::Result<Vec<QuestionRecord>, QuestionWaitError> {
+    pub(super) async fn answers(&mut self) -> Result<Vec<QuestionRecord>, QuestionWaitError> {
         if let Some(result) = &self.result {
             return Ok(result.to_vec());
         }
@@ -90,34 +446,8 @@ impl WaitingQuestions {
     }
 }
 
-/// Wait for the registered answers and report them to the session queue.
-pub(crate) struct QuestionWait {
-    wait: WaitingQuestions,
-    retirement: crate::session::QuestionWaitRetirement,
-}
-
-impl QuestionWait {
-    /// Get the registered question identities.
-    #[cfg(test)]
-    pub(crate) fn question_ids(&self) -> &[QuestionId] {
-        &self.wait.ids
-    }
-
-    /// Report the returned answers before releasing the wait.
-    pub(crate) async fn answers(
-        mut self,
-    ) -> std::result::Result<Vec<QuestionRecord>, QuestionWaitError> {
-        let answers = tokio::select! {
-            biased;
-            _ = self.retirement.closed() => return Err(QuestionWaitError::SessionClosed),
-            answers = self.wait.answers() => answers?,
-        };
-        self.retirement.return_answers(answers).await
-    }
-}
-
 /// Distinguish returned answers from a provider detaching or the session closing.
-pub(crate) enum QuestionWaitEnd {
+pub(super) enum QuestionWaitEnd {
     Returned(Vec<QuestionRecord>),
     Abandoned,
     SessionClosed,
@@ -125,7 +455,7 @@ pub(crate) enum QuestionWaitEnd {
 
 /// Release the registration after a failed retirement commit during shutdown.
 #[derive(Clone, Copy)]
-pub(crate) enum QuestionWaitPolicy {
+pub(super) enum QuestionWaitPolicy {
     Live,
     Closing,
 }
@@ -187,7 +517,7 @@ impl SessionQuestions {
         self: &Arc<Self>,
         operation_id: &str,
         exchange_id: &str,
-        task: Option<&crate::session::tasks::Task>,
+        task: Option<&crate::task::Task>,
         drafts: Vec<QuestionDraft>,
         permit: Option<&crate::session::tasks::TaskCallbackPermit>,
         call: Option<&crate::session::QuestionToolCall>,
@@ -239,7 +569,7 @@ impl SessionQuestions {
     ///
     /// A closing session cannot wait for storage to recover. A failed commit releases
     /// the registration and leaves the answers in the question discussion.
-    pub(crate) fn retire_wait(
+    pub(super) fn retire_wait(
         &self,
         ids: &[QuestionId],
         end: &QuestionWaitEnd,

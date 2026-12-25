@@ -81,7 +81,7 @@ impl ProviderPermissionContext {
     /// Bind host-tool identities from the catalog advertised for this invocation.
     pub(crate) fn with_host_tools(
         mut self,
-        definitions: &[forge_provider_api::control::ControlToolDefinition],
+        definitions: &[forge_provider_api::host_tools::ToolDefinition],
     ) -> Self {
         self.host_tools = definitions
             .iter()
@@ -90,7 +90,7 @@ impl ProviderPermissionContext {
         self
     }
 
-    /// Attach the root foreground's permission settlement tracker before callbacks bind.
+    /// Attach the root request's permission settlement tracker before callbacks bind.
     pub(crate) fn track_tool_work(
         mut self,
         tool_admission: Option<Arc<crate::session::provider::tool_admission::ToolAdmission>>,
@@ -123,12 +123,11 @@ impl ProviderPermissionContext {
         })
     }
 
-    /// Bind callbacks to the current invocation while retaining its native session directory.
+    /// Bind callbacks to the current invocation and its approval mode.
     pub(crate) fn configure(
         &self,
         thread: crate::session::provider::ThreadIdentity,
         approval_mode: ApprovalMode,
-        _workspace: String,
         event_sink: Option<HarnessEventSink>,
     ) -> Result<()> {
         crate::error::ensure!(
@@ -163,18 +162,16 @@ impl ProviderPermissionContext {
     /// Capture the checkpoint and task permit before provider callbacks can run.
     pub(crate) fn bind_context(
         &self,
-        context: Option<&crate::session::tools::ControlTurnContext>,
+        context: &crate::session::tools::ToolContext,
     ) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("provider permission context lock poisoned")
         })?;
-        state.checkpoint = context.and_then(|context| context.checkpoint.clone());
-        state.lsp_mutations = context.is_some_and(|context| {
-            crate::session::tools::lsp::allowed_mode(context.mode)
-                && !context.question_discussion
-                && context.lsp.as_ref().is_some_and(|scope| scope.available())
-        });
-        state.callback_permit = context.and_then(|context| context.callback_permit());
+        state.checkpoint = context.checkpoint.clone();
+        state.lsp_mutations = crate::session::tools::lsp::allowed_mode(context.mode)
+            && !context.question_discussion
+            && context.lsp.as_ref().is_some_and(|scope| scope.available());
+        state.callback_permit = context.callback_permit();
         Ok(())
     }
 }
@@ -998,7 +995,7 @@ mod tests {
         }
         let thread = crate::session::provider::ThreadIdentity::root("session");
         let scope = forge_provider_api::InvocationScope::new(thread.clone(), "terminal-turn");
-        let mut tools = crate::session::tools::ControlTurnContext::inactive(
+        let mut tools = crate::session::tools::ToolContext::inactive(
             crate::session::provider::PromptMode::Chat,
         );
         tools.bind_test_tasks(tasks);
@@ -1022,19 +1019,18 @@ mod tests {
             provider_session_id: None,
             submission: None,
             pending_inputs: Default::default(),
-            pending_message_ids: Vec::new(),
-            control_context: None,
+            pending_message_ids: Default::default(),
+            check_shell: Default::default(),
         };
-        let _directories = approvals.directories(None, &provider_request, &scope)?;
+        let _directories = approvals.directories(None, &provider_request, &scope, None)?;
         let context = ProviderPermissionContext::new(approvals.clone());
         let (events, _receiver) = crate::session::provider::events::channel(scope.clone());
         context.configure(
             thread.clone(),
             ApprovalMode::Allow,
-            root.path().display().to_string(),
             Some(events.clone()),
         )?;
-        context.bind_context(Some(&tools))?;
+        context.bind_context(&tools)?;
         let request = |write| PermissionRequest {
             id: "file-request".into(),
             provider: forge_provider_fixtures::catalog()
@@ -1058,10 +1054,9 @@ mod tests {
             context.configure(
                 thread,
                 ApprovalMode::Ask,
-                root.path().display().to_string(),
                 Some(events),
             )?;
-            context.bind_context(Some(&tools))?;
+            context.bind_context(&tools)?;
             let pending = context.authorize(
                 &scope,
                 PermissionRequest {
@@ -1095,7 +1090,7 @@ mod tests {
             let answers = approval
                 .item_list
                 .iter()
-                .map(|item| crate::session::provider::approval::ApprovalAnswer {
+                .map(|item| crate::protocol::approval::ApprovalAnswer {
                     item_id: item.id.clone(),
                     choice_id: item
                         .choice_list

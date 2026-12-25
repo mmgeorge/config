@@ -39,7 +39,7 @@ impl ClaudeProvider {
                         cleanup_binding,
                         ProviderOperation::TurnSteer,
                         interruption,
-                        ProviderPhase::Observation,
+                        ProviderPhase::ReadingResult,
                     )
                 },
             )
@@ -96,8 +96,8 @@ impl ClaudeProvider {
         }
         bound.sink.check()?;
         let uuid = uuid::Uuid::new_v4().to_string();
-        let mut observer = match bound.events.track_command(&uuid, true).await {
-            Ok(observer) => observer,
+        let mut command_state = match bound.events.track_command(&uuid, true).await {
+            Ok(state) => state,
             Err(_) => {
                 // The turn already ended; Harness delivers the input as a new turn instead.
                 let cause = ProviderError::InputNotConsumed(Some(Box::new(
@@ -105,7 +105,7 @@ impl ClaudeProvider {
                         ProviderOperation::TurnSteer,
                         ProviderErrorKind::Rejected,
                     )
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged)
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged)
                     .into(),
                 )));
                 if let Some(receipt) = &receipt
@@ -149,7 +149,7 @@ impl ClaudeProvider {
                 send: request.send.as_ref(),
                 cancellation: &cancellation,
             },
-            &mut observer,
+            &mut command_state,
         )
         .await;
         if let Err(error) = acknowledged {

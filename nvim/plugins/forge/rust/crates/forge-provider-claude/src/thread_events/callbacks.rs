@@ -11,7 +11,7 @@ use crate::transport::wire::control::{
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionSubject};
 use forge_provider_api::{
     ItemEvent, ProviderError, ProviderErrorKind, ProviderNoticeSeverity, ToolItemEvent,
-    TurnAddress, control,
+    TurnAddress, host_tools,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use std::sync::Arc;
@@ -276,7 +276,7 @@ async fn tool_execution_started(
     Ok(())
 }
 
-/// Answer one MCP message for the Harness control tool server.
+/// Answer one MCP message for the Harness host tool server.
 async fn host_tool(events: &ThreadEvents, message: crate::tools::Request) -> crate::tools::Envelope {
     let tools = events.host_tools.lock_unpoisoned().clone();
     match crate::tools::handle(message, &tools) {
@@ -290,7 +290,7 @@ async fn host_tool(events: &ThreadEvents, message: crate::tools::Request) -> cra
 
 async fn call_host_tool(
     events: &ThreadEvents,
-    tools: &[control::ControlToolDefinition],
+    tools: &[host_tools::ToolDefinition],
     call: crate::tools::Call,
 ) -> Result<String, String> {
     let name = call.name();
@@ -336,7 +336,7 @@ async fn call_host_tool(
 ///
 /// A refused or failed call answers with its reason as text; reporting it as a success made the
 /// CLI, and the timeline after it, count the call as successful.
-fn host_tool_result(outcome: Result<control::ToolReply, ProviderError>) -> Result<String, String> {
+fn host_tool_result(outcome: Result<host_tools::ToolReply, ProviderError>) -> Result<String, String> {
     match outcome {
         Ok(reply) if reply.is_failure() => Err(reply.text),
         Ok(reply) => Ok(reply.text),
@@ -352,7 +352,7 @@ mod tests {
     /// CLI records a failed call; an answered call stays a success.
     #[test]
     fn refused_and_failed_calls_are_native_failures_with_their_reason() {
-        use forge_provider_api::control::ToolReply;
+        use forge_provider_api::host_tools::ToolReply;
         assert_eq!(
             host_tool_result(Ok(ToolReply::failed(
                 "plan_complete failed with 1 error: task changed"

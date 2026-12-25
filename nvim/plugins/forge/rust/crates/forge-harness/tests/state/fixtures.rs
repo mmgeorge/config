@@ -1,6 +1,6 @@
 use forge_harness::error::Result;
 use forge_harness::session::SessionInfo;
-use forge_harness::session::planning::PlanRecord;
+use forge_harness::plan::PlanRecord;
 
 /// Build a session record for history fixtures.
 pub(super) fn session(id: &str, workspace: &str) -> Result<SessionInfo> {
@@ -46,7 +46,7 @@ pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
         session_id: session_id.into(),
         title: "Structured plan".into(),
         request: "Implement the plan".into(),
-        state: forge_harness::session::planning::PlanState::Generating,
+        state: forge_harness::plan::PlanState::Generating,
         working_path: "working.json".into(),
         document_version: 1,
         model_revision: 0,
@@ -71,12 +71,12 @@ pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
 pub(super) fn implementation(
     session_id: &str,
     plan_id: &str,
-) -> Result<forge_harness::session::planning::PlanExecutionRecord> {
-    Ok(forge_harness::session::planning::PlanExecutionRecord {
+) -> Result<forge_harness::plan::PlanExecutionRecord> {
+    Ok(forge_harness::plan::PlanExecutionRecord {
         id: "execution".into(),
         session_id: session_id.into(),
         plan_id: plan_id.into(),
-        state: forge_harness::session::planning::PlanExecutionState::Active,
+        state: forge_harness::plan::PlanExecutionState::Active,
         original_revision: 1,
         revision: 1,
         generation: 0,

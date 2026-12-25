@@ -12,33 +12,33 @@ pub(super) fn apply_configuration(
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
     let outcome = commit_configuration(command, services, live)?;
     let snapshot = services
-        .observer
+        .view
         .snapshot()
         .map_err(ConfigurationCommitError::Snapshot)?;
     services
-        .publications
-        .publish_batch(vec![
+        .editor
+        .send_batch(vec![
             forge_protocol::message::SessionEvent::new(
-                services.observer.session_id().into(),
+                services.view.session_id().into(),
                 forge_protocol::contract::SessionEventName::SessionConfigured,
-                crate::session::notification::Notification::Configuration {
+                crate::session::event::EventDetails::Configuration {
                     snapshot: &snapshot,
                     operation_id: command.request.id.as_str(),
                 },
             )
-            .expect("session notification is serializable"),
+            .expect("session event is serializable"),
         ])
-        .map_err(ConfigurationCommitError::Publication)?;
+        .map_err(ConfigurationCommitError::SendUpdates)?;
     Ok(outcome)
 }
 
-/// Apply the local policy before publishing its complete committed view.
+/// Apply the local policy before sending the updated view.
 fn commit_configuration(
     command: &QueuedCommand,
     services: &SessionServices,
     live: &mut crate::session::Session,
 ) -> Result<ConfigurationOutcome, ConfigurationCommitError> {
-    let observer = &services.observer;
+    let view = &services.view;
     let change = match &command.request.command {
         Command::ConfigureSession(change) => change,
         Command::Task(_)
@@ -61,7 +61,7 @@ fn commit_configuration(
             })
         }
         ConfigurationChange::Permission(PermissionChange::ToggleTuiTest) => {
-            let enabled = observer
+            let enabled = view
                 .toggle_tui_test()
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::TuiTest { enabled })
@@ -82,14 +82,14 @@ fn commit_configuration(
                         ConfigurationError::CheckTaskChanged,
                     ));
                 }
-                let session = crate::history::ReadStore::current(&observer.data_root)
+                let session = crate::history::ReadStore::current(&view.data_root)
                     .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                    .load_session(observer.session_id())
+                    .load_session(view.session_id())
                     .map_err(ConfigurationCommitError::Session)?
                     .ok_or(ConfigurationCommitError::MissingSession)?;
                 let configuration = crate::session::checks::load_effective(
                     std::path::Path::new(&session.workspace),
-                    &observer.data_root,
+                    &view.data_root,
                 )
                 .map_err(ConfigurationCommitError::CheckPolicy)?;
                 if configuration.digest != selection.configuration() {
@@ -97,7 +97,7 @@ fn commit_configuration(
                         ConfigurationError::CheckDefinitionsChanged,
                     ));
                 }
-                if observer.check_runner
+                if view.check_runner
                     .active()
                     .map_err(ConfigurationCommitError::CheckPolicy)?
                     .is_some()
@@ -130,7 +130,7 @@ fn commit_configuration(
                         }
                     }
                 }
-                observer.check_runner
+                view.check_runner
                     .set_overrides(selection.scope().task_id(), values.clone())
                     .map_err(ConfigurationCommitError::CheckPolicy)?;
                 return Ok(ConfigurationOutcome::CheckOverrides {
@@ -139,12 +139,12 @@ fn commit_configuration(
                     configuration: Box::new(configuration),
                 });
             }
-            let session = crate::history::ReadStore::current(&observer.data_root)
+            let session = crate::history::ReadStore::current(&view.data_root)
                 .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                .load_session(observer.session_id())
+                .load_session(view.session_id())
                 .map_err(ConfigurationCommitError::Session)?
                 .ok_or(ConfigurationCommitError::MissingSession)?;
-            let mut settings = crate::settings::SettingsStore::open(&observer.data_root)
+            let mut settings = crate::settings::SettingsStore::open(&view.data_root)
                 .map_err(ConfigurationCommitError::Settings)?;
             settings
                 .patch(
@@ -176,9 +176,9 @@ fn commit_configuration(
 /// Preserve legacy storage causes while giving the owner finite commit-failure categories.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ConfigurationCommitError {
-    /// Committed policy could not be published to session observers.
-    #[error("configuration publication failed: {0}")]
-    Publication(#[source] super::publication::PublicationError),
+    /// The committed policy could not be sent to the editor.
+    #[error("could not send configuration update: {0}")]
+    SendUpdates(#[source] super::editor::EditorError),
     /// The committed policy snapshot could not be read.
     #[error("configuration snapshot failed: {0}")]
     Snapshot(#[source] crate::error::HarnessError),

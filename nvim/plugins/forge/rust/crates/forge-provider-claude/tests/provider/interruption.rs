@@ -507,17 +507,17 @@ async fn interrupting_a_prompt_held_before_dispatch_reports_it_collected() {
     for (turn, retired) in [("turn-1", false), ("turn-2", true)] {
         let held_receipt = receipt(turn);
         held_receipt.state.lock().unwrap().retired = retired;
-        let control = Arc::new(HeldTurnControl::default());
+        let guard = Arc::new(HeldTurnGuard::default());
         let mut request = prompt_request(
             &binding,
             turn,
             held_receipt,
             forge_provider_api::permissions::PermissionResponse::Allow,
         );
-        request.turn_control = control.clone();
+        request.turn_guard = guard.clone();
         let scope = request.scope.clone();
         let start = pending_start(&provider, &binding, operation_context(), request);
-        control.entered.notified().await;
+        guard.entered.notified().await;
 
         interrupt(&provider, &binding, scope).await;
         assert!(

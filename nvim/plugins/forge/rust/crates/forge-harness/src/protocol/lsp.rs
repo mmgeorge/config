@@ -1,5 +1,4 @@
 //! Correlate editor callbacks with an outstanding LSP request.
-pub use crate::session::tools::lsp::Reply;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,6 +70,118 @@ pub struct Declaration {
     pub range_start_column: usize,
     pub range_end_line: usize,
     pub range_end_column: usize,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceLine {
+    pub line: u32,
+    pub text: String,
+    #[serde(default)]
+    pub hit: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Row {
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub text: String,
+    pub modified: Option<bool>,
+    #[serde(default)]
+    pub indent: usize,
+    #[serde(default)]
+    pub excerpt: Vec<SourceLine>,
+    pub excerpt_path: Option<String>,
+    pub offset: Option<u32>,
+    pub section: Option<String>,
+}
+
+/// Classify the selected server's diagnostic or symbol coverage.
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CoverageState {
+    /// The native workspace request completed.
+    Complete,
+    /// Existing reports do not establish complete workspace coverage.
+    Partial,
+    /// The selected acquisition failed.
+    Failed,
+    /// The server cannot supply the requested acquisition.
+    Unsupported,
+}
+
+impl CoverageState {
+    /// Get the coverage label for tool output.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Coverage {
+    pub name: String,
+    pub root: String,
+    pub state: CoverageState,
+    pub message: Option<String>,
+}
+
+/// Carry the editor result and coverage for an authorized LSP query.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub(crate) rows: Vec<Row>,
+    #[serde(rename = "source")]
+    _source: String,
+    pub(crate) next_offset: Option<u32>,
+    pub(crate) next_line: Option<u32>,
+    pub(crate) warnings: Option<Vec<String>>,
+    pub(crate) hover: Option<String>,
+    pub(crate) freshness: Option<String>,
+    pub(crate) message: Option<String>,
+    #[serde(default)]
+    pub(crate) coverage: Vec<Coverage>,
+    #[serde(default)]
+    pub(crate) omitted_visibility: Vec<Row>,
+    #[serde(default)]
+    pub(crate) omitted_visibility_count: usize,
+}
+
+impl Reply {
+    /// Report one unmodified line from an open editor buffer.
+    pub fn buffer_line(path: String, line: u32, column: u32, text: impl Into<String>) -> Self {
+        Self {
+            rows: vec![Row {
+                path,
+                line,
+                column,
+                text: text.into(),
+                modified: Some(false),
+                indent: 0,
+                excerpt: Vec::new(),
+                excerpt_path: None,
+                offset: None,
+                section: None,
+            }],
+            _source: "buffer".into(),
+            next_offset: None,
+            next_line: None,
+            warnings: None,
+            hover: None,
+            freshness: None,
+            message: None,
+            coverage: Vec::new(),
+            omitted_visibility: Vec::new(),
+            omitted_visibility_count: 0,
+        }
+    }
 }
 
 /// Deliver a query result, a mutation result or a native failure.

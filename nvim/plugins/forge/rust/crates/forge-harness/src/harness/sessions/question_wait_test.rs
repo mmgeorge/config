@@ -29,10 +29,10 @@ async fn answer(
 
 /// Wait for the reply recovered after the session releases an abandoned wait.
 async fn await_outbox(handle: &SessionHandle, message: &str) -> Result<()> {
-    let mut changed = handle.services.observer.questions.changed.subscribe();
+    let mut changed = handle.services.view.questions.changed.subscribe();
     loop {
         if handle
-            .services.observer.questions
+            .services.view.questions
             .pending_replies()?
             .iter()
             .any(|reply| reply.id == message)
@@ -43,7 +43,7 @@ async fn await_outbox(handle: &SessionHandle, message: &str) -> Result<()> {
     }
 }
 
-/// Recover a suppressed answer once when its observer disappears after reconciliation.
+/// Recover a suppressed answer once when its answer waiter disappears after reconciliation.
 #[tokio::test]
 async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result<()> {
     let (_root, handle, exchange) = fixture().await?;
@@ -58,14 +58,14 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
         .await?;
     let question = wait.question_ids()[0].clone();
     answer(&handle, &question, "answer-before-abandonment").await?;
-    handle.sender.reconcile_questions(None).await?;
-    assert!(handle.services.observer.questions.pending_replies()?.is_empty());
-    assert!(handle.services.observer.input.snapshot()?.messages.is_empty());
+    handle.sender.reconcile_questions().await?;
+    assert!(handle.services.view.questions.pending_replies()?.is_empty());
+    assert!(handle.services.view.input.snapshot()?.messages.is_empty());
     drop(wait);
     await_outbox(&handle, "answer-before-abandonment").await?;
-    handle.sender.reconcile_questions(None).await?;
-    assert_eq!(handle.services.observer.questions.pending_replies()?.len(), 1);
-    assert!(handle.services.observer.input.snapshot()?.messages.is_empty());
+    handle.sender.reconcile_questions().await?;
+    assert_eq!(handle.services.view.questions.pending_replies()?.len(), 1);
+    assert!(handle.services.view.input.snapshot()?.messages.is_empty());
     handle.finish_session_task().await?;
     Ok(())
 }

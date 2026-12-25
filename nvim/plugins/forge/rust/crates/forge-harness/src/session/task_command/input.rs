@@ -4,9 +4,10 @@ use crate::session::{
     SessionServices,
     command::{TaskCommandCheckpoint, TaskSynchronizationError},
     input::{InputDraft, InputIntent, InputKind, InputMessage},
-    question_input, task_input,
-    tasks::{Task, TaskInputId, TaskKind, WorkflowSnapshot},
+    question_input,
+    task_input,
 };
+use crate::task::{Task, TaskInputId, TaskKind, WorkflowSnapshot};
 
 /// Find the unchanged pending input recorded in the task command's checkpoint.
 pub(super) fn claim(
@@ -19,7 +20,7 @@ pub(super) fn claim(
         .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
     let input = match checkpoint {
         TaskCommandCheckpoint::InputPending { task, input } => {
-            task.validate(current.as_ref())
+            crate::task_selection::validate(task, current.as_ref())
                 .map_err(|_| TaskSynchronizationError::TargetChanged)?;
             if !current.as_ref().is_some_and(|task| has_pending_input(task, input)) {
                 return Err(TaskSynchronizationError::TargetChanged);
@@ -27,23 +28,18 @@ pub(super) fn claim(
             input.as_str()
         }
         TaskCommandCheckpoint::WorkflowInputPending { task, input } => {
-            match task {
-                Some(task) => task
-                    .validate(current.as_ref())
-                    .map_err(|_| TaskSynchronizationError::TargetChanged)?,
-                None if current.is_some() => return Err(TaskSynchronizationError::TargetChanged),
-                None => {}
-            }
+            crate::task_selection::validate_prior(task.as_ref(), current.as_ref())
+                .map_err(|_| TaskSynchronizationError::TargetChanged)?;
             input.as_str()
         }
-        TaskCommandCheckpoint::Control { .. } => unreachable!("finite control never prepares input"),
+        TaskCommandCheckpoint::Finished { .. } => unreachable!("the task command finished without an input"),
     };
     let pending = if current.is_none() {
-        question_input::pending_explicit_continuation(services)
+        question_input::reserved_question_input(services)
             .map_err(|_| TaskSynchronizationError::StateUnavailable)?
     } else {
         let snapshot = services
-            .observer.input
+            .view.input
             .snapshot()
             .map_err(|_| TaskSynchronizationError::StateUnavailable)?;
         task_input::pending(services, current.as_ref(), &snapshot)
@@ -54,17 +50,13 @@ pub(super) fn claim(
         .ok_or(TaskSynchronizationError::InputUnavailable)
 }
 
-/// Build the notice steered into the turn that a new task will follow.
-///
-/// Only a goal that replaces chat or another goal is announced this way: it runs under the same
-/// prompt mode, approval mode, and tools as the turn it interrupts. A plan or an implementation
-/// needs a different turn envelope, so its entry waits for the next turn without a notice the
-/// running turn could not act on.
-pub(super) fn goal_notice(task: &Task, replaced: Option<TaskKind>) -> Option<InputMessage> {
+/// Ask a running chat or goal to wrap up before the next goal starts.
+/// Plan and implementation turns use different tools and wait for their own prompt.
+pub(super) fn goal_change(task: &Task, previous: Option<TaskKind>) -> Option<InputMessage> {
     let WorkflowSnapshot::Goal { goal } = &task.workflow else {
         return None;
     };
-    if !matches!(replaced, None | Some(TaskKind::Goal)) || task.pending_entry().is_none() {
+    if !matches!(previous, None | Some(TaskKind::Goal)) || task.pending_entry().is_none() {
         return None;
     }
     Some(InputMessage::queued(
@@ -77,7 +69,7 @@ pub(super) fn goal_notice(task: &Task, replaced: Option<TaskKind>) -> Option<Inp
              longer applies.",
                 goal.objective
             ),
-            kind: InputKind::TaskNotice {
+            kind: InputKind::GoalChanged {
                 revision: task.revision.clone(),
             },
             attachments: Vec::new(),
@@ -89,5 +81,5 @@ pub(super) fn goal_notice(task: &Task, replaced: Option<TaskKind>) -> Option<Inp
 
 fn has_pending_input(task: &Task, input: &TaskInputId) -> bool {
     task.pending_entry().is_some_and(|entry| &entry.id == input)
-        || task.pending_continuation().is_some_and(|(_, continuation)| &continuation.id == input)
+        || task.pending_follow_up().is_some_and(|(_, follow_up)| &follow_up.id == input)
 }

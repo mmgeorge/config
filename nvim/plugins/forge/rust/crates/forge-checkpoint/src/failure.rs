@@ -14,7 +14,7 @@ pub enum CheckpointCaptureError {
     },
     /// The owned checkpoint task panicked or ended unexpectedly while being collected.
     WorkerJoin { source: tokio::task::JoinError },
-    /// The bounded foreground wait elapsed; the session still retains the capture task.
+    /// The wait for checkpoint capture timed out; the session still retains the capture task.
     CollectionDeadline { source: tokio::time::error::Elapsed },
 }
 

@@ -1,28 +1,28 @@
 use super::{authorize, plan_version_message, require_editable_plan};
-use crate::session::planning::WorkspaceDesign;
-use crate::session::planning::resolution_deadline::{LIMIT, ResolutionDeadline};
-use crate::session::planning::{PlanState, render_plan, validate_workspace_references};
+use crate::plan::WorkspaceDesign;
+use crate::plan::resolution_deadline::{LIMIT, ResolutionDeadline};
+use crate::plan::{PlanState, render_plan, validate_workspace_references};
 use crate::session::provider::PlanSubmitRequest;
-use crate::session::tools::error::{self, ToolContext};
+use crate::session::tools::error::{self, ToolErrorContext};
 use crate::session::tools::invocation::decode_arguments;
-use crate::session::tools::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use crate::session::tools::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
 use forge_tools::plan::Submit;
 
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let submission = decode_arguments(&invocation)?;
     let deadline = ResolutionDeadline::new(LIMIT);
     submit(runtime, submission, deadline).await
 }
 
 async fn submit(
-    runtime: &mut ControlToolRuntime,
+    runtime: &mut ToolRuntime,
     submission: Submit,
     deadline: ResolutionDeadline,
-) -> ToolResult<ControlToolResult> {
+) -> ToolResult<ToolOutput> {
     require_editable_plan(&runtime.context)?;
     if let Some(authoring) = runtime.context.plan_authoring.clone() {
         let capture = authoring.clone();
@@ -37,7 +37,7 @@ async fn submit(
             .workspace_root
             .as_deref()
             .context("submission requires a workspace")?;
-        if let Some(execution) = &runtime.context.execution {
+        if let Some(plan_tools) = &runtime.context.plan_tools {
             let reason = submission
                 .reason
                 .as_deref()
@@ -63,13 +63,13 @@ async fn submit(
             }
             let scope = runtime
                 .context
-                .question_invocation
+                .invocation
                 .as_ref()
                 .context("amendment submission requires an authenticated invocation")?;
-            let response = execution
+            let response = plan_tools
                 .send(
                     scope,
-                    crate::session::plan_execution::ExecutionOperation::Submit {
+                    crate::session::plan_execution::PlanToolOperation::Submit {
                         baseline: Box::new(original),
                         document: Box::new(document),
                         reason: reason.to_owned(),
@@ -88,7 +88,7 @@ async fn submit(
             } else {
                 format!("Submitted revision {} for review. End this turn.", revision)
             };
-            return Ok(ControlToolResult::text(message));
+            return Ok(ToolOutput::text(message));
         }
         let validation = deadline
             .wait(
@@ -129,7 +129,7 @@ async fn submit(
         let request = submission_request(submission, original.version, Some(snapshot), deadline)?;
         runtime.context.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
-        return Ok(ControlToolResult::plan_submission(
+        return Ok(ToolOutput::plan_submission(
             format!(
                 "Submitted revision {} for review. End this turn.{}",
                 runtime
@@ -138,7 +138,7 @@ async fn submit(
                     .as_ref()
                     .and_then(|tasks| tasks.current().ok().flatten())
                     .and_then(|task| match &task.workflow {
-                        crate::session::tasks::WorkflowSnapshot::Plan { plan } =>
+                        crate::task::WorkflowSnapshot::Plan { plan } =>
                             Some(plan.artifact.model_revision + 1),
                         _ => None,
                     })
@@ -153,7 +153,7 @@ async fn submit(
         ));
     }
     crate::session::tools::error::ensure!(
-        runtime.context.execution.is_none(),
+        runtime.context.plan_tools.is_none(),
         "Implement has no authorized amendment directory"
     );
     let document = runtime
@@ -201,7 +201,7 @@ async fn submit(
                 warnings.join("\n")
             ));
         }
-        return Ok(ControlToolResult::plan_submission(message, request));
+        return Ok(ToolOutput::plan_submission(message, request));
     }
     document.validate_for_submission()?;
     let workspace_root = runtime
@@ -213,7 +213,7 @@ async fn submit(
     render_plan(document)?;
     let request = submission_request(submission, document.version, None, deadline)?;
     runtime.context.plan_state = Some(PlanState::AwaitingReview);
-    Ok(ControlToolResult::plan_submission(
+    Ok(ToolOutput::plan_submission(
         plan_version_message(&runtime.context, "Plan passed canonical submission validation"),
         request,
     ))
@@ -236,12 +236,12 @@ fn submission_request(
 
 /// Refresh stale baselines and return differences to the planner before publishing a revision.
 async fn refresh_baselines(
-    runtime: &ControlToolRuntime,
-    authoring: crate::session::planning::PlanAuthoringScope,
-    document: crate::session::planning::PlanDocument,
+    runtime: &ToolRuntime,
+    authoring: crate::plan::PlanAuthoringScope,
+    document: crate::plan::PlanDocument,
     paths: Vec<String>,
     deadline: ResolutionDeadline,
-) -> ToolResult<ControlToolResult> {
+) -> ToolResult<ToolOutput> {
     let targets = paths
         .iter()
         .map(|path| {
@@ -283,12 +283,12 @@ async fn refresh_baselines(
             changes.report
         )
     };
-    Ok(ControlToolResult::text(message))
+    Ok(ToolOutput::text(message))
 }
 
 /// Print one line per file and warning message, so a file with many unchecked dependency
 /// references reports a count instead of one identical line per reference.
-fn grouped_warnings(warnings: Vec<crate::session::planning::PlanViolation>) -> Vec<String> {
+fn grouped_warnings(warnings: Vec<crate::plan::PlanViolation>) -> Vec<String> {
     let mut offsets = std::collections::HashMap::new();
     let mut groups = Vec::<(String, String, String, usize)>::new();
     for warning in warnings {

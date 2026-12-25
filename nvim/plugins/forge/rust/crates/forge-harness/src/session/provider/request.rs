@@ -1,15 +1,34 @@
-use super::{PromptMode, ProviderInput, ServiceTier, SessionId, ThreadIdentity, ThreadIdentityError};
-use crate::error::Result;
-use crate::session::ApprovalMode;
-use serde::{Deserialize, Serialize};
+//! Describe the input and settings sent to the provider.
+
 use std::sync::Arc;
 
-pub(crate) const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../../prompts/system.md");
+use serde::{Deserialize, Serialize};
+
+use super::{ProviderInput, ServiceTier, SessionId, ThreadIdentity, ThreadIdentityError};
+use crate::error::Result;
+use crate::session::ApprovalMode;
+
+const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../../prompts/system.md");
+
+/// Select the instructions, tool permissions and workflow for one prompt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// Run a persistent tool-free generation request.
+    Background,
+    Chat,
+    Plan,
+    PlanDiscussion,
+    ExecutePlan,
+    #[serde(rename = "goal_continuation")]
+    Goal,
+    RequestChanges,
+}
 
 /// Prompt, provider settings, and input receipt for one turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProviderRequest {
-    /// Observe this live attempt's handoff; restoring saved requests starts a fresh tracker.
+    /// Send progress for this attempt. Restoring a saved request starts a fresh tracker.
     #[serde(skip, default)]
     pub send_tracker: super::SendTracker,
     pub harness_session_id: String,
@@ -19,7 +38,7 @@ pub struct ProviderRequest {
     pub model: String,
     pub effort: String,
     pub context_window: Option<String>,
-    /// Carries the session tier through explicit and continuation turns.
+    /// Service tier for initial and follow-up prompts.
     pub service_tier: ServiceTier,
     pub access: crate::session::AccessPolicy,
     pub approval_mode: ApprovalMode,
@@ -33,9 +52,9 @@ pub struct ProviderRequest {
     pub(crate) pending_inputs: Arc<[ProviderInput]>,
     /// Local pending row IDs presented in this invocation and retired on acceptance.
     #[serde(skip)]
-    pub(crate) pending_message_ids: Vec<String>,
+    pub(crate) pending_message_ids: Arc<[String]>,
     #[serde(skip, default)]
-    pub control_context: Option<crate::session::tools::ControlTurnContext>,
+    pub(crate) check_shell: crate::session::CheckShell,
 }
 
 impl ProviderRequest {
@@ -47,22 +66,6 @@ impl ProviderRequest {
             self.context_window.as_deref(),
             self.service_tier,
         )
-    }
-
-    /// Get the authoring scope that extends the root implementer's workspace access.
-    pub(crate) fn amendment(&self) -> Option<&crate::session::planning::PlanAuthoringScope> {
-        self.control_context
-            .as_ref()
-            .and_then(crate::session::tools::ControlTurnContext::amendment)
-    }
-
-    /// Apply the plan authoring scope to the provider's directory policy.
-    pub(crate) fn provider_access(&self) -> crate::session::AccessPolicy {
-        let mut access = self.access.clone();
-        if let Some(scope) = self.amendment() {
-            scope.include_amendment(&mut access);
-        }
-        access
     }
 
     /// Retain the original text and address for this send.
@@ -78,31 +81,34 @@ impl ProviderRequest {
         ThreadIdentity::try_root(self.harness_session_id.as_str())
     }
 
-    /// Get the session, owner and workspace that may send this input.
+    /// Get the session and workspace that may send this input.
     pub(super) fn submission_scope(&self) -> SubmissionScope {
         SubmissionScope {
             session_id: SessionId::from(self.harness_session_id.as_str()),
             workspace: self.workspace.clone(),
         }
     }
-}
 
-/// Normalize model choices at the provider boundary.
-pub(super) fn model_selection(
-    model: &str,
-    effort: &str,
-    context_window: Option<&str>,
-    service_tier: forge_provider_api::ServiceTier,
-) -> forge_provider_api::ModelSelection {
-    forge_provider_api::ModelSelection {
-        model: (model != "default").then(|| model.to_owned()),
-        reasoning: if effort == "default" {
-            forge_provider_api::ReasoningSelection::Default
-        } else {
-            forge_provider_api::ReasoningSelection::Level(effort.to_owned())
-        },
-        context_window: context_window.map(str::to_owned),
-        service_tier,
+    /// Build the instructions shared by all prompts when a thread opens or resumes.
+    /// Send settings that can change with each prompt instead.
+    pub(crate) fn open_instructions(
+        &self,
+        channel: forge_provider_api::forge::ContextChannel,
+    ) -> String {
+        if self.mode == PromptMode::Background {
+            return super::BACKGROUND_SYSTEM_MESSAGE.to_owned();
+        }
+        let interpreter = match self.check_shell {
+            crate::session::CheckShell::Nushell => "Nushell",
+            crate::session::CheckShell::System if cfg!(windows) => "PowerShell 7 (pwsh)",
+            crate::session::CheckShell::System => "the system login shell",
+        };
+        format!(
+            "{}\n\nSaved project checks run in {interpreter}, so setup commands must target that shell.\n\n{}\n\n{}",
+            HARNESS_SYSTEM_MESSAGE.trim_end(),
+            include_str!("../../prompts/lsp.md").trim_end(),
+            forge_provider_api::forge::overview(channel)
+        )
     }
 }
 
@@ -126,16 +132,34 @@ pub(crate) struct SubmissionScope {
     workspace: String,
 }
 
-
 /// Describes a provider fork after the target session identity is allocated.
 #[derive(Clone, Debug)]
 pub struct ProviderForkRequest {
     pub source: ProviderRequest,
-    /// Identify the owner that will open the copied conversation.
+    /// Thread that will open the fork.
     pub target: ThreadIdentity,
     /// Native checkpoint to copy through, or the source binding's latest history when absent.
     pub checkpoint_id: Option<String>,
     /// Distinguishes native attempts for one target. The bridge retains the first request and
     /// outcome under each operation identity, so a later attempt needs an identity of its own.
     pub attempt_id: String,
+}
+
+/// Normalize model choices at the provider boundary.
+pub(super) fn model_selection(
+    model: &str,
+    effort: &str,
+    context_window: Option<&str>,
+    service_tier: forge_provider_api::ServiceTier,
+) -> forge_provider_api::ModelSelection {
+    forge_provider_api::ModelSelection {
+        model: (model != "default").then(|| model.to_owned()),
+        reasoning: if effort == "default" {
+            forge_provider_api::ReasoningSelection::Default
+        } else {
+            forge_provider_api::ReasoningSelection::Level(effort.to_owned())
+        },
+        context_window: context_window.map(str::to_owned),
+        service_tier,
+    }
 }

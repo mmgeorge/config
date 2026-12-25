@@ -124,7 +124,7 @@ impl InspectableArguments {
     }
 
     /// Share the host call's immutable argument snapshot with its timeline item.
-    pub fn from_call(call: &crate::control::ToolCall) -> Self {
+    pub fn from_call(call: &crate::host_tools::ToolCall) -> Self {
         Self(Arc::clone(&call.arguments))
     }
 
@@ -189,7 +189,7 @@ pub enum ToolItemEvent {
     Input(ToolInputUpdate),
     /// Record positive evidence that execution began.
     ExecutionStarted,
-    /// Record positive evidence that work survives foreground completion.
+    /// Record positive evidence that work survives the end of the turn.
     Backgrounded,
     /// Append output or replace it with an authoritative snapshot.
     Output(TextUpdate),

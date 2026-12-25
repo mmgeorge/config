@@ -1,5 +1,5 @@
-use crate::{Catalog, ControlToolArgumentError, failure::schema_violation_list};
-use forge_provider_api::control::{ToolCall, ToolCallId};
+use crate::{Catalog, ToolArgumentError, failure::schema_violation_list};
+use forge_provider_api::host_tools::{ToolCall, ToolCallId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,21 +23,20 @@ pub enum LspDecodeError {
 /// Distinguish missing catalog entries from malformed input and typed decoding errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ArgumentError {
-    #[error("unknown Harness control tool: {0}")]
+    #[error("unknown Forge tool: {0}")]
     Unknown(String),
     #[error(transparent)]
-    Invalid(#[from] ControlToolArgumentError),
+    Invalid(#[from] ToolArgumentError),
     #[error("{0}")]
     Decode(String),
 }
 
-struct ControlToolValidator {
+struct ToolValidator {
     schema: schemars::Schema,
     validator: jsonschema::Validator,
 }
 
-static CONTROL_TOOL_VALIDATOR_MAP: OnceLock<HashMap<&'static str, ControlToolValidator>> =
-    OnceLock::new();
+static TOOL_VALIDATOR_MAP: OnceLock<HashMap<&'static str, ToolValidator>> = OnceLock::new();
 
 /// The untrusted portion of a tool call, shared by MCP, provider admission,
 /// and retry comparison. Only this boundary retains the original JSON instance
@@ -86,15 +85,15 @@ impl ToolRequest {
     pub fn validate(&self) -> Result<(), ArgumentError> {
         let name = self.name();
         let arguments = self.arguments.as_ref();
-        let validator_map = CONTROL_TOOL_VALIDATOR_MAP.get_or_init(|| {
+        let validator_map = TOOL_VALIDATOR_MAP.get_or_init(|| {
             Catalog
                 .definition_list()
                 .into_iter()
                 .map(|definition| {
                     let schema = definition.input_schema;
                     let validator = jsonschema::validator_for(schema.as_value())
-                        .expect("Harness control-tool schemas must compile");
-                    (definition.name, ControlToolValidator { schema, validator })
+                        .expect("Forge tool schemas must compile");
+                    (definition.name, ToolValidator { schema, validator })
                 })
                 .collect()
         });
@@ -115,7 +114,7 @@ impl ToolRequest {
         if violation_list.is_empty() {
             return Ok(());
         }
-        Err(ControlToolArgumentError {
+        Err(ToolArgumentError {
             violation: violation_list,
         }
         .into())

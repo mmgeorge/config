@@ -2,7 +2,7 @@
 
 use super::CodexProvider;
 use super::background::{
-    invalidate_background_observer, start_background_reader, stop_background_reader,
+    invalidate_after_reader_failure, start_background_reader, stop_background_reader,
 };
 use super::callback::handle_native_request;
 use super::configure::{resolve_model, validate_model_selection};
@@ -99,7 +99,7 @@ impl CodexProvider {
         tokio::select! {
             biased;
             () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart).expect_err("input admission cancellation is sticky")),
-            result = request.turn_control.before_send(&request.scope) => result?,
+            result = request.turn_guard.before_send(&request.scope) => result?,
         }
         session
             .normalization
@@ -169,17 +169,17 @@ impl CodexProvider {
             .collect::<Vec<_>>();
         let thread_id = session.history_id();
         let rpc = session.rpc.lock().await;
-        let mut turn_context = session.turn_context.lock().await;
+        let mut developer_messages = session.developer_messages.lock().await;
         let injected = unless_cancelled(
             pending,
-            turn_context.inject(&rpc, &thread_id, &developer, || {
+            developer_messages.inject(&rpc, &thread_id, &developer, || {
                 // An injection persists native history, so the thread can no longer be
                 // replaced as unused even if the turn never starts.
                 session.history.lock_unpoisoned().establish();
             }),
         )
         .await?;
-        drop(turn_context);
+        drop(developer_messages);
         drop(rpc);
         if !injected {
             // Without developer injection, the instruction block starts the user input instead.
@@ -379,7 +379,7 @@ impl CodexProvider {
         })
     }
 
-    /// Complete pending-admission bookkeeping even if every observer has stopped awaiting input acceptance.
+    /// Complete pending-admission bookkeeping even if the caller stopped waiting for input acceptance.
     pub(super) async fn submit_input(
         &self,
         binding: &BindingId,
@@ -416,7 +416,7 @@ impl CodexProvider {
                             .entry(scope.clone())
                             .or_insert_with(|| Err(error.clone()));
                     } else if !session.is_fenced() {
-                        // No native invocation was installed. Restore observation of prior
+                        // No native invocation was installed. Restore the event reader for prior
                         // background work before publishing no-future-registration to cancel.
                         let restored = match start_background_reader(&session).await {
                             Ok(Some(start)) => start.send(()).map_err(|_| {
@@ -429,7 +429,7 @@ impl CodexProvider {
                             Err(error) => Err(error),
                         };
                         if let Err(restore_error) = restored {
-                            let restore_error = invalidate_background_observer(
+                            let restore_error = invalidate_after_reader_failure(
                                 &session,
                                 restore_error,
                                 forge_provider_api::ExecutionError::ResultUnconfirmed,
@@ -444,7 +444,7 @@ impl CodexProvider {
                 }
             }
         }
-        // Native observation can notice interruption and finish before the retained
+        // The native event reader can finish on interruption before the retained
         // supervisor selects its interruption hook. This worker still owns collection
         // of a dispatched attempt whose native turn identity never became available.
         let interrupted = crate::operation::current().is_some_and(|native| {

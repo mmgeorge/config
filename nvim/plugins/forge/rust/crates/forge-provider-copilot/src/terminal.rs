@@ -15,7 +15,7 @@ pub(super) struct TerminalPublisher {
     owner: forge_provider_api::ThreadId,
     sink: forge_provider_api::ProviderEventSink,
     state: std::sync::Mutex<PublishedInventories>,
-    publication: tokio::sync::Mutex<()>,
+    subscription: tokio::sync::Mutex<()>,
 }
 
 impl TerminalPublisher {
@@ -28,7 +28,7 @@ impl TerminalPublisher {
             owner,
             sink,
             state: std::sync::Mutex::new(PublishedInventories::default()),
-            publication: tokio::sync::Mutex::new(()),
+            subscription: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -38,7 +38,7 @@ impl TerminalPublisher {
         let mut state = self
             .state
             .lock()
-            .expect("terminal publication state is not poisoned");
+            .expect("terminal subscription state is not poisoned");
         let slot = match source {
             TerminalSource::Main => &mut state.main,
             TerminalSource::Helper => &mut state.helper,
@@ -86,7 +86,7 @@ impl TerminalPublisher {
     pub(super) fn snapshot(&self) -> forge_provider_api::terminal::TerminalInventory {
         self.state
             .lock()
-            .expect("terminal publication state is not poisoned")
+            .expect("terminal subscription state is not poisoned")
             .snapshot()
     }
 }
@@ -110,17 +110,17 @@ impl TerminalSourceHandle {
         if *lease.borrow_and_update() != self.generation {
             return Ok(());
         }
-        let _publication = tokio::select! {
+        let _send = tokio::select! {
             biased;
             _ = lease.changed() => return Ok(()),
-            publication = self.publisher.publication.lock() => publication,
+            subscription = self.publisher.subscription.lock() => subscription,
         };
         let merged = {
             let mut state = self
                 .publisher
                 .state
                 .lock()
-                .expect("terminal publication state is not poisoned");
+                .expect("terminal subscription state is not poisoned");
             let slot = match self.source {
                 TerminalSource::Main => &mut state.main,
                 TerminalSource::Helper => &mut state.helper,
@@ -222,16 +222,16 @@ impl TerminalRegistry {
     }
 }
 
-/// Publish inventory through the binding's normalized stream and opaque handle registry.
+/// Route terminal inventory through the binding's normalized stream and opaque handle registry.
 #[derive(Clone)]
-pub(super) struct TerminalPublication {
+pub(super) struct TerminalSubscription {
     pub(super) owner: forge_provider_api::ThreadId,
     pub(super) sink: forge_provider_api::ProviderEventSink,
     pub(super) registry: Arc<tokio::sync::Mutex<TerminalRegistry>>,
     pub(super) publisher: Option<Arc<TerminalPublisher>>,
 }
 
-/// Retains terminal observations after the prompt event subscription ends.
+/// Keep receiving terminal events after the prompt event subscription ends.
 pub struct CopilotTerminalMonitor {
     session: std::sync::Weak<copilot_sdk::session::Session>,
     snapshot: tokio::sync::watch::Receiver<
@@ -258,25 +258,25 @@ impl CopilotTerminalMonitor {
     /// Subscribe before the first query so terminal transitions cannot be lost at attachment.
     pub fn new(
         session: &std::sync::Arc<super::thread::CopilotThread>,
-        publication: TerminalPublication,
+        subscription: TerminalSubscription,
     ) -> Self {
         let event = stream::SessionEventStream::new(
             session,
             |event| event.event_type == "session.background_tasks_changed",
-            publication.owner.to_string(),
+            subscription.owner.to_string(),
         );
-        Self::from_stream(event, Arc::downgrade(&session.sdk_session), publication)
+        Self::from_stream(event, Arc::downgrade(&session.sdk_session), subscription)
     }
 
     /// Retain the reader inside the cooperative monitor until explicit collection joins both.
     fn from_stream(
         mut event: stream::SessionEventStream,
         session: std::sync::Weak<copilot_sdk::session::Session>,
-        publication: TerminalPublication,
+        subscription: TerminalSubscription,
     ) -> Self {
         let monitored_session = session.clone();
-        let publisher = publication.publisher.clone().unwrap_or_else(|| {
-            TerminalPublisher::new(publication.owner.clone(), publication.sink.clone())
+        let publisher = subscription.publisher.clone().unwrap_or_else(|| {
+            TerminalPublisher::new(subscription.owner.clone(), subscription.sink.clone())
         });
         let source = publisher.source(TerminalSource::Main);
         let (send, snapshot) = tokio::sync::watch::channel(None);
@@ -330,7 +330,7 @@ impl CopilotTerminalMonitor {
                     first = false;
                     let result = match result {
                         Ok(mut snapshot) => {
-                            match publication.registry.lock().await.issue(&mut snapshot) {
+                            match subscription.registry.lock().await.issue(&mut snapshot) {
                                 Ok(()) => Ok(snapshot),
                                 Err(error) => Err(error),
                             }
@@ -352,14 +352,14 @@ impl CopilotTerminalMonitor {
                             forge_provider_api::ProviderErrorKind::Runtime,
                         )
                         .at_phase(
-                            forge_provider_api::ProviderPhase::Observation,
+                            forge_provider_api::ProviderPhase::ReadingResult,
                             forge_provider_api::FailureDisposition::Unchanged,
                         );
-                        if publication
+                        if subscription
                             .sink
                             .activity_writer()
                             .send_wait(forge_provider_api::AdapterActivity::Thread {
-                                thread_id: publication.owner.clone(),
+                                thread_id: subscription.owner.clone(),
                                 event: forge_provider_api::ThreadEvent::TerminalsUpdated(Err(
                                     failure,
                                 )),
@@ -405,7 +405,7 @@ impl CopilotTerminalMonitor {
 
 impl CopilotTerminalMonitor {
     /// Check whether this monitor still observes the requested native session.
-    pub fn observes(&self, session: &Arc<super::thread::CopilotThread>) -> bool {
+    pub fn matches_thread(&self, session: &Arc<super::thread::CopilotThread>) -> bool {
         let session = &session.sdk_session;
         self.task.as_ref().is_some_and(|task| !task.is_finished())
             && self.session.ptr_eq(&Arc::downgrade(session))
@@ -423,7 +423,7 @@ impl CopilotTerminalMonitor {
         self.snapshot.borrow().clone()
     }
 
-    /// Cancel and collect the observation task before releasing the session.
+    /// Cancel and join the terminal monitor before releasing the session.
     pub async fn shutdown(&mut self) -> Result<(), forge_provider_api::ProviderError> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());

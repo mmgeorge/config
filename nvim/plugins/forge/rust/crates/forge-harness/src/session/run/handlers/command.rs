@@ -1,71 +1,17 @@
 //! Apply command wakes for the session loop.
 
+use super::super::editor_updates::{send_command_events, send_task_state, send_updates};
 use super::super::*;
+use crate::session::{command_records::CommandRecordError, input_command::InputCommandRun};
 
 impl SessionLoop {
-    /// Steer a task-change notice into the running root turn through the ordinary steering lane.
-    ///
-    /// Returns whether the steer was installed. A turn that cannot take one, because it is
-    /// finishing, the provider has no native steering, or the lane is full, gets no notice; the
-    /// new task's entry still runs as the next turn, so the change is never lost.
-    pub(in crate::session::run) async fn steer_task_notice(
-        &mut self,
-        env: &SessionContext,
-        start: crate::session::task_command::TaskSteerStart,
-        has_output: bool,
-    ) -> bool {
-        if !has_output {
-            return false;
-        }
-        if !matches!(self.provider_state, ProviderState::Ready)
-            || self.inputs.steering.len() >= crate::session::provider::SteeringLane::CAPACITY
-            || self.inputs.steering.contains_key(&start.message.id)
-            || !env
-                .services
-                .observer
-                .native_steer_supported()
-                .unwrap_or(false)
-        {
-            return false;
-        }
-        let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
-            return false;
-        };
-        let target = {
-            let live = env.live.lock().await;
-            let Some(parent) = live
-                .parent_input
-                .capture()
-                .filter(crate::session::provider::SteeringTarget::is_open)
-            else {
-                return false;
-            };
-            SteeringRoute::parent(
-                parent,
-                live.provider_threads(),
-                crate::session::provider::SessionId::from(env.session_id.as_str()),
-            )
-        };
-        self.inputs.steering.insert(
-            start.message.id.clone(),
-            InputSend::start_steering(
-                start.message,
-                start.control,
-                order,
-                target,
-                &env.services,
-            ),
-        );
-        true
-    }
-
     /// Apply one active-command fact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::session::run) async fn command_wake(
         &mut self,
         env: &SessionContext,
         step: u64,
-        foreground_status: &TurnStatus,
+        input_status: &TurnStatus,
         wake: CommandEvent,
     ) -> WakeEnd {
         let SessionContext {
@@ -74,7 +20,6 @@ impl SessionLoop {
             services,
             ..
         } = env;
-        let task_send = self.allowed_work(services).task_send;
         match wake {
             CommandEvent::Input(prepared) => {
                 let run = match self.command.as_mut() {
@@ -100,9 +45,7 @@ impl SessionLoop {
                 };
                 if self.queue.commands.storage_unavailable() {
                     let mut queued = queued;
-                    self.queue
-                        .commands
-                        .lose_observation(&mut queued, session_id, step);
+                    queued.fail_waiters(crate::session::command::ExecuteCommandError::OutcomeUncommitted);
                 } else {
                     let applied = crate::session::configuration::apply_configuration(
                         &queued,
@@ -157,7 +100,7 @@ impl SessionLoop {
                     let mut live = live.lock().await;
                     let progress = run.update(
                         event,
-                        foreground_status.clone(),
+                        input_status.clone(),
                         &mut live,
                         services,
                         !self.queue.commands.storage_unavailable(),
@@ -173,7 +116,7 @@ impl SessionLoop {
                     };
                     (progress, catalog)
                 };
-                collection_signals_move(self.foreground.as_mut(), || run.take_collection_signal());
+                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
                 if let Some(catalog) = catalog {
                     match catalog {
                         Ok(catalog) => {
@@ -181,13 +124,13 @@ impl SessionLoop {
                         }
                         Err(error) => {
                             tracing::error!(session_id, step, %error, "configuration catalog refresh failed");
-                            self.fail_session(services);
+                            self.fail_session(services, SESSION_FAILED);
                         }
                     }
                 }
                 match progress {
                     Ok(RollbackProgress::Waiting { events, input }) => {
-                        publish_control(events, input.as_deref(), &env.services, step, &id);
+                        send_command_events(events, input.as_deref(), &env.services, step, &id);
                         self.command = Some(ActiveCommand::Rollback(run));
                     }
                     Ok(RollbackProgress::Finished { outcome, events }) => {
@@ -196,7 +139,7 @@ impl SessionLoop {
                             Err(crate::session::rollback::RollbackError::RecoveryRequired)
                         ) {
                             self.begin_stop(services);
-                            publish_control(events, None, &env.services, step, &id);
+                            send_command_events(events, None, &env.services, step, &id);
                             let (queued, recovery) = run.into_recovery();
                             self.queue.commands.finish(
                                 queued,
@@ -209,12 +152,12 @@ impl SessionLoop {
                             self.tasks.rollbacks.spawn(async move { (id, recovery.collect().await) });
                             return WakeEnd::RestartStep;
                         }
-                        publish_control(events, None, &env.services, step, &id);
+                        send_command_events(events, None, &env.services, step, &id);
                         if matches!(
                             &outcome,
                             Ok(crate::session::rollback::RollbackOutcome::Restored)
                         ) {
-                            services.publications.expedite_document();
+                            services.editor.expedite_document();
                         }
                         self.queue.commands.finish(
                             run.command,
@@ -234,23 +177,16 @@ impl SessionLoop {
                 }
             }
             CommandEvent::Task(event) => {
+                let task_send = self.allowed_work(services).task_send;
                 let Some(ActiveCommand::Task(mut run)) = self.command.take() else {
                     unreachable!("task facts belong to the retained active task command")
                 };
                 let id = run.command.request.id.clone();
-                let source_plan = run.captured_plan();
-                let task = run.captured_task();
-                tracing::debug!(
-                    session_id,
-                    step,
-                    has_plan = source_plan.is_some(),
-                    has_task = task.is_some(),
-                    "updating task command"
-                );
+                tracing::debug!(session_id, step, "updating task command");
                 let progress = match self.inputs.submissions.record_acceptance(services) {
                     Ok(()) => run.update(
                         event,
-                        foreground_status.clone(),
+                        input_status.clone(),
                         &mut *live.lock().await,
                         services,
                         !self.queue.commands.storage_unavailable(),
@@ -280,39 +216,28 @@ impl SessionLoop {
                     tracing::error!(session_id, step, %error, "task acceptance rejection could not be recorded");
                     self.queue.commands.retention_failed(session_id, step);
                 }
-                collection_signals_move(self.foreground.as_mut(), || run.take_collection_signal());
+                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
                 match progress {
-                    Ok(TaskCommandProgress::SendInput(start)) => {
-                        let start = *start;
+                    Ok(TaskCommandProgress::SendInput { message, permits }) => {
                         services.cancellation.arm();
                         self.inputs.prompt = Some(InputSend::start(
-                            start.message,
-                            start.capabilities.provider,
-                            start.capabilities.control,
+                            *message,
+                            permits.provider,
+                            permits.command_permit,
                             None,
                             services,
                         ));
                         // Publish the new task revision before reporting its confirmed dispatch.
-                        publish_task_state(env, &id, step).await;
+                        send_task_state(&env.live, services, Some(&id), step).await;
                         self.command = Some(ActiveCommand::Task(run));
                     }
-                    Ok(TaskCommandProgress::SteerInput(start)) => {
-                        let input = start.message.id.clone();
-                        let steered = self
-                            .steer_task_notice(env, *start, self.command_messages.is_some())
-                            .await;
-                        tracing::debug!(
-                            session_id,
-                            step,
-                            ?input,
-                            steered,
-                            "task steering resolved"
-                        );
-                        publish_task_state(env, &id, step).await;
+                    Ok(TaskCommandProgress::GoalChanged { message, permit }) => {
+                        self.ask_provider_to_wrap_up(env, *message, permit).await;
+                        send_task_state(&env.live, services, Some(&id), step).await;
                         self.command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::Waiting { events, input }) => {
-                        publish_control(events, input.as_ref(), &env.services, step, &id);
+                        send_command_events(events, input.as_ref(), &env.services, step, &id);
                         self.command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::Finished { outcome, events }) => {
@@ -325,20 +250,19 @@ impl SessionLoop {
                                 )
                             )
                         {
-                            let suspension = services.observer.input.snapshot().and_then(|input| {
+                            let suspension = services.view.input.snapshot().and_then(|input| {
                                 if input.suspended {
                                     Ok(None)
                                 } else {
-                                    services.observer.input.suspend(true, Some(id.as_str())).map(Some)
+                                    services.view.input.suspend(true, Some(id.as_str())).map(Some)
                                 }
                             });
                             match suspension {
-                                Ok(Some(update)) => publish_input_update(
-                                    &update,
-                                    services,
-                                    session_id,
-                                    step,
-                                ),
+                                Ok(Some(update)) => {
+                                    if let Err(error) = services.editor.send_input_update(&update) {
+                                        tracing::warn!(session_id, step, %error, "could not send input queue change");
+                                    }
+                                }
                                 Ok(None) => {}
                                 Err(error) => {
                                     self.queue.commands.fail_unrecorded(
@@ -370,8 +294,8 @@ impl SessionLoop {
                                     );
                                     return WakeEnd::RestartStep;
                             }
-                        publish_task_state(env, &id, step).await;
-                        publish_control(events, None, &env.services, step, &id);
+                        send_task_state(&env.live, services, Some(&id), step).await;
+                        send_command_events(events, None, &env.services, step, &id);
                         self.queue.commands.finish(
                             run.command,
                             outcome.map(CommandOutcome::Task),
@@ -439,10 +363,10 @@ impl SessionLoop {
                         } else {
                             self.stopped_command_finish(env, step, queued, error);
                         }
-                        stop_collect_spawn(&mut self.tasks.stops, id, retained, services);
+                        self.tasks.collect_stop(id, retained, services);
                     }
                 }
-                services.observer.input.changed.notify_one();
+                services.view.input.changed.notify_one();
             }
             CommandEvent::NativeCommand(event) => {
                 let Some(ActiveCommand::NativeCommand(mut run)) = self.command.take() else {
@@ -467,7 +391,7 @@ impl SessionLoop {
                     if self.queue.commands.next_command().is_some_and(Command::is_prompt)
                         && let Some(input) = self.queue.commands.start(None, session_id, step)
                     {
-                        run.handoff_input = Some(InputCommandRun::start(input, services.observer.input.workspace()));
+                        run.handoff_input = Some(InputCommandRun::start(input, services.view.input.workspace()));
                         self.command = Some(ActiveCommand::NativeCommand(run));
                         return WakeEnd::RestartStep;
                     }
@@ -493,13 +417,14 @@ impl SessionLoop {
                 let progress = match self.inputs.submissions.record_acceptance(services) {
                     Ok(()) => {
                         let mut live = live.lock().await;
-                        let running = self.foreground.as_ref().and_then(|turn| {
-                            turn.transaction.running()?;
-                            Some((turn.id, turn.transaction.exchange()?))
+                        let exchange = live.exchange.as_ref().and_then(|active| active.shared()).cloned();
+                        let running = self.scheduled_input.as_ref().and_then(|input| {
+                            input.request.as_ref()?.running()?;
+                            Some((input.id, exchange.as_deref()?))
                         });
                         run.update(
                             event,
-                            foreground_status.clone(),
+                            input_status.clone(),
                             running,
                             &mut live,
                             services,
@@ -516,12 +441,11 @@ impl SessionLoop {
                         Err(OperationError::Domain(error.into()))
                     }
                 };
-                collection_signals_move(self.foreground.as_mut(), || run.take_collection_signal());
+                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
                 match progress {
                     Ok(NativeCommandProgress::Waiting { events, updates }) => {
-                        publish_control(events, None, &env.services, step, &id);
-                        publish_updates(
-                            &mut self.deferred_publications,
+                        send_command_events(events, None, &env.services, step, &id);
+                        send_updates(
                             &mut self.queue.commands,
                             updates,
                             &env.services,
@@ -531,29 +455,14 @@ impl SessionLoop {
                         self.command = Some(ActiveCommand::NativeCommand(run));
                     }
                     Ok(NativeCommandProgress::Replacement(replacement)) => {
-                        publish_control(replacement.events, None, &env.services, step, &id);
-                        let (reply, response) = oneshot::channel::<Result<ForegroundResult>>();
-                        let id = replacement.id;
-                        let publications = services.publications.clone();
-                        self.tasks.reply_jobs.spawn(async move {
-                            let outcome = async {
-                                if let Ok(Ok(result)) = response.await {
-                                    for event in result.event {
-                                        publications.publish(event)?;
-                                    }
-                                }
-                                Ok::<(), crate::session::publication::PublicationError>(())
-                            }
-                            .await;
-                            (id, outcome)
-                        });
-                        self.staged_turn = Some(QueuedTurn {
-                            id,
-                            transaction: replacement.transaction,
-                            reply: TurnReply::Caller(reply),
-                            updates: Some(replacement.updates),
-                            provider_permit: replacement.provider_permit,
-                        });
+                        send_command_events(replacement.events, None, &env.services, step, &id);
+                        self.queued_input = Some(ScheduledInput::new(
+                            replacement.id,
+                            replacement.request,
+                            None,
+                            replacement.updates,
+                            replacement.provider_permit,
+                        ));
                         self.command = Some(ActiveCommand::NativeCommand(run));
                     }
                     Ok(NativeCommandProgress::Finished(outcome)) => {
@@ -657,7 +566,7 @@ impl SessionLoop {
                                         step,
                                     );
                                 }
-                                OperationError::InputObservation(error) => {
+                                OperationError::InputSend(error) => {
                                     tracing::warn!(session_id, step, %error, "command input observation lost");
                                     self.queue.commands.finish(
                                         queued,
@@ -762,7 +671,7 @@ impl SessionLoop {
                                 ),
                             }
                             self.failed_restart = Some(failed_restart);
-                            stop_collect_spawn(&mut self.tasks.stops, command_id, retained, services);
+                            self.tasks.collect_stop(command_id, retained, services);
                         }
                     }
                 }
@@ -792,5 +701,26 @@ impl SessionLoop {
                 .commands
                 .fail_unrecorded(queued, CommandRecordError::ResultUnrecorded, session_id, step),
         }
+    }
+}
+
+/// Retry only if the provider left settings unchanged because a turn was active.
+fn configuration_waits_for_turn(error: &crate::session::provider::ProviderError) -> bool {
+    match error.outcome() {
+        crate::session::provider::ProviderError::Failure { failure, .. } => {
+            failure.operation() == forge_provider_api::ProviderOperation::ThreadConfigure
+                && failure.kind() == forge_provider_api::ProviderErrorKind::ExecutionActive
+                && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged
+        }
+        crate::session::provider::ProviderError::InputNotConsumed(Some(source)) => {
+            configuration_waits_for_turn(source)
+        }
+        crate::session::provider::ProviderError::Combined { primary, secondary } => {
+            configuration_waits_for_turn(primary)
+                && secondary
+                    .iter()
+                    .all(crate::session::ProviderSettingsUpdate::unchanged_failure)
+        }
+        _ => false,
     }
 }

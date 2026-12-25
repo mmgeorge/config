@@ -180,7 +180,6 @@ fn running_check(
         cancelled_run_id: None,
         state: CheckState::Running,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands: vec![crate::session::checks::CommandCheck {

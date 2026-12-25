@@ -125,8 +125,8 @@ impl SessionConfigurationPatch {
         }
         .try_into()
     }
-    /// Acquire provider control for patches that can change a running invocation or query its provider.
-    pub(crate) fn requires_provider_control(&self) -> bool {
+    /// Require the command lock for patches that can change a running invocation or query its provider.
+    pub(crate) fn requires_command_lock(&self) -> bool {
         let fields = &self.0;
         fields.sandbox_override.is_some()
             || fields.model.is_some()

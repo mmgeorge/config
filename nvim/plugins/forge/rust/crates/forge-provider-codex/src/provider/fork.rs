@@ -144,7 +144,7 @@ impl CodexProvider {
                 .await
                 .insert(operation, target.clone());
             // Fork creates a loaded writer in the source process. Complete its exact
-            // release even if the host observation expires before exposing durable history.
+            // release even if the host's wait expires before exposing durable history.
             crate::operation::cleanup(self.collect_fork_target(&target)).await?;
             Ok(forge_provider_api::ProviderForkResult::unprofiled(id))
         }

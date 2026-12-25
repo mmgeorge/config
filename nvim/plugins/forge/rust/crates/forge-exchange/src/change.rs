@@ -1,4 +1,4 @@
-//! Preserve reported edits for attribution and count workspace changes separately.
+//! Track edits from structured operations and changes from workspace checkpoints.
 pub mod replay;
 
 use crate::{Exchange, turn::ToolCall};

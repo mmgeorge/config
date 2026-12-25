@@ -13,7 +13,7 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use crate::session::command::{
-    Command, CommandId, CommandRequest, ExecuteCommandError, InputControl,
+    Command, CommandId, CommandRequest, ExecuteCommandError, ExpectedPauseRevision,
 };
 use crate::session::command_records::{CommandRecordError, CommandRecords};
 
@@ -55,6 +55,7 @@ pub(crate) struct SessionInputQueue {
     provisional: AtomicBool,
     /// Provider attempts that an explicit discard of uncertain input retires.
     submissions: Arc<crate::session::provider::submission::SubmissionStore>,
+    pub(crate) schedule: tokio::sync::watch::Sender<crate::session::InputSchedule>,
     pub changed: Arc<tokio::sync::Notify>,
 }
 
@@ -92,6 +93,7 @@ impl SessionInputQueue {
             pending: Arc::new(crate::history::pending_messages::PendingInputs::new(Arc::clone(&changed))),
             provisional: AtomicBool::new(false),
             submissions: Arc::clone(submissions),
+            schedule: tokio::sync::watch::Sender::new(Default::default()),
             changed,
         })
     }
@@ -195,7 +197,7 @@ impl SessionInputQueue {
                 if retracted || !restore {
                     mutation.set_suspended(true);
                 }
-                mutation.set_control(Some(operation_id.to_owned()));
+                mutation.record_pause_request(Some(operation_id.to_owned()));
                 mutation.advance(&mut update);
                 self.save_changes(mutation, None, None)?;
             }
@@ -267,11 +269,11 @@ impl SessionInputQueue {
     }
 
     /// Read the current resume revision without copying pending messages.
-    pub(crate) fn control_revision(&self) -> Result<u64> {
-        Ok(self.lock()?.snapshot.control_revision)
+    pub(crate) fn pause_revision(&self) -> Result<u64> {
+        Ok(self.lock()?.snapshot.pause_revision)
     }
 
-    /// Copy the admitted action once and resolve the command's queue controls.
+    /// Copy the admitted action once and resolve the expected pause revision.
     pub(crate) fn command_input(&self, request: &CommandRequest) -> Result<InputOperation> {
         Ok(self.lock()?.command_input(request))
     }
@@ -335,17 +337,17 @@ impl SessionInputQueue {
     pub(crate) fn resumed_recovery_hold(&self, hold: &str) -> Result<bool> {
         let state = self.lock()?;
         let snapshot = &state.snapshot;
-        if snapshot.suspended || snapshot.control_operation_id.as_deref() != Some(hold) {
+        if snapshot.suspended || snapshot.pause_operation_id.as_deref() != Some(hold) {
             return Ok(false);
         }
         // Resume advances the revision while preserving the Stop identity used by delayed Send.
         for record in state.operation.values() {
             let InputRecord { operation, update, .. } = record;
-            if update.control_revision == snapshot.control_revision
+            if update.pause_revision == snapshot.pause_revision
                 && update.error.is_none()
                 && update.error_code.is_none()
                 && matches!(operation.action, InputAction::Resume)
-                && operation.control_revision.checked_add(1) == Some(snapshot.control_revision)
+                && operation.pause_revision.checked_add(1) == Some(snapshot.pause_revision)
             {
                 return Ok(true);
             }
@@ -367,7 +369,7 @@ impl SessionInputQueue {
             let remove = matches!(
                 message.kind,
                 InputKind::TaskEntry { .. }
-                    | InputKind::TaskContinuation { .. }
+                    | InputKind::TaskFollowUp { .. }
                     | InputKind::CheckResult { .. }
             ) && task_input_retirable(message)
                 && message.reservation().is_none()
@@ -404,7 +406,7 @@ impl SessionInputQueue {
             operation_id: Some(operation.id.clone()),
             revision,
             suspended: state.snapshot.suspended,
-            control_revision: state.snapshot.control_revision,
+            pause_revision: state.snapshot.pause_revision,
             removed: vec![input.as_str().to_owned()],
             ..Default::default()
         };
@@ -491,8 +493,8 @@ impl SessionInputQueue {
         if let Some(record) = retained.operation.get(&operation.id) {
             if !record.matches(
                 &operation.action,
-                operation.control_revision,
-                operation.after_control.as_deref(),
+                operation.pause_revision,
+                operation.after_pause.as_deref(),
             ) {
                 return Err(CommandRecordError::IdentityConflict.into());
             }
@@ -526,8 +528,8 @@ impl SessionInputQueue {
             Ok(()) => Self::apply_action(
                 &mut mutation,
                 &operation.action,
-                operation.control_revision,
-                operation.after_control.as_deref(),
+                operation.pause_revision,
+                operation.after_pause.as_deref(),
                 &mut update,
             ),
         };
@@ -566,8 +568,8 @@ impl SessionInputQueue {
                 }
             }
             InputAction::Resume => {
-                if snapshot.control_revision != operation.control_revision {
-                    return Err(InputRejectedError::ControlChanged);
+                if snapshot.pause_revision != operation.pause_revision {
+                    return Err(InputRejectedError::PauseStateChanged);
                 }
             }
             InputAction::Submit { message } => {
@@ -627,7 +629,7 @@ impl SessionInputQueue {
     /// as steering, out of submission order.
     fn resume_held(mutation: &mut QueueMutation<'_>, update: &mut InputUpdate) {
         mutation.set_suspended(false);
-        mutation.advance_control();
+        mutation.advance_pause_revision();
         for index in 0..mutation.messages().len() {
             let message = &mutation.messages()[index];
             if !(message.intent == InputIntent::Auto
@@ -646,8 +648,8 @@ impl SessionInputQueue {
     fn apply_action(
         mutation: &mut QueueMutation<'_>,
         action: &InputAction,
-        control_revision: u64,
-        after_control: Option<&str>,
+        pause_revision: u64,
+        after_pause: Option<&str>,
         update: &mut InputUpdate,
     ) -> bool {
         match action {
@@ -676,10 +678,10 @@ impl SessionInputQueue {
                 message.queue();
                 let resume = message.intent == InputIntent::Auto
                     && !matches!(message.kind, InputKind::CheckResult { .. })
-                    && (control_revision == mutation.snapshot().control_revision
-                        || after_control.is_some()
-                            && after_control
-                                == mutation.snapshot().control_operation_id.as_deref());
+                    && (pause_revision == mutation.snapshot().pause_revision
+                        || after_pause.is_some()
+                            && after_pause
+                                == mutation.snapshot().pause_operation_id.as_deref());
                 update.prepend = mutation.snapshot().suspended && resume;
                 // A prompt that resumes a paused queue runs first. Every prompt the queue held,
                 // including a steer a stop returned with its automatic intent, becomes an
@@ -806,7 +808,7 @@ impl SessionInputQueue {
         let mut retained = self.lock()?;
         let mut mutation = QueueMutation::new(&mut retained.snapshot);
         mutation.set_suspended(suspended);
-        mutation.set_control(operation_id.map(str::to_owned));
+        mutation.record_pause_request(operation_id.map(str::to_owned));
         let mut update = InputUpdate::default();
         mutation.advance(&mut update);
         self.save_changes(mutation, None, None)?;
@@ -843,7 +845,7 @@ impl SessionInputQueue {
         if update.removed.is_empty() {
             return Ok(None);
         }
-        mutation.set_control(Some(operation_id.to_owned()));
+        mutation.record_pause_request(Some(operation_id.to_owned()));
         mutation.advance(&mut update);
         self.save_changes(mutation, None, None)?;
         drop(state);
@@ -918,13 +920,13 @@ impl SessionInputQueue {
         }
         let source_start = exchange.source_node_count();
         let revision = retained.snapshot.revision;
-        let control_revision = retained.snapshot.control_revision;
+        let pause_revision = retained.snapshot.pause_revision;
         let next_revision = revision
             .checked_add(1)
             .context("input revision exhausted")?;
-        let next_control_revision = control_revision
+        let next_pause_revision = pause_revision
             .checked_add(1)
-            .context("input control revision exhausted")?;
+            .context("input pause revision exhausted")?;
         for submission in retire_attempts {
             // Fence late sends before removing their queued revisions.
             self.submissions
@@ -932,8 +934,8 @@ impl SessionInputQueue {
                 .retire_for_steering_transfer()?;
         }
         let snapshot = &mut retained.snapshot;
-        snapshot.control_operation_id = Some(operation_id.to_owned());
-        snapshot.control_revision = next_control_revision;
+        snapshot.pause_operation_id = Some(operation_id.to_owned());
+        snapshot.pause_revision = next_pause_revision;
         snapshot.revision = next_revision;
         let removed = selected
             .into_iter()
@@ -948,7 +950,7 @@ impl SessionInputQueue {
         }
         update.revision = snapshot.revision;
         update.suspended = snapshot.suspended;
-        update.control_revision = snapshot.control_revision;
+        update.pause_revision = snapshot.pause_revision;
         self.changed.notify_one();
         Ok(update)
     }
@@ -1021,7 +1023,7 @@ impl SessionInputQueue {
         }
         stop::retire_composer_inputs(&mut mutation, &mut update, &self.submissions, discard_queued)?;
         mutation.set_suspended(true);
-        mutation.set_control(Some(operation_id.to_owned()));
+        mutation.record_pause_request(Some(operation_id.to_owned()));
         mutation.advance(&mut update);
         self.save_changes(mutation, None, None)?;
         update.snapshot = Some(retained.snapshot.clone());
@@ -1195,15 +1197,15 @@ impl SessionInputQueue {
             snapshot.messages[..index].iter().any(|previous| {
                 let input_precedes_task = matches!(
                     previous.kind,
-                    InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+                    InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
                 ) && (message.is_direct_prompt()
                     || previous.error().is_some() && message.kind.is_composer_input()
                     || matches!(
                         message.kind,
                         InputKind::Question { .. }
                             | InputKind::Clarification { .. }
-                            | InputKind::QuestionContinuation { .. }
-                            | InputKind::ExplicitQuestionContinuation { .. }
+                            | InputKind::QuestionFollowUp { .. }
+                            | InputKind::ResumeQuestions { .. }
                     ));
                 let user_precedes_result =
                     matches!(previous.kind, InputKind::CheckResult { .. })
@@ -1216,7 +1218,7 @@ impl SessionInputQueue {
                     snapshot.suspended && !previous.kind.runs_while_queue_paused();
                 let task_precedes_follow_up = matches!(
                     message.kind,
-                    InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+                    InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
                 ) && previous.kind.is_composer_input()
                     && (previous.intent == InputIntent::Queue
                         || previous.error().is_some()
@@ -1400,7 +1402,7 @@ impl InputState {
         }
         let Command::Input {
             action,
-            control: InputControl::Revision { revision, after },
+            expected_revision: ExpectedPauseRevision::Exact { revision, after },
         } = &request.command else {
             return Err(CommandRecordError::IdentityConflict.into());
         };
@@ -1411,23 +1413,23 @@ impl InputState {
     }
 
     fn command_input(&self, request: &CommandRequest) -> InputOperation {
-        let Command::Input { action, control } = &request.command else {
+        let Command::Input { action, expected_revision } = &request.command else {
             unreachable!("only input commands mutate the input queue")
         };
-        let (control_revision, after_control) = match control {
-            InputControl::Revision { revision, after } => {
+        let (pause_revision, after_pause) = match expected_revision {
+            ExpectedPauseRevision::Exact { revision, after } => {
                 (*revision, after.as_ref().map(|id| id.as_str().to_owned()))
             }
-            InputControl::Current => (
-                self.snapshot.control_revision,
-                self.snapshot.control_operation_id.clone(),
+            ExpectedPauseRevision::Latest => (
+                self.snapshot.pause_revision,
+                self.snapshot.pause_operation_id.clone(),
             ),
         };
         InputOperation {
             id: request.id.as_str().to_owned(),
             action: action.clone(),
-            control_revision,
-            after_control,
+            pause_revision,
+            after_pause,
         }
     }
 }
@@ -1451,8 +1453,8 @@ impl InputRecord {
             InputIdentity::Live | InputIdentity::Provisional => &self.operation.action,
         };
         original == action
-            && self.operation.control_revision == revision
-            && self.operation.after_control.as_deref() == after
+            && self.operation.pause_revision == revision
+            && self.operation.after_pause.as_deref() == after
     }
 }
 

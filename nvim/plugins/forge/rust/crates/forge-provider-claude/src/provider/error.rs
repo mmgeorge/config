@@ -13,6 +13,6 @@ pub(super) fn unanswered_interrupt() -> ProviderError {
         ProviderOperation::TurnInterrupt,
         ProviderErrorKind::Transport,
     )
-    .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated)
+    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated)
     .into()
 }

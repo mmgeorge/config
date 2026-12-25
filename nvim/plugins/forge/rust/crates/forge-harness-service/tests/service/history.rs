@@ -438,10 +438,10 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
     loop {
         let state = test.client.state(&test.session).await?;
         let status = state.task_status();
-        if status != Some(forge_harness::session::tasks::TaskStatus::Running) {
+        if status != Some(forge_harness::task::TaskStatus::Running) {
             assert_eq!(
                 status,
-                Some(forge_harness::session::tasks::TaskStatus::Paused)
+                Some(forge_harness::task::TaskStatus::Paused)
             );
             break;
         }

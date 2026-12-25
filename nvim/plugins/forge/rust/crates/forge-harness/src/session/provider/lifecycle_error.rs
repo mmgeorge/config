@@ -37,6 +37,16 @@ pub(crate) fn classify(
     }
 }
 
+/// Report a provider protocol failure while managing a turn.
+pub(super) fn turn_protocol_error() -> ProviderError {
+    ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
+}
+
+/// Losing the binding did not confirm that its host tools stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("host tool collection could not be confirmed after binding loss")]
+pub(crate) struct UnconfirmedToolError;
+
 /// Preserve the normalized primary failure without flattening its operation, phase, or disposition.
 pub(crate) fn diagnostic(
     operation: ProviderOperation,

@@ -1,41 +1,42 @@
-use crate::session::tools::error::{ToolContext, ToolResult as Result};
-use forge_provider_api::control::ToolCall;
+use crate::session::tools::error::{ToolErrorContext, ToolResult as Result};
+use forge_provider_api::host_tools::ToolCall;
 use forge_tools::ToolRequest;
 use serde::{Deserialize, Serialize};
 
-/// Represents one provider callback into a Harness control tool.
+/// Carry one provider callback into a Forge tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ControlToolInvocation {
-    /// Authenticated child identity for file permissions and edit publication.
+pub struct ToolInvocation {
+    /// Authenticated child identity for file permissions and edit events.
     #[serde(skip)]
-    pub(crate) child: Option<ChildPublication>,
+    pub(crate) child: Option<ChildToolTarget>,
     /// Authenticated adapter identity; untrusted argument decoding cannot populate it.
     #[serde(skip)]
-    pub(crate) call_id: Option<forge_provider_api::control::ToolCallId>,
+    pub(crate) call_id: Option<forge_provider_api::host_tools::ToolCallId>,
     #[serde(skip)]
     pub(crate) item_id: Option<forge_provider_api::ItemId>,
     #[serde(flatten)]
     pub request: ToolRequest,
     #[serde(skip)]
-    pub(crate) task_permit: Option<crate::session::tasks::TaskPermit>,
+    pub(crate) task_permit: Option<crate::task::TaskPermit>,
 }
 
+/// Authenticated child invocation and its event destination.
 #[derive(Clone)]
-pub(crate) struct ChildPublication {
+pub(crate) struct ChildToolTarget {
     pub address: forge_provider_api::TurnAddress,
     pub binding: forge_provider_api::BindingId,
     pub sink: crate::session::provider::HarnessEventSink,
 }
 
-impl std::fmt::Debug for ChildPublication {
+impl std::fmt::Debug for ChildToolTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChildPublication")
+        f.debug_struct("ChildToolTarget")
             .field("binding", &self.binding)
             .finish()
     }
 }
 
-impl From<ToolCall> for ControlToolInvocation {
+impl From<ToolCall> for ToolInvocation {
     fn from(call: ToolCall) -> Self {
         Self {
             child: None,
@@ -45,23 +46,6 @@ impl From<ToolCall> for ControlToolInvocation {
             task_permit: None,
         }
     }
-}
-
-/// Both deadline selection and admission must recognize the same blocking invocation.
-/// Planning always waits so a continuation cannot run before the user answers.
-pub(crate) fn waits_for_answer<'de>(
-    name: &str,
-    arguments: impl serde::Deserializer<'de>,
-    mode: crate::session::provider::PromptMode,
-) -> bool {
-    #[derive(Deserialize)]
-    struct WaitPolicy {
-        #[serde(default)]
-        wait: bool,
-    }
-    name == "question_ask"
-        && (mode == crate::session::provider::PromptMode::Plan
-            || WaitPolicy::deserialize(arguments).is_ok_and(|policy| policy.wait))
 }
 
 /// Refuse a task-scoped tool whose task the user replaced while its turn was running.
@@ -81,14 +65,14 @@ impl TaskReplacedError {
     /// Refuse when the session's current task is no longer the one `captured` names.
     pub(crate) fn check(
         tasks: &crate::session::tasks::SessionTasks,
-        captured: &crate::session::tasks::TaskPermit,
+        captured: &crate::task::TaskPermit,
     ) -> crate::error::Result<()> {
         Self::check_task(tasks.current()?.as_ref(), captured)
     }
 
     fn check_task(
-        task: Option<&crate::session::tasks::Task>,
-        captured: &crate::session::tasks::TaskPermit,
+        task: Option<&crate::task::Task>,
+        captured: &crate::task::TaskPermit,
     ) -> crate::error::Result<()> {
         let Some(task) = task else {
             return Ok(());
@@ -97,9 +81,9 @@ impl TaskReplacedError {
             return Ok(());
         }
         let kind = match task.kind() {
-            crate::session::tasks::TaskKind::Goal => "the goal",
-            crate::session::tasks::TaskKind::Plan => "the plan",
-            crate::session::tasks::TaskKind::Implement => "the implementation of",
+            crate::task::TaskKind::Goal => "the goal",
+            crate::task::TaskKind::Plan => "the plan",
+            crate::task::TaskKind::Implement => "the implementation of",
         };
         Err(Self {
             current: format!("{kind} \"{}\"", task.title()),
@@ -108,11 +92,11 @@ impl TaskReplacedError {
     }
 }
 
-impl ControlToolInvocation {
-    fn admit_goal_control(
+impl ToolInvocation {
+    fn validate_goal_access(
         &mut self,
         tasks: Option<&crate::session::tasks::SessionTasks>,
-        turn_permit: Option<&crate::session::tasks::TaskPermit>,
+        turn_permit: Option<&crate::task::TaskPermit>,
     ) -> crate::error::Result<()> {
         if !matches!(
             self.request.name(),
@@ -122,11 +106,11 @@ impl ControlToolInvocation {
         }
         let tasks = crate::error::Context::context(
             tasks,
-            "goal control requires an active session task",
+            "goal tool requires an active session task",
         )?;
         let captured = crate::error::Context::context(
             turn_permit,
-            "goal control has no admitted turn permit",
+            "goal tool has no admitted turn permit",
         )?;
         let task = tasks.current()?;
         TaskReplacedError::check_task(task.as_ref(), captured)?;
@@ -135,14 +119,14 @@ impl ControlToolInvocation {
         self.record_task_permit(captured)
     }
 
-    /// Captures task authority before a turn-scoped control can wait for execution.
-    pub(crate) fn admit_turn_control(
+    /// Validate access before and after waiting for a checkpoint.
+    pub(crate) fn validate_task_access(
         &mut self,
         tasks: Option<&crate::session::tasks::SessionTasks>,
-        turn_permit: Option<&crate::session::tasks::TaskPermit>,
+        turn_permit: Option<&crate::task::TaskPermit>,
         mode: crate::session::provider::PromptMode,
     ) -> crate::error::Result<()> {
-        self.admit_goal_control(tasks, turn_permit)?;
+        self.validate_goal_access(tasks, turn_permit)?;
         let Some(tasks) = tasks else {
             return Ok(());
         };
@@ -156,24 +140,24 @@ impl ControlToolInvocation {
             | crate::session::provider::PromptMode::PlanDiscussion
                 if scoped =>
             {
-                crate::session::tasks::TaskKind::Plan
+                crate::task::TaskKind::Plan
             }
             crate::session::provider::PromptMode::ExecutePlan if scoped => {
-                crate::session::tasks::TaskKind::Implement
+                crate::task::TaskKind::Implement
             }
             _ => return Ok(()),
         };
         let captured = crate::error::Context::context(
             turn_permit,
-            "task control has no admitted turn permit",
+            "task tool has no admitted turn permit",
         )?;
         let task = tasks.current()?;
         TaskReplacedError::check_task(task.as_ref(), captured)?;
-        if kind == crate::session::tasks::TaskKind::Implement
+        if kind == crate::task::TaskKind::Implement
             && self.request.name() == "plan_complete"
             && task.as_ref().is_some_and(|task| {
                 &task.id == captured.task_id()
-                    && matches!(&task.workflow, crate::session::tasks::WorkflowSnapshot::Implement { execution }
+                    && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution }
                         if execution.record.pending_revision_reason.is_some())
             })
         {
@@ -181,7 +165,7 @@ impl ControlToolInvocation {
         }
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.
-        if kind == crate::session::tasks::TaskKind::Implement
+        if kind == crate::task::TaskKind::Implement
             && self.request.name() == forge_tools::plan::STATUS
         {
             captured.validate(task.as_ref())?;
@@ -194,14 +178,14 @@ impl ControlToolInvocation {
 
     fn record_task_permit(
         &mut self,
-        captured: &crate::session::tasks::TaskPermit,
+        captured: &crate::task::TaskPermit,
     ) -> crate::error::Result<()> {
         if self
             .task_permit
             .as_ref()
             .is_some_and(|permit| permit.revision() != captured.revision())
         {
-            return Err(crate::session::tasks::StaleTaskError.into());
+            return Err(crate::task::StaleTaskError.into());
         }
         self.task_permit = Some(captured.clone());
         Ok(())
@@ -209,12 +193,12 @@ impl ControlToolInvocation {
 }
 
 /// Validate the advertised tool schema.
-pub(crate) fn validate_arguments(invocation: &ControlToolInvocation) -> Result<()> {
+pub(crate) fn validate_arguments(invocation: &ToolInvocation) -> Result<()> {
     invocation.request.validate().map_err(Into::into)
 }
 
 pub(in crate::session::tools) fn decode_arguments<T>(
-    invocation: &ControlToolInvocation,
+    invocation: &ToolInvocation,
 ) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,

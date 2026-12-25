@@ -211,6 +211,6 @@ pub fn request_failure_response(request_id: u64, error: &forge_harness::HarnessE
     if let Some(response) = session_lease_conflict_response(request_id, error) {
         return response;
     }
-    let code = forge_harness::session::request_failure_code(error);
+    let code = error.request_failure_code();
     Response::failure(request_id, code, error.display_message())
 }

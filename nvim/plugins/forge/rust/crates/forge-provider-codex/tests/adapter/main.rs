@@ -23,11 +23,11 @@ use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
 use forge_provider_api::{
     access::AccessPolicy,
     approval::ApprovalMode,
-    control::{ProviderTools, ToolCall},
+    host_tools::{ProviderTools, ToolCall},
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     session::InvocationConfiguration,
     submission::InputReceipt,
-    turn_control::TurnControl,
+    turn_guard::TurnGuard,
 };
 use forge_provider_runtime::error::failure;
 use futures_util::{SinkExt, StreamExt};
@@ -570,7 +570,7 @@ impl ProviderTools for FixtureAuthority {
 }
 
 #[async_trait]
-impl TurnControl for FixtureAuthority {
+impl TurnGuard for FixtureAuthority {
     async fn before_send(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -659,7 +659,7 @@ fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
         )),
         permissions: authority.clone(),
         provider_tools: authority.clone(),
-        turn_control: authority,
+        turn_guard: authority,
     }
 }
 #[tokio::test]

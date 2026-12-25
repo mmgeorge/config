@@ -1,8 +1,6 @@
 use crate::error::Result;
-use crate::{
-    history::{HistoryStore, writer::HistoryWriter},
-    session::provider::ThreadScope,
-};
+use crate::history::{HistoryStore, writer::HistoryWriter};
+use forge_thread_identity::ThreadScope;
 use forge_provider_api::InvocationScope;
 
 use super::turn::{TurnFinish, TurnKey};

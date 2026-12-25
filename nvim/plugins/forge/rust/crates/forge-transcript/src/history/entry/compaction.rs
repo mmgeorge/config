@@ -18,7 +18,7 @@ use super::super::rows as saved_rows;
 
 impl Transcript {
     /// Install an in-memory standalone compaction in Main and refresh its open body.
-    pub fn publish_compaction(
+    pub fn update_compaction(
         &mut self,
         row_id: i64,
         display_at_ms: i64,

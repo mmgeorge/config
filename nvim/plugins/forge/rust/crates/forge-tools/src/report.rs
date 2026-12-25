@@ -1,4 +1,4 @@
-use crate::{ControlToolDefinition, schema::input_schema};
+use crate::{ToolDefinition, schema::input_schema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +28,8 @@ pub struct Create {
 }
 
 /// Get the provider-neutral report creation contract.
-pub(crate) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
+pub(crate) fn definition() -> ToolDefinition {
+    ToolDefinition {
         name: CREATE,
         description: "Open a rendered review of a Forge bug report or feature request. Save the exact Markdown under the Forge configuration directory only after the user submits the review, and return its path. Existing reports are preserved. Use only when the user asks to file a Forge report.",
         input_schema: input_schema::<Create>(),

@@ -80,7 +80,7 @@ impl WritePrecondition {
     ) -> Result<()> {
         ensure!(
             self.head == *head,
-            "HEAD changed since the displayed observation; refresh Forge"
+            "HEAD changed since the displayed snapshot; refresh Forge"
         );
         for source in source_snapshots {
             let target = self
@@ -123,14 +123,14 @@ impl WritePrecondition {
             }
             ensure!(
                 target.index == expected_index,
-                "selected index changed since the displayed observation; refresh Forge"
+                "selected index changed since the displayed snapshot; refresh Forge"
             );
             if let Some((stamp, _)) = &target.worktree
                 && source.worktree != WorktreeStamp::Unchecked
             {
                 ensure!(
                     stamp == &source.worktree,
-                    "selected source changed since the displayed observation; refresh Forge"
+                    "selected source changed since the displayed snapshot; refresh Forge"
                 );
             }
             if let crate::snapshot::PathState::Tracked {
@@ -143,7 +143,7 @@ impl WritePrecondition {
                 if source.change.staged == crate::snapshot::ChangeKind::Renamed {
                     ensure!(
                         origin.index.is_empty(),
-                        "rename index changed since the displayed observation; refresh Forge"
+                        "rename index changed since the displayed snapshot; refresh Forge"
                     );
                 }
                 if let Some((stamp, _)) = &origin.worktree
@@ -151,7 +151,7 @@ impl WritePrecondition {
                 {
                     ensure!(
                         Some(stamp) == source.origin.as_ref(),
-                        "rename source changed since the displayed observation; refresh Forge"
+                        "rename source changed since the displayed snapshot; refresh Forge"
                     );
                 }
             }

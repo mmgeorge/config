@@ -1,16 +1,15 @@
 use crate::error::{Context, Result, ensure};
 
 use crate::history::HistoryStore;
+use crate::task::validate_execution_update;
 use crate::session::Exchange;
-use crate::session::planning::{
+use crate::plan::{
     ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState,
     ExecutionRevision, PlanPrompt, PlanRecord, PlanState,
 };
 
-use super::{
-    SessionTasks, SubmittedApproval, TaskPermit, TaskRevision, TaskSnapshot,
-    WorkflowSnapshot,
-};
+use super::SessionTasks;
+use crate::task::{SubmittedApproval, TaskPermit, TaskRevision, TaskSnapshot, WorkflowSnapshot};
 
 /// Commit a proposed execution revision and its artifact under one task revision.
 pub(crate) struct ExecutionAmendment<'exchange> {
@@ -47,7 +46,7 @@ impl SessionTasks {
             let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                 crate::error::bail!("execution amendment requires the current execution task");
             };
-            super::task::validate_execution_update(&execution.record, &record)?;
+            validate_execution_update(&execution.record, &record)?;
             task.submitted_approval = if task.auto_accept_plan
                 && plan.manual_changes.is_empty()
                 && plan.unplaced_review_comments.is_empty()
@@ -125,7 +124,7 @@ impl TaskSnapshot {
             ExecutionRevisionApproval::Manual { comment } => {
                 // Manual review settles a separately committed submission.
                 if record.state == PlanExecutionState::Paused {
-                    execution.continuation.reset();
+                    execution.budget.reset();
                 }
                 record.generation += 1;
                 plan.user_revision += 1;

@@ -4,7 +4,7 @@ use crate::{identity::row_id, state_code::StateCode};
 use forge_exchange::{Exchange, ExchangeState, task::TaskTurnId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Confirm that a previously attempted foreground close committed as proposed.
+/// Confirm that a previously attempted exchange close committed as proposed.
 pub fn close_retained(connection: &Connection, exchange: &Exchange) -> Result<bool> {
     let retained = connection
         .query_row(
@@ -29,8 +29,8 @@ pub fn close_retained(connection: &Connection, exchange: &Exchange) -> Result<bo
     )
 }
 
-/// Verify that the continuation is pinned to the last admitted turn of the completed exchange.
-pub fn continuation_source_complete(
+/// Check whether the given turn was the last to start in a completed exchange.
+pub fn exchange_ended_with(
     connection: &Connection,
     session_id: &str,
     turn: &TaskTurnId,
@@ -54,5 +54,5 @@ pub fn continuation_source_complete(
             ],
             |row| row.get(0),
         )
-        .context("read indexed task continuation source boundary")
+        .context("read the last turn of a completed task exchange")
 }

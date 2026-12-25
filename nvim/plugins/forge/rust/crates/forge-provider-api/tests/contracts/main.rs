@@ -1,7 +1,7 @@
 mod capability;
-mod control;
 mod error;
 mod events;
+mod host_tools;
 mod models;
 mod operation_context;
 mod prompt;

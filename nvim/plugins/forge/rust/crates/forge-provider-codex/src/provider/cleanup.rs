@@ -48,7 +48,7 @@ impl CodexProvider {
                     forge_provider_api::FailureDisposition::Invalidated,
                 ),
                 ProviderOperation::ThreadCompact => (
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
                 ProviderOperation::Inspect
@@ -58,14 +58,14 @@ impl CodexProvider {
                 | ProviderOperation::McpList
                 | ProviderOperation::GetTodos
                 | ProviderOperation::TerminalList => (
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Unchanged,
                 ),
             }
         };
-        let observation = reason.failure(native.operation, phase, disposition);
+        let failure = reason.failure(native.operation, phase, disposition);
         let provider = self;
-        forge_provider_api::retained_operation::Interruption::new(observation, async move {
+        forge_provider_api::retained_operation::Interruption::new(failure, async move {
             crate::operation::cleanup(async move {
                 match target {
                     CleanupTarget::None => Ok(()),

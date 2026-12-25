@@ -290,7 +290,7 @@ pub(super) async fn usage_read(
             },
             without_cleanup(
                 operation,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ),
         )

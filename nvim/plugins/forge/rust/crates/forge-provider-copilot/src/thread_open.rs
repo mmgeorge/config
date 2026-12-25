@@ -3,7 +3,7 @@ use crate::failure::{Context, Result};
 use copilot_sdk::session_events::ReasoningSummary;
 use copilot_sdk::types::ToolSearchConfig;
 use copilot_sdk::{CreateSessionOptions, ResumeSessionOptions, SessionId, SystemMessageConfig};
-use forge_provider_api::control::ControlToolDefinition;
+use forge_provider_api::host_tools::ToolDefinition;
 use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,7 +62,7 @@ pub struct ThreadOpenOptions {
     pub workspace: PathBuf,
     pub system_message: String,
     pub resources: forge_provider_api::ResourceOverrides,
-    pub tools: Vec<ControlToolDefinition>,
+    pub tools: Vec<ToolDefinition>,
     pub native_callbacks: Option<Arc<dyn crate::provider::callbacks::NativeCallbackRouter>>,
 }
 
@@ -110,7 +110,7 @@ pub async fn open(
             .clone()
             .unwrap_or_else(|| Arc::new(crate::provider::callbacks::NoopNativeCallbacks));
         let exclusions = excluded_tools(options.resources.native_agents && !options.isolated_text);
-        let mut tool_list = crate::tools::control::tool_list(options.tools, callbacks.clone());
+        let mut tool_list = crate::tools::forge::tool_list(options.tools, callbacks.clone());
         if !options.isolated_text
             && let Some(shell) = callbacks.shell()
         {

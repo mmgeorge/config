@@ -219,7 +219,7 @@ fn conversation() -> Result<Connection> {
     )?;
     transaction.execute(
         "UPDATE exchange SET opening_kind = ?2, opening_task_title = 'Continue' WHERE id = ?1",
-        params![task, StateCode(OpeningKind::TaskContinuation)],
+        params![task, StateCode(OpeningKind::TaskFollowUp)],
     )?;
     let running = exchange(
         &transaction,

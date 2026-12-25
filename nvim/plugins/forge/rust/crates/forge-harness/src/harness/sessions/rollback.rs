@@ -107,7 +107,7 @@ async fn capture_rollback(
             );
             let latest = match input.latest_exchange_id {
                 Some(latest) => latest,
-                None => handle.services.observer.latest_rollback_exchange_id()?,
+                None => handle.services.view.latest_rollback_exchange_id()?,
             };
             Ok(RollbackCommand::Prepare(RollbackSelection::new(
                 input.exchange_id,

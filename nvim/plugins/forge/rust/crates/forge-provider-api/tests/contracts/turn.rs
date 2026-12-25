@@ -2,7 +2,7 @@ use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
 
 /// Native limits and refusal must never authorize another automatic response cycle.
 #[test]
-fn only_normal_stop_permits_automatic_continuation() {
+fn only_normal_stop_allows_follow_up() {
     for reason in [
         TurnEndReason::Normal,
         TurnEndReason::TokenLimit,
@@ -13,7 +13,7 @@ fn only_normal_stop_permits_automatic_continuation() {
             TurnOutcome::Completed {
                 stop_reason: reason
             }
-            .permits_automatic_continuation(),
+            .allows_follow_up(),
             reason == TurnEndReason::Normal
         );
     }
@@ -24,13 +24,13 @@ fn only_normal_stop_permits_automatic_continuation() {
                 forge_provider_api::ProviderErrorKind::Unknown,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
             retry: forge_provider_api::turn::RetryDecision::NotAllowed,
         },
         TurnOutcome::Interrupted,
     ] {
-        assert!(!outcome.permits_automatic_continuation());
+        assert!(!outcome.allows_follow_up());
     }
 }

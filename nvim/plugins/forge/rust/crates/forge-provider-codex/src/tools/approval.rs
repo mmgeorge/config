@@ -39,7 +39,7 @@ pub struct ApprovalContext {
 /// Hold a permission request and the exact file proposal it can authorize.
 pub struct ApprovalRequest {
     pub request: PermissionRequest,
-    observation: Option<(ApprovalContext, OperationKey, String)>,
+    proposal_revision: Option<(ApprovalContext, OperationKey, String)>,
 }
 
 impl<'de> Deserialize<'de> for FileProposal {
@@ -83,7 +83,7 @@ struct ProposalItem<'a> {
 
 impl ApprovalContext {
     /// Apply ordered item metadata before asynchronous permission dispatch.
-    pub fn observe(&self, message: &NativeMessage) {
+    pub fn update_proposals(&self, message: &NativeMessage) {
         let method = message.method.as_str();
         let Ok(params) = Proposal::deserialize(&message.params) else {
             return;
@@ -145,7 +145,7 @@ impl ApprovalContext {
         let method = message.method.as_str();
         let params = Proposal::deserialize(&message.params).map_err(CodexError::ApprovalRequest)?;
         let mut request = permission_from_provider(method, message, "", subject)?;
-        let mut observation = None;
+        let mut proposal_revision = None;
         if method == "item/fileChange/requestApproval" {
             if let Some(key) = operation_key(&params) {
                 let proposal = self
@@ -158,10 +158,10 @@ impl ApprovalContext {
                         .as_ref()
                         .map_err(|error| CodexError::ProposalTargets(error.clone()))?
                         .clone();
-                    observation = Some((self.clone(), key, proposal.revision.clone()));
+                    proposal_revision = Some((self.clone(), key, proposal.revision.clone()));
                 }
             }
-            if observation.is_none()
+            if proposal_revision.is_none()
                 && let Some(changes) = params.changes
             {
                 request.target_list = changes.targets.map_err(CodexError::ProposalTargets)?;
@@ -169,7 +169,7 @@ impl ApprovalContext {
         }
         Ok(ApprovalRequest {
             request,
-            observation,
+            proposal_revision,
         })
     }
 }
@@ -177,7 +177,7 @@ impl ApprovalContext {
 impl ApprovalRequest {
     /// Reject an acceptance if its proposal changed or retired after evaluation.
     pub fn validate(&self) -> Result<()> {
-        if let Some((context, key, revision)) = &self.observation {
+        if let Some((context, key, revision)) = &self.proposal_revision {
             let proposal = context
                 .proposal
                 .lock()
@@ -494,7 +494,7 @@ mod tests {
                 },
             ],
         };
-        context.observe(&crate::transport::protocol::fixture(FileEvent::Started {
+        context.update_proposals(&crate::transport::protocol::fixture(FileEvent::Started {
             thread_id: "thread",
             turn_id: "turn",
             item,
@@ -528,7 +528,7 @@ mod tests {
         assert!(
             ApprovalContext::default()
                 .resolve_request(&approval("thread", "turn"), PermissionSubject::Unattached)?
-                .observation
+                .proposal_revision
                 .is_none()
         );
         Ok(())

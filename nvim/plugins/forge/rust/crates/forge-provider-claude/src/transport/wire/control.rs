@@ -244,11 +244,11 @@ pub(crate) struct McpSetServersResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpStatusResponse {
-    pub mcp_servers: Vec<McpServerObservation>,
+    pub mcp_servers: Vec<McpServerStatus>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct McpServerObservation {
+pub(crate) struct McpServerStatus {
     pub name: String,
     #[serde(default, deserialize_with = "super::optional_field")]
     pub config: Option<ReportedTransport>,
@@ -512,7 +512,7 @@ pub(crate) enum HookEvent {
     },
 }
 
-/// Reject launches outside the foreground thread's collection boundary.
+/// Reject launches outside the current thread's cleanup boundary.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct AgentInput {
     #[serde(default)]
@@ -530,7 +530,7 @@ pub(crate) struct AgentInput {
     other: std::collections::BTreeMap<String, Value>,
 }
 
-/// Keep processing the CLI hook after recording its observation.
+/// Keep processing the CLI hook after recording the hook event.
 #[derive(Serialize)]
 pub(crate) struct HookReply {
     pub r#continue: bool,

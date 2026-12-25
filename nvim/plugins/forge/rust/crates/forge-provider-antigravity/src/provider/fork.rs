@@ -47,7 +47,7 @@ pub(super) async fn thread_fork(
             async move { provider.fork_session(worker_context, request).await },
             without_cleanup(
                 ProviderOperation::ThreadFork,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ),
         )

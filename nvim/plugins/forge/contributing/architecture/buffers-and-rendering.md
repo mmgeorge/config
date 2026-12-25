@@ -4,9 +4,9 @@ Forge displays host documents in ordinary Neovim buffers. The Rust host knows wh
 
 ## Document ownership
 
-`forge-buffer` represents a document as ordered blocks with text, styles, folds, editable regions and action targets. `forge-markdown` lays out authored text and maps displayed ranges back to the source. Each service owns its document's lifetime and decides which blocks to publish.
+`forge-buffer` represents a document as ordered blocks with text, styles, folds, editable regions and action targets. `forge-markdown` lays out authored text and maps displayed ranges back to the source. Each service owns its document's lifetime and decides which blocks to send.
 
-Lua keeps a local replica with the applied revision, Neovim change counter and block metadata. The same publication path supports [diffs](diff-presentation.md), [transcripts](timeline.md) and review documents. Each view manages its own focus, windows and navigation.
+Lua keeps a local replica with the applied revision, Neovim change counter and block metadata. The same document update path supports [diffs](diff-presentation.md), [transcripts](timeline.md) and review documents. Each view manages its own focus, windows and navigation.
 
 Fragments index fold boundaries before visibility is known. After resolving folds, editable reviews prepare layout and highlight indexes on the visible entries in the active replica. A snapshot can replace these entries independently of the fragment cache. PlanReview reserves whitespace for gutter overlays before placing drafts. GitHub review uses inline gutters. Both map drafts against the current source rows after body updates.
 
@@ -14,7 +14,7 @@ Rust emits Forge style roles and syntax captures. The Neovim adapter links roles
 
 The editor reports how many cells to leave for text after continuation indentation. Rust limits indentation to the remaining width after insets. Omitting the minimum disables continuation indentation. Neovim derives the minimum from each window's break indent options.
 
-## Atomic publication
+## Applying updates
 
 A snapshot establishes a base. A patch describes changes relative to that base. The transcript bounds retained history by patch count and estimated byte size. It uses text lengths and estimated metadata sizes to make that decision before serialization. If the retained patches cannot bridge the client's revision to the current one, the transcript sends a snapshot. [Patch retention](../../rust/crates/forge-transcript/src/transcript.rs)
 
@@ -22,7 +22,7 @@ Before applying a patch, `buffer.lua` checks the document identity, revision, lo
 
 A partial Neovim API failure can leave the text and its action targets out of sync. Lua marks the replica invalid and recovers from a complete snapshot. Replacing the host revokes the old owner's authority even if the buffer remains visible during recovery.
 
-A visible transcript allows one synchronization request in flight and combines further notifications into a trailing refresh. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay. The host includes the separate status snapshot when its revision has changed since the last publication or when it sends a full transcript snapshot. Lua composes the status split from the latest status snapshot and advances its clocks locally.
+A visible transcript allows one synchronization request in flight and combines further document events into one follow-up sync. A hidden transcript refreshes less often to limit background work. Returning to the tab ends that delay. The host includes the separate status snapshot when its revision has changed since the last sync or when it sends a full transcript snapshot. Lua composes the status split from the latest status snapshot and advances its clocks locally.
 
 ## Live elapsed clocks
 
@@ -40,7 +40,7 @@ Collapsing a section removes its descendants from the visible buffer. Expansion 
 
 ## Views
 
-The editor restores the cursor and viewport relative to surviving content after publication. Diff views capture each visible cursor's screen row just before changing the buffer. After resolving the new position, the shared buffer code corrects for changes in display height from wrapping and virtual rows. Status supplies a different anchor when a Git action removes or moves the selected change.
+The editor restores the cursor and viewport relative to surviving content after an update. Diff views capture each visible cursor's screen row just before changing the buffer. After resolving the new position, the shared buffer code corrects for changes in display height from wrapping and virtual rows. Status supplies a different anchor when a Git action removes or moves the selected change.
 
 A buffer wipe revokes the replica so pending callbacks cannot act on a replacement. Opening a repository view does not require a Harness session.
 

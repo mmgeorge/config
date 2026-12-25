@@ -1,6 +1,6 @@
 use super::logs::LogSnapshot;
 use crate::error::{Context, Result, ensure};
-use crate::session::tools::ControlToolResult;
+use crate::session::tools::ToolOutput;
 use forge_tools::session::Inspection;
 use serde_json::value::RawValue;
 
@@ -78,7 +78,7 @@ impl InspectionPage {
         id: &str,
         offset: u64,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<ControlToolResult> {
+    ) -> Result<ToolOutput> {
         self.file.flush()?;
         let mut length = self.file.get_ref().as_file().metadata()?.len();
         ensure!(offset <= length, "inspection cursor exceeds snapshot");
@@ -153,7 +153,7 @@ impl InspectionPage {
         if continuing || (!text.is_empty() && !text.contains('\n')) {
             let fragment_end = text.find('\n').map_or(text.len(), |position| position + 1);
             let next = offset + fragment_end as u64;
-            return Ok(ControlToolResult::structured(RecordFragment {
+            return Ok(ToolOutput::structured(RecordFragment {
                 fragment: &text[..fragment_end],
                 encoding: "json-record",
                 record_complete: text[..fragment_end].ends_with('\n'),
@@ -169,7 +169,7 @@ impl InspectionPage {
             items.push(serde_json::from_str::<&RawValue>(line)?);
             position += line.len() as u64;
         }
-        Ok(ControlToolResult::structured(RecordPage {
+        Ok(ToolOutput::structured(RecordPage {
             items,
             next_cursor: (position < length || unread).then(|| format!("{id}:{position}")),
         })?)

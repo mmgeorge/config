@@ -28,7 +28,6 @@ pub fn check_run(id: &str, session_id: &str, exchange_id: &str, started_at_ms: i
         cancelled_run_id: None,
         state: CheckState::Pending,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands: Vec::new(),

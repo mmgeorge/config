@@ -58,7 +58,7 @@ impl HarnessEvent {
         })
     }
 
-    /// Get the native observation timestamp where the event supplies one.
+    /// Get the native event timestamp where the event supplies one.
     pub fn event_time_ms(&self, fallback: i64) -> i64 {
         match self {
             Self::Native { event, .. } => event.event_time_ms(fallback),
@@ -72,7 +72,7 @@ impl HarnessEvent {
 pub(crate) enum QueueItem {
     /// Apply native or host activity through its canonical reducer.
     Event(HarnessEvent),
-    /// A child's file change that must survive the foreground turn ending.
+    /// A child's file change that must survive the provider turn ending.
     HostFileChange {
         binding_id: forge_provider_api::BindingId,
         scope: InvocationScope,
@@ -82,11 +82,9 @@ pub(crate) enum QueueItem {
     InputAccepted(AcceptedInput),
 }
 impl QueueItem {
-    /// Append `following` to this observation when both are adjacent output for one native item.
+    /// Append `following` to this queued item when both are adjacent output for one native item.
     ///
-    /// Output deltas queue faster than the owner publishes them while a publication is in
-    /// flight. Merging neighbours there keeps the owner's work proportional to the publication
-    /// rate. The merged observation takes the later publication position.
+    /// Merge adjacent output while the session sends editor updates. Keep the later event sequence.
     pub fn coalesce_output(&mut self, following: &QueueItem) -> bool {
         let (
             Self::Event(HarnessEvent::Native {
@@ -113,15 +111,15 @@ impl QueueItem {
         true
     }
 
-    /// Queue `observation`, merging it into the last queued output delta where it continues it.
-    pub fn retain_in(queue: &mut std::collections::VecDeque<Self>, observation: Self) {
+    /// Queue `item`, merging it into the last queued output delta where it continues it.
+    pub fn retain_in(queue: &mut std::collections::VecDeque<Self>, item: Self) {
         if queue
             .back_mut()
-            .is_some_and(|last| last.coalesce_output(&observation))
+            .is_some_and(|last| last.coalesce_output(&item))
         {
             return;
         }
-        queue.push_back(observation);
+        queue.push_back(item);
     }
 
     pub(crate) fn invocation(&self) -> Option<&InvocationScope> {
@@ -197,7 +195,7 @@ impl HarnessEventSink {
         self.delegation.as_ref().or_else(|| self.scope.invocation())
     }
 
-    pub(crate) fn publish_child_change(
+    pub(crate) fn send_child_file_change(
         &self,
         binding_id: forge_provider_api::BindingId,
         change: crate::session::tools::lsp::HostFileChange,
@@ -274,15 +272,15 @@ impl HarnessEventSink {
         }
     }
 
-    pub(super) fn validate_scope(&self, observation: &QueueItem) -> Result<(), EventSendError> {
-        let same_scope = match observation {
+    pub(super) fn validate_scope(&self, item: &QueueItem) -> Result<(), EventSendError> {
+        let same_scope = match item {
             QueueItem::Event(event) => event.scope() == &self.scope,
             QueueItem::HostFileChange { scope, .. } | QueueItem::InputAccepted(AcceptedInput { scope, .. }) => {
                 self.scope.invocation() == Some(scope)
             }
         };
         if !same_scope {
-            let received = match observation {
+            let received = match item {
                 QueueItem::Event(event) => event.scope().clone(),
                 QueueItem::InputAccepted(input) => input.scope.clone().into(),
                 QueueItem::HostFileChange { scope, .. } => scope.clone().into(),
@@ -340,7 +338,7 @@ impl HarnessEventSink {
     }
 }
 
-/// Read a provider thread or foreground turn's events in order.
+/// Read a provider thread or provider turn's events in order.
 pub struct HarnessEventStream {
     receiver: tokio::sync::mpsc::UnboundedReceiver<Result<QueueItem, EventSendError>>,
 }
@@ -364,7 +362,7 @@ impl HarnessEventStream {
     pub(crate) async fn recv(&mut self) -> Result<Option<QueueItem>, EventSendError> {
         self.receiver.recv().await.transpose()
     }
-    /// Drain one available publication.
+    /// Drain one ready event.
     pub(crate) fn try_recv(&mut self) -> Result<QueueItem, EventSendError> {
         self.receiver.try_recv().map_err(|error| match error {
             tokio::sync::mpsc::error::TryRecvError::Empty => EventSendError::Empty,
@@ -385,7 +383,7 @@ pub(super) fn event_stream() -> (EventSender, HarnessEventStream) {
     (sender, HarnessEventStream { receiver })
 }
 
-/// Create a foreground event stream for a binding or turn.
+/// Create a request event stream for a binding or turn.
 pub fn channel(scope: impl Into<EventScope>) -> (HarnessEventSink, HarnessEventStream) {
     let (sender, stream) = event_stream();
     (HarnessEventSink::new(scope.into(), sender), stream)

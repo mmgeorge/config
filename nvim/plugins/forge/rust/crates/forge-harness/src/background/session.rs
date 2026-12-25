@@ -6,7 +6,7 @@ use crate::session::{
     Session,
     updates::{SessionUpdate, SessionUpdateStream},
 };
-use crate::session::provider::threads::{EventQueue, ObservationEnd, ProviderRuntime};
+use crate::session::provider::threads::{EventQueue, EventStreamEnd, ProviderRuntime};
 use crate::session::provider::{ProviderError, ProviderEvent, SessionId, ThreadIdentity};
 use crate::session::timeline::SessionTimeline;
 use crate::session::{InitializeRequest, WorkspaceRuntime};
@@ -97,7 +97,7 @@ impl BackgroundSession {
             .write(true)
             .open(directory.join(format!(
                 "{}.lock",
-                crate::session::planning::digest(session_id.as_bytes())
+                crate::plan::digest(session_id.as_bytes())
             )))?;
         lock.try_lock().context("Background session is already locked")?;
         Ok(lock)
@@ -233,7 +233,7 @@ impl BackgroundSession {
                                 == crate::session::provider::CompactionState::Running)
                                 .then(|| compaction.id.clone());
                         }
-                        if let Err(error) = live.observe_session_event(event) {
+                        if let Err(error) = live.apply_session_event(event) {
                             reusable = false;
                             self.report_event_error(progress, error).await;
                         }
@@ -241,12 +241,12 @@ impl BackgroundSession {
                 }
                 Ok(Ok(None)) => {
                     match event_queue.end() {
-                        Some(ObservationEnd::Lost { failure }) => {
+                        Some(EventStreamEnd::Lost { failure }) => {
                             reusable = false;
                             self.report_event_error(progress, ProviderError::Execution(failure))
                                 .await;
                         }
-                        Some(ObservationEnd::Closed) => reusable = false,
+                        Some(EventStreamEnd::Closed) => reusable = false,
                         None => {}
                     }
                     break;
@@ -298,7 +298,7 @@ impl BackgroundSession {
                 break;
             }
             for event in events {
-                live.observe_session_event(event)?;
+                live.apply_session_event(event)?;
             }
         }
         // Opening the saved conversation may have already acquired a replacement.
@@ -314,9 +314,7 @@ impl BackgroundSession {
                 events
             }
         };
-        live
-            .observer()
-            .replace_session_events(Arc::clone(&events));
+        live.provider_events.replace(Arc::clone(&events));
         self.state().events = events;
         Ok(())
     }
@@ -341,7 +339,7 @@ impl BackgroundSession {
         id: &str,
     ) {
         let marked = match live.mark_compaction_unconfirmed(id) {
-            Ok(updates) => updates.publish().await.map(|_| ()),
+            Ok(updates) => updates.send().await.map(|_| ()),
             Err(error) => Err(error),
         };
         if let Err(error) = marked {
@@ -398,10 +396,10 @@ async fn forward_progress(
     progress: Option<(MessageSender, u64)>,
     progress_session: String,
 ) -> Result<()> {
-    while let Some(event) = events.recv().await? {
+    while let Some(event) = events.recv().await {
         if let Some((sink, request_id)) = &progress {
             let session_id = &progress_session;
-            let progress = match &event {
+            let progress = match event.as_ref() {
                 SessionUpdate::Runtime { .. } => {
                     RequestEvent::new(
                         *request_id,

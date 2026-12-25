@@ -2,7 +2,7 @@
 
 use forge_exchange::{
     Exchange,
-    agent::{AgentState, ChildSummary},
+    agent::{AgentState, ChildHistoryKey, ChildSummary},
     turn::{Turn, TurnItem, TurnState},
 };
 use forge_provider_api::{
@@ -24,7 +24,7 @@ pub struct AgentRecord<'a> {
     /// History key, lifecycle and measured totals.
     pub summary: &'a ChildSummary,
     /// Parent agent's history key when the provider identifies a nested child.
-    pub parent_key: Option<&'a str>,
+    pub parent_key: Option<ChildHistoryKey>,
     /// Row of the root turn that admitted the child.
     pub origin_turn_id: i64,
     /// Provider binding that originally emitted the child.
@@ -33,8 +33,8 @@ pub struct AgentRecord<'a> {
     pub native_id: &'a AgentId,
     /// Native thread identity when known.
     pub thread_id: Option<&'a ThreadId>,
-    /// Encoded session-owned identity and latest publication.
-    pub identity_json: &'a str,
+    /// Encoded child identity and latest event.
+    pub identity_json: String,
     /// Latest provider metadata for display and turn attribution.
     pub description: &'a AgentDescription,
     /// Exchanges the provider attributed to this child.
@@ -48,18 +48,18 @@ pub fn save(
     tx: &Connection,
     root: &Exchange,
     exchange_row_id: i64,
-    agent: AgentRecord<'_>,
+    agent: &AgentRecord<'_>,
 ) -> Result<()> {
     ensure!(
         !tx.is_autocommit(),
         "child history requires a settlement transaction"
     );
-    save_summary(tx, exchange_row_id, &agent)?;
+    save_summary(tx, exchange_row_id, agent)?;
     for record in agent.exchanges {
         let Some(turn) = record.turn.first() else {
             continue;
         };
-        let turn_row_id = admit_turn(tx, exchange_row_id, &agent, turn)?;
+        let turn_row_id = admit_turn(tx, exchange_row_id, agent, turn)?;
         let turn_id = turn_row_id.to_string();
         save_items(
             tx,
@@ -115,7 +115,7 @@ fn save_summary(tx: &Connection, exchange_row_id: i64, agent: &AgentRecord<'_>) 
         params![
             exchange_row_id,
             summary.key,
-            agent.parent_key,
+            agent.parent_key.as_ref().map(|key| key.0.as_str()),
             agent.origin_turn_id,
             serde_json::to_string(agent.binding_id)?,
             agent.native_id.as_str(),

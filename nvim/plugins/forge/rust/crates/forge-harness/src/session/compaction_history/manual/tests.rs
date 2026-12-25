@@ -1,5 +1,5 @@
 use super::*;
-use forge_exchange::metrics::context::{ContextObservation, ContextTurn};
+use forge_exchange::metrics::context::{ContextSample, ContextTurn};
 
 fn measure_successor(
     live: &mut Session,
@@ -8,13 +8,13 @@ fn measure_successor(
 ) -> Option<u64> {
     live
         .context_growth
-        .observe(
+        .record_sample(
             ContextTurn {
                 exchange_id: exchange.into(),
                 turn_id: exchange.into(),
             },
             None,
-            ContextObservation::Measured(used),
+            ContextSample::Measured(used),
         )
         .before
 }
@@ -44,7 +44,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
     let document = DocumentId("live-compaction".into());
     {
         live
-            .observer.timeline
+            .view.timeline
             .lock()
             .unwrap()
             .open_with_history(
@@ -104,7 +104,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
     );
     {
         let attached = live
-            .observer.timeline
+            .view.timeline
             .lock()
             .unwrap()
             .snapshot(&document)?;

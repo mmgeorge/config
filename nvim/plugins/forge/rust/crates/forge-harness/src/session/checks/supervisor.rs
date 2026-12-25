@@ -1,12 +1,12 @@
 use super::cancellation::CheckCancellation;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, LiveCheckRun};
-use super::progress_publication::CheckProgressPublisher;
+use super::check_progress::CheckProgressUpdates;
 use super::run_history;
 use super::tool_runs::CheckRequests;
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot};
 use crate::error::{Context, Result, ensure};
 use crate::{
-    session::publication::SessionPublications,
+    session::editor::SessionEditor,
     session::timeline::SessionTimeline,
     session::updates::{SessionUpdate, SessionUpdateSink},
 };
@@ -53,14 +53,14 @@ pub struct CheckSupervisor {
     state: Mutex<CheckStateStore>,
     pending_inputs: Option<Arc<crate::history::pending_messages::PendingInputs>>,
 
-    progress_publisher: OnceLock<CheckProgressPublisher>,
+    progress_updates: OnceLock<CheckProgressUpdates>,
     routes: OnceLock<CheckRoutes>,
     changed: tokio::sync::Notify,
 }
 
 struct CheckRoutes {
     requests: CheckRequests,
-    publications: Arc<SessionPublications>,
+    editor: Arc<SessionEditor>,
 }
 
 /// Check state and its matching timeline revision captured under one lock.
@@ -228,7 +228,7 @@ impl CheckSupervisor {
             timeline,
             state: Mutex::new(state),
             pending_inputs,
-            progress_publisher: OnceLock::new(),
+            progress_updates: OnceLock::new(),
             routes: OnceLock::new(),
             changed: Default::default(),
         }))
@@ -604,7 +604,7 @@ impl CheckSupervisor {
         Ok(run)
     }
 
-    /// Create the record for a new invocation or configuration publication.
+    /// Create the record for a new invocation or configuration change.
     pub(super) fn new_run(
         &self,
         workspace: &Path,
@@ -640,7 +640,6 @@ impl CheckSupervisor {
             cancelled_run_id: None,
             state: CheckState::Running,
             progress: Default::default(),
-            planned_tests: None,
             workspace_identity: None,
             workspace_digest: BTreeMap::new(),
             commands: Vec::new(),
@@ -986,7 +985,7 @@ impl CheckSupervisor {
                 },
             );
             if let Some(sink) = sink.as_ref() {
-                self.progress_publisher().error(
+                self.progress_updates().error(
                     sink,
                     SessionUpdate::CheckFailure {
                         run_id: run.id.clone(),
@@ -1188,12 +1187,12 @@ impl CheckSupervisor {
         command.output_bytes = command.live_output.len();
         command.completed_at_ms = Some(now_ms());
         if run.placement.exchange_id().is_some() && has_reportable_failure(command) {
-            self.publish_check_finding(run, cancelled).await?;
+            self.save_check_finding(run, cancelled).await?;
         }
         self.finish_command(run, execution.sink)
     }
 
-    async fn publish_check_finding(
+    async fn save_check_finding(
         self: &Arc<Self>,
         run: &LiveCheckRun,
         cancellation: &Arc<CheckCancellation>,
@@ -1503,7 +1502,7 @@ impl CheckSupervisor {
             .cloned();
         // Queue under the check state lock to publish concurrent workers' updates in order.
         if let (Some(error), Some(sink)) = (error, sink) {
-            self.progress_publisher().error(
+            self.progress_updates().error(
                 sink,
                 SessionUpdate::CheckFailure {
                     run_id: run.id.clone(),
@@ -1512,7 +1511,7 @@ impl CheckSupervisor {
             );
         }
         match self.progress_patch(run, state.check_status(&state.queued)) {
-            Ok(patch) => self.publish_progress(sink, patch),
+            Ok(patch) => self.refresh_progress(sink, patch),
             Err(error) => {
                 tracing::warn!(run_id = run.id, %error, "check progress could not update the timeline");
             }
@@ -1570,39 +1569,39 @@ impl CheckSupervisor {
             .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
             .update_check_queue(state.check_status(&queued))?;
         state.queued = queued;
-        self.publish_progress(Some(sink), patch);
+        self.refresh_progress(Some(sink), patch);
         Ok(())
     }
 
-    fn publish_progress(
+    fn refresh_progress(
         &self,
         sink: Option<&SessionUpdateSink>,
         patch: crate::session::timeline::TimelineChange,
     ) {
         if !patch.is_empty() && (self.routes.get().is_some() || sink.is_some()) {
-            self.progress_publisher().publish(sink, patch);
+            self.progress_updates().refresh(sink, patch);
         }
     }
 
-    fn progress_publisher(&self) -> &CheckProgressPublisher {
-        self.progress_publisher.get_or_init(|| {
-            CheckProgressPublisher::new(
+    fn progress_updates(&self) -> &CheckProgressUpdates {
+        self.progress_updates.get_or_init(|| {
+            CheckProgressUpdates::new(
                 self.session_id.clone(),
-                self.routes.get().map(|routes| Arc::clone(&routes.publications)),
+                self.routes.get().map(|routes| Arc::clone(&routes.editor)),
             )
         })
     }
 
-    /// Install check admission and the shared visual publication route together.
+    /// Install check requests and session output together.
     pub(crate) fn install_routes(
         &self,
         requests: CheckRequests,
-        publications: Arc<SessionPublications>,
+        editor: Arc<SessionEditor>,
     ) -> Result<()> {
         self.routes
             .set(CheckRoutes {
                 requests,
-                publications,
+                editor,
             })
             .map_err(|_| {
                 crate::error::HarnessError::Rejected("check routes already installed".to_owned())
@@ -1692,7 +1691,7 @@ fn record_progress(
     true
 }
 
-// Public supervisor runs launch real commands, so exercise progress publication in isolation.
+// Public supervisor runs launch real commands, so exercise progress updates in isolation.
 #[cfg(test)]
 mod tests {
     use super::record_progress;

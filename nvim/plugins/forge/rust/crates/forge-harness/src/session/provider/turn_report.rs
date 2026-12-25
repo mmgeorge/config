@@ -1,7 +1,7 @@
 use super::{ProviderCapability, ProviderError, ProviderRuntimeInfo};
 use serde::{Deserialize, Serialize};
 
-/// Native observations about the conversation and effects of a turn.
+/// Provider events and results recorded for one call.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct TurnMetadata {
     #[serde(alias = "backend_session_id")]
@@ -29,7 +29,8 @@ pub struct TurnReport {
     pub native: TurnMetadata,
 
     pub plan_submit: Option<PlanSubmitRequest>,
-    pub control_error: Option<String>,
+    #[serde(rename = "control_error")]
+    pub lsp_edit_error: Option<String>,
     /// Prevent replay after independently owned native descendant work was admitted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) descendant_work_admitted: bool,
@@ -37,7 +38,7 @@ pub struct TurnReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) host_file_changes: Vec<crate::session::tools::lsp::HostFileChange>,
     #[serde(skip)]
-    pub(crate) goal_control: Option<crate::session::goals::GoalControl>,
+    pub(crate) goal_request: Option<crate::session::goals::GoalRequest>,
 }
 
 impl TurnReport {
@@ -48,8 +49,8 @@ impl TurnReport {
             && !self.evidence.tool_called
             && !self.evidence.workspace_changed
             && self.plan_submit.is_none()
-            && self.goal_control.is_none()
-            && self.control_error.is_none()
+            && self.goal_request.is_none()
+            && self.lsp_edit_error.is_none()
     }
 
     /// Preserve native failure and explicit retry permission independently of host effects.
@@ -101,22 +102,22 @@ impl TurnReport {
         }
     }
 
-    /// Combine the reports retained across native continuations.
+    /// Combine the reports retained across follow-up calls.
     pub(crate) fn merge(&mut self, next: Self) {
         let Self {
             native,
             plan_submit,
-            control_error,
+            lsp_edit_error,
             mut host_file_changes,
             descendant_work_admitted,
-            goal_control,
+            goal_request,
         } = next;
         self.merge_native(native);
         self.plan_submit = plan_submit.or(self.plan_submit.take());
-        self.control_error = control_error.or(self.control_error.take());
+        self.lsp_edit_error = lsp_edit_error.or(self.lsp_edit_error.take());
         self.host_file_changes.append(&mut host_file_changes);
         self.descendant_work_admitted |= descendant_work_admitted;
-        self.goal_control = goal_control.or(self.goal_control.take());
+        self.goal_request = goal_request.or(self.goal_request.take());
     }
 
     pub(crate) fn merge_native(

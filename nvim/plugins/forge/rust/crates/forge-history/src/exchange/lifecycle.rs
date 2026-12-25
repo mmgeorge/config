@@ -144,7 +144,7 @@ pub fn write_event_check_setup(connection: &Connection, exchange: &Exchange) -> 
     Ok(())
 }
 
-/// Write the committed terminal state and its final timing observations.
+/// Record the final exchange state and elapsed time.
 pub fn close_exchange(connection: &Connection, exchange: &Exchange) -> Result<()> {
     let exchange_key = ExchangeKey {
         session_id: &exchange.session_id,

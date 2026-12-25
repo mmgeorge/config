@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::mutation_error::{MutationError, Result};
-use super::service::LspScope;
+use super::service::{LspAccess, LspScope};
 use crate::session::approvals::{
     directory::DirectoryPolicy,
     document::PermissionDecision,
@@ -81,17 +81,17 @@ pub(super) struct Transaction {
 
 /// Resolve paths without permitting symlinks to redirect a mutation.
 pub(super) fn authorize(
-    scope: &LspScope,
+    access: &LspAccess,
     policy: &DirectoryPolicy,
     path: &str,
     write: bool,
 ) -> Result<PathBuf> {
-    scope.check().map_err(MutationError::Service)?;
+    access.check().map_err(MutationError::Service)?;
     let supplied = Path::new(path);
     let absolute = if supplied.is_absolute() {
         supplied.to_owned()
     } else {
-        scope.workspace.join(supplied)
+        access.workspace.join(supplied)
     };
     let mut cursor = PathBuf::new();
     for component in absolute.components() {
@@ -105,10 +105,10 @@ pub(super) fn authorize(
             Err(error) => return Err(error.into()),
         }
     }
-    let resolved = crate::session::approvals::directory::resolve_path(&absolute, &scope.workspace)
+    let resolved = crate::session::approvals::directory::resolve_path(&absolute, &access.workspace)
         .map_err(|error| MutationError::Service(error.into()))?;
     if write
-        && scope
+        && access
             .protected_path
             .read()
             .map_err(|_| MutationError::Poisoned)?
@@ -119,7 +119,7 @@ pub(super) fn authorize(
     }
     let path = resolved.to_string_lossy().into_owned();
     let mut request = PermissionRequest {
-        id: scope.interaction.clone(),
+        id: access.interaction.clone(),
         provider: forge_provider_api::ProviderId::new("harness-lsp")
             .expect("static provider identity is valid"),
         subject: forge_provider_api::permissions::PermissionSubject::Unattached,
@@ -130,7 +130,7 @@ pub(super) fn authorize(
         request.target_list.push(PermissionTarget::Write { path });
     }
     if policy
-        .evaluate(&scope.policy, &mut request)
+        .evaluate(&access.policy, &mut request)
         .map_err(MutationError::Service)?
         .decision
         != PermissionDecision::Allow
@@ -148,6 +148,7 @@ impl Transaction {
         prepared: Prepared,
         repository_scope: Option<&crate::workspace_lock::RepositoryScope>,
     ) -> Result<Self> {
+        let access = &scope.access;
         let mut roots = Vec::new();
         for operation in &prepared.operations {
             let paths = match operation {
@@ -159,10 +160,10 @@ impl Transaction {
                 } => vec![old_path, new_path],
             };
             for path in paths {
-                let path = authorize(scope, policy, path, true)?;
+                let path = authorize(access, policy, path, true)?;
                 let workspace = crate::session::approvals::directory::resolve_path(
-                    &scope.workspace,
-                    &scope.workspace,
+                    &access.workspace,
+                    &access.workspace,
                 )
                 .map_err(|error| MutationError::Service(error.into()))?;
                 if workspace.starts_with(&path) {
@@ -181,7 +182,7 @@ impl Transaction {
         let mut before = BTreeMap::new();
         for root in &distinct {
             capture(root, &mut before, &mut |path| {
-                authorize(scope, policy, &path.to_string_lossy(), true).map(|_| ())
+                authorize(access, policy, &path.to_string_lossy(), true).map(|_| ())
             })?;
         }
         let mut after = before.clone();
@@ -195,7 +196,7 @@ impl Transaction {
                     after: contents,
                     edits: count,
                 } => {
-                    let path = authorize(scope, policy, &path, true)?;
+                    let path = authorize(access, policy, &path, true)?;
                     let node = after
                         .get_mut(&key(&path))
                         .ok_or_else(|| MutationError::PathMissing(path.clone()))?;
@@ -210,7 +211,7 @@ impl Transaction {
                     overwrite,
                     ignore_if_exists,
                 } => {
-                    let path = authorize(scope, policy, &path, true)?;
+                    let path = authorize(access, policy, &path, true)?;
                     if let Some(node) = after.get(&key(&path)) {
                         if !overwrite && ignore_if_exists {
                             continue;
@@ -236,10 +237,10 @@ impl Transaction {
                     overwrite,
                     ignore_if_exists,
                 } => {
-                    let old = authorize(scope, policy, &old_path, true)?;
+                    let old = authorize(access, policy, &old_path, true)?;
                     // Preserve requested casing: canonicalization would hide a Windows case-only rename.
-                    let new = absolute_destination(scope, &new_path)?;
-                    authorize(scope, policy, &new_path, true)?;
+                    let new = absolute_destination(access, &new_path)?;
+                    authorize(access, policy, &new_path, true)?;
                     if !after.contains_key(&key(&old)) {
                         return Err(MutationError::PathMissing(old));
                     }
@@ -274,7 +275,7 @@ impl Transaction {
                         } else {
                             new.join(relative)
                         };
-                        authorize(scope, policy, &node.path.to_string_lossy(), true)?;
+                        authorize(access, policy, &node.path.to_string_lossy(), true)?;
                         after.insert(key(&node.path), node);
                     }
                 }
@@ -283,7 +284,7 @@ impl Transaction {
                     recursive,
                     ignore_if_not_exists,
                 } => {
-                    let path = authorize(scope, policy, &path, true)?;
+                    let path = authorize(access, policy, &path, true)?;
                     if !after.contains_key(&key(&path)) {
                         if ignore_if_not_exists {
                             continue;
@@ -305,21 +306,21 @@ impl Transaction {
         }
         // Preflight the final destinations as well as the server-reported roots.
         for node in after.values() {
-            authorize(scope, policy, &node.path.to_string_lossy(), true)?;
+            authorize(access, policy, &node.path.to_string_lossy(), true)?;
         }
-        // Acquire before exposing a committable transaction; the worker retains it through publication.
+        // Keep write access reserved through recording the file changes.
         let repository = match repository_scope {
             Some(parent_scope) => crate::session::checks::MutationReservation::acquire_scoped(
                 &scope.root,
-                &scope.workspace,
+                &access.workspace,
                 Some(parent_scope),
             ),
             None => {
-                crate::session::checks::MutationReservation::acquire(&scope.root, &scope.workspace)
+                crate::session::checks::MutationReservation::acquire(&scope.root, &access.workspace)
             }
         }
         .map_err(MutationError::Reservation)?;
-        scope.check().map_err(MutationError::Service)?;
+        access.check().map_err(MutationError::Service)?;
         Ok(Self {
             repository,
             before,
@@ -499,17 +500,17 @@ impl Transaction {
 }
 
 /// Preserve destination spelling while resolving its existing parent.
-fn absolute_destination(scope: &LspScope, path: &str) -> Result<PathBuf> {
+fn absolute_destination(access: &LspAccess, path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
-        scope.workspace.join(path)
+        access.workspace.join(path)
     };
     let parent = path
         .parent()
         .ok_or(MutationError::InvalidEdit("destination has no parent"))?;
-    let parent = crate::session::approvals::directory::resolve_path(parent, &scope.workspace)
+    let parent = crate::session::approvals::directory::resolve_path(parent, &access.workspace)
         .map_err(|error| MutationError::Service(error.into()))?;
     Ok(parent.join(
         path.file_name()
@@ -771,18 +772,18 @@ mod tests {
             let (scope, _lease, policy) = fixture(root.path());
             let edits = single_edit();
             let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
-            let publication = transaction.reservation();
+            let reservation = transaction.reservation();
             assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
             if !revoked {
                 transaction.commit()?;
                 drop(transaction);
                 assert_eq!(fs::read(root.path().join("a"))?, b"new");
                 assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
-                publication.recorded()?;
+                reservation.recorded()?;
                 let _resumed = parent.enter(root.path(), RepositoryAccess::Write)?;
                 continue;
             }
-            drop(publication);
+            drop(reservation);
             drop(owner);
             assert!(matches!(
                 transaction.commit(),
@@ -877,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_publication_rolls_back_files_already_written() {
+    fn failed_write_rolls_back_files_already_written() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a"), b"old").unwrap();
         let (scope, _lease, policy) = fixture(root.path());

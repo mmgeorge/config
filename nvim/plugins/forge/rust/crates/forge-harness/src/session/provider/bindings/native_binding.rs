@@ -6,7 +6,7 @@ use forge_provider_api::{
     events::{EventSendError, ProviderEventStream},
     session::SessionBinding,
 };
-use forge_provider_bindings::{binding::BindingCollection, observation::ObservationState};
+use forge_provider_bindings::{binding::BindingCollection, binding_events::BindingEvents};
 use tokio::sync::Mutex;
 
 use super::super::operation::{OperationControl, OperationRegistry};
@@ -48,7 +48,7 @@ impl NativeBinding {
             provider.binding_collection
                 .register(&binding.id, identity, provider.operations.clone())
         else {
-            let _ = thread.sender.send(Err(EventSendError::Execution(
+            let _ = thread.event_progress.sender.send(Err(EventSendError::Execution(
                 forge_provider_api::ExecutionError::ownership_conflict(),
             )));
             let lifetime = Arc::new(NativeBindingLifetime::new(
@@ -68,7 +68,7 @@ impl NativeBinding {
         };
         {
             let mut events = thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             events.initialize(
@@ -79,7 +79,7 @@ impl NativeBinding {
         }
         // Keep the binding even if its receiver closed; the relay reports that failure.
         let _ = thread
-            .sender
+            .event_progress.sender
             .send(Ok(QueueItem::Event(super::super::HarnessEvent::Host {
                 scope: forge_provider_api::EventScope::Binding {
                     thread_id: forge_provider_api::ThreadId::from(identity.clone()),
@@ -139,7 +139,7 @@ impl NativeBinding {
         Ok(())
     }
 
-    /// Join the relay after the native generation stops publishing observations.
+    /// Join the relay after the native binding stops sending events.
     pub(super) async fn collect_lost_relay(&self) -> Result<(), ProviderError> {
         self.mark_retiring();
         self.relay_stop
@@ -177,9 +177,9 @@ impl NativeBinding {
     /// Get the native history ID consumed by the session, seeded from the opening result.
     pub(super) fn history<'a>(
         &'a self,
-        observation: &'a ObservationState,
+        events: &'a BindingEvents,
     ) -> Option<&'a forge_provider_api::ProviderSessionId> {
-        observation
+        events
             .identity()
             .or(self.binding.provider_session_id.as_ref())
     }
@@ -208,7 +208,7 @@ impl NativeBinding {
             if !*retired {
                 let context =
                     OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-                match super::super::operation::observe(
+                match super::super::operation::run(
                     operations,
                     ProviderOperation::ThreadClose,
                     &context,
@@ -282,12 +282,12 @@ impl NativeBindingLifetime {
         {
             return Ok(());
         }
-        self.retire_failed_observer(EventSendError::Closed.into())
+        self.retire_failed_reader(EventSendError::Closed.into())
             .await
     }
 
-    /// Fence native work and collect it while retaining the original observation failure.
-    pub(super) async fn retire_failed_observer(
+    /// Fence native work and collect it while retaining the original event stream error.
+    pub(super) async fn retire_failed_reader(
         &self,
         primary: ProviderError,
     ) -> Result<(), ProviderError> {

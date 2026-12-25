@@ -1,8 +1,8 @@
 //! Run manual context compaction after collecting the current turn.
 
 use super::command::{CommandError, ContextCompactionError, ContextCompactionId};
-use super::failure::OperationError;
-use super::exchange_stop::{CheckCollectionPolicy, StoppedWork, StopError};
+use super::failure::{OperationError, StopError};
+use super::exchange_stop::{CheckCollectionPolicy, StoppedWork};
 use crate::session::updates::SessionUpdate;
 use crate::session::{CompactionResult, Session};
 
@@ -226,7 +226,7 @@ impl CompactionEvent {
     }
 }
 
-/// Distinguish collection admission, committed publications, and terminal compaction history.
+/// Distinguish collection admission, committed updates, and terminal compaction history.
 pub(super) enum CompactionProgress {
     Collect(CheckCollectionPolicy),
     Waiting {

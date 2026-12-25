@@ -55,7 +55,7 @@ impl MutationWork {
                         error.as_ref(),
                         MutationError::Worker(_)
                             | MutationError::Rollback { .. }
-                            | MutationError::Publication(_)
+                            | MutationError::ReportChange(_)
                             | MutationError::Poisoned
                     )
                 })
@@ -119,7 +119,7 @@ mod tests {
         let change = crate::session::tools::lsp::HostFileChange {
             reservation: None,
             scope,
-            call_id: forge_provider_api::control::ToolCallId::new("rename")?,
+            call_id: forge_provider_api::host_tools::ToolCallId::new("rename")?,
             native_item_id: None,
             changes: forge_provider_api::ProviderChangeSet::from(vec![
                 forge_provider_api::ProviderFileChange {
@@ -152,7 +152,7 @@ mod tests {
                             host_file_changes: vec![change],
                             ..Default::default()
                         })
-                        .map_err(MutationError::Publication)?;
+                        .map_err(MutationError::ReportChange)?;
                     Ok(())
                 })
                 .await

@@ -68,8 +68,8 @@ pub struct SubmissionRecord {
     /// Preserve history ownership across native retries.
     retention: InputRetention,
     pub input_message_id: Option<String>,
-    /// Exact task observation authority captured before this input can dispatch.
-    pub(crate) task_receipt: Option<crate::session::tasks::TaskReceiptPermit>,
+    /// Task authorization captured before sending input.
+    pub(crate) task_receipt: Option<crate::task::TaskReceiptPermit>,
     steering: Option<SteeringTarget>,
     retirement: Option<RetirementIntent>,
     /// Host-generated UUID, also used for native input correlation.
@@ -99,7 +99,7 @@ impl SubmissionRecord {
         )
     }
 
-    /// Check whether only the captured invocation may receive this notice.
+    /// Check whether this input expires with the current provider turn.
     pub(crate) fn transient(&self) -> bool {
         self.retention == InputRetention::Transient
     }
@@ -169,7 +169,7 @@ struct SteeringTarget {
 pub(crate) enum SubmissionPolicy {
     Editable(crate::session::command::InputId),
     Immutable(crate::session::command::InputId),
-    Notice(crate::session::command::InputId),
+    Transient(crate::session::command::InputId),
 }
 
 /// Keep the original prompt identity only for inputs owned by the composer.
@@ -193,71 +193,67 @@ impl InputRetention {
 
 /// Live send attempts for a host. History records the admitted workflow input.
 pub(crate) struct SubmissionStore {
-    attempt_list: Mutex<Vec<LiveAttempt>>,
-    live: Mutex<HashMap<String, Weak<Submission>>>,
+    index: Mutex<SubmissionIndex>,
 }
 
-struct LiveAttempt {
+#[derive(Default)]
+struct SubmissionIndex {
+    attempts: HashMap<String, SendAttemptEntry>,
+    latest: HashMap<String, HashMap<String, String>>,
+}
+
+impl SubmissionIndex {
+    fn latest(&self, session_id: &str, input_id: &str) -> Option<&SendAttemptEntry> {
+        let id = self.latest.get(session_id)?.get(input_id)?;
+        self.attempts.get(id)
+    }
+}
+
+type SubmissionCell = Arc<Mutex<Arc<SubmissionRecord>>>;
+
+struct SendAttemptEntry {
     provider: super::ProviderId,
-    record: Arc<SubmissionRecord>,
+    record: SubmissionCell,
+    live: Weak<Submission>,
+}
+
+impl SendAttemptEntry {
+    fn submission(&mut self) -> Result<Arc<Submission>> {
+        if let Some(submission) = self.live.upgrade() {
+            return Ok(submission);
+        }
+        let record = lock_record(&self.record)?;
+        let accepted = matches!(record.send_state, SubmissionStatus::Accepted { .. });
+        let submission = Arc::new(Submission {
+            id: SubmissionId::try_from(record.id.clone())?,
+            record: Arc::clone(&self.record),
+            acceptance: tokio::sync::watch::channel(accepted).0,
+            input_appended: tokio::sync::watch::channel(false).0,
+            steering_queued: tokio::sync::watch::channel(false).0,
+            send_workers: Mutex::new(SendWorkers::default()),
+        });
+        self.live = Arc::downgrade(&submission);
+        Ok(submission)
+    }
 }
 
 impl SubmissionStore {
     /// Journal a newly authored recovery instruction separately from the original user input.
-    pub(crate) fn prepare_continuation(
-        self: &Arc<Self>,
+    pub(crate) fn prepare_recovery_input(
+        &self,
         request: &ProviderRequest,
         provider: super::ProviderId,
     ) -> Result<Arc<Submission>> {
         self.prepare_record(request, provider, None, InputRetention::Workflow)
     }
 
-    pub(crate) fn submission(self: &Arc<Self>, id: &str) -> Result<Arc<Submission>> {
-        if let Some(submission) = self
-            .live
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission registry lock poisoned"))?
-            .get(id)
-            .and_then(Weak::upgrade)
-        {
-            return Ok(submission);
-        }
-        let attempt_list = self.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
-        let mut live = self.live.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("submission registry lock poisoned")
-        })?;
-        if let Some(submission) = live.get(id).and_then(Weak::upgrade) {
-            return Ok(submission);
-        }
-        let record = attempt_list
-            .iter()
-            .find(|attempt| attempt.record.id == id)
-            .map(|attempt| attempt.record.clone())
-            .context("send attempt is no longer live")?;
-        self.retain_submission(&mut live, record)
+    /// Recover the original submission when a native event carries its ID.
+    pub(crate) fn submission(&self, id: &str) -> Result<Arc<Submission>> {
+        let mut index = self.lock_index()?;
+        let attempt = index.attempts.get_mut(id).context("send attempt is no longer live")?;
+        attempt.submission()
     }
 
-    fn retain_submission(
-        self: &Arc<Self>,
-        live: &mut HashMap<String, Weak<Submission>>,
-        record: Arc<SubmissionRecord>,
-    ) -> Result<Arc<Submission>> {
-        let accepted = matches!(record.send_state, SubmissionStatus::Accepted { .. });
-        let submission = Arc::new(Submission {
-            store: self.clone(),
-            id: SubmissionId::try_from(record.id.clone())?,
-            record: Mutex::new(record),
-            acceptance: tokio::sync::watch::channel(accepted).0,
-            input_appended: tokio::sync::watch::channel(false).0,
-            steering_queued: tokio::sync::watch::channel(false).0,
-            send_workers: Mutex::new(SendWorkers::default()),
-        });
-        live.retain(|_, entry| entry.strong_count() > 0);
-        live.insert(submission.id().to_owned(), Arc::downgrade(&submission));
-        Ok(submission)
-    }
     /// Get the host process’s send-attempt registry for this history root.
     pub fn open(root: &Path) -> Result<Arc<Self>> {
         static STORE: OnceLock<Mutex<HashMap<PathBuf, Weak<SubmissionStore>>>> = OnceLock::new();
@@ -271,42 +267,22 @@ impl SubmissionStore {
             return Ok(existing);
         }
         let created = Arc::new(Self {
-            attempt_list: Mutex::new(Vec::new()),
-            live: Mutex::new(HashMap::new()),
+            index: Mutex::new(SubmissionIndex::default()),
         });
         store.insert(key, Arc::downgrade(&created));
         Ok(created)
     }
 
-    /// Publish a mutation while the attempt store owns its serialization lock.
-    fn publish(
-        &self,
-        attempt_list: &mut [LiveAttempt],
-        record: SubmissionRecord,
-    ) -> Result<Arc<SubmissionRecord>> {
-        let record = Arc::new(record);
-        let current = attempt_list
-            .iter_mut()
-            .find(|attempt| attempt.record.id == record.id)
-            .context("send attempt is no longer live")?;
-        current.record = record.clone();
-        if let Some(submission) = self
-            .live
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission registry lock poisoned"))?
-            .get(&record.id)
-            .and_then(Weak::upgrade)
-        {
-            *submission.record.lock().map_err(|_| {
-                crate::error::HarnessError::Poisoned("submission state lock poisoned")
-            })? = Arc::clone(&record);
-        }
-        Ok(record)
+    // Lookups that also inspect a record take the index before the record lock.
+    fn lock_index(&self) -> Result<std::sync::MutexGuard<'_, SubmissionIndex>> {
+        self.index.lock().map_err(|_| {
+            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
+        })
     }
 
     /// Saves the original input before host admission or provider preparation.
     pub fn prepare(
-        self: &Arc<Self>,
+        &self,
         request: &ProviderRequest,
         provider: super::ProviderId,
     ) -> Result<Arc<Submission>> {
@@ -314,7 +290,7 @@ impl SubmissionStore {
     }
 
     fn prepare_record(
-        self: &Arc<Self>,
+        &self,
         request: &ProviderRequest,
         provider: super::ProviderId,
         input_message_id: Option<String>,
@@ -333,16 +309,13 @@ impl SubmissionStore {
             error: None,
         };
         request.thread()?;
-        let mut attempt_list = self.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
+        let mut index = self.lock_index()?;
+        let session_id = record.request.scope.session_id.as_str();
         if let Some(input_id) = &record.input_message_id
-            && let Some(attempt) = attempt_list.iter().rev().find(|attempt| {
-                attempt.record.input_message_id.as_ref() == Some(input_id)
-                    && attempt.record.request.scope.session_id == record.request.scope.session_id
-            })
+            && let Some(attempt) = index.latest(session_id, input_id)
         {
-            let mut existing = attempt.record.as_ref().clone();
+            let mut current = lock_record(&attempt.record)?;
+            let mut existing = current.as_ref().clone();
             ensure!(
                 attempt.provider == provider,
                 super::ProviderError::from(forge_provider_api::ProviderOperationError::new(
@@ -370,7 +343,7 @@ impl SubmissionStore {
                     ))
                 );
                 existing.send_state = SubmissionStatus::Cancelled;
-                self.publish(&mut attempt_list, existing)?;
+                *current = Arc::new(existing);
             } else if !fresh_retry {
                 let id = existing.id.clone();
                 if existing.send_state == SubmissionStatus::Cancelled {
@@ -380,28 +353,39 @@ impl SubmissionStore {
                     if existing.steering.take().is_some() {
                         existing.attempt_id = record.attempt_id.clone();
                     }
-                    self.publish(&mut attempt_list, existing)?;
+                    *current = Arc::new(existing);
                 }
-                drop(attempt_list);
-                return self.submission(&id);
+                drop(current);
+                let attempt = index.attempts.get_mut(&id).context("send attempt is no longer live")?;
+                return attempt.submission();
             }
         }
-        let record = Arc::new(record);
-        attempt_list.push(LiveAttempt {
-            provider,
-            record: record.clone(),
+
+        let id = record.id.clone();
+        let latest = record.input_message_id.as_ref().map(|input_id| {
+            (session_id.to_owned(), input_id.clone())
         });
-        let mut live = self.live.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("submission registry lock poisoned")
-        })?;
-        self.retain_submission(&mut live, record)
+        let mut attempt = SendAttemptEntry {
+            provider,
+            record: Arc::new(Mutex::new(Arc::new(record))),
+            live: Weak::new(),
+        };
+        let submission = attempt.submission()?;
+        if let Some((session_id, input_id)) = latest {
+            index.latest
+                .entry(session_id)
+                .or_default()
+                .insert(input_id, id.clone());
+        }
+        index.attempts.insert(id, attempt);
+        Ok(submission)
     }
 
     /// Get the typed input most recently journaled under one input identity of one session.
     ///
     /// A turn that Harness stopped and runs again replays this input. A logical input keeps its
     /// identity across delivery attempts, so the newest record holds its current content, and a
-    /// host-authored continuation, which has no input identity, never replaces it.
+    /// host-authored follow-up, which has no input identity, never replaces it.
     pub(crate) fn latest_input(
         &self,
         session_id: &str,
@@ -417,18 +401,12 @@ impl SubmissionStore {
         session_id: &str,
         input_message_id: &str,
     ) -> Result<Option<Arc<SubmissionRecord>>> {
-        let attempt_list = self.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
-        Ok(attempt_list
-            .iter()
-            .rev()
-            .map(|attempt| &attempt.record)
-            .find(|record| {
-                record.input_message_id.as_deref() == Some(input_message_id)
-                    && record.request.scope.session_id.as_str() == session_id
-            })
-            .cloned())
+        let index = self.lock_index()?;
+        let Some(attempt) = index.latest(session_id, input_message_id) else {
+            return Ok(None);
+        };
+        let record = lock_record(&attempt.record)?;
+        Ok(Some(Arc::clone(&record)))
     }
 
     /// Check whether another send can claim this pending message without duplicate delivery.
@@ -454,7 +432,7 @@ impl SubmissionStore {
 
     /// Persist identified input with the actual invocation preferences selected by its owner.
     pub(crate) fn prepare_input_request(
-        self: &Arc<Self>,
+        &self,
         request: &ProviderRequest,
         provider: super::ProviderId,
         policy: SubmissionPolicy,
@@ -462,27 +440,16 @@ impl SubmissionStore {
         let (id, retention) = match policy {
             SubmissionPolicy::Editable(id) => (id, InputRetention::queued(request)),
             SubmissionPolicy::Immutable(id) => (id, InputRetention::Workflow),
-            SubmissionPolicy::Notice(id) => (id, InputRetention::Transient),
+            SubmissionPolicy::Transient(id) => (id, InputRetention::Transient),
         };
         self.prepare_record(request, provider, Some(id.as_str().into()), retention)
             .map_err(submission_error)
     }
 
-    /// Construct legacy catalog-only steering receipts for journal and transport fixtures.
-    #[cfg(test)]
-    pub(crate) fn prepare_steering(
-        self: &Arc<Self>,
-        catalog: &super::ProviderSessionSettings,
-        input: super::ProviderInput,
-        provider: super::ProviderId,
-    ) -> Result<Arc<Submission>> {
-        self.prepare_input(catalog, input, provider, None)
-    }
-
     /// Construct catalog-only input for fixtures that do not select an invocation profile.
     #[cfg(test)]
     pub(crate) fn prepare_input(
-        self: &Arc<Self>,
+        &self,
         catalog: &super::ProviderSessionSettings,
         input: super::ProviderInput,
         provider: super::ProviderId,
@@ -518,8 +485,8 @@ impl SubmissionStore {
             provider_session_id: catalog.provider_session_id.clone(),
             submission: None,
             pending_inputs: Default::default(),
-            pending_message_ids: Vec::new(),
-            control_context: None,
+            pending_message_ids: Default::default(),
+            check_shell: Default::default(),
         }
     }
 }
@@ -535,9 +502,8 @@ impl std::fmt::Debug for SubmissionStore {
 /// Record the provider's answer for a submitted input.
 #[derive(Debug)]
 pub struct Submission {
-    store: Arc<SubmissionStore>,
     id: SubmissionId,
-    record: Mutex<Arc<SubmissionRecord>>,
+    record: SubmissionCell,
     acceptance: tokio::sync::watch::Sender<bool>,
     input_appended: tokio::sync::watch::Sender<bool>,
     steering_queued: tokio::sync::watch::Sender<bool>,
@@ -598,7 +564,7 @@ impl Submission {
     /// Bind receipt authority once while native delivery is still provably unstarted.
     pub(crate) fn bind_task_receipt(
         &self,
-        permit: crate::session::tasks::TaskReceiptPermit,
+        permit: crate::task::TaskReceiptPermit,
     ) -> Result<()> {
         self.update(|record| {
             if let Some(existing) = &record.task_receipt {
@@ -619,10 +585,7 @@ impl Submission {
 
     /// Check that this invocation owns the input and can send it.
     pub(super) fn validate_send(&self, scope: &SubmissionScope) -> Result<()> {
-        let record = self
-            .record
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission state lock poisoned"))?;
+        let record = lock_record(&self.record)?;
         ensure!(
             scope == &record.request.scope,
             super::ProviderError::from(forge_provider_api::ProviderOperationError::new(
@@ -683,12 +646,11 @@ impl Submission {
         self.begin_send(SendKind::Prompt)
     }
 
-    /// Admit one operation under the journal's write gate before its first native write.
+    /// Reserve one dispatch worker while the submission is still prepared.
     fn begin_send(self: &Arc<Self>, operation: SendKind) -> Result<SendGuard> {
-        let _attempt_list = self.store.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
-        self.record()?.send_state.require_prepared()?;
+        // Keep record validation and worker reservation atomic with retirement.
+        let record = lock_record(&self.record)?;
+        record.send_state.require_prepared()?;
         let mut workers = self.send_workers.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("submission dispatch lock poisoned")
         })?;
@@ -739,15 +701,14 @@ impl Submission {
         self.id.as_str()
     }
 
-    /// Get the validated host receipt identity used by owner observation events.
+    /// Get the validated host receipt identity used by provider events.
     pub(crate) fn receipt_id(&self) -> &SubmissionId {
         &self.id
     }
 
-    /// Get the observations currently owned by this send attempt.
+    /// Get evidence recorded for this send attempt.
     pub fn record(&self) -> Result<Arc<SubmissionRecord>> {
-        let record = self.record.lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("submission state lock poisoned"))?;
+        let record = lock_record(&self.record)?;
         Ok(Arc::clone(&record))
     }
 
@@ -865,10 +826,8 @@ impl Submission {
         receipt: Option<RecoveryToken>,
         attempt: Option<&SendAttemptId>,
     ) -> Result<()> {
-        let mut attempt_list = self.store.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
-        let record = self.record()?;
+        let mut current = lock_record(&self.record)?;
+        let record = current.as_ref();
         ensure!(
             attempt.is_none_or(|attempt| attempt == &record.attempt_id),
             super::ProviderError::from(forge_provider_api::ProviderOperationError::new(
@@ -891,7 +850,7 @@ impl Submission {
             ))
         );
         if matches!(record.send_state, SubmissionStatus::Accepted { .. }) {
-            drop(attempt_list);
+            drop(current);
             self.notify_accepted();
             return Ok(());
         }
@@ -899,17 +858,18 @@ impl Submission {
             !matches!(record.send_state, SubmissionStatus::Cancelled),
             "cancelled submission cannot be acknowledged"
         );
-        let mut record = Arc::unwrap_or_clone(record);
+        let mut record = record.clone();
         let target = match record.send_state {
             SubmissionStatus::Sending { target } => target,
             _ => None,
         };
         record.send_state = SubmissionStatus::Accepted { receipt, target };
-        let published = self.store.publish(&mut attempt_list, record)?;
-        drop(attempt_list);
+        let retired_for_stop = record.retired_for_stop();
+        *current = Arc::new(record);
+        drop(current);
         // The exchange that sent a Stop-retired input is already cancelled, so nothing
         // waits to act on its acceptance.
-        if !published.retired_for_stop() {
+        if !retired_for_stop {
             self.notify_accepted();
         }
         Ok(())
@@ -1028,20 +988,25 @@ impl Submission {
         .map_err(submission_error)
     }
 
-    /// Commit a receipt change and expose its result only after durable publication.
+    /// Publish the changed record only when its mutation succeeds.
     fn update<Output>(
         &self,
         change: impl FnOnce(&mut SubmissionRecord) -> Result<Output>,
     ) -> Result<Output> {
-        let mut attempt_list = self.store.attempt_list.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("send-attempt store lock poisoned")
-        })?;
-        let mut record = Arc::unwrap_or_clone(self.record()?);
+        let mut current = lock_record(&self.record)?;
+        let mut record = current.as_ref().clone();
         let output = change(&mut record)?;
-        self.store.publish(&mut attempt_list, record)?;
-        drop(attempt_list);
+        *current = Arc::new(record);
         Ok(output)
     }
+}
+
+fn lock_record(
+    record: &Mutex<Arc<SubmissionRecord>>,
+) -> Result<std::sync::MutexGuard<'_, Arc<SubmissionRecord>>> {
+    record.lock().map_err(|_| {
+        crate::error::HarnessError::Poisoned("submission state lock poisoned")
+    })
 }
 
 #[async_trait::async_trait]

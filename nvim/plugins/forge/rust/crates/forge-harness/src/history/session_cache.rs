@@ -1,8 +1,8 @@
 //! Committed session state shared by every storage handle in one host.
 //!
 //! Bind once while opening a session. Read session state without SQLite I/O.
-//! Writers publish after committing and before returning. Publication failure invalidates the
-//! cache, so input never proceeds using a silently stale task or question state.
+//! Writers refresh the cache after committing and before returning. If that update fails,
+//! the cache rejects reads until it reloads the committed task and question state.
 //! The same commit boundary owns active task, plan status, execution status, and configuration
 //! state. Rendering and dispatch read these values without reopening storage. Historical content
 //! remains in SQLite and is loaded only by explicit history queries.
@@ -18,21 +18,19 @@ use std::{
 use crate::error::Result;
 
 use super::{HistoryStore, question_cache::QuestionCache};
-use crate::session::{
-    ExchangeState,
-    planning::PlanRecord,
-    tasks::{Task, WorkflowSnapshot},
-};
+use crate::plan::{PlanLifecycleKind, PlanLifecycleRecord, PlanRecord};
+use crate::task::{Task, WorkflowSnapshot};
+use forge_exchange::ExchangeState;
 
 struct CachedSession {
     has_elicitation: bool,
-    publication_error: Option<Arc<crate::HarnessError>>,
+    refresh_error: Option<Arc<crate::HarnessError>>,
     exchange: HashMap<String, bool>,
     runtime: Arc<RuntimeSnapshot>,
     task_generation: u64,
-    plan_artifact_changes: HashMap<String, Option<crate::session::planning::ArtifactSummary>>,
+    plan_artifact_changes: HashMap<String, Option<crate::plan::ArtifactSummary>>,
     task_notices: TaskNotices,
-    completed_task_source: Option<crate::session::tasks::TaskTurnId>,
+    completed_task_source: Option<crate::task::TaskTurnId>,
 }
 
 #[derive(Debug)]
@@ -93,7 +91,7 @@ impl TaskNotices {
                 .insert(event.id.clone(), event);
         } else if matches!(
             &event.detail, forge_exchange::timeline::SessionEventKind::TaskFinished { outcome }
-                if matches!(outcome.state, crate::session::tasks::TaskOutcomeState::Cancelled),
+                if matches!(outcome.state, crate::task::TaskOutcomeState::Cancelled),
         ) {
             self.standalone.insert(event.id.clone(), event);
         }
@@ -111,9 +109,10 @@ impl TaskNotices {
 /// Task, plan and configuration values read together without loading historical output.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeSnapshot {
-    pub active_task: Option<crate::session::tasks::Task>,
+    pub active_task: Option<crate::task::Task>,
     execution_plan: Option<Arc<PlanRecord>>,
-    pub(crate) plan_lifecycle: PlanNotices,
+    /// Latest review feedback for the active plan's model and user revisions.
+    pub(crate) revision_request: Option<Arc<PlanLifecycleRecord>>,
     pub(super) task_payload: Option<Arc<str>>,
 }
 
@@ -134,54 +133,6 @@ impl RuntimeSnapshot {
     }
 }
 
-/// Retain the current planning inputs that originate in committed notices.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PlanNotices {
-    pub(crate) revision_request: Option<Arc<crate::session::planning::PlanLifecycleRecord>>,
-    pub(crate) question_withdrawal: Option<Arc<crate::session::planning::PlanLifecycleRecord>>,
-}
-
-impl PlanNotices {
-    fn retain(&mut self, plan: &crate::session::planning::PlanRecord) {
-        let owns = |record: &Arc<crate::session::planning::PlanLifecycleRecord>| {
-            record.plan_id == plan.id && record.model_revision == plan.model_revision
-        };
-        self.revision_request = self
-            .revision_request
-            .take()
-            .filter(|record| owns(record) && record.user_revision == plan.user_revision);
-        self.question_withdrawal = self.question_withdrawal.take().filter(owns);
-    }
-
-    /// Apply one committed input fact to the current model revision.
-    fn record(
-        &mut self,
-        plan: &crate::session::planning::PlanRecord,
-        record: &crate::session::planning::PlanLifecycleRecord,
-    ) {
-        use crate::session::planning::PlanLifecycleKind;
-        if record.plan_id != plan.id || record.model_revision != plan.model_revision {
-            return;
-        }
-        match record.kind {
-            PlanLifecycleKind::ChangesRequested if record.user_revision == plan.user_revision => {
-                self.revision_request = Some(Arc::new(record.clone()));
-            }
-            PlanLifecycleKind::QuestionWithdrawn => {
-                self.question_withdrawal = Some(Arc::new(record.clone()));
-            }
-            PlanLifecycleKind::ChangesRequested
-            | PlanLifecycleKind::QuestionAsked
-            | PlanLifecycleKind::QuestionAnswered
-            | PlanLifecycleKind::Created
-            | PlanLifecycleKind::RevisionCreated
-            | PlanLifecycleKind::Accepted
-            | PlanLifecycleKind::Cancelled
-            | PlanLifecycleKind::RevisionStopped => {}
-        }
-    }
-}
-
 /// Share the latest committed task, question and exchange state across storage handles.
 pub(crate) struct SessionCache {
     session_id: String,
@@ -193,18 +144,18 @@ pub(crate) struct SessionCache {
 }
 
 /// Publish the active plan and all plan facts changed by the same task commit.
-pub(super) struct TaskPlanPublication<'a> {
+pub(super) struct CommittedPlans<'a> {
     pub(super) execution_plan: Option<Arc<PlanRecord>>,
-    pub(super) committed: &'a [crate::session::planning::PlanRecord],
-    pub(super) lifecycle: &'a [crate::session::planning::PlanLifecycleRecord],
+    pub(super) committed: &'a [crate::plan::PlanRecord],
+    pub(super) lifecycle: &'a [crate::plan::PlanLifecycleRecord],
 }
 
 impl SessionCache {
     /// Replace live workflow state after its guarded history transaction commits.
-    pub(super) fn publish_task(
+    pub(super) fn update_task(
         &self,
-        active_task: Option<crate::session::tasks::Task>,
-        plans: TaskPlanPublication<'_>,
+        active_task: Option<crate::task::Task>,
+        plans: CommittedPlans<'_>,
         task_payload: Option<String>,
         notices: &[forge_exchange::timeline::SessionEventRecord],
         terminal: Option<super::terminal::TerminalNoticeChange>,
@@ -213,18 +164,25 @@ impl SessionCache {
         state.ensure_available()?;
         self.advance_task_generation(&mut state, active_task.as_ref())?;
         let plan = plan_for_task(active_task.as_ref(), plans.execution_plan.as_deref());
-        let plan_lifecycle = plan.map_or_else(PlanNotices::default, |plan| {
-            let mut facts = state.runtime.plan_lifecycle.clone();
-            facts.retain(plan);
-            for record in plans.lifecycle {
-                facts.record(plan, record);
-            }
-            facts
+        let revision_request = plan.and_then(|plan| {
+            plans
+                .lifecycle
+                .iter()
+                .rfind(|record| is_revision_request(plan, record))
+                .map(|record| Arc::new(record.clone()))
+                .or_else(|| {
+                    state
+                        .runtime
+                        .revision_request
+                        .as_ref()
+                        .filter(|record| is_revision_request(plan, record))
+                        .cloned()
+                })
         });
         state.runtime = Arc::new(RuntimeSnapshot {
             active_task,
             execution_plan: plans.execution_plan,
-            plan_lifecycle,
+            revision_request,
             task_payload: task_payload.map(Arc::from),
         });
         for plan in plans.committed {
@@ -256,7 +214,7 @@ impl SessionCache {
     /// Apply committed task plan changes to the artifact summaries loaded by this owner.
     pub(crate) fn include_plan_artifacts(
         &self,
-        artifacts: &mut Vec<crate::session::planning::ArtifactSummary>,
+        artifacts: &mut Vec<crate::plan::ArtifactSummary>,
     ) -> Result<()> {
         let state = self.lock()?;
         let changes = &state.plan_artifact_changes;
@@ -270,25 +228,10 @@ impl SessionCache {
         Ok(())
     }
 
-    /// Publish a lifecycle fact that committed independently of a task mutation.
-    pub(super) fn publish_plan_lifecycle(
-        &self,
-        record: &crate::session::planning::PlanLifecycleRecord,
-    ) -> Result<()> {
-        let mut state = self.lock()?;
-        let runtime = Arc::make_mut(&mut state.runtime);
-        if let Some(plan) =
-            plan_for_task(runtime.active_task.as_ref(), runtime.execution_plan.as_deref())
-        {
-            runtime.plan_lifecycle.record(plan, record);
-        }
-        Ok(())
-    }
-
     /// Check whether the owning exchange has committed the selected turn's close.
     pub(crate) fn task_source_complete(
         &self,
-        turn: &crate::session::tasks::TaskTurnId,
+        turn: &crate::task::TaskTurnId,
     ) -> Result<bool> {
         Ok(self.lock()?.completed_task_source.as_ref() == Some(turn))
     }
@@ -372,7 +315,7 @@ impl SessionCache {
     /// Reject configuration writes while the previous provider's outcome is uncertain.
     pub(crate) fn ensure_configuration_certain(&self) -> Result<()> {
         if self.configuration_is_uncertain() {
-            return Err(crate::session::provider::ProviderError::MutationUnconfirmed.into());
+            return Err(forge_provider_api::error::ProviderError::MutationUnconfirmed.into());
         }
         Ok(())
     }
@@ -429,7 +372,7 @@ impl SessionCache {
     pub(crate) fn with_task_callback<T>(
         &self,
         generation: u64,
-        permit: Option<&crate::session::tasks::TaskPermit>,
+        permit: Option<&crate::task::TaskPermit>,
         commit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         self.with_task_mutation(|| {
@@ -437,12 +380,12 @@ impl SessionCache {
                 let state = self.lock()?;
                 state.ensure_available()?;
                 if state.task_generation != generation {
-                    return Err(crate::session::tasks::StaleTaskError.into());
+                    return Err(crate::task::StaleTaskError.into());
                 }
                 match permit {
                     Some(permit) => permit.validate(state.runtime.active_task.as_ref())?,
                     None if state.runtime.active_task.is_some() => {
-                        return Err(crate::session::tasks::StaleTaskError.into());
+                        return Err(crate::task::StaleTaskError.into());
                     }
                     None => {}
                 }
@@ -510,7 +453,7 @@ impl SessionCache {
             return Ok(());
         }
         let Some(generation) = state.task_generation.checked_add(1) else {
-            return Err(self.record_publication_error(
+            return Err(self.record_refresh_error(
                 state,
                 crate::HarnessError::Rejected("task callback generation exhausted".into()),
             ));
@@ -519,13 +462,13 @@ impl SessionCache {
         Ok(())
     }
 
-    fn record_publication_error(
+    fn record_refresh_error(
         &self,
         state: &mut CachedSession,
         error: crate::HarnessError,
     ) -> crate::HarnessError {
         let error = Arc::new(error);
-        state.publication_error = Some(Arc::clone(&error));
+        state.refresh_error = Some(Arc::clone(&error));
         self.changed.notify_one();
         snapshot_failure(error)
     }
@@ -533,7 +476,7 @@ impl SessionCache {
 
 impl CachedSession {
     fn ensure_available(&self) -> Result<()> {
-        match &self.publication_error {
+        match &self.refresh_error {
             Some(error) => Err(snapshot_failure(Arc::clone(error))),
             None => Ok(()),
         }
@@ -589,8 +532,15 @@ fn plan_for_task<'a>(
     }
 }
 
+fn is_revision_request(plan: &PlanRecord, record: &PlanLifecycleRecord) -> bool {
+    record.kind == PlanLifecycleKind::ChangesRequested
+        && record.plan_id == plan.id
+        && record.model_revision == plan.model_revision
+        && record.user_revision == plan.user_revision
+}
+
 fn plan_waits_for_input(task: Option<&Task>) -> bool {
-    task.is_some_and(|task| matches!(&task.workflow, crate::session::tasks::WorkflowSnapshot::Plan { plan }
+    task.is_some_and(|task| matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
         if !plan.paused && (plan.artifact.elicitation.is_some()
             || plan.artifact.review_questions().is_some_and(|questions| questions.has_pending_decisions()))
     ))
@@ -667,7 +617,9 @@ impl SessionCacheRegistry {
                     .and_then(|task| task.turn.as_ref())
                 {
                     Some(turn)
-                        if store.read_continuation_source_complete(session_id, &turn.id)? =>
+                        if forge_history::task::exchange_ended_with(
+                            &store.connection, session_id, &turn.id,
+                        )? =>
                     {
                         Some(turn.id.clone())
                     }
@@ -685,7 +637,7 @@ impl SessionCacheRegistry {
             configuration_uncertain: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(CachedSession {
                 has_elicitation: plan_waits_for_input(runtime.active_task.as_ref()),
-                publication_error: None,
+                refresh_error: None,
                 exchange: HashMap::new(),
                 runtime: Arc::new(runtime),
                 task_generation: 0,
@@ -699,7 +651,7 @@ impl SessionCacheRegistry {
         Ok(created)
     }
 
-    fn publish(
+    fn refresh(
         &self,
         store: &HistoryStore,
         session_id: &str,
@@ -711,7 +663,7 @@ impl SessionCacheRegistry {
         };
         let mut current = session.lock()?;
         // A question changes only its exchange's gate. Recover a latched error from a full snapshot.
-        let reload_runtime = question.is_none() || current.publication_error.is_some();
+        let reload_runtime = question.is_none() || current.refresh_error.is_some();
         if !reload_runtime
             && question.is_some_and(|(id, waiting)| current.exchange.get(id) == Some(&waiting))
         {
@@ -759,13 +711,13 @@ impl SessionCacheRegistry {
                 }
                 let was_waiting = current.has_elicitation;
                 current.refresh_elicitation();
-                let recovered = current.publication_error.take().is_some();
+                let recovered = current.refresh_error.take().is_some();
                 if recovered || task_changed || current.has_elicitation != was_waiting {
                     session.changed.notify_one();
                 }
                 Ok(())
             }
-            Err(error) => Err(session.record_publication_error(
+            Err(error) => Err(session.record_refresh_error(
                 &mut current,
                 error.context("refresh session cache after commit"),
             )),
@@ -793,8 +745,8 @@ impl SessionCacheRegistry {
 }
 
 impl HistoryStore {
-    /// Publish a notice admitted by a committed workflow or terminal request.
-    pub(super) fn publish_task_notice(
+    /// Cache the notice after its workflow or terminal request commits.
+    pub(super) fn cache_task_notice(
         &self,
         event: forge_exchange::timeline::SessionEventRecord,
     ) -> Result<()> {
@@ -803,8 +755,8 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Publish the committed disposition of a previously admitted terminal request.
-    pub(super) fn publish_terminal_disposition(
+    /// Update the cached terminal request after its state commits.
+    pub(super) fn update_cached_terminal(
         &self,
         session_id: &str,
         id: &str,
@@ -815,10 +767,10 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Publish committed exchange membership to the live session.
-    pub(crate) fn publish_exchange_membership(
+    /// Cache the open exchanges and the last completed task turn.
+    pub(crate) fn update_exchange_cache(
         &self,
-        exchange: &crate::session::Exchange,
+        exchange: &forge_exchange::Exchange,
     ) -> Result<()> {
         let Some(cache) = self.existing_session_cache(&exchange.session_id)? else {
             return Ok(());
@@ -842,7 +794,7 @@ impl HistoryStore {
             None => state.exchange.remove(&exchange.id),
         };
         if previous != waiting {
-            if state.publication_error.is_none() {
+            if state.refresh_error.is_none() {
                 state.refresh_elicitation();
             }
             cache.changed.notify_one();
@@ -852,7 +804,7 @@ impl HistoryStore {
 
     fn read_runtime(&self, session_id: &str) -> Result<RuntimeSnapshot> {
         let task_payload = Self::read_task_payload(&self.connection, session_id)?;
-        let active_task: Option<crate::session::tasks::Task> = task_payload
+        let active_task: Option<crate::task::Task> = task_payload
             .as_deref()
             .map(crate::codec::from_str)
             .transpose()?;
@@ -862,15 +814,21 @@ impl HistoryStore {
             }
             Some(WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Goal { .. }) | None => None,
         };
-        let active_plan = plan_for_task(active_task.as_ref(), execution_plan.as_deref());
-        let plan_lifecycle = active_plan
-            .map(|plan| self.load_plan_input_notices(plan))
-            .transpose()?
-            .unwrap_or_default();
+        let revision_request = match plan_for_task(active_task.as_ref(), execution_plan.as_deref()) {
+            Some(plan) => forge_history::plan::runtime::latest_revision_request(
+                &self.connection,
+                &plan.session_id,
+                &plan.id,
+                plan.model_revision,
+                plan.user_revision,
+            )?
+            .map(Arc::new),
+            None => None,
+        };
         Ok(RuntimeSnapshot {
             active_task,
             execution_plan,
-            plan_lifecycle,
+            revision_request,
             task_payload: task_payload.map(Arc::from),
         })
     }
@@ -889,25 +847,25 @@ impl HistoryStore {
         self.session_caches.find_session_cache(session_id)
     }
 
-    /// Publish committed session state to the live session.
+    /// Refresh the session cache from committed history.
     /// Call after the transaction commits. An error blocks reads until the next successful refresh.
     pub(super) fn refresh_session_cache(&self, session_id: &str) -> Result<()> {
-        self.session_caches.publish(self, session_id, None, false)
+        self.session_caches.refresh(self, session_id, None, false)
     }
 
-    /// Publish a committed interaction question without refreshing task state.
-    pub(super) fn publish_interaction_question(
+    /// Update the cached question wait without reloading task state.
+    pub(super) fn cache_question_wait(
         &self,
         session_id: &str,
         id: &str,
         waiting: bool,
     ) -> Result<()> {
         self.session_caches
-            .publish(self, session_id, Some((id, waiting)), false)
+            .refresh(self, session_id, Some((id, waiting)), false)
     }
 
     pub(super) fn refresh_cached_exchanges(&self, session_id: &str) -> Result<()> {
-        self.session_caches.publish(self, session_id, None, true)
+        self.session_caches.refresh(self, session_id, None, true)
     }
 
     fn removed_exchanges(
@@ -932,7 +890,7 @@ mod tests {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     // Read the cache after saving the question. The write itself may read the owning task ID,
-    // so an end-to-end SQL prohibition cannot isolate a reload during publication.
+    // so an end-to-end SQL prohibition cannot isolate a reload during the cache update.
     #[test]
     fn interaction_question_gate_updates_without_reloading_task() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -955,9 +913,9 @@ mod tests {
                 _ => Authorization::Allow,
             }))?;
         assert!(!cache.has_elicitation()?);
-        store.publish_interaction_question(&session.id, &exchange.id, true)?;
+        store.cache_question_wait(&session.id, &exchange.id, true)?;
         assert!(cache.has_elicitation()?);
-        store.publish_interaction_question(&session.id, &exchange.id, false)?;
+        store.cache_question_wait(&session.id, &exchange.id, false)?;
         assert!(!cache.has_elicitation()?);
         assert!(cache.owns_exchange(&exchange.id)?);
         Ok(())

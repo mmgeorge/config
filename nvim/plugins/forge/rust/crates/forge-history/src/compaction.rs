@@ -1,4 +1,4 @@
-//! Retain compaction observations under their original exchange or session.
+//! Save compaction records with their original exchange or session.
 use crate::ensure;
 use crate::{Context, Result};
 use crate::{
@@ -266,7 +266,7 @@ pub fn retain_indexed_active_compaction(
     })
 }
 
-/// Retain a first late observation under the exact admitted native turn.
+/// Save a late compaction under its original native turn.
 pub fn admit_indexed_late_exchange_compaction(
     connection: &mut Connection,
     session_id: &str,
@@ -310,13 +310,13 @@ pub fn admit_indexed_late_exchange_compaction(
         exchange_id: Some(turn.exchange_id),
         turn_id: Some(turn.turn_id),
     };
-    let edit = retain_exchange_observation(&transaction, scope, previous, compaction, now_ms)?;
+    let edit = save_exchange_compaction(&transaction, scope, previous, compaction, now_ms)?;
     transaction.commit()?;
     Ok(Some(edit))
 }
 
 /// Amend the addressed compaction without modifying its closed exchange.
-pub fn observe_indexed_retained_exchange_compaction(
+pub fn update_exchange_compaction(
     connection: &mut Connection,
     session_id: &str,
     exchange_id: &str,
@@ -340,7 +340,7 @@ pub fn observe_indexed_retained_exchange_compaction(
         turn_id: None,
     };
     let edit =
-        retain_exchange_observation(&transaction, scope, Some(previous), compaction, now_ms)?;
+        save_exchange_compaction(&transaction, scope, Some(previous), compaction, now_ms)?;
     transaction.commit()?;
     Ok(Some(edit))
 }
@@ -581,7 +581,7 @@ pub fn read_event_session_compaction_item(
         .optional()?;
     Ok(retained.map(|retained| session_record(session_id, retained)))
 }
-fn retain_exchange_observation(
+fn save_exchange_compaction(
     connection: &Connection,
     scope: Scope<'_>,
     previous: Option<Retained>,
@@ -634,7 +634,7 @@ fn retain_exchange_observation(
     })
 }
 
-/// Read the saved exchange's compaction evidence in observation order.
+/// Read an exchange’s saved compactions in timeline order.
 pub fn saved_exchange_compactions(
     connection: &Connection,
     exchange_key: ExchangeKey<'_>,
@@ -709,7 +709,7 @@ fn merge(previous: Option<&Compaction>, incoming: &Compaction, now: i64) -> Comp
         .summary_content
         .clone()
         .or(incoming.result.summary_content.take());
-    updated.observe(incoming, now);
+    updated.merge_update(incoming, now);
     updated.result.summary_content = summary;
     updated
 }
@@ -749,7 +749,7 @@ fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction
                 ProviderOperation::ThreadCompact,
                 ProviderErrorKind::Transport,
             )
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain)
         });
     }
     updated
@@ -790,7 +790,7 @@ mod tests {
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-    /// The terminal edit owns its content and leaves the first observation's position intact.
+    /// The terminal edit owns its content and leaves the opening record’s position intact.
     #[test]
     fn running_compaction_accepts_progress_and_terminal_evidence_without_selects() -> Result<()> {
         let mut store = crate::tests::history_database()?;

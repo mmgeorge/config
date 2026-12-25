@@ -97,7 +97,7 @@ async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
 #[tokio::test]
 async fn native_advisories_surface_their_category_and_detail() {
     use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderErrorKind, ProviderNoticeSeverity, ProviderWarningKind};
-    let events = observe_pond_turn(Reply::pond_advisories()).await;
+    let events = record_pond_turn_events(Reply::pond_advisories()).await;
     let warnings = events.iter().filter_map(|event| match event {
         ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => Some(warning),
         _ => None,
@@ -113,7 +113,7 @@ async fn native_advisories_surface_their_category_and_detail() {
 #[tokio::test]
 async fn streamed_tool_details_reach_the_admitted_item() {
     use forge_provider_api::{ItemEvent, ProviderEvent, TextUpdate, ToolInputUpdate, ToolItemEvent};
-    let events = observe_pond_turn(Reply::pond_tool_progress()).await;
+    let events = record_pond_turn_events(Reply::pond_tool_progress()).await;
     let input_item = events.iter().find_map(|event| match event {
         ProviderEvent::Item { item_id, event: ItemEvent::Tool {
             event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(input))),
@@ -129,7 +129,7 @@ async fn streamed_tool_details_reach_the_admitted_item() {
     }
 }
 
-async fn observe_pond_turn(script: Vec<Reply>) -> Vec<forge_provider_api::ProviderEvent> {
+async fn record_pond_turn_events(script: Vec<Reply>) -> Vec<forge_provider_api::ProviderEvent> {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(move || {
         let script = script.clone();
@@ -151,7 +151,7 @@ async fn observe_pond_turn(script: Vec<Reply>) -> Vec<forge_provider_api::Provid
     events
 }
 
-/// Drive the real foreground hook and inspect the reply before any tool can execute.
+/// Drive the native Agent hook and inspect the reply before any tool can execute.
 async fn palette_hook(
     preference: forge_provider_api::AgentOverride,
     effort: Option<&'static str>,
@@ -307,7 +307,7 @@ async fn native_child_rejects_ambiguous_result_metadata() {
 
 /// Foreground delegation exposes Agent and preserves ordinary prompt delivery.
 #[tokio::test]
-async fn native_agents_allow_the_foreground_prompt() {
+async fn native_agents_allow_the_parent_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
     let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));

@@ -1,12 +1,12 @@
 //! Editor operations for durable decisions and workflow continuation.
-pub use crate::session::planning::question_answer::{
+pub use crate::plan_answer::{
     AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionSource, PlanQuestionTarget,
 };
-pub use crate::session::questions::batch::{AnswerBatch, DecisionAction, QuestionDecision};
 use crate::session::questions::{QuestionAction, QuestionCommand};
 pub use forge_exchange::question::{
     QuestionAnswer, QuestionRecord, QuestionResolution, QuestionSnapshot,
 };
+use forge_exchange::question::QuestionId;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,36 @@ impl RpcRequest for Answer {
     type Response = QuestionSnapshot;
 }
 
+/// Submit a decision set for validation as one operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnswerBatch {
+    pub operation_id: String,
+    pub answers: Vec<QuestionDecision>,
+}
+
+impl RpcRequest for AnswerBatch {
+    const METHOD: &'static str = "session.active.question.answer_batch";
+    type Response = QuestionSnapshot;
+}
+
+/// One answer or optional dismissal captured against the displayed revision.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct QuestionDecision {
+    pub question_id: QuestionId,
+    pub revision: u64,
+    pub action: DecisionAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachment::AttachmentSelection>,
+}
+
+/// Restrict batch entries to answers and dismissals.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionAction {
+    Answer { answer: QuestionAnswer },
+    Dismiss,
+}
+
 /// Resume an addressed set of questions or let the owner select its pending review.
 #[derive(Deserialize, Serialize, Default)]
 pub struct ContinueQuestion {
@@ -71,7 +101,7 @@ pub struct ContinueQuestion {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_turn: Option<crate::session::tasks::TaskTurnId>,
+    pub completed_turn: Option<crate::task::TaskTurnId>,
 }
 
 impl RpcRequest for ContinueQuestion {

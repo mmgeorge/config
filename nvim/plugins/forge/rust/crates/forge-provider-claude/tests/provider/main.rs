@@ -112,20 +112,20 @@ impl forge_provider_api::permissions::ProviderPermissions for FixedPermissions {
 struct NoTools;
 
 #[async_trait]
-impl forge_provider_api::control::ProviderTools for NoTools {
+impl forge_provider_api::host_tools::ProviderTools for NoTools {
     async fn call(
         &self,
         _: &forge_provider_api::InvocationScope,
-        _: forge_provider_api::control::ToolCall,
+        _: forge_provider_api::host_tools::ToolCall,
     ) -> Result<String, ProviderError> {
         Err(ProviderError::Cancelled)
     }
 }
 
-struct OpenTurnControl;
+struct OpenTurnGuard;
 
 #[async_trait]
-impl forge_provider_api::turn_control::TurnControl for OpenTurnControl {
+impl forge_provider_api::turn_guard::TurnGuard for OpenTurnGuard {
     async fn before_send(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -139,13 +139,13 @@ impl forge_provider_api::turn_control::TurnControl for OpenTurnControl {
 
 /// Hold every prompt before dispatch, as the host does while its baseline checkpoint is captured.
 #[derive(Default)]
-struct HeldTurnControl {
+struct HeldTurnGuard {
     /// Signals that a prompt reached the hold.
     entered: tokio::sync::Notify,
 }
 
 #[async_trait]
-impl forge_provider_api::turn_control::TurnControl for HeldTurnControl {
+impl forge_provider_api::turn_guard::TurnGuard for HeldTurnGuard {
     async fn before_send(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -255,7 +255,7 @@ fn owner_prompt(
         receipt,
         permissions: Arc::new(FixedPermissions(permission)),
         provider_tools: Arc::new(NoTools),
-        turn_control: Arc::new(OpenTurnControl),
+        turn_guard: Arc::new(OpenTurnGuard),
     }
 }
 

@@ -2,7 +2,7 @@ use forge_history::Result;
 
 /// Retain the ancestor's reported patch only while a visible fork needs that exchange.
 #[test]
-fn fork_holds_reported_edits_until_its_last_reference_is_gone() -> Result<()> {
+fn fork_keeps_edits_until_the_last_reference_is_gone() -> Result<()> {
     use forge_exchange::ExchangeOutcome;
     use forge_history::{
         database::HistoryConnection,
@@ -158,15 +158,10 @@ fn settings_can_replace_only_a_provisional_provider_thread() -> Result<()> {
 }
 
 #[test]
-fn observations_use_only_current_session_evidence_and_honor_explicit_clears() -> Result<()> {
-    use forge_history::session::observation;
-    use forge_history::session::row::SessionObservations;
+fn resume_uses_only_current_session_checkpoints_and_honors_explicit_clears() -> Result<()> {
+    use forge_history::session::resume;
 
-    fn load_observations(
-        connection: &Connection,
-        id: &str,
-        lease_holder: Option<String>,
-    ) -> Result<SessionObservations> {
+    fn load_checkpoint(connection: &Connection, id: &str) -> Result<Option<String>> {
         connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
             AuthAction::Read {
                 table_name: "session" | "exchange" | "turn",
@@ -177,12 +172,7 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
         }))?;
         let result = (|| {
             let row = row::get::<(), Settings>(connection, id)?.context("missing session")?;
-            observation::resolve(
-                connection,
-                id,
-                lease_holder,
-                row.provider_resume_json.as_deref(),
-            )
+            resume::resolve_checkpoint(connection, id, row.provider_resume_json.as_deref())
         })();
         super::allow_reads(connection)?;
         result
@@ -216,18 +206,12 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     pending.source_turn_id = Some(1);
     pending.provider_thread_id = Some("native-child".into());
     row::create(&transaction, &pending)?;
-    let child = load_observations(&transaction, "child", Some("child-editor".into()))?;
-    assert_eq!(child.lease_owner.as_deref(), Some("child-editor"));
-    assert!(child.provider_checkpoint_id.is_none());
+    assert!(load_checkpoint(&transaction, "child")?.is_none());
 
-    let current = load_observations(&transaction, "source", None)?;
-    assert_eq!(current.provider_checkpoint_id.as_deref(), Some("first"));
-    observation::set_checkpoint(&transaction, "source", None, 5)?;
-    assert!(
-        load_observations(&transaction, "source", None)?
-            .provider_checkpoint_id
-            .is_none()
-    );
+    let current = load_checkpoint(&transaction, "source")?;
+    assert_eq!(current.as_deref(), Some("first"));
+    resume::set_checkpoint(&transaction, "source", None, 5)?;
+    assert!(load_checkpoint(&transaction, "source")?.is_none());
 
     transaction.execute(
         "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
@@ -236,20 +220,18 @@ fn observations_use_only_current_session_evidence_and_honor_explicit_clears() ->
     )?;
     finish(&transaction, "2", "after-rewind")?;
     assert_eq!(
-        load_observations(&transaction, "source", None)?
-            .provider_checkpoint_id
-            .as_deref(),
+        load_checkpoint(&transaction, "source")?.as_deref(),
         Some("after-rewind")
     );
     transaction.execute("UPDATE exchange SET retracted_at_ms = 7 WHERE id = 2", [])?;
     transaction.commit()?;
 
-    let current = load_observations(&connection, "source", None)?;
-    assert!(current.provider_checkpoint_id.is_none());
+    let current = load_checkpoint(&connection, "source")?;
+    assert!(current.is_none());
     Ok(())
 }
 use forge_history::{
-    continuation::{continuation_source, has_started_turn, read_exchange},
+    fork_history::{fork_source, has_started_turn, read_exchange},
     objects::ObjectStore,
 };
 use forge_provider_api::forge::HandoffEntry;
@@ -319,7 +301,7 @@ fn continued() -> Result<(Connection, tempfile::TempDir, ObjectStore)> {
     child.provider = "other-provider".to_owned();
     child.created_at_ms = 100;
     child.parent = SessionParent::Fork("source".to_owned());
-    admit(&transaction, "source", child, Boundary::Continuation)?;
+    admit(&transaction, "source", child, Boundary::CrossProvider)?;
     transaction.commit()?;
     Ok((connection, directory, objects))
 }
@@ -340,7 +322,7 @@ fn handoff_preserves_post_fork_rollback_and_pinned_model() -> Result<()> {
          UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 150 WHERE id = 1;
          COMMIT;",
     )?;
-    let source = continuation_source(&connection, "child")?.context("missing parent")?;
+    let source = fork_source(&connection, "child")?.context("missing parent")?;
     assert_eq!(source.from_model, "pinned-model");
     let inherited = forge_history::fork_lineage::inherited_exchanges(&connection, "child")?;
     assert_eq!(inherited, [("source".to_owned(), 1)]);
@@ -503,7 +485,7 @@ fn handoff_follows_fork_and_continuation_lineage() -> Result<()> {
     let mut last = child("last");
     last.created_at_ms = 300;
     last.parent = SessionParent::Fork("native".to_owned());
-    admit(&transaction, "native", last, Boundary::Continuation)?;
+    admit(&transaction, "native", last, Boundary::CrossProvider)?;
     transaction.commit()?;
 
     let sequence = forge_history::fork_lineage::inherited_exchanges(&connection, "last")?;
@@ -559,7 +541,7 @@ fn a_provider_continuation_owns_a_fresh_usage_history() -> Result<()> {
     let mut child = child("child");
     child.provider = "other-provider".to_owned();
     child.parent = SessionParent::Fork("source".to_owned());
-    admit(&transaction, "source", child, Boundary::Continuation)?;
+    admit(&transaction, "source", child, Boundary::CrossProvider)?;
     transaction.execute_batch(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
          VALUES (2, 'child', 1, 4, 0, '.');
@@ -841,7 +823,7 @@ fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
     let transaction = connection.transaction()?;
     let mut fresh = child("fresh");
     fresh.provider = "other-provider".to_owned();
-    let admitted = admit(&transaction, "source", fresh, Boundary::Continuation)?;
+    let admitted = admit(&transaction, "source", fresh, Boundary::CrossProvider)?;
 
     assert_eq!(
         admitted.source_turn_id, None,
@@ -856,7 +838,7 @@ fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
     )?;
     let mut other = child("child");
     other.provider = "other-provider".to_owned();
-    let admitted = admit(&transaction, "source", other, Boundary::Continuation)?;
+    let admitted = admit(&transaction, "source", other, Boundary::CrossProvider)?;
 
     assert_eq!(admitted.parent, SessionParent::Fork("source".to_owned()));
     assert_eq!(admitted.source_turn_id, Some(2));
@@ -869,7 +851,7 @@ fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
         &transaction,
         "source",
         child("same"),
-        Boundary::Continuation,
+        Boundary::CrossProvider,
     )
     .err()
     .context("a continuation onto the same provider must be refused")?;
@@ -883,7 +865,7 @@ fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
     let mut from_aside = child("from-aside");
     from_aside.parent = SessionParent::Fork("aside".to_owned());
     from_aside.provider = "other-provider".to_owned();
-    let refused = admit(&transaction, "aside", from_aside, Boundary::Continuation)
+    let refused = admit(&transaction, "aside", from_aside, Boundary::CrossProvider)
         .err()
         .context("a continuation from an aside must be refused")?;
     assert!(refused.to_string().contains("root chat or a fork"));

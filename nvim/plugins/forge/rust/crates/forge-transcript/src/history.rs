@@ -126,7 +126,7 @@ pub enum SavedDetailRead {
         block_id: BlockId,
         intent: HashMap<String, bool>,
         expansions: Vec<SavedExpansion>,
-        continuation: Option<SavedExpansion>,
+        next_page: Option<SavedExpansion>,
     },
     /// Requested row outside the visible history.
     Missing(BlockId),
@@ -137,9 +137,9 @@ pub enum SavedDetailRead {
 impl SavedDetailRead {
     /// Render the detail or report a missing or changed row.
     pub fn render(self) -> Result<SavedTranscriptDetail> {
-        let (entry, block_id, intent, mut expansions, continuation) = match self {
-            Self::Loaded { entry, block_id, intent, expansions, continuation } => {
-                (entry, block_id, intent, expansions, continuation)
+        let (entry, block_id, intent, mut expansions, next_page) = match self {
+            Self::Loaded { entry, block_id, intent, expansions, next_page } => {
+                (entry, block_id, intent, expansions, next_page)
             }
             Self::Missing(block_id) => return Ok(SavedTranscriptDetail::Missing { block_id }),
             Self::Changed(block_id) => return Ok(SavedTranscriptDetail::Changed { block_id }),
@@ -156,7 +156,7 @@ impl SavedDetailRead {
             .unwrap_or(start);
         block = block.drain(start..=end.max(start)).collect();
         retain_visible_expansions(&block, &mut expansions);
-        expansions.extend(continuation);
+        expansions.extend(next_page);
         mark_available_sections(&mut block, &expansions, Some(&block_id));
         Ok(SavedTranscriptDetail::Ok {
             block_id,

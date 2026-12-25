@@ -37,8 +37,8 @@ pub(crate) enum MutationError {
         rollback: std::io::Error,
         cause: Box<MutationError>,
     },
-    #[error("rename committed but change publication failed: {0}")]
-    Publication(#[source] crate::session::provider::ProviderError),
+    #[error("rename committed but could not report file changes: {0}")]
+    ReportChange(#[source] crate::session::provider::ProviderError),
     #[error("rename permission lock poisoned")]
     Poisoned,
 }

@@ -100,7 +100,7 @@ async fn manual_compaction_reports_the_host_operation_identity() {
 /// The adapter once dropped these frames unless a Forge `/compact` was active, so Harness never
 /// learned the context had been replaced.
 #[tokio::test]
-async fn automatic_compaction_is_reported_on_the_running_turn() {
+async fn automatic_compaction_keeps_the_turn_identity() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![|uuids| {
         let mut frames = first_reply(uuids);

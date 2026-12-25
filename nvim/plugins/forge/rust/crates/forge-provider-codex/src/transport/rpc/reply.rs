@@ -185,7 +185,7 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
             forge_provider_api::FailureDisposition::Unchanged,
         )
     } else {
-        observation_failure(operation, kind)
+        result_read_error(operation, kind)
     };
     Err(ProviderError::from_failure(
         failure,
@@ -194,11 +194,11 @@ fn decode_result<Response: serde::de::DeserializeOwned>(
 }
 
 pub(super) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
-    observation_failure(operation, kind).into()
+    result_read_error(operation, kind).into()
 }
 
 /// Preserve the effect evidence available when observing a reply or connection failure.
-fn observation_failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderOperationError {
+fn result_read_error(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderOperationError {
     let disposition = if operation == ProviderOperation::UsageRead
         || matches!(
             kind,
@@ -209,7 +209,7 @@ fn observation_failure(operation: ProviderOperation, kind: ProviderErrorKind) ->
         forge_provider_api::error::FailureDisposition::Uncertain
     };
     ProviderOperationError::new(operation, kind).at_phase(
-        forge_provider_api::error::ProviderPhase::Observation,
+        forge_provider_api::error::ProviderPhase::ReadingResult,
         disposition,
     )
 }
@@ -224,7 +224,7 @@ mod tests {
     use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
     use forge_provider_api::{
         FailureDisposition::{self, Uncertain, Unchanged},
-        ProviderPhase::{self, Observation, TransportSetup},
+        ProviderPhase::{self, ReadingResult, TransportSetup},
     };
 
     #[derive(Serialize)]
@@ -331,7 +331,7 @@ mod tests {
                 method,
                 code,
                 message,
-                (Rejected, Observation, Unchanged),
+                (Rejected, ReadingResult, Unchanged),
             );
         }
     }
@@ -354,7 +354,7 @@ mod tests {
                 method,
                 code,
                 conflict,
-                (Rejected, Observation, Unchanged),
+                (Rejected, ReadingResult, Unchanged),
             );
         }
     }
@@ -368,7 +368,7 @@ mod tests {
                 "thread/resume",
                 -32600,
                 message,
-                (SessionMissing, Observation, Uncertain),
+                (SessionMissing, ReadingResult, Uncertain),
             );
         }
         assert_rpc_failure(
@@ -376,7 +376,7 @@ mod tests {
             "thread/unsubscribe",
             -32600,
             absent,
-            (Rejected, Observation, Unchanged),
+            (Rejected, ReadingResult, Unchanged),
         );
     }
 
@@ -387,21 +387,21 @@ mod tests {
             "thread/read",
             -32603,
             "bad frame",
-            (Protocol, Observation, Uncertain),
+            (Protocol, ReadingResult, Uncertain),
         );
         assert_rpc_failure(
             ThreadOpen,
             "thread/read",
             -32099,
             "unrecognized",
-            (Unknown, Observation, Uncertain),
+            (Unknown, ReadingResult, Uncertain),
         );
         assert_rpc_failure(
             UsageRead,
             "account/rateLimits/read",
             -32099,
             "usage reply Î”",
-            (Unknown, Observation, Unchanged),
+            (Unknown, ReadingResult, Unchanged),
         );
     }
 

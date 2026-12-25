@@ -6,7 +6,7 @@ use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
 use forge_harness::{
     session::ExchangeState,
-    session::planning::{PlanRecord, PlanState},
+    plan::{PlanRecord, PlanState},
 };
 
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
@@ -221,7 +221,7 @@ async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<(
 
 #[tokio::test]
 async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
-    use forge_harness::{session::ExchangeOpening, session::planning::PlanLifecycleKind};
+    use forge_harness::{session::ExchangeOpening, plan::PlanLifecycleKind};
     let mut test = forge_test::SessionFixture::builder()
         .goal_max_turns(1)
         .open()
@@ -261,7 +261,7 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
         .context("the revision did not start its own exchange")?;
     assert_eq!(
         revision.opening,
-        ExchangeOpening::task_continuation("Revision requested")
+        ExchangeOpening::task_follow_up("Revision requested")
     );
     let events = test.store.list_plan_lifecycle(&test.session)?;
     assert_eq!(
@@ -294,7 +294,7 @@ pub(super) async fn save_comment(
     plan: &PlanRecord,
     body: &str,
 ) -> Result<()> {
-    use forge_harness::session::planning::{PlanAnnotationInput, ReviewAnnotation};
+    use forge_harness::plan::{PlanAnnotationInput, ReviewAnnotation};
     let opened = open_review(test, plan, "comments", None).await?;
     test.client
         .service

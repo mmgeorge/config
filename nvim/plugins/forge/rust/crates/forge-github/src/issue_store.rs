@@ -8,7 +8,7 @@ use crate::issue_snapshot::snapshot_matches;
 use crate::error::{Context, Result, ensure};
 use crate::lease::RepositoryLease;
 use crate::model::*;
-use crate::publication::publish_json;
+use crate::json_file::write_json;
 
 mod search;
 pub use search::{IssueFilter, IssueSearch, SearchOutput};
@@ -144,7 +144,7 @@ impl IssueStore {
         self.read(|db| {
             self.validate_output(output)?;
             let snapshot = snapshot(db, &self.repo, state)?;
-            publish_json(output, &snapshot)?;
+            write_json(output, &snapshot)?;
             Ok(snapshot.issue_count)
         })
     }
@@ -157,7 +157,7 @@ impl IssueStore {
             let ready = state.revision > 0;
             let republished = ready && !snapshot_matches(output, &self.repo, filter, state.revision)?;
             if republished {
-                publish_json(output, &snapshot(db, &self.repo, filter)?)?;
+                write_json(output, &snapshot(db, &self.repo, filter)?)?;
             }
             Ok(SnapshotRecovery { state, ready, republished })
         })

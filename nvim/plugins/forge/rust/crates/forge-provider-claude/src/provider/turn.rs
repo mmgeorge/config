@@ -1,4 +1,4 @@
-//! Own foreground execution, collection and the completed turn ledger.
+//! Run the native turn, collect its resources and retain the result.
 
 use super::prompt::run_prompt;
 use super::{ClaudeBinding, LedgerTurn};

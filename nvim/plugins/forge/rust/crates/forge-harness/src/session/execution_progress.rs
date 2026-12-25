@@ -9,21 +9,21 @@ use crate::session::Exchange;
 
 /// Own the accepted design, observation fence, and workspace inputs for a completed turn.
 pub(crate) struct PlanProgressJob {
-    files: Arc<crate::session::planning::PlanFileStore>,
+    files: Arc<crate::plan::PlanFileStore>,
     session_id: String,
     workspace: PathBuf,
-    before: crate::session::planning::PlanExecutionRecord,
-    permit: crate::session::tasks::TaskPermit,
+    before: crate::plan::PlanExecutionRecord,
+    permit: crate::task::TaskPermit,
 }
 
 /// Retain the captured authority with a fully computed progress observation.
 pub(crate) struct PlanProgressResult {
     session_id: String,
     workspace: PathBuf,
-    before: crate::session::planning::PlanExecutionRecord,
-    execution: crate::session::planning::PlanExecutionRecord,
-    permit: crate::session::tasks::TaskPermit,
-    document: crate::session::planning::PlanDocument,
+    before: crate::plan::PlanExecutionRecord,
+    execution: crate::plan::PlanExecutionRecord,
+    permit: crate::task::TaskPermit,
+    document: crate::plan::PlanDocument,
     changed: bool,
 }
 
@@ -46,7 +46,7 @@ impl PlanProgressJob {
         let submitted =
             files.read_submitted_document(&session_id, &before.plan_id, before.revision)?;
         let design = submitted.design.context("execution requires a semantic design")?;
-        let progress = crate::session::planning::comparison::scan_progress(&design, &workspace)?;
+        let progress = crate::plan::comparison::scan_progress(&design, &workspace)?;
         let document = files.read_working_document(&session_id, &before.plan_id)?;
         let mut execution = before.clone();
         let changed = execution.scanned_sources != progress.source_digest;
@@ -84,7 +84,7 @@ impl Session {
             return Ok(None);
         };
         Ok(Some(PlanProgressJob {
-            files: self.observer.plan_file.clone(),
+            files: self.view.plan_file.clone(),
             session_id: self.info.id.clone(),
             workspace: PathBuf::from(&self.info.workspace),
             before: record.clone(),
@@ -125,13 +125,13 @@ impl Session {
             && record.scanned_draft_version == before.scanned_draft_version
             && record.scanned_sources == before.scanned_sources)
         {
-            return Err(crate::session::tasks::StaleTaskError.into());
+            return Err(crate::task::StaleTaskError.into());
         }
         self.tasks.apply_with_plan_document(
             &mut self.store,
             &permit,
-            self.observer.plan_file.guard_working_document(&document),
-            crate::session::tasks::TaskEvent::ExecutionUpdated(Box::new(execution)),
+            self.view.plan_file.guard_working_document(&document),
+            crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
             crate::history::TaskRecords::default(),
             self.clock.now_ms(),
         )?;

@@ -1,4 +1,4 @@
-//! Record control decisions and file changes before callbacks reply.
+//! Record turn reports and file changes before callbacks reply.
 
 use std::sync::{
     Arc, Mutex,
@@ -7,7 +7,7 @@ use std::sync::{
 
 use super::{TurnReport, ProviderError};
 
-/// Retain ordered reports from callbacks and turn control.
+/// Keep turn reports in callback order.
 #[derive(Default, Debug)]
 pub(crate) struct TurnUpdates {
     state: Mutex<UpdateLog>,
@@ -81,7 +81,7 @@ impl TurnUpdate {
 impl TurnUpdates {
     /// Publish host results atomically before acknowledging the callback that produced them.
     pub(crate) fn record(&self, report: TurnReport) -> Result<(), ProviderError> {
-        let mut log = self.state.lock().map_err(|_| publication_failure())?;
+        let mut log = self.state.lock().map_err(|_| update_log_error())?;
         log.push(report)?;
         Ok(())
     }
@@ -91,14 +91,14 @@ impl TurnUpdates {
         &self,
         report: TurnReport,
     ) -> Result<TurnUpdate, ProviderError> {
-        let mut log = self.state.lock().map_err(|_| publication_failure())?;
+        let mut log = self.state.lock().map_err(|_| update_log_error())?;
         log.push(report).map(Clone::clone)
     }
 
     /// Read file changes committed before callback updates were released.
     #[cfg(test)]
     pub(crate) fn collected_file_changes(&self) -> Vec<crate::session::tools::lsp::HostFileChange> {
-        // A poisoned queue cannot revoke physical writes already retained before publication.
+        // A poisoned queue cannot revoke physical writes already retained before sending updates.
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -108,30 +108,30 @@ impl TurnUpdates {
 
     /// Keep earlier reports while starting another provider-authorized attempt.
     pub(crate) fn begin_attempt(&self) -> Result<(), ProviderError> {
-        let mut state = self.state.lock().map_err(|_| publication_failure())?;
+        let mut state = self.state.lock().map_err(|_| update_log_error())?;
         let revision = state
             .revision
             .checked_add(1)
-            .ok_or_else(publication_failure)?;
+            .ok_or_else(update_log_error)?;
         state.revision = revision;
         Ok(())
     }
 
     /// Read the latest update revision.
     pub(crate) fn revision(&self) -> Result<u64, ProviderError> {
-        let state = self.state.lock().map_err(|_| publication_failure())?;
+        let state = self.state.lock().map_err(|_| update_log_error())?;
         Ok(state.revision)
     }
 
     /// Read the revision and share its reports with the session.
     pub(crate) fn snapshot(&self) -> Result<(u64, Vec<TurnUpdate>), ProviderError> {
-        let state = self.state.lock().map_err(|_| publication_failure())?;
+        let state = self.state.lock().map_err(|_| update_log_error())?;
         Ok((state.revision, state.batches.clone()))
     }
 
     /// Clear only the revision the session confirmed.
     pub(crate) fn take_revision(&self, revision: u64) -> Result<bool, ProviderError> {
-        let mut state = self.state.lock().map_err(|_| publication_failure())?;
+        let mut state = self.state.lock().map_err(|_| update_log_error())?;
         if state.revision != revision {
             return Ok(false);
         }
@@ -162,7 +162,7 @@ impl UpdateLog {
                 file_changes.push(change);
             }
         }
-        let revision = self.revision.checked_add(1).ok_or_else(publication_failure)?;
+        let revision = self.revision.checked_add(1).ok_or_else(update_log_error)?;
         self.file_changes.extend(file_changes.into_iter().cloned());
         self.batches.push(TurnUpdate::new(revision, report));
         self.revision = revision;
@@ -170,7 +170,7 @@ impl UpdateLog {
     }
 }
 
-fn publication_failure() -> ProviderError {
+fn update_log_error() -> ProviderError {
     ProviderError::from(forge_provider_api::ProviderOperationError::new(
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderErrorKind::Runtime,

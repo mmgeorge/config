@@ -455,8 +455,8 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
         assert!(store.list_exchange(&session)?.is_empty());
         let queue = client.rpc(Some(&session), GetInput {}).await?;
         let mut follow_up = ApplyInput::submit("flowers", "Plant flowers", InputIntent::Auto)?;
-        follow_up.operation.control_revision = queue.control_revision;
-        follow_up.operation.after_control = queue.control_operation_id;
+        follow_up.operation.pause_revision = queue.pause_revision;
+        follow_up.operation.after_pause = queue.pause_operation_id;
         let resumed = client.rpc(Some(&session), follow_up).await?;
         assert!(resumed.error.is_none());
         let turn = turns.recv().await.context("new input did not reach the provider")?;

@@ -7,7 +7,7 @@ pub enum ExchangeError {
     #[error("{0}")]
     Callback(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0}")]
-    ToolCall(#[from] forge_provider_api::control::InvalidToolCallIdError),
+    ToolCall(#[from] forge_provider_api::host_tools::InvalidToolCallIdError),
     #[error("{0}")]
     TurnResult(#[from] forge_provider_api::TurnResultError),
     #[error("{0}")]

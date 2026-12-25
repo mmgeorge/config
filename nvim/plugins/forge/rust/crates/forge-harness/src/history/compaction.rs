@@ -1,20 +1,17 @@
 use crate::error::{Result, ensure};
-use crate::{
-    history::{RetainedCompaction, HistoryStore},
-    session::provider::ThreadIdentity,
-    session::timeline::SessionEventRecord,
-    session::{Exchange, ExchangeState, HistoryDisposition},
-};
+use crate::history::{HistoryStore, RetainedCompaction};
+use forge_exchange::{Exchange, ExchangeState, HistoryDisposition, timeline::SessionEventRecord};
+use forge_thread_identity::ThreadIdentity;
 pub(super) use compaction::Scope;
 use forge_history::compaction;
 use forge_provider_api::{Compaction, TurnAddress};
 
 impl HistoryStore {
-    /// Identify the status root with the same precedence as session observation.
+    /// Identify the status root using the same order as the session snapshot.
     pub(crate) fn compaction_status_root(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, crate::session::ExchangeState)>> {
+    ) -> Result<Option<(String, forge_exchange::ExchangeState)>> {
         let open = match self.existing_session_cache(session_id)? {
             Some(cache) => cache.open_exchange_ids()?,
             None => Vec::new(),
@@ -97,7 +94,7 @@ impl HistoryStore {
         .map_err(crate::HarnessError::from)
     }
 
-    /// Retain a first late observation under the exact admitted native turn.
+    /// Save a late compaction under its original native turn.
     pub(crate) fn admit_late_exchange_compaction(
         &mut self,
         session_id: &str,
@@ -129,7 +126,7 @@ impl HistoryStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        compaction::observe_indexed_retained_exchange_compaction(
+        compaction::update_exchange_compaction(
             &mut self.connection,
             session_id,
             exchange_id,

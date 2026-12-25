@@ -9,18 +9,19 @@ use tokio::sync::{mpsc, oneshot};
 use crate::session::provider::{HarnessEventSink, ProviderError, events::QueueItem};
 use crate::session::provider::threads::EventQueue;
 
-use super::super::NativeReady;
+use super::{PromptReply, TurnReply};
 
-/// Output ordered against observations from the same native thread.
+/// Output ordered alongside events from the same native thread.
 pub(super) enum ThreadOutput {
     Event {
         sink: Option<Arc<HarnessEventSink>>,
         event: QueueItem,
     },
     Reply {
-        reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
-        result: Box<Result<NativeReady, ProviderError>>,
+        reply: TurnReply,
+        result: Box<Result<PromptReply, ProviderError>>,
     },
+    ReleaseExchange(oneshot::Sender<Result<(), ProviderError>>),
 }
 
 /// Keep retained output ordered until the bounded presentation channel has space.
@@ -46,7 +47,9 @@ impl OutputQueue {
 
     /// Retain ordered output while the receiver waits for room.
     pub(super) fn push(&mut self, output: ThreadOutput) -> bool {
-        if matches!(&output, ThreadOutput::Reply { reply, .. } if reply.is_closed()) {
+        if matches!(&output, ThreadOutput::Reply { reply, .. } if reply.is_closed())
+            || matches!(&output, ThreadOutput::ReleaseExchange(reply) if reply.is_closed())
+        {
             return true;
         }
         let Some(sender) = self.sender.as_ref() else {
@@ -124,11 +127,14 @@ impl ThreadOutput {
             Self::Reply { reply, .. } => {
                 let _ = reply.send(Err(ProviderError::Execution(failure)));
             }
+            Self::ReleaseExchange(reply) => {
+                let _ = reply.send(Err(ProviderError::Execution(failure)));
+            }
         }
     }
 }
 
-/// Preserve provider event order across foreground and idle presentation sinks.
+/// Preserve provider event order across request and idle presentation sinks.
 pub(super) async fn forward_output(
     mut pending: mpsc::Receiver<ThreadOutput>,
     events: Arc<EventQueue>,
@@ -136,7 +142,7 @@ pub(super) async fn forward_output(
     while let Some(output) = pending.recv().await {
         let result = match output {
             ThreadOutput::Event { sink: None, event } => {
-                let result = events.push_observation(event);
+                let result = events.push_item(event);
                 if let Err(ProviderError::Execution(failure)) = &result {
                     events.fail(failure.clone());
                 }
@@ -145,6 +151,10 @@ pub(super) async fn forward_output(
             ThreadOutput::Event { sink: Some(sink), event } => events.send_to_turn(&sink, event),
             ThreadOutput::Reply { reply, result } => {
                 let _ = reply.send(*result);
+                Ok(())
+            }
+            ThreadOutput::ReleaseExchange(reply) => {
+                let _ = reply.send(Ok(()));
                 Ok(())
             }
         };

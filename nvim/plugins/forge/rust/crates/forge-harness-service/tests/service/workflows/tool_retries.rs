@@ -3,9 +3,14 @@ use crate::plan_review::submit_plan;
 use forge_exchange::turn::ToolState;
 use forge_harness::{
     error::{Context, Result},
-    protocol::{SessionCommand, configuration::ConfigureSession, plan::ExecuteSelection},
-    session::{ApprovalMode, Exchange, ExchangeState, tasks::{TaskKind, TaskStatus}},
+    protocol::{
+        SessionCommand,
+        configuration::ConfigureSession,
+        plan::ExecuteSelection,
+    },
+    session::{ApprovalMode, Exchange, ExchangeState},
 };
+use forge_harness::task::{TaskKind, TaskStatus};
 use forge_provider_api::{
     InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, ToolSnapshot,
     ToolDescriptor, ToolItemEvent, ToolOutcome,

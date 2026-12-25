@@ -2,7 +2,9 @@
 
 use forge_transcript::history::{SavedExpansion, SavedTranscriptDetail};
 use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
+use forge_history::usage::ReportedTokenAmount;
 use forge_protocol::RpcRequest;
+use forge_provider_api::usage::CreditSubtotal;
 use serde::{Deserialize, Serialize};
 
 /// Select the grouping for the saved usage report.
@@ -55,7 +57,7 @@ impl RpcRequest for DetailRequest {
 pub struct TranscriptResponse {
     #[serde(flatten)]
     pub snapshot: BufferSnapshot,
-    pub session: crate::session::SessionInfo,
+    pub session: crate::session_info::SessionInfo,
     pub show_transcript_guides: bool,
     pub show_exchange_timestamps: bool,
     pub show_sticky_prompt: bool,
@@ -72,7 +74,27 @@ pub struct UsageBreakdown {
 
 impl RpcRequest for UsageBreakdown {
     const METHOD: &'static str = "session.usage.breakdown.get";
-    type Response = crate::harness::sessions::UsageReport;
+    type Response = UsageReport;
+}
+
+/// Group one session's reported spending and token counts.
+#[derive(Serialize, Deserialize)]
+pub struct UsageReport {
+    pub total: UsageRow,
+    pub(crate) main: UsageRow,
+    pub(crate) subagents: UsageRow,
+    pub(crate) rows: Vec<UsageRow>,
+    pub notices: Vec<String>,
+    pub(crate) token_credits: Option<[f64; 3]>,
+}
+
+/// Report token counts and credits for one row of a usage breakdown.
+#[derive(Serialize, Deserialize)]
+pub struct UsageRow {
+    pub name: String,
+    pub(crate) tokens: [ReportedTokenAmount; 6],
+    pub(crate) credits: CreditSubtotal,
+    pub(crate) cache_writes: ReportedTokenAmount,
 }
 
 /// Read exact decimal token counts from persisted turns.
@@ -107,7 +129,7 @@ impl RpcRequest for ListExchanges {
 #[derive(Debug, Deserialize)]
 pub struct ExchangeChoice {
     pub id: String,
-    pub state: crate::session::ExchangeState,
+    pub state: forge_exchange::ExchangeState,
     pub prompt: String,
     pub task_command: Option<String>,
 }
@@ -130,7 +152,7 @@ pub struct PlanChoice {
     pub session_name: String,
     pub revision_count: u32,
     pub implemented: bool,
-    pub state: crate::session::planning::PlanState,
+    pub state: crate::plan::PlanState,
     pub digest: Option<String>,
 }
 

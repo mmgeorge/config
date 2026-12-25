@@ -2,7 +2,7 @@ pub use forge_exchange::ProviderRetry;
 use std::time::Duration;
 
 use super::{
-    HarnessEventSink, HostEvent, TurnReport, ProviderRequest, RetryEvent, TurnAddress,
+    HarnessEventSink, HostEvent, TurnReport, ProviderPrompt, RetryEvent, TurnAddress,
 };
 use crate::error::Result;
 
@@ -10,13 +10,12 @@ const RETRY_DELAY_SECONDS: [u64; 5] = [1, 5, 30, 60, 300];
 
 pub(crate) enum ProviderAttempt {
     Ready(Box<Result<TurnReport, super::ProviderError>>),
-    Stale(Box<PendingContinuation>),
-}
-
-pub(crate) struct PendingContinuation {
-    pub(crate) request: ProviderRequest,
-    pub(crate) command: Option<super::SteerCommand>,
-    pub(crate) retry: RetryState,
+    /// The previous turn changed before this prompt could be sent.
+    Stale {
+        prompt: Box<ProviderPrompt>,
+        command: Option<super::SteerCommand>,
+        retry: RetryState,
+    },
 }
 
 #[derive(Default)]
@@ -29,7 +28,7 @@ pub(crate) struct RetryState {
 /// A stale attempt has not crossed the native admission boundary.
 pub(crate) async fn execute_until_ready(
     engine: &super::threads::ThreadHandle,
-    mut request: ProviderRequest,
+    mut prompt: ProviderPrompt,
     event_sink: HarnessEventSink,
     submission_store: &std::sync::Arc<super::submission::SubmissionStore>,
     settlement: std::sync::Arc<super::threads::SettlementCell>,
@@ -40,27 +39,27 @@ pub(crate) async fn execute_until_ready(
         let ready = match retained.ticket() {
             Some(ticket) => {
                 match engine
-                    .continue_attempt(
+                    .run_follow_up(
                         ticket,
-                        request.clone(),
+                        prompt.clone(),
                         event_sink.clone(),
                         submission_store,
                     )
                     .await?
                 {
-                    super::threads::ContinuationAttempt::Ready(ready) => *ready,
-                    super::threads::ContinuationAttempt::Stale(request) => {
-                        return Ok(ProviderAttempt::Stale(Box::new(PendingContinuation {
-                            request: *request,
+                    super::threads::PromptResult::Finished(ready) => ready,
+                    super::threads::PromptResult::Stale(prompt) => {
+                        return Ok(ProviderAttempt::Stale {
+                            prompt,
                             command: None,
                             retry: state,
-                        })));
+                        });
                     }
                 }
             }
             None => {
                 engine
-                    .run_until_ready(request.clone(), event_sink.clone(), submission_store)
+                    .run_until_ready(prompt.clone(), event_sink.clone(), submission_store)
                     .await?
             }
         };
@@ -79,8 +78,8 @@ pub(crate) async fn execute_until_ready(
             && engine.provider_id().as_str() == "antigravity"
             && let Ok(output) = &outcome
             && output.plan_submit.is_none()
-            && output.goal_control.is_none()
-            && output.control_error.is_none()
+            && output.goal_request.is_none()
+            && output.lsp_edit_error.is_none()
         {
             use forge_provider_api::forge::{Notice, TaskStep, TurnInput, TurnKind};
             let mut input = TurnInput::new(TurnKind::TaskStep {
@@ -89,9 +88,9 @@ pub(crate) async fn execute_until_ready(
             input.push_notice(Notice::PermissionDenied {
                 reason: reason.as_str().to_owned(),
             });
-            replace_input(&mut request, super::ProviderInput::new(input));
-            request.submission =
-                Some(submission_store.prepare_continuation(&request, engine.provider_id())?);
+            replace_input(&mut prompt, super::ProviderInput::new(input));
+            prompt.request.submission =
+                Some(submission_store.prepare_recovery_input(&prompt.request, engine.provider_id())?);
             state.denial_sent = true;
             continue;
         }
@@ -99,23 +98,23 @@ pub(crate) async fn execute_until_ready(
             Err(super::ProviderError::Retryable(failure)) => failure,
             _ => {
                 if state.attempt > 0 {
-                    publish_retry(&event_sink, state.address.as_ref(), None)?;
+                    send_retry_update(&event_sink, state.address.as_ref(), None)?;
                 }
                 return Ok(ProviderAttempt::Ready(Box::new(outcome)));
             }
         };
         let Some(delay) = retry_delay(state.attempt, failure.retry_after()) else {
-            publish_retry(&event_sink, state.address.as_ref(), None)?;
+            send_retry_update(&event_sink, state.address.as_ref(), None)?;
             return Ok(ProviderAttempt::Ready(Box::new(outcome)));
         };
         state.address = Some(failure.address().clone());
-        author_continuation(&mut request);
-        request.submission =
-            Some(submission_store.prepare_continuation(&request, engine.provider_id())?);
+        set_retry_input(&mut prompt);
+        prompt.request.submission =
+            Some(submission_store.prepare_recovery_input(&prompt.request, engine.provider_id())?);
         state.attempt += 1;
         let retry_at_ms =
-            now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-        publish_retry(
+            crate::clock::now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+        send_retry_update(
             &event_sink,
             state.address.as_ref(),
             Some(ProviderRetry {
@@ -125,7 +124,7 @@ pub(crate) async fn execute_until_ready(
             }),
         )?;
         tokio::time::sleep(delay).await;
-        publish_retry(
+        send_retry_update(
             &event_sink,
             state.address.as_ref(),
             Some(ProviderRetry {
@@ -144,28 +143,26 @@ fn retry_delay(attempt: usize, required: Option<Duration>) -> Option<Duration> {
         .map(|seconds| Duration::from_secs(*seconds).max(required.unwrap_or_default()))
 }
 
-/// Author a new logical input while preserving effective configuration and existing task authority.
-fn author_continuation(request: &mut ProviderRequest) {
+/// Retry with the same thread configuration and task permit.
+fn set_retry_input(prompt: &mut ProviderPrompt) {
     let input = super::ProviderInput::kind(forge_provider_api::forge::TurnKind::TaskStep {
         step: forge_provider_api::forge::TaskStep::RetryContinue,
     });
-    replace_input(request, input);
+    replace_input(prompt, input);
 }
 
-/// Clear send state before substituting a continuation input.
-fn replace_input(request: &mut ProviderRequest, input: super::ProviderInput) {
+/// Reset send tracking before submitting the next prompt.
+fn replace_input(prompt: &mut ProviderPrompt, input: super::ProviderInput) {
+    let request = &mut prompt.request;
     request.input = input;
     request.submission = None;
     request.send_tracker = super::SendTracker::default();
     request.pending_inputs = Default::default();
-    request.pending_message_ids.clear();
-    if let Some(context) = request.control_context.as_mut() {
-        context.task_start = None;
-    }
+    request.pending_message_ids = Default::default();
 }
 
-/// Publish retry presentation only for the failed turn that owns the retained schedule.
-fn publish_retry(
+/// Send the retry deadline for the turn that failed.
+fn send_retry_update(
     sink: &HarnessEventSink,
     address: Option<&TurnAddress>,
     retry: Option<ProviderRetry>,
@@ -182,13 +179,4 @@ fn publish_retry(
         },
     })?;
     Ok(())
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
 }

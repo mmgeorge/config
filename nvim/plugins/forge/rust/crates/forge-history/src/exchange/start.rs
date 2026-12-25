@@ -96,15 +96,15 @@ pub fn allocate_exchange(
             Some(StateCode(start.kind)),
             Some(start.title.as_str()),
         ),
-        OpeningInput::TaskContinuation { reason } => {
-            (OpeningKind::TaskContinuation, None, Some(reason.as_str()))
+        OpeningInput::TaskFollowUp { reason } => {
+            (OpeningKind::TaskFollowUp, None, Some(reason.as_str()))
         }
     };
     let prompt_id = opening.prompt_id.as_deref().map(row_id).transpose()?;
     let (generated_input, task) = match &opening.input {
         OpeningInput::Generated { content } => (Some(serde_json::to_string(content)?), None),
         OpeningInput::TaskStarted { start } => (None, Some(serde_json::to_string(start)?)),
-        OpeningInput::UserText | OpeningInput::TaskContinuation { .. } => (None, None),
+        OpeningInput::UserText | OpeningInput::TaskFollowUp { .. } => (None, None),
     };
     let approval_mode = opening
         .approval_mode
@@ -301,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn task_continuation_keeps_its_reason_in_the_opening_record() -> Result<()> {
+    fn task_follow_up_keeps_its_reason_in_the_opening_record() -> Result<()> {
         let mut connection = store()?;
         let transaction = connection.transaction()?;
         let exchange_id = allocate_exchange(
@@ -320,7 +320,7 @@ mod tests {
                     prompt_id: None,
                     approval_mode: None,
                     access_label: None,
-                    input: OpeningInput::TaskContinuation {
+                    input: OpeningInput::TaskFollowUp {
                         reason: "Resume verification".to_owned(),
                     },
                 },

@@ -344,7 +344,7 @@ async fn stopping_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
 
 #[tokio::test]
 async fn retrying_an_abandoned_lsp_read_returns_a_failed_reply() -> Result<()> {
-    use forge_provider_api::control::{ToolCall, ToolCallId};
+    use forge_provider_api::host_tools::{ToolCall, ToolCallId};
 
     let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
     let mut test = ledger_lsp_session(native).await?;
@@ -461,7 +461,7 @@ async fn ledger_lsp_session(
 
 async fn query_ledger_definition(
     request: &forge_provider_api::PromptRequest,
-) -> Result<forge_provider_api::control::ToolReply> {
+) -> Result<forge_provider_api::host_tools::ToolReply> {
     Ok(forge_test::provider::call_tool(
         request,
         "lsp_context",

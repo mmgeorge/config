@@ -47,7 +47,7 @@ impl ClaudeProvider {
                 },
                 without_cleanup(
                     ProviderOperation::UsageRead,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )

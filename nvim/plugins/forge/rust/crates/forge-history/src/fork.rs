@@ -31,7 +31,7 @@ pub enum Boundary<'target> {
     /// The authoritative live owner already retained its most recent closed exchange pin.
     Checkpoint(&'target ForkCheckpoint),
     /// Inherit transcript history while opening a fresh conversation with another provider.
-    Continuation,
+    CrossProvider,
 }
 
 /// A complete exchange and its final native checkpoint retained by its current owner.
@@ -116,7 +116,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
         !child.deleted && child.source_turn_id.is_none(),
         "fork child already has a boundary"
     );
-    if matches!(boundary, Boundary::Continuation) {
+    if matches!(boundary, Boundary::CrossProvider) {
         ensure!(
             matches!(
                 source.parent,
@@ -146,7 +146,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                         source.parent,
                         SessionParent::Fork(_) | SessionParent::Aside(_)
                     )
-                    || crate::continuation::source_has_open_exchange(connection, source_id)?,
+                    || source_has_open_exchange(connection, source_id)?,
                 "cannot fork an empty conversation"
             );
             let native = NativeBoundary {
@@ -175,7 +175,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                 Some(checkpoint.exchange_id),
             )
         }
-        Boundary::Continuation => (
+        Boundary::CrossProvider => (
             latest_finished_turn(connection, source_id, TurnHistory::Completed)?
                 .map(|turn| turn.id)
                 .or(source.source_turn_id),
@@ -452,4 +452,28 @@ fn select<Task, Settings>(
 
 fn compacted_after(connection: &Connection, session_id: &str, at_ms: i64) -> Result<bool> {
     Ok(newest_compaction(connection, session_id)?.is_some_and(|time| time >= at_ms))
+}
+
+/// Check whether the source has an exchange that has not closed.
+pub fn source_has_open_exchange(transaction: &Connection, source_id: &str) -> Result<bool> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM exchange
+             WHERE session_id = ?1 AND closed_at_ms IS NULL AND retracted_at_ms IS NULL
+         )",
+        [source_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Check whether any of the source's checks is still pending, running, or collecting.
+pub fn source_has_active_check(transaction: &Connection, source_id: &str) -> Result<bool> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
+             WHERE exchange.session_id = ?1 AND run.state IN (0, 1, 11)
+         )",
+        [source_id],
+        |row| row.get(0),
+    )?)
 }

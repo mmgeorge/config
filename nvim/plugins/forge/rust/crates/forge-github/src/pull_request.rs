@@ -300,11 +300,11 @@ pub(crate) async fn run_pull_request(
         PullRequestOperation::Reconcile | PullRequestOperation::ReconcileEdit { .. }
     ) {
         operation.reconcile()?;
-        return Ok(observation(current, PullRequestOutcome::Reconciled, edit));
+        return Ok(mutation_result(current, PullRequestOutcome::Reconciled, edit));
     }
     if current.state == PullRequestLifecycle::Merged && edit.is_none() {
         operation.finish_known();
-        let mut result = observation(current, PullRequestOutcome::Rejected, edit);
+        let mut result = mutation_result(current, PullRequestOutcome::Rejected, edit);
         result.message = Some("A merged pull request cannot change lifecycle state".into());
         return Ok(result);
     }
@@ -318,7 +318,7 @@ pub(crate) async fn run_pull_request(
         };
         let Some(mutation) = next else {
             operation.finish_known();
-            return Ok(observation(current, PullRequestOutcome::Confirmed, edit));
+            return Ok(mutation_result(current, PullRequestOutcome::Confirmed, edit));
         };
         operation.begin_mutation()?;
         match remote
@@ -338,7 +338,7 @@ pub(crate) async fn run_pull_request(
             }
             PullRequestMutationOutcome::Rejected(failure) => {
                 operation.finish_known();
-                let mut result = observation(current, PullRequestOutcome::Rejected, edit);
+                let mut result = mutation_result(current, PullRequestOutcome::Rejected, edit);
                 result.message = Some(failure.to_string());
                 return Ok(result);
             }
@@ -355,7 +355,7 @@ pub(crate) async fn run_pull_request(
         );
     }
     operation.finish_known();
-    Ok(observation(current, PullRequestOutcome::Confirmed, edit))
+    Ok(mutation_result(current, PullRequestOutcome::Confirmed, edit))
 }
 
 fn next_transition(
@@ -388,7 +388,7 @@ fn confirms_transition(current: &PullRequestState, mutation: &PullRequestMutatio
     }
 }
 
-fn observation(
+fn mutation_result(
     current: PullRequestState,
     outcome: PullRequestOutcome,
     edit: Option<&PullRequestEdit>,

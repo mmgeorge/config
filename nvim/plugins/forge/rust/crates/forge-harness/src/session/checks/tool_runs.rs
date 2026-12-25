@@ -3,7 +3,7 @@
 use super::{CheckPurpose, CheckSupervisor, LiveCheckRun, RunRequest};
 use super::cancellation::CheckCancellation;
 use crate::{session::provider::InvocationScope, session::updates::SessionUpdateSink};
-use forge_provider_api::control::ToolCallId;
+use forge_provider_api::host_tools::ToolCallId;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -195,6 +195,7 @@ pub(crate) struct ToolCheckRuns {
     updates: SessionUpdateSink,
     queued: VecDeque<QueuedToolCheck>,
     running: HashMap<String, RunningToolCheck>,
+    scope: Option<InvocationScope>,
     admitted: HashMap<(InvocationScope, ToolCallId), Arc<CheckToolReceipt>>,
     workers: FuturesUnordered<BoxFuture<'static, CheckRunResult>>,
 }
@@ -275,13 +276,14 @@ impl ToolCheckRuns {
             updates,
             queued: VecDeque::new(),
             running: HashMap::new(),
+            scope: None,
             admitted: HashMap::new(),
             workers: FuturesUnordered::new(),
         }
     }
 
-    /// Publish changes to the waiting check selections.
-    pub(crate) fn publish_queue(&self) -> crate::error::Result<()> {
+    /// Refresh the list of queued checks.
+    pub(crate) fn refresh_queue(&self) -> crate::error::Result<()> {
         self.runner.update_queue(
             self.queued.iter().map(|check| &check.run),
             &self.updates,
@@ -292,6 +294,10 @@ impl ToolCheckRuns {
     pub(crate) fn accept(&mut self, request: CheckRequest) {
         match request {
             CheckRequest::Run { check, reply } => {
+                if self.scope.as_ref() != Some(&check.scope) {
+                    self.end_scope();
+                    self.scope = Some(check.scope.clone());
+                }
                 let _ = reply.send(self.accept_run(*check));
             }
             CheckRequest::Cancel { run_id, reply, .. } => {
@@ -504,11 +510,14 @@ impl ToolCheckRuns {
         Ok(())
     }
 
-    /// Release replay receipts after the invocation ends and its workers are collected.
-    pub(crate) fn retire_scope(
-        &mut self,
-        scope: &InvocationScope,
-    ) -> Result<(), CheckRequestError> {
+    /// Keep outstanding requests replayable until their workers finish.
+    pub(crate) fn end_scope(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            self.retire_scope(&scope);
+        }
+    }
+
+    fn retire_scope(&mut self, scope: &InvocationScope) {
         if self
             .running
             .values()
@@ -518,11 +527,9 @@ impl ToolCheckRuns {
                 .iter()
                 .any(|queued| &queued.check.receipt.scope == scope)
         {
-            return Err(CheckRequestError::Unavailable);
+            return;
         }
-        self.admitted
-            .retain(|(invocation, _), _| invocation != scope);
-        Ok(())
+        self.admitted.retain(|(invocation, _), _| invocation != scope);
     }
 
     /// Report whether actual worker collection is still required before replacement work.
@@ -551,6 +558,9 @@ impl ToolCheckRuns {
             return false;
         }
         self.running.remove(&result.run_id);
+        if self.scope.as_ref() != Some(&result.scope) {
+            self.retire_scope(&result.scope);
+        }
         true
     }
 }
@@ -628,7 +638,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (live, scope) = session(root.path())?;
         let (updates, _receiver) = crate::session::updates::channel();
-        let mut runs = ToolCheckRuns::new(live.observer.check_runner.clone(), updates);
+        let mut runs = ToolCheckRuns::new(live.view.check_runner.clone(), updates);
         let (request, mut reply) = check_request(&live, scope, CheckPurpose::Verify, "validate-map")?;
         let path = runs.receipt_path(request.scope(), &ToolCallId::new("validate-map")?)?;
         std::fs::create_dir_all(path.parent().context("check record needs a directory")?)?;
@@ -645,7 +655,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let (live, scope) = session(root.path())?;
         let (updates, _receiver) = crate::session::updates::channel();
-        let mut runs = ToolCheckRuns::new(live.observer.check_runner.clone(), updates);
+        let mut runs = ToolCheckRuns::new(live.view.check_runner.clone(), updates);
         let command = |purpose, id| check_request(&live, scope.clone(), purpose, id);
         let (active, mut active_reply) = command(CheckPurpose::Verify, "active")?;
         runs.accept(active);
@@ -703,7 +713,7 @@ mod tests {
     -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         let (live, scope) = session(root.path())?;
-        let runner = live.observer.check_runner.clone();
+        let runner = live.view.check_runner.clone();
         let (updates, _receiver) = crate::session::updates::channel();
         let mut runs = ToolCheckRuns::new(Arc::clone(&runner), updates);
         let (request, mut response) = check_request(&live, scope.clone(), CheckPurpose::Verify, "verify-chart")?;
@@ -716,11 +726,14 @@ mod tests {
         let lost = collect_check(scope, run_id.clone(), Ok(receiver)).await;
         assert_eq!(lost.run_id, run_id);
         assert!(lost.outcome.is_err());
+        runs.end_scope();
         assert!(!runs.settle(&lost));
+        assert_eq!(runs.admitted.len(), 1);
 
         let error = crate::error::HarnessError::Rejected("verification worker failed".into());
         assert!(runner.finish_queued(queued.run, None, Some(error)).is_err());
         assert!(runs.settle(&lost));
+        assert!(runs.admitted.is_empty());
         assert!(runs.is_empty());
         Ok(())
     }
@@ -732,7 +745,7 @@ mod tests {
             crate::session::test::initialize_request(root, &root.join("data"), "charts"),
         )?;
         let scope = InvocationScope::new(
-            crate::session::provider::ThreadIdentity::root(&session.observer.check_runner.session_id),
+            crate::session::provider::ThreadIdentity::root(&session.view.check_runner.session_id),
             "exchange",
         );
         Ok((session, scope))
@@ -744,7 +757,7 @@ mod tests {
         purpose: CheckPurpose,
         id: &str,
     ) -> crate::error::Result<(CheckRequest, oneshot::Receiver<Result<CheckRunIds, CheckRequestError>>)> {
-        let runner = &session.observer.check_runner;
+        let runner = &session.view.check_runner;
         let run = runner.new_run(
             &runner.workspace,
             runner.session_placement(),

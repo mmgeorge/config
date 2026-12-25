@@ -1,14 +1,12 @@
 //! Capture direct plan-document edits without confusing them with source-file edits.
 
 use super::{PlanId, PlanSelection, TaskCommandError, TaskSelection};
-use crate::session::planning::PlanRecord;
-use crate::session::tasks::Task;
-use serde::{Deserialize, Serialize};
+use crate::plan::PlanRecord;
+use crate::task::Task;
 use std::collections::BTreeMap;
 
 /// Identify an entity by semantic symbol or its newly planned name.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", content = "identity", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlanEntitySelection {
     /// An existing semantic identity supplied by the plan review.
     Symbol(String),
@@ -17,8 +15,7 @@ pub(crate) enum PlanEntitySelection {
 }
 
 /// Change one coherent section of the reviewed plan document.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "change", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlanEditChange {
     /// Rename plan declarations and their internal references.
     RenameEntity {
@@ -27,21 +24,19 @@ pub(crate) enum PlanEditChange {
     },
     /// Remove selected planned tests without deleting source files.
     DeleteTests {
-        tests: Vec<crate::session::planning::PlanTestSelection>,
+        tests: Vec<crate::plan::PlanTestSelection>,
     },
     /// Update enabled checks and remove selected planned tests.
     UpdateChecks {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         invocations: Option<Vec<forge_protocol::checks::Invocation>>,
         enabled: BTreeMap<String, bool>,
-        test_scopes: BTreeMap<String, crate::session::planning::PlanTestScope>,
-        tests: Vec<crate::session::planning::PlanTestSelection>,
+        test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
+        tests: Vec<crate::plan::PlanTestSelection>,
     },
 }
 
 /// Retain explicit caller guards separately from captured source authority for retry comparison.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlanEditRequest {
     /// Saved plan selected by the review UI.
     pub(crate) plan: PlanId,
@@ -54,8 +49,7 @@ pub(crate) struct PlanEditRequest {
 }
 
 /// Bind a direct edit to its saved source and observed task authority.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredPlanEdit")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PlanEdit {
     source: PlanSelection,
     prior: Option<TaskSelection>,
@@ -63,19 +57,21 @@ pub(crate) struct PlanEdit {
 }
 
 impl PlanEdit {
-    /// Capture current authority before the edit waits in the owner FIFO.
+    /// Capture the current plan and task before the edit enters the session queue.
     pub(crate) fn capture(
         plan: &PlanRecord,
         current: Option<&Task>,
         request: PlanEditRequest,
     ) -> Result<Self, TaskCommandError> {
-        Self::try_from(StoredPlanEdit {
-            source: PlanSelection::capture(plan)?,
-            prior: current.map(TaskSelection::capture),
+        let source = PlanSelection::capture(plan)?;
+        Self::validate_request(&source, &request)?;
+        Ok(Self {
+            source,
+            prior: current.map(Task::selection),
             request,
         })
     }
-    /// Get the exact saved source guarded throughout preparation and commit.
+    /// Get the plan revision the edit must still match.
     pub(crate) fn source(&self) -> &PlanSelection {
         &self.source
     }
@@ -83,25 +79,19 @@ impl PlanEdit {
     pub(crate) fn prior(&self) -> Option<&TaskSelection> {
         self.prior.as_ref()
     }
-    /// Get the original immutable edit payload for dispatch and retry comparison.
+    /// Get the original edit to compare against retries.
     pub(crate) fn request(&self) -> &PlanEditRequest {
         &self.request
     }
     /// Reject changed task authority without applying the edit to a newly attached task.
     pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
-        TaskSelection::validate_prior(self.prior.as_ref(), current)
+        crate::task_selection::validate_prior(self.prior.as_ref(), current)
     }
-}
 
-impl TryFrom<StoredPlanEdit> for PlanEdit {
-    type Error = TaskCommandError;
-    /// Validate every serialized edit and require its explicit guards to match the captured source.
-    fn try_from(stored: StoredPlanEdit) -> Result<Self, Self::Error> {
-        let StoredPlanEdit {
-            source,
-            prior,
-            request,
-        } = stored;
+    fn validate_request(
+        source: &PlanSelection,
+        request: &PlanEditRequest,
+    ) -> Result<(), TaskCommandError> {
         if source.id() != &request.plan
             || request
                 .expected_version
@@ -167,18 +157,6 @@ impl TryFrom<StoredPlanEdit> for PlanEdit {
         {
             return Err(TaskCommandError::InvalidPlanSelection);
         }
-        Ok(Self {
-            source,
-            prior,
-            request,
-        })
+        Ok(())
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredPlanEdit {
-    source: PlanSelection,
-    prior: Option<TaskSelection>,
-    request: PlanEditRequest,
 }

@@ -47,8 +47,8 @@ impl ApplyInput {
         Self {
             operation: InputOperation {
                 id: id.into(),
-                control_revision: 0,
-                after_control: None,
+                pause_revision: 0,
+                after_pause: None,
                 action,
             },
             target: None,
@@ -138,15 +138,16 @@ impl RpcRequest for GetState {
     type Response = ActiveState;
 }
 
-/// The session and its input queue observed at one live publication boundary.
+/// The session and its input queue at one editor event cursor.
 #[derive(Debug, Deserialize)]
 pub struct ActiveState {
-    pub session: crate::session::SessionInfo,
+    pub session: crate::session_info::SessionInfo,
     pub status: SessionStatus,
     pub input: InputSnapshot,
-    pub live_publication: PublicationBoundary,
+    #[serde(rename = "live_publication")]
+    pub event_cursor: EventCursor,
     pub questions: forge_exchange::question::QuestionSnapshot,
-    pub artifact: Vec<crate::session::planning::ArtifactSummary>,
+    pub artifact: Vec<crate::plan::ArtifactSummary>,
     pub agent: AgentState,
     #[serde(rename = "observed_agents")]
     pub children: Vec<crate::session::agents::Agent>,
@@ -157,20 +158,21 @@ pub struct ActiveState {
 
 impl ActiveState {
     /// A paused task can coexist with an unrelated working chat turn.
-    pub fn task_status(&self) -> Option<crate::session::tasks::TaskStatus> {
+    pub fn task_status(&self) -> Option<crate::task::TaskStatus> {
         self.session
             .active_task
             .as_ref()
-            .map(crate::session::tasks::Task::status)
+            .map(crate::task::Task::status)
     }
 }
 
 /// Full snapshots and incremental updates carry the same workflow phase.
 pub use crate::session::phase::{SessionPhase as SessionStatus, WorkflowActivity};
 
-#[derive(Debug, Deserialize)]
-pub struct PublicationBoundary {
-    pub epoch: String,
+/// Identify a position in a session's live editor event stream.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EventCursor<Epoch = String> {
+    pub epoch: Epoch,
     pub sequence: u64,
 }
 
@@ -201,7 +203,7 @@ pub struct SubmitPrompt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<crate::session::provider::ServiceTier>,
+    pub service_tier: Option<forge_provider_api::ServiceTier>,
     #[serde(default, skip_serializing_if = "InputChoice::is_omitted")]
     pub context_window: InputChoice<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,7 +312,7 @@ pub enum AgentSummaryState {
     /// Preserve the identity's opening or closing state before its first assignment.
     Agent(AgentLifecycle),
     /// Show the most recent assignment's lifecycle.
-    Exchange(crate::session::ExchangeState),
+    Exchange(forge_exchange::ExchangeState),
 }
 
 /// Read a saved managed-agent summary from an older host.

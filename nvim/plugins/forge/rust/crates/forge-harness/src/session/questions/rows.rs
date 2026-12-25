@@ -197,9 +197,9 @@ fn question_row(question: &QuestionRecord) -> Result<ExchangeNode> {
     };
     Ok(ExchangeNode::question_row(
         question.id.as_str(),
-        crate::session::planning::PlanQuestionSet {
+        crate::plan::PlanQuestionSet {
             id: question.id.as_str().into(),
-            questions: vec![crate::session::planning::PlanQuestion {
+            questions: vec![crate::plan::PlanQuestion {
                 id: question.id.as_str().into(),
                 header: format!(
                     "{}{}",
@@ -215,7 +215,7 @@ fn question_row(question: &QuestionRecord) -> Result<ExchangeNode> {
                     .content
                     .options
                     .iter()
-                    .map(|option| crate::session::planning::PlanQuestionOption {
+                    .map(|option| crate::plan::PlanQuestionOption {
                         recommended: option.recommended,
                         label: option.label.clone(),
                         description: option.description.clone(),
@@ -243,7 +243,7 @@ pub(crate) fn attach_rows(
     if questions.is_empty() {
         return Ok(());
     }
-    // A delivered reply can belong to a continuation exchange. Its input row owns the answer.
+    // A delivered reply can belong to a later exchange. Its input row owns the answer.
     let replies = exchanges
         .iter()
         .flat_map(|exchange| exchange.question_replies())
@@ -268,10 +268,10 @@ pub(crate) fn attach_rows(
 pub(super) fn count_decision_sets(
     counts: &mut forge_exchange::question::QuestionCounts,
     exchange: &Exchange,
-    interaction: Option<&crate::session::planning::PlanElicitation>,
-    plan: Option<&crate::session::planning::PlanRecord>,
+    interaction: Option<&crate::plan::PlanElicitation>,
+    plan: Option<&crate::plan::PlanRecord>,
 ) {
-    use crate::session::planning::{
+    use crate::plan::{
         PlanEventContent, PlanLifecycleKind, PlanQuestionResolutionKind, PlanQuestionResponse,
     };
     let mut sets = HashMap::new();

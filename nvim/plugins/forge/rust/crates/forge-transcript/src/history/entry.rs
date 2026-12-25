@@ -403,7 +403,7 @@ fn workspace_results(
     viewing_session_id: &str,
     exchange_id: &str,
 ) -> Result<Vec<RenderedEntry>> {
-    use crate::render::workspace::{self, Checkpoint, Edits};
+    use crate::render::workspace::{self, Checkpoint, EditHeading};
     use forge_diff::patch::PatchStats;
     use forge_exchange::change::replay::EditComparison;
 
@@ -424,7 +424,7 @@ fn workspace_results(
             .edit_object_id
             .as_ref()
             .map(|object_id| TranscriptAction::Diff {
-                source: DiffSource::Saved(SavedDiff::Reported {
+                source: DiffSource::Saved(SavedDiff::Edits {
                     session_id: viewing_session_id.to_owned(),
                     exchange_id: summary.exchange_id,
                     object_id: object_id.clone(),
@@ -437,7 +437,7 @@ fn workspace_results(
             Some("differs") => EditComparison::Differs,
             _ => EditComparison::Incomplete,
         };
-        Some(Edits {
+        Some(EditHeading {
             stats: stats(
                 files,
                 summary.edit_added_line_count,
@@ -585,12 +585,12 @@ fn render_opening(
         Opening::TaskStarted(start) => {
             render_task_opening(width, exchange, exchange_id, "start", &start.heading())
         }
-        Opening::TaskContinuation { reason } => render_task_opening(
+        Opening::TaskFollowUp { reason } => render_task_opening(
             width,
             exchange,
             exchange_id,
             "origin",
-            blocks::continuation_heading(reason),
+            blocks::task_follow_up_heading(reason),
         ),
     }
 }

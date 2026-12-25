@@ -89,7 +89,7 @@ impl InputSubmissions {
             .map(|(id, _)| id.clone())
     }
 
-    /// Revalidate the exact input and receipt before authorizing a new foreground invocation.
+    /// Revalidate the exact input and receipt before authorizing a new provider invocation.
     pub(in crate::session) fn message_for_send(
         &self,
         input: &InputRevision,
@@ -116,7 +116,7 @@ impl InputSubmissions {
         let message = match &tracked.source {
             InputSource::Direct(message) | InputSource::Pending(message) => message.clone(),
             InputSource::Queue(_) => services
-                .observer.input
+                .view.input
                 .sending_message(input.id.as_str(), InputMatch::Receipt(submission))
                 .map_err(InputSubmissionError::Queue)?
                 .ok_or(InputSubmissionError::StaleInput)?,
@@ -208,7 +208,7 @@ impl InputSubmissions {
         }
     }
 
-    /// Apply receipt evidence before terminal foreground reducers can inspect task progress.
+    /// Apply receipt evidence before terminal request reducers can inspect task progress.
     pub(in crate::session) fn record_acceptance(
         &mut self,
         services: &SessionServices,
@@ -228,7 +228,7 @@ impl InputSubmissions {
         services: &SessionServices,
     ) -> Result<Option<InputUpdate>, InputSubmissionError> {
         let record = submission.record().map_err(InputSubmissionError::Receipt)?;
-        if record.request.scope.session_id.as_str() != services.observer.session_id()
+        if record.request.scope.session_id.as_str() != services.view.session_id()
             || record.input_message_id.as_deref() != Some(input.id.as_str())
         {
             return Err(InputSubmissionError::IdentityMismatch);
@@ -243,7 +243,7 @@ impl InputSubmissions {
             (InputSource::Direct(message), route)
         } else {
             let message = services
-                .observer.input
+                .view.input
                 .sending_message(input.id.as_str(), InputMatch::Claimed(input.revision))
                 .map_err(InputSubmissionError::Queue)?
                 .ok_or(InputSubmissionError::StaleInput)?;
@@ -255,7 +255,7 @@ impl InputSubmissions {
             Some(permit) => Some(permit),
             None => task_permit_for_input(source.kind(), services)?,
         };
-        if source.is_direct() && task_permit.is_none() && source.kind().task_receipt().is_some() {
+        if source.is_direct() && task_permit.is_none() && source.kind().task_input().is_some() {
             return Err(InputSubmissionError::StaleInput);
         }
         if let Some(permit) = &task_permit {
@@ -264,7 +264,7 @@ impl InputSubmissions {
                 .map_err(InputSubmissionError::Receipt)?;
         }
         let source = match source {
-            InputSource::Direct(message) if services.observer.input.pending.contains(input.id.as_str()) => {
+            InputSource::Direct(message) if services.view.input.pending.contains(input.id.as_str()) => {
                 InputSource::Pending(message)
             }
             source => source,
@@ -304,8 +304,8 @@ impl InputSubmissions {
 fn task_permit_for_input(
     kind: &InputKind,
     services: &SessionServices,
-) -> Result<Option<crate::session::tasks::TaskReceiptPermit>, InputSubmissionError> {
-    let Some((_, revision, _)) = kind.task_receipt() else {
+) -> Result<Option<crate::task::TaskReceiptPermit>, InputSubmissionError> {
+    let Some((_, revision, _)) = kind.task_input() else {
         return Ok(None);
     };
     Ok(services
@@ -340,7 +340,7 @@ impl InputSource {
 struct TrackedSubmission {
     input: InputRevision,
     source: InputSource,
-    task_permit: Option<crate::session::tasks::TaskReceiptPermit>,
+    task_permit: Option<crate::task::TaskReceiptPermit>,
     route: InputRoute,
     submission: Arc<Submission>,
     queue_bound: bool,
@@ -500,7 +500,7 @@ impl TrackedSubmission {
             && retirement == SubmissionRetirement::Cancelled
         {
             services
-                .observer.input
+                .view.input
                 .follow_up_if_current(self.input.id.as_str(), self.guard())
                 .map_err(InputSubmissionError::Queue)?
                 .ok_or(InputSubmissionError::StaleInput)?
@@ -570,7 +570,7 @@ impl TrackedSubmission {
             // A Stop removes a task input it retired, so no queue entry is left to settle.
             InputKind::User
             | InputKind::TaskEntry { .. }
-            | InputKind::TaskContinuation { .. } => Ok(self
+            | InputKind::TaskFollowUp { .. } => Ok(self
                 .submission
                 .record()
                 .map_err(InputSubmissionError::Receipt)?
@@ -600,7 +600,7 @@ impl TrackedSubmission {
         error: Option<String>,
     ) -> Result<InputUpdate, InputSubmissionError> {
         let update = services
-            .observer.input
+            .view.input
             .set_status_if_current(
                 self.input.id.as_str(),
                 self.guard(),
@@ -620,7 +620,7 @@ impl TrackedSubmission {
         services: &SessionServices,
     ) -> Result<InputUpdate, InputSubmissionError> {
         let update = services
-            .observer.input
+            .view.input
             .restore_unsent(self.input.id.as_str(), self.guard(), None)
             .map_err(InputSubmissionError::Queue)?
             .ok_or(InputSubmissionError::StaleInput)?;
@@ -656,24 +656,23 @@ impl TrackedSubmission {
         if matches!(self.source, InputSource::Pending(_)) && self.route == InputRoute::Steering {
             let id = self.input.id.as_str();
             services.history
-                .exclusive(|_| services.observer.input.pending.remove_with_view(id))
+                .exclusive(|_| services.view.input.pending.remove_with_view(id))
                 .map_err(|error| InputSubmissionError::Queue(error.into()))?;
         }
         if let InputSource::Direct(message) = &self.source {
             match &message.kind {
-                InputKind::QuestionContinuation { exchange_id } => services
-                    .observer.questions
-                    .chat_continuation_admitted(exchange_id)
+                InputKind::QuestionFollowUp { exchange_id } => services
+                    .view.questions
+                    .mark_follow_up_queued(exchange_id)
                     .map_err(InputSubmissionError::Queue)?,
-                InputKind::ExplicitQuestionContinuation { .. } => services
-                    .observer.questions
+                InputKind::ResumeQuestions { .. } => services
+                    .view.questions
                     .commands
-                    .retire_question_continuation(Some(self.input.id.as_str())),
+                    .release_question_input(Some(self.input.id.as_str())),
                 _ => {}
             }
         }
-        let acknowledgement = self.source.kind().task_receipt();
-        if let Some((kind, revision, id)) = acknowledgement {
+        if let Some((kind, revision, id)) = self.source.kind().task_input() {
             let now = now_ms()?;
             // The acknowledgement commits through the history writer, after every write queued
             // before it.
@@ -697,7 +696,7 @@ impl TrackedSubmission {
         Ok(())
     }
 
-    /// Pause only the task that owns this entry or continuation.
+    /// Pause only the task that submitted this input.
     fn pause_task(&self, services: &SessionServices) -> Result<(), InputSubmissionError> {
         Self::pause_task_input(services, self.source.kind())
     }
@@ -706,7 +705,7 @@ impl TrackedSubmission {
         services: &SessionServices,
         kind: &InputKind,
     ) -> Result<(), InputSubmissionError> {
-        let Some((_, revision, _)) = kind.task_receipt() else {
+        let Some((_, revision, _)) = kind.task_input() else {
             return Ok(());
         };
         services
@@ -729,12 +728,12 @@ pub(super) fn fail_direct_source(
     id: &str,
 ) -> Result<(), InputSubmissionError> {
     match kind {
-        InputKind::QuestionContinuation { exchange_id } => services
-            .observer.questions
-            .chat_continuation_admitted(exchange_id)
+        InputKind::QuestionFollowUp { exchange_id } => services
+            .view.questions
+            .mark_follow_up_queued(exchange_id)
             .map_err(InputSubmissionError::Queue),
-        InputKind::ExplicitQuestionContinuation { .. } => {
-            services.observer.questions.commands.retire_question_continuation(Some(id));
+        InputKind::ResumeQuestions { .. } => {
+            services.view.questions.commands.release_question_input(Some(id));
             Ok(())
         }
         _ => TrackedSubmission::pause_task_input(services, kind),
@@ -797,10 +796,7 @@ impl InputSubmissionError {
     }
 }
 
-/// Create the checked host timestamp used by existing task journal reducers.
+/// Read the timestamp for a task submission.
 fn now_ms() -> Result<i64, InputSubmissionError> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| InputSubmissionError::Clock)?;
-    i64::try_from(elapsed.as_millis()).map_err(|_| InputSubmissionError::Clock)
+    crate::clock::checked_now_ms().map_err(|_| InputSubmissionError::Clock)
 }

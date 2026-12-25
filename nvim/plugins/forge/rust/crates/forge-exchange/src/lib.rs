@@ -25,7 +25,6 @@ pub mod metrics;
 pub mod tool_duration;
 pub mod turn;
 
-mod running_turn;
 mod change_result;
 pub mod content;
 mod message;
@@ -34,13 +33,12 @@ mod exchange;
 mod thought;
 mod tool;
 
-pub use running_turn::RunningTurn;
 pub use change_result::{CheckpointComparison, ExchangeChangeResult};
 pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry};
 pub use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolClock};
 pub use metrics::{
     ExchangeMetrics, ThreadUsageBaseline, ToolTiming, UsageBreakdown, TurnUsageUpdate,
-    UsageMutation, UserWait,
+    UsageMutation,
 };
 pub use exchange_edit::{
     ExchangeChange, ExchangeEdit, ToolEdit, ToolLifecycleUpdate, ToolOutputAppend,

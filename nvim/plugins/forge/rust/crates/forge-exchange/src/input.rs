@@ -4,17 +4,16 @@ use serde::{Deserialize, Serialize};
 mod attachment;
 mod config;
 mod content;
-mod continuation;
 mod message;
 mod prompt;
 mod provider;
 mod question;
+mod selection;
 mod target;
 
 pub use attachment::{AttachmentSelection, InputAttachment, PromptDraft};
 pub use config::{InputChoice, InputConfig};
 pub use content::{QuestionReplyContent, UserInputContent};
-pub use continuation::{ExchangeContinuationSelection, SelectedTask};
 pub use message::{
     ContentUndo, InputDraft, InputMessage, InputMessageError, InputRevision, InputStatusUndo,
     SteeringPriority,
@@ -22,6 +21,7 @@ pub use message::{
 pub use prompt::PromptId;
 pub use provider::{ProviderInput, parse_user_input};
 pub use question::{QuestionId, QuestionMessageKind};
+pub use selection::{ExchangeSelection, TaskSelection};
 pub use target::{
     ApprovalQuestionSetId, CommandId, ContextCompactionId, EmptyIdentityError, InputEditId, InputId,
     InputSubmissionTarget, PlanId,
@@ -85,20 +85,22 @@ pub enum InputKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_replies: Vec<forge_provider_api::QuestionReply>,
     },
-    /// Keep taskless continuation tied to the immutable exchange selected before admission.
+    /// Resume the exact exchange the user selected in the question view.
     #[serde(
         rename = "workflow_continuation",
         alias = "explicit_question_continuation"
     )]
-    ExplicitQuestionContinuation {
-        exchange: ExchangeContinuationSelection,
+    ResumeQuestions {
+        exchange: ExchangeSelection,
     },
-    QuestionContinuation {
+    /// Send the answers automatically once the last required question is resolved.
+    #[serde(rename = "question_continuation")]
+    QuestionFollowUp {
         exchange_id: String,
     },
-    /// Notify only the captured invocation. The actual entry stays on the task.
+    /// Ask the current provider to wrap up. The new goal still starts on the next turn.
     #[serde(skip)]
-    TaskNotice {
+    GoalChanged {
         revision: crate::task::TaskRevision,
     },
     TaskEntry {
@@ -108,7 +110,8 @@ pub enum InputKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<crate::task::TaskStart>,
     },
-    TaskContinuation {
+    #[serde(rename = "task_continuation")]
+    TaskFollowUp {
         revision: crate::task::TaskRevision,
         id: crate::task::TaskInputId,
         completed_turn_id: crate::task::TaskTurnId,

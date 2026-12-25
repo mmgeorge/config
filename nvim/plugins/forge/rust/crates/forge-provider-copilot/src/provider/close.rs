@@ -48,7 +48,7 @@ impl CopilotProvider {
             failures.push(error);
         }
 
-        // Attempt independent cleanup even when foreground collection failed. The binding
+        // Attempt independent cleanup even when turn cleanup failed. The binding
         // retains its resource lease, callbacks, native handle, and each unfinished phase for retry.
         if !state.terminals_collected.load(Ordering::Acquire) {
             let terminals = if session.client_collected() {
@@ -121,14 +121,14 @@ impl CopilotProvider {
         {
             failures.push(error);
         }
-        let foreground_collected = prompts_collected
+        let turn_collected = prompts_collected
             && state.active.lock().await.is_none()
             && !state.turn.is_active()
             && state.callbacks.running_callbacks.load(Ordering::Acquire) == 0;
         if failures.is_empty()
             && (!state.native_retired.load(Ordering::Acquire)
                 || !state.terminals_collected.load(Ordering::Acquire)
-                || !foreground_collected)
+                || !turn_collected)
         {
             failures.push(failure(
                 ProviderOperation::ThreadClose,

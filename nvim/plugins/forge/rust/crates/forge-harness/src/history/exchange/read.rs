@@ -66,7 +66,7 @@ impl HistoryStore {
     pub(crate) fn context_reads(
         &self,
         session_id: &str,
-    ) -> Result<Vec<crate::session::ContextRead>> {
+    ) -> Result<Vec<forge_history::exchange::read::ContextRead>> {
         read::context_reads(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 }

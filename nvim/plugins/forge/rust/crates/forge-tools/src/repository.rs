@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use serde::Deserialize;
 mod schema;
 use schema::input_schema as repository_input_schema;
@@ -9,7 +9,7 @@ pub const FILE_DIFF: &str = "repository_file_diff";
 pub const STATUS: &str = "repository_status";
 
 /// List the repository tools in presentation order.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![status(), changed_paths(), diff(), file_diff()]
 }
 
@@ -19,8 +19,8 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 /// Describe the repository_changed_paths tool and its accepted inputs.
-fn changed_paths() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn changed_paths() -> ToolDefinition {
+    ToolDefinition {
         name: CHANGED_PATHS,
         description: "List changed repository paths with exact path_hex identities for the active interaction. At most \
                 256 paths per fresh page.",
@@ -29,8 +29,8 @@ fn changed_paths() -> ControlToolDefinition {
 }
 
 /// Describe the repository_diff tool and its accepted inputs.
-fn diff() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn diff() -> ToolDefinition {
+    ToolDefinition {
         name: DIFF,
         description: "Inspect staged or unstaged changes in the active interaction repository. At most 8 files per \
                 fresh page. Each file retains its complete source and hunks regardless of size. Read-only exact \
@@ -40,8 +40,8 @@ fn diff() -> ControlToolDefinition {
 }
 
 /// Describe the repository_file_diff tool and its accepted inputs.
-fn file_diff() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn file_diff() -> ToolDefinition {
+    ToolDefinition {
         name: FILE_DIFF,
         description: "Inspect a changed file selected by exact path_hex from repository status. Inherits active \
                 interaction workspace and read policy. Returns bounded read-only staged or unstaged hunks.",
@@ -50,8 +50,8 @@ fn file_diff() -> ControlToolDefinition {
 }
 
 /// Describe the repository_status tool and its accepted inputs.
-fn status() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn status() -> ToolDefinition {
+    ToolDefinition {
         name: STATUS,
         description: "Read bounded Git status for the authenticated active interaction workspace. No Status view is \
                 required. Each page is a fresh observation, not a mutation precondition.",

@@ -1,9 +1,9 @@
 //! Check saved transcript reads and exchange summaries.
-use forge_exchange::{ExchangeOutcome, agent::AgentTotals, metrics::context::TurnContext};
+use forge_exchange::{ExchangeOutcome, agent::AgentTotals, metrics::context::TurnTokenCounts};
 use forge_history::{Context, Result};
 use forge_history::{
     activity::{self, Activity, ActivityRow, DisplayKind, DisplayOrder},
-    context_growth::write_turn_context,
+    context_growth::save_context_usage,
     exchange_summary::record::CompletedExchangeSummary,
     inspection,
     timeline::{Body, exchange},
@@ -88,14 +88,14 @@ fn live_measurements_reach_their_saved_turns() -> Result<()> {
     exchange.id = "1".into();
     exchange.metrics.context.apply(
         "2",
-        TurnContext {
+        TurnTokenCounts {
             before: Some(100),
             after: Some(40),
             compacted: Some(90),
         },
     );
     let transaction = connection.transaction()?;
-    write_turn_context(&transaction, &exchange)?;
+    save_context_usage(&transaction, &exchange)?;
     let saved: Vec<[Option<i64>; 3]> = transaction
         .prepare("SELECT context_before, context_after, context_compacted FROM turn ORDER BY id")?
         .query_map([], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))?

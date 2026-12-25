@@ -91,7 +91,7 @@ pub(super) fn shutdown_failure(errors: copilot_sdk::StopErrors) -> ProviderError
     }
 }
 
-/// Retain each independent close or configuration failure in observation order.
+/// Retain each independent close or configuration failure in the order it occurred.
 pub(super) fn combine(primary: ProviderError, secondary: ProviderError) -> ProviderError {
     match primary {
         ProviderError::Combined {
@@ -161,7 +161,7 @@ pub(crate) fn session_error(
                 session_failure_kind(&contents),
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
         },
@@ -214,7 +214,7 @@ pub(crate) fn after_input_send(
         {
             ProviderError::Failure {
                 failure: failure.for_operation(operation).at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
                 message,
@@ -327,7 +327,7 @@ mod tests {
             assert_eq!(facts.operation(), ProviderOperation::TurnSteer);
             assert_eq!(
                 facts.phase(),
-                forge_provider_api::ProviderPhase::Observation
+                forge_provider_api::ProviderPhase::ReadingResult
             );
             assert_eq!(
                 facts.disposition(),
@@ -345,7 +345,7 @@ mod tests {
             ProviderErrorKind::Transport,
         );
         let invalidated =
-            facts.at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated);
+            facts.at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated);
         for message in [None, Some("unrecognized switch refusal")] {
             let cause = ProviderError::from_failure(facts, message.map(str::to_owned));
             let error = configuration_failure(invalidated.into(), cause);

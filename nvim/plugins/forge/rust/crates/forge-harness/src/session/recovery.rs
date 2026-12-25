@@ -25,17 +25,17 @@ pub(crate) enum BlockReason {
 }
 
 impl Recovery {
-    /// Classify a returned native result before choosing whether to close its reader.
-    pub(crate) fn native(
+    /// Classify a native failure whose invocation has a settlement result.
+    pub(crate) fn settled_native_failure(
         error: &ProviderError,
-        ticket: Option<&crate::session::provider::threads::SettlementTicket>,
+        terminal_failure: Option<ProviderOperationError>,
     ) -> Self {
         use ProviderErrorKind as Kind;
         // Terminal evidence permits reuse only. Delivery and retry policy stay unchanged.
         if let ProviderError::Failure { failure, .. } = error.outcome()
-            && ticket.and_then(|ticket| ticket.terminal_failure) == Some(*failure)
+            && terminal_failure == Some(*failure)
             && failure.operation() == forge_provider_api::ProviderOperation::TurnStart
-            && failure.phase() == forge_provider_api::ProviderPhase::Observation
+            && failure.phase() == forge_provider_api::ProviderPhase::ReadingResult
             && failure.disposition() == FailureDisposition::Uncertain
             && matches!(
                 failure.kind(),
@@ -48,38 +48,40 @@ impl Recovery {
         {
             return Self::Keep;
         }
-        let recovery = Self::provider(error);
-        if recovery != Self::Keep || ticket.is_some() {
-            return recovery;
-        }
-        // The bridge collects a refused attempt before returning either no-start result.
-        match error.outcome() {
-            ProviderError::InputNotConsumed(_) => Self::Keep,
-            _ => Self::ReplaceSession,
-        }
+        Self::provider(error)
     }
 
-    /// Recognize refusals before a foreground invocation was admitted.
+    /// Classify a native failure without a settlement result.
+    pub(crate) fn unconfirmed_native_failure(error: &ProviderError) -> Self {
+        let recovery = Self::provider(error);
+        // The bridge collects a refused attempt before returning either no-start result.
+        if recovery == Self::Keep && !matches!(error.outcome(), ProviderError::InputNotConsumed(_)) {
+            return Self::ReplaceSession;
+        }
+        recovery
+    }
+
+    /// Recognize refusals before a provider invocation was admitted.
     pub(crate) fn turn_start(error: &HarnessError) -> Self {
         match error {
             HarnessError::Context { source, .. } => Self::turn_start(source),
             HarnessError::PromptRejectedError(_)
             | HarnessError::RequestAdmissionError(_)
             | HarnessError::InputRejectedError(_) => Self::Keep,
-            HarnessError::ProviderError(error) => Self::native(error, None),
+            HarnessError::ProviderError(error) => Self::unconfirmed_native_failure(error),
             _ => Self::unsettled(error),
         }
     }
 
     /// Classify host failures without inferring a terminal result from an error message.
-    pub(crate) fn foreground(error: &HarnessError) -> Self {
+    pub(crate) fn input_error(error: &HarnessError) -> Self {
         match error {
-            HarnessError::Context { source, .. } => Self::foreground(source),
-            HarnessError::Classified { classification, .. } => Self::foreground(classification),
+            HarnessError::Context { source, .. } => Self::input_error(source),
+            HarnessError::Classified { classification, .. } => Self::input_error(classification),
             HarnessError::Combined { source, secondary } => secondary
                 .iter()
-                .fold(Self::foreground(source), |action, error| {
-                    action.merge(Self::foreground(error))
+                .fold(Self::input_error(source), |action, error| {
+                    action.merge(Self::input_error(error))
                 }),
             HarnessError::TurnCancelledError(_)
             | HarnessError::TaskProgressRolledBack(_)
@@ -104,7 +106,7 @@ impl Recovery {
 
     /// Fence work when a driver failure bypassed session state settlement.
     pub(super) fn unsettled(error: &HarnessError) -> Self {
-        match Self::foreground(error) {
+        match Self::input_error(error) {
             Self::Keep | Self::Interrupt => Self::ReplaceSession,
             recovery => recovery,
         }
@@ -123,7 +125,7 @@ impl Recovery {
                 .merge(Self::ReplaceSession);
         }
         for error in secondary {
-            action = action.merge(Self::foreground(error));
+            action = action.merge(Self::input_error(error));
         }
         match action {
             Self::Interrupt => Self::Keep,
@@ -147,7 +149,7 @@ impl Recovery {
     }
 
     fn provider(error: &ProviderError) -> Self {
-        use crate::session::provider::threads::UnconfirmedToolError;
+        use crate::session::provider::lifecycle_error::UnconfirmedToolError;
         use ProviderError as Error;
         if error
             .attached_sources()

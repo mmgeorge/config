@@ -1,13 +1,29 @@
 //! Share typed operation failure classes across caller commands and internal input work.
 
-use super::{command::ContextCompactionError, exchange_stop::StopError};
+use super::command::{CommandError, ContextCompactionError};
+use super::provider::ProviderError;
+
+/// Preserve uncertainty about Stop separately from a failure the session can record.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum StopError {
+    #[error(transparent)]
+    Rejected(CommandError),
+    #[error("native collection exceeded its deadline and remains owned")]
+    Overdue,
+    #[error("execution collection remains uncertain")]
+    Uncertain,
+    #[error("execution collection remains uncertain: {0}")]
+    UncertainProvider(#[source] ProviderError),
+    #[error("cancellation state could not be committed: {0}")]
+    Domain(#[source] crate::error::HarnessError),
+}
 
 /// Preserve typed collection/dispatch uncertainty separately from a legacy session state commit cause.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OperationError {
     /// The live send lost its observation or admission authority.
     #[error("input send observation failed")]
-    InputObservation(#[source] crate::session::provider::ProviderError),
+    InputSend(#[source] crate::session::provider::ProviderError),
     #[error("context compaction failed: {failure}")]
     Compaction {
         failure: ContextCompactionError,
@@ -49,17 +65,6 @@ pub(super) enum StoppedCommand {
     Uncommitted,
 }
 
-/// Mark a domain step that could not run because session storage already failed.
-#[derive(Debug, thiserror::Error)]
-#[error("session storage is unavailable")]
-pub(super) struct SessionStorageError;
-
-/// Report whether a failure says the provider may have applied a change the session has not recorded.
-fn mutation_unconfirmed(error: &crate::error::HarnessError) -> bool {
-    matches!(error.kind(), crate::error::HarnessError::ProviderError(error)
-        if matches!(error.as_ref(), crate::session::provider::ProviderError::MutationUnconfirmed))
-}
-
 /// Distinguish a failed storage operation from a rejected command.
 ///
 /// A file read outside the store and a stale receipt say nothing about commit health.
@@ -70,7 +75,6 @@ pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
             || cause
                 .downcast_ref::<super::input::submissions::InputSubmissionError>()
                 .is_some_and(super::input::submissions::InputSubmissionError::blocks_provider_work)
-            || cause.is::<SessionStorageError>()
             || cause
                 .downcast_ref::<super::command::TaskCommandError>()
                 .is_some_and(|failure| {
@@ -93,12 +97,11 @@ impl OperationError {
     pub(super) fn into_stopped_command(self, operation: &str) -> StoppedCommand {
         use super::command::CommandError;
         match self {
-            // Contentious writes roll back and can be retried. If a provider mutation may
-            // have taken effect, the command stays uncommitted so its caller can settle it.
+            // A busy SQLite write rolled back and can be retried. A provider error may
+            // carry the same SQLite cause without proving the provider mutation rolled back.
             Self::Domain(error) | Self::Stop(StopError::Domain(error))
                 if matches!(error.kind(), crate::error::HarnessError::Sqlite(_))
-                    && crate::history::database::storage_busy(&error)
-                    && !mutation_unconfirmed(&error) =>
+                    && crate::history::database::storage_busy(&error) =>
             {
                 StoppedCommand::Failed(CommandError::StorageBusy)
             }
@@ -119,7 +122,7 @@ impl OperationError {
             Self::JobDeadline | Self::Stop(StopError::Overdue) => {
                 StoppedCommand::Failed(CommandError::StopTimedOut)
             }
-            Self::InputObservation(_)
+            Self::InputSend(_)
             | Self::Compaction { .. }
             | Self::SendUnconfirmed
             | Self::InputSendRefused(_)
@@ -148,7 +151,7 @@ impl OperationError {
     /// Get a stable host classification without inspecting provider or diagnostic text.
     pub(super) fn code(&self) -> &'static str {
         match self {
-            Self::InputObservation(_) => "input_send_observation_failed",
+            Self::InputSend(_) => "input_send_observation_failed",
             Self::Compaction { failure, .. } => failure.code(),
             Self::Stop(StopError::Rejected(failure)) => failure.code(),
             Self::Stop(StopError::Overdue) => "execution_collection_timeout",
@@ -187,7 +190,7 @@ impl OperationError {
     /// Render the user-facing reason with its stable command code at publication.
     pub(super) fn diagnostic(&self) -> String {
         let reason = match self {
-            Self::InputObservation(error) => format!("Input send observation failed: {error}"),
+            Self::InputSend(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
                 if let Some(reason) = source.chain().find_map(|cause| {
                     cause.downcast_ref::<super::command::ConfigurationError>()

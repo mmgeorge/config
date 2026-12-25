@@ -1,31 +1,31 @@
 //! Retain prepared input identity and the Stop fences that govern native dispatch.
 
+use crate::session::provider::lifecycle_error::turn_protocol_error;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use forge_provider_api::{OperationId, ProviderErrorKind, ProviderOperation, SendAttemptId};
-use tokio::sync::mpsc;
+use forge_provider_api::{ProviderErrorKind, ProviderOperation, SendAttemptId};
 
 use crate::session::provider::submission::{
     Submission, SubmissionRecord, SubmissionRetirement, SubmissionStatus, submission_error,
 };
 use crate::session::provider::{ExchangeId, InvocationScope, ProviderError, ThreadScope, ThreadIdentity};
 
-use super::super::{AdmittedInvocationMap, Command, ExchangeCollection, InputReservation, PreventedInput, ReservationOrigin, protocol};
+use super::super::{AdmittedInvocationMap, ExchangeCollection, SendAttempt, PreventedInput, ReservationOrigin};
 
 /// Track prepared inputs, collected pre-dispatch retirements and exchange Stop fences.
 pub(super) struct InputAdmission {
-    admitted: AdmittedInvocationMap,
-    reservations: HashMap<InvocationScope, InputReservation>,
+    admitted: Arc<AdmittedInvocationMap>,
+    reservations: HashMap<InvocationScope, SendAttempt>,
     prevented: HashMap<InvocationScope, PreventedInput>,
     cancelled: HashSet<InvocationScope>,
-    fences: HashMap<ExchangeId, ExchangeCollection>,
+    fences: HashMap<ExchangeId, Arc<InvocationScope>>,
     latest: HashMap<ExchangeId, InvocationScope>,
 }
 
 impl InputAdmission {
     /// Retain the snapshot shared with the thread handle.
-    pub(super) fn new(admitted: AdmittedInvocationMap) -> Self {
+    pub(super) fn new(admitted: Arc<AdmittedInvocationMap>) -> Self {
         Self {
             admitted,
             reservations: HashMap::new(),
@@ -36,26 +36,26 @@ impl InputAdmission {
         }
     }
 
-    /// Register exact foreground input before execution dispatch.
+    /// Register exact requested input before execution dispatch.
     pub(super) fn reserve_input(
         &mut self,
         thread: &ThreadIdentity,
         scope: InvocationScope,
-        reservation: InputReservation,
+        reservation: SendAttempt,
         external_work: impl FnOnce(&ExchangeId) -> bool,
     ) -> Result<(), ProviderError> {
-        self.reserve(thread, scope, reservation, ReservationOrigin::PreparedForeground, external_work)
+        self.reserve(thread, scope, reservation, ReservationOrigin::PreparedInput, external_work)
     }
 
-    /// Claim the exact attempt to execute and publish its offered message ids.
+    /// Claim the send attempt and record which pending messages it includes.
     pub(super) fn claim(
         &mut self,
         thread: &ThreadIdentity,
         scope: &InvocationScope,
         receipt: &Arc<Submission>,
         record: &SubmissionRecord,
-        pending_message_ids: &[String],
-    ) -> Result<SendAttemptId, ProviderError> {
+        pending_message_ids: &Arc<[String]>,
+    ) -> Result<SendAttempt, ProviderError> {
         if let Some(prevented) = self.prevented.get(scope) {
             return if prevented.submission_id == *receipt.receipt_id()
                 && prevented.attempt_id == record.attempt_id
@@ -69,7 +69,7 @@ impl InputAdmission {
             self.reserve(
                 thread,
                 scope.clone(),
-                InputReservation { submission: receipt.clone(), attempt_id: record.attempt_id.clone() },
+                SendAttempt { submission: receipt.clone(), attempt_id: record.attempt_id.clone() },
                 ReservationOrigin::Execution,
                 |_| false,
             )?;
@@ -83,55 +83,45 @@ impl InputAdmission {
         {
             return Err(wrong_invocation());
         }
-        self.publish_messages(scope, pending_message_ids)?;
-        self.check_send(scope, receipt, record, reservation.attempt_id)
+        self.record_pending_message_ids(scope, pending_message_ids)?;
+        self.check_send(scope, record, reservation)
     }
 
     /// Fence the latest registered attempt and return its collection authority.
-    pub(super) fn install_fence(
-        &mut self,
-        scope: &InvocationScope,
-        commands: mpsc::Sender<Command>,
-    ) -> ExchangeCollection {
+    pub(super) fn install_fence(&mut self, scope: &InvocationScope) -> ExchangeCollection {
         let registered = self.admitted.lock().is_ok_and(|admitted| admitted.contains_key(scope));
         let fence_scope = if registered {
             self.latest.get(&scope.exchange_id).unwrap_or(scope)
         } else {
             scope
         };
-        let collection = ExchangeCollection {
-            scope: fence_scope.clone(),
+        let fence = Arc::new(fence_scope.clone());
+        self.fences.insert(scope.exchange_id.clone(), Arc::clone(&fence));
+        ExchangeCollection {
+            fence,
             withdrawn: None,
-            fence_id: OperationId::new(uuid::Uuid::new_v4().to_string())
-                .expect("generated exchange fence identity is nonempty"),
-            commands,
-        };
-        self.fences.insert(scope.exchange_id.clone(), collection.clone());
-        collection
+            thread_admissions: Arc::downgrade(&self.admitted),
+        }
     }
 
-    /// Verify the thread channel and exact current fence before resuming an exchange.
+    /// Verify the latest admitted invocation and its current Stop fence.
     pub(super) fn collection_is_current(
         &self,
         collection: &ExchangeCollection,
-        commands: &mpsc::Sender<Command>,
     ) -> Result<bool, ProviderError> {
-        let scope = &collection.scope;
+        let scope = collection.fence.as_ref();
         let admitted = self.admitted.lock()
-            .map_err(|_| protocol("admitted scope snapshot poisoned")
+            .map_err(|_| turn_protocol_error()
                 .with_source(crate::session::provider::ProviderLockError("admitted scope snapshot")))?;
         let registered = admitted.contains_key(scope);
         drop(admitted);
         Ok(registered
             && self.latest.get(&scope.exchange_id) == Some(scope)
-            && self.fences.get(&scope.exchange_id).is_some_and(|fence| {
-                &fence.scope == scope
-                    && fence.fence_id == collection.fence_id
-                    && commands.same_channel(&collection.commands)
-            }))
+            && self.fences.get(&scope.exchange_id)
+                .is_some_and(|fence| Arc::ptr_eq(fence, &collection.fence)))
     }
 
-    /// Allow subsequent dispatch after verified collection or a new foreground admission.
+    /// Allow subsequent dispatch after verified collection or a new request admission.
     pub(super) fn clear_fence(&mut self, exchange: &ExchangeId) {
         self.fences.remove(exchange);
     }
@@ -170,7 +160,7 @@ impl InputAdmission {
         &mut self,
         thread: &ThreadIdentity,
         scope: InvocationScope,
-        reservation: InputReservation,
+        reservation: SendAttempt,
         origin: ReservationOrigin,
         external_work: impl FnOnce(&ExchangeId) -> bool,
     ) -> Result<(), ProviderError> {
@@ -182,7 +172,7 @@ impl InputAdmission {
             return Err(wrong_invocation());
         }
         let mut admitted = self.admitted.lock()
-            .map_err(|_| protocol("admitted scope snapshot poisoned"))?;
+            .map_err(|_| turn_protocol_error())?;
         if admitted.contains_key(&scope) {
             return self.check_existing(&scope, &reservation);
         }
@@ -195,7 +185,7 @@ impl InputAdmission {
         Ok(())
     }
 
-    fn check_existing(&self, scope: &InvocationScope, reservation: &InputReservation) -> Result<(), ProviderError> {
+    fn check_existing(&self, scope: &InvocationScope, reservation: &SendAttempt) -> Result<(), ProviderError> {
         let receipt_id = reservation.submission.receipt_id();
         let attempt = &reservation.attempt_id;
         let reserved = self.reservations.get(scope).is_some_and(|previous| {
@@ -213,14 +203,14 @@ impl InputAdmission {
     fn register_reservation(
         &mut self,
         scope: InvocationScope,
-        reservation: InputReservation,
+        reservation: SendAttempt,
         origin: ReservationOrigin,
         status: &SubmissionStatus,
         external_work: impl FnOnce(&ExchangeId) -> bool,
     ) {
-        let publish = match origin {
-            ReservationOrigin::PreparedForeground => {
-                // A foreground admission can follow completed Stop collection, such as a check
+        let update_latest = match origin {
+            ReservationOrigin::PreparedInput => {
+                // A request admission can follow completed Stop collection, such as a check
                 // result continuing an exchange. Keep its fence only while collected work lives.
                 let reserved = self.reservations.keys().any(|entry| entry.exchange_id == scope.exchange_id);
                 if !reserved && !external_work(&scope.exchange_id) {
@@ -231,7 +221,7 @@ impl InputAdmission {
             ReservationOrigin::Execution => !self.is_fenced(&scope.exchange_id)
                 && !self.cancelled.contains(&scope),
         };
-        if publish {
+        if update_latest {
             self.latest.insert(scope.exchange_id.clone(), scope.clone());
         }
         if matches!(status, SubmissionStatus::Cancelled) {
@@ -244,39 +234,38 @@ impl InputAdmission {
         }
     }
 
-    fn publish_messages(
+    fn record_pending_message_ids(
         &self,
         scope: &InvocationScope,
-        message_ids: &[String],
+        message_ids: &Arc<[String]>,
     ) -> Result<(), ProviderError> {
         let mut admitted = self.admitted.lock()
-            .map_err(|_| protocol("admitted scope snapshot poisoned"))?;
-        let offered = admitted.get_mut(scope)
+            .map_err(|_| turn_protocol_error())?;
+        let pending_ids = admitted.get_mut(scope)
             .expect("execution reservation retains admission evidence");
-        *offered = Arc::from(message_ids);
+        *pending_ids = Arc::clone(message_ids);
         Ok(())
     }
 
     fn check_send(
         &mut self,
         scope: &InvocationScope,
-        receipt: &Submission,
         record: &SubmissionRecord,
-        attempt_id: SendAttemptId,
-    ) -> Result<SendAttemptId, ProviderError> {
+        attempt: SendAttempt,
+    ) -> Result<SendAttempt, ProviderError> {
         match &record.send_state {
             SubmissionStatus::Cancelled => {}
             SubmissionStatus::Prepared => {
                 if !self.cancelled.remove(scope) && !self.is_fenced(&scope.exchange_id) {
-                    return Ok(attempt_id);
+                    return Ok(attempt);
                 }
-                prevent(receipt, &attempt_id)?;
+                prevent(&attempt.submission, &attempt.attempt_id)?;
             }
             _ => return Err(ProviderError::MutationUnconfirmed),
         }
         self.record_prevention(scope.clone(), PreventedInput {
-            submission_id: receipt.receipt_id().clone(),
-            attempt_id,
+            submission_id: attempt.submission.receipt_id().clone(),
+            attempt_id: attempt.attempt_id,
         });
         Err(ProviderError::Cancelled)
     }

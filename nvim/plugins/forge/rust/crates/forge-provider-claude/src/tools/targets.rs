@@ -4,7 +4,7 @@ use crate::transport::wire::content::ToolInput;
 use forge_provider_api::permissions::PermissionTarget;
 use forge_provider_api::tool::ToolSemantics;
 
-/// Name of the in-process MCP server through which Harness exposes its control tools.
+/// Name of the in-process MCP server that exposes Forge tools.
 pub(crate) const HOST_TOOL_SERVER: &str = "forge-harness-control";
 
 /// Classify a tool into the item category Harness renders.
@@ -108,7 +108,7 @@ pub(crate) fn builtin_semantics(
     })
 }
 
-/// Present Harness control tools under their canonical names instead of their MCP names.
+/// Present Harness host tools under their canonical names instead of their MCP names.
 pub(crate) fn display_name(tool_name: &str) -> &str {
     match mcp_tool(tool_name) {
         Some((HOST_TOOL_SERVER, name)) => name,
@@ -190,9 +190,9 @@ pub(crate) fn permission_targets(
     targets
 }
 
-/// Treat loading only Harness control tool schemas as those tools' own host authority.
+/// Treat loading only Harness host tool schemas as those tools' own host authority.
 ///
-/// The agent discovers deferred Harness control tools through `ToolSearch`; asking about each
+/// The agent discovers deferred Harness host tools through `ToolSearch`; asking about each
 /// schema load separately would block every Harness workflow on an extra prompt.
 fn tool_search_targets(query: Option<&str>) -> Vec<PermissionTarget> {
     let host_tools = query

@@ -13,7 +13,7 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 
-/// Keep startup observations scoped to their thread and the dispatcher that received them.
+/// Keep startup events scoped to their thread and the dispatcher that received them.
 pub(crate) type McpStatuses = HashMap<
     String,
     (
@@ -105,7 +105,7 @@ pub(super) struct SocketRouting {
     socket: Arc<SocketRoute>,
 }
 
-/// Release unmatched observations when the corresponding open or turn ends.
+/// Release unmatched events when the corresponding open or turn ends.
 pub(crate) struct ThreadEventBuffer(SocketRouting);
 
 impl Drop for ThreadEventBuffer {
@@ -218,7 +218,7 @@ impl ThreadRoutes {
         {
             if Arc::ptr_eq(&socket, reader) {
                 let children = if self.buffering_sockets.contains(&reader.id()) {
-                    self.observe_lineage(&key, method, value)
+                    self.record_thread_lineage(&key, method, value)
                 } else {
                     Vec::new()
                 };
@@ -250,7 +250,7 @@ impl ThreadRoutes {
             .push((reader.id(), frame));
     }
 
-    fn observe_lineage(
+    fn record_thread_lineage(
         &mut self,
         key: &RouteKey,
         method: Option<&str>,
@@ -365,7 +365,7 @@ impl SocketRoute {
             return;
         }
         if method == Some("thread/closed") {
-            observe_close(value, &self.closures, &self.mcp);
+            record_thread_closed(value, &self.closures, &self.mcp);
         }
         let _ = self.incoming.send(Ok(frame));
     }
@@ -387,7 +387,7 @@ impl SocketRoute {
     }
 }
 
-pub(super) fn observe_close(
+pub(super) fn record_thread_closed(
     value: &Value,
     watches: &ThreadCloseWatches,
     mcp: &SyncMutex<HashMap<String, Arc<McpStatuses>>>,

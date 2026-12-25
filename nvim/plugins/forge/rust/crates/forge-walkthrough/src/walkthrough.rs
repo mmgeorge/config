@@ -46,7 +46,7 @@ struct WalkthroughDocument {
     admission: Arc<DocumentAdmission>,
     buffer: BufferDocument,
     repository: Arc<RepositoryState>,
-    observation: forge_git::repository::RepositorySnapshot,
+    snapshot: forge_git::repository::RepositorySnapshot,
     artifact: Artifact,
     stale: bool,
     inventory: Option<ChangeCounts>,
@@ -134,8 +134,8 @@ impl WalkthroughService {
             .finish()
             .await??;
         admission.check()?;
-        let observation = repository.snapshot(&self.store).await?;
-        let head = match &observation.head {
+        let snapshot = repository.snapshot(&self.store).await?;
+        let head = match &snapshot.head {
             HeadState::Attached { target, .. } | HeadState::Detached { target } => {
                 Some(target.to_string())
             }
@@ -146,7 +146,7 @@ impl WalkthroughService {
             let inventory = change_counts::collect(
                 &self.store,
                 &repository,
-                &observation.path,
+                &snapshot.path,
                 Arc::clone(&admission),
             )
             .await;
@@ -162,7 +162,7 @@ impl WalkthroughService {
             admission,
             buffer: BufferDocument::new(id.clone(), Vec::new())?,
             repository,
-            observation,
+            snapshot,
             artifact,
             stale,
             inventory,
@@ -292,7 +292,7 @@ impl WalkthroughService {
                 change,
                 document.artifact.commit.clone(),
                 document.stale,
-                document.observation.path.clone(),
+                document.snapshot.path.clone(),
                 document.views.profile().cloned().unwrap_or_default(),
                 step,
             )

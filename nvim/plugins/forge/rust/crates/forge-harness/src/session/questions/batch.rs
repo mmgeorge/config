@@ -1,27 +1,10 @@
 //! Validate an indivisible set of user decisions before the session queues them.
 
 use crate::error::{Result, ensure};
+use crate::protocol::question::{AnswerBatch, DecisionAction, QuestionDecision};
 use serde::{Deserialize, Serialize};
 
-use super::{QuestionAction, QuestionAnswer, QuestionCommand, QuestionId};
-
-/// Restrict batch entries to decisions; clarification and corrections remain independent.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DecisionAction {
-    Answer { answer: QuestionAnswer },
-    Dismiss,
-}
-
-/// One answer or optional dismissal captured against the displayed revision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct QuestionDecision {
-    pub question_id: QuestionId,
-    pub revision: u64,
-    pub action: DecisionAction,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachment::AttachmentSelection>,
-}
+use super::{QuestionAction, QuestionCommand};
 
 /// An ordered, nonempty set with one operation identity and no duplicate questions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,18 +12,6 @@ pub struct QuestionDecision {
 pub(crate) struct QuestionBatch {
     operation_id: String,
     answers: Vec<QuestionDecision>,
-}
-
-/// Submit a decision set for validation as one operation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AnswerBatch {
-    pub operation_id: String,
-    pub answers: Vec<QuestionDecision>,
-}
-
-impl forge_protocol::RpcRequest for AnswerBatch {
-    const METHOD: &'static str = "session.active.question.answer_batch";
-    type Response = super::QuestionSnapshot;
 }
 
 impl QuestionBatch {

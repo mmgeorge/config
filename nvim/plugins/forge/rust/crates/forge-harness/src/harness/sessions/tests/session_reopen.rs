@@ -31,26 +31,27 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     )
     .await?;
     failure.started.await?;
-    let target = handle
-        .session
-        .lock()
-        .await
-        .parent_input
-        .capture()
-        .context("the running turn exposed no steering lane")?;
+    let (target, catalog) = {
+        let live = handle.session.lock().await;
+        let target = live.parent_input.capture()
+            .context("the running turn did not accept steering")?;
+        (target, live.provider_session_settings()?)
+    };
+    let text = "Sent after the turn failed";
+    let submission = handle.services.submissions.prepare_input(
+        &catalog,
+        crate::session::provider::ProviderInput::from_user_text(text),
+        handle.provider_handle().descriptor().kind.clone(),
+        None,
+    )?;
     failure.finish.send(()).unwrap();
-    while handle.services.observer.activity.read().unwrap().phase
+    while handle.services.view.activity.read().unwrap().phase
         != crate::session::ActivityPhase::Unavailable
     {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(!target.is_open(), "failed turn kept accepting steering");
-    assert!(
-        target
-            .steer("Sent after the turn failed".into())
-            .await
-            .is_err()
-    );
+    assert!(target.steer(submission, text.into()).await.is_err());
     service.shutdown(Duration::from_secs(5)).await?;
     reader.abort();
     Ok(())

@@ -41,7 +41,7 @@ pub enum CapabilityRestriction {
     InheritedSkills,
     /// Require the exact source checkpoint for history mutation.
     CheckpointRequired,
-    /// Require settled foreground execution before applying configuration or history mutation.
+    /// Require the turn to finish before applying configuration or history mutation.
     SettledOnly,
     /// Select the value when launching a process. A live binding cannot replace it.
     StartupOnly,
@@ -64,9 +64,9 @@ pub enum CapabilityId {
     Cancel,
     /// Durable history resume through a fresh binding.
     Resume,
-    /// Native foreground collection, automatic on completion and part of cancel/close.
+    /// Native turn cleanup, automatic on completion and part of cancel/close.
     Cleanup,
-    /// Invocation-scoped host control tools.
+    /// Invocation-scoped host tools.
     Tools,
     /// Separate native history through a recorded checkpoint.
     NativeFork,
@@ -590,7 +590,7 @@ impl CapabilityManifest {
     ///
     /// The caller fences the binding before this merge. Never expose an event ahead of its
     /// owner or let an older query replace a newer consumed decision.
-    pub fn apply_observation(&mut self, report: &Self) -> Result<(), crate::ProviderError> {
+    pub fn apply_binding_capabilities(&mut self, report: &Self) -> Result<(), crate::ProviderError> {
         if self.source != CapabilitySource::Binding
             || self.provider != report.provider
             || self.revision != report.revision

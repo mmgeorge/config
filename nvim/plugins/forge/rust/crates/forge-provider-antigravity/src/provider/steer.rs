@@ -278,7 +278,7 @@ pub(super) async fn turn_steer(
                     cleanup_binding,
                     ProviderOperation::TurnSteer,
                     interruption,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                 )
             },
         )

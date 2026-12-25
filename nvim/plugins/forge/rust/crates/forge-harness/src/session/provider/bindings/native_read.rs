@@ -65,16 +65,16 @@ impl Provider {
                     && report.source == CapabilitySource::Binding =>
             {
                 // Show only metadata the session has consumed during admission.
-                let observation = current
+                let events = current
                     .ok_or_else(closed)?
-                    .observation
+                    .event_progress.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if observation.is_closed() {
+                if events.is_closed() {
                     return Err(closed());
                 }
-                let snapshot = observation.capabilities().ok_or_else(closed)?;
-                report.apply_observation(snapshot)?;
+                let snapshot = events.capabilities().ok_or_else(closed)?;
+                report.apply_binding_capabilities(snapshot)?;
                 Ok(report)
             }
             _ => Err(closed()),
@@ -89,7 +89,7 @@ impl Provider {
         let thread = self.threads.lock().await.get(identity).cloned();
         thread
             .and_then(|thread| {
-                thread.observation
+                thread.event_progress.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .capabilities()
@@ -490,7 +490,7 @@ impl Provider {
         T: Send + 'static,
         F: std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
     {
-        let (binding, observation) = self
+        let (binding, read) = self
             .reserve_binding_read(operation, identity, expected)
             .await?;
         let context = OperationControl::fresh(operation)?.context();
@@ -498,7 +498,7 @@ impl Provider {
             .register_binding_operation(&context, &binding, Some(identity))
             .await?;
         let native = self.binding_collection.session(&binding);
-        observation
+        read
             .run(operation, span, move || work(native, context))
             .await
     }
@@ -614,7 +614,7 @@ impl BindingRead {
         let binding = bound.binding.id.clone();
         {
             let mut pending = thread
-                .observers
+                .readers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if thread.closing.load(Ordering::Acquire) || bound.is_retiring() {
@@ -643,7 +643,7 @@ impl BindingRead {
         F: std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
     {
         tokio::spawn(async move {
-            let _observation = self;
+            let _read = self;
             trace(operation, work()).instrument(span).await
         })
         .await
@@ -653,11 +653,11 @@ impl BindingRead {
     /// Wait for every admitted read after native admission has closed.
     pub(super) async fn drain(thread: &ProviderThread) {
         loop {
-            let changed = thread.changed.notified();
+            let changed = thread.event_progress.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if *thread
-                .observers
+                .readers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 == 0
@@ -674,14 +674,14 @@ impl Drop for BindingRead {
     fn drop(&mut self) {
         let mut pending = self
             .thread
-            .observers
+            .readers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *pending = pending
             .checked_sub(1)
-            .expect("each admitted observation releases exactly one lease");
+            .expect("each binding read releases exactly one lease");
         drop(pending);
-        self.thread.changed.notify_waiters();
+        self.thread.event_progress.changed.notify_waiters();
     }
 }
 

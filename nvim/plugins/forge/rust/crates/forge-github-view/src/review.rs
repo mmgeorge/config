@@ -251,7 +251,7 @@ pub struct ReviewDocument {
     /// This host is dispatching the retained submission. Separate from the PR field `saving` flag.
     pub(crate) submission_running: bool,
     /// A submission outcome was closed as unknown. The next submission waits for a fresh PR head read.
-    pub(crate) submission_fresh_required: bool,
+    pub(crate) head_refresh_required: bool,
     /// Revision of the stored authored draft as of this host's last durable read or write of it.
     pub(crate) authored_revision: Option<ReviewDraftRevision>,
     /// Authored review steps, stored beside the draft under their own key.
@@ -280,7 +280,8 @@ pub enum ReviewSubmissionBlock {
         comment: Vec<crate::comments::CommentId>,
     },
     /// The PR head must be read again after an outcome was closed as unknown.
-    FreshObservationRequired,
+    #[serde(rename = "fresh_observation_required")]
+    HeadRefreshRequired,
     /// No draft inline comment or reply is saved.
     NoInlineDraft,
 }
@@ -400,7 +401,7 @@ impl ReviewDocument {
             batched_operation: None,
             batched_capture: None,
             submission_running: false,
-            submission_fresh_required: false,
+            head_refresh_required: false,
             authored_revision: None,
             walkthrough: None,
         })
@@ -851,8 +852,8 @@ impl ReviewDocument {
             self.pending_comment.is_none() && self.restored_uncertain_comment.is_empty(),
             "a published comment outcome requires recovery"
         );
-        if self.submission_fresh_required {
-            return Ok(Err(ReviewSubmissionBlock::FreshObservationRequired));
+        if self.head_refresh_required {
+            return Ok(Err(ReviewSubmissionBlock::HeadRefreshRequired));
         }
         let head = self
             .comparison()
@@ -949,11 +950,6 @@ impl ReviewDocument {
         self.batched_capture = None;
         self.submission_running = false;
         Ok(())
-    }
-
-    /// Clear the closed-unknown hold after the Overview section reads the PR head again.
-    pub(crate) fn observe_fresh_head(&mut self) {
-        self.submission_fresh_required = false;
     }
 
     pub(crate) fn set_viewed(

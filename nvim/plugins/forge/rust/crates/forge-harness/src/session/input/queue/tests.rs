@@ -57,8 +57,8 @@ pub(crate) fn has_admitted_input(queue: &SessionInputQueue, id: &str) -> Result<
 fn submit(id: &str) -> Result<InputOperation> {
     Ok(InputOperation {
         id: format!("submit-{id}"),
-        control_revision: 0,
-        after_control: None,
+        pause_revision: 0,
+        after_pause: None,
         action: InputAction::Submit {
             message: Box::new(InputMessage::queued(crate::session::input::InputDraft {
                 id: InputId::new(id)?,
@@ -98,8 +98,8 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
     )?;
     let retry = InputOperation {
         id: "retry".into(),
-        control_revision: 0,
-        after_control: None,
+        pause_revision: 0,
+        after_pause: None,
         action: InputAction::Retry {
             id: InputId::new("message")?,
             revision: failed.upsert[0].revision,
@@ -150,8 +150,8 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
 fn queued_operation(id: &str) -> Result<InputOperation> {
     Ok(InputOperation {
         id: format!("operation-{id}"),
-        control_revision: 0,
-        after_control: None,
+        pause_revision: 0,
+        after_pause: None,
         action: InputAction::Submit {
             message: Box::new(InputMessage::queued(crate::session::input::InputDraft {
                 id: InputId::new(id)?,

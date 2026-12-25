@@ -65,6 +65,18 @@ pub(crate) struct CheckpointTask(
     >,
 );
 
+impl CheckpointTask {
+    /// Join the capture without detaching it when the caller stops waiting.
+    pub(in crate::session) async fn wait(&mut self) -> crate::error::Result<super::CheckpointRecord> {
+        use crate::error::Context;
+        (&mut self.0).await.context("checkpoint worker failed")?.map_err(Into::into)
+    }
+
+    pub(in crate::session) async fn finish(mut self) -> crate::error::Result<super::CheckpointRecord> {
+        self.wait().await
+    }
+}
+
 impl Drop for CheckpointTask {
     fn drop(&mut self) {
         self.0.abort();

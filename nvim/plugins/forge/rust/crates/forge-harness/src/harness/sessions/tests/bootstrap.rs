@@ -118,14 +118,14 @@ pub(super) async fn submit_input(
     text: &str,
     sink: &forge_protocol::outbound::MessageSender,
 ) -> Result<()> {
-    let control_revision = handle.services.observer.input.snapshot()?.control_revision;
+    let pause_revision = handle.services.view.input.snapshot()?.pause_revision;
     service
         .handle_request(
             Some(session_id.to_owned()),
             forge_protocol::RpcRequest::into_request(
                 {
                     let mut input = ApplyInput::submit(input_id, text, InputIntent::Auto)?;
-                    input.operation.control_revision = control_revision;
+                    input.operation.pause_revision = pause_revision;
                     input
                 },
                 request_id,

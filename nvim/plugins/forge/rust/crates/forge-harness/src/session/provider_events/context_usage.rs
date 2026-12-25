@@ -1,8 +1,7 @@
 use crate::error::Result;
-use forge_exchange::RunningTurn;
 use crate::session::provider::{EventScope, NativeBindingStatus, ThreadScope};
-use crate::session::{TurnContext, Session, SessionTimeline, SessionUpdate};
-use forge_exchange::metrics::context::ContextObservation;
+use crate::session::{ActiveExchange, Session, SessionTimeline, SessionUpdate};
+use forge_exchange::metrics::context::ContextSample;
 use forge_provider_api::{BindingId, ThreadId};
 
 /// Apply a thread reading once, independently of whether a turn can claim it.
@@ -10,7 +9,7 @@ pub(in crate::session) fn apply_context_report(
     live: &mut Session,
     binding: &BindingId,
     scope: &EventScope,
-    foreground: Option<&mut TurnContext>,
+    active_exchange: Option<(&mut ActiveExchange, &crate::session::provider::InvocationScope)>,
     thread: &ThreadId,
     report: &forge_provider_api::context::ContextUsage,
 ) -> Result<(Option<SessionUpdate>, Option<crate::session::timeline::TimelineChange>)> {
@@ -28,33 +27,29 @@ pub(in crate::session) fn apply_context_report(
         return Ok((None, None));
     };
     let used = usage.used;
-    let notification = Some(SessionUpdate::ContextUsage { usage });
-    let Some(active) = foreground.filter(|active| {
+    let update = Some(SessionUpdate::ContextUsage { usage });
+    let Some((active, invocation)) = active_exchange.filter(|(active, expected)| {
         !report.estimated
-            && active.exchange.record().collection.is_none()
-            && active.scope.thread_id() == scope.thread_id()
+            && active.record().collection.is_none()
+            && expected.thread_id() == scope.thread_id()
             && scope
                 .invocation()
-                .is_none_or(|invocation| invocation == &active.scope)
+                .is_none_or(|invocation| invocation == *expected)
     }) else {
-        return Ok((notification, None));
+        return Ok((update, None));
     };
 
-    let mut timeline = SessionTimeline::lock(&live.observer.timeline)?;
-    let before = active.exchange.record().context_endpoints();
-    let changed = active.exchange.update(&mut timeline, |exchange| {
-        let changed = RunningTurn::current(exchange, &active.scope, thread).is_some_and(|turn| {
-            turn.observe_context(
-                &mut live.context_growth,
-                ContextObservation::Measured(used),
-            )
-        });
-        Ok(changed)
+    let mut timeline = SessionTimeline::lock(&live.view.timeline)?;
+    let before = active.record().context_endpoints();
+    let changed = active.update(&mut timeline, |exchange| {
+        Ok(exchange.record_context_sample(
+            invocation, thread, &mut live.context_growth, ContextSample::Measured(used),
+        ))
     })?;
     if !changed {
-        return Ok((notification, None));
+        return Ok((update, None));
     }
-    let exchange = active.exchange.record();
+    let exchange = active.record();
     let change = crate::session::ExchangeChange::Usage {
         totals_changed: before != exchange.context_endpoints(),
     };
@@ -62,7 +57,7 @@ pub(in crate::session) fn apply_context_report(
     drop(timeline);
     let patch = match patch {
         Some(patch) => patch,
-        None => live.publish_exchange(active.exchange.shared_mut())?,
+        None => live.update_shared_exchange(active.shared_mut())?,
     };
-    Ok((notification, Some(patch)))
+    Ok((update, Some(patch)))
 }

@@ -899,7 +899,7 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
         .context("missing resumed task")?;
     assert_eq!(
         task.status(),
-        forge_harness::session::tasks::TaskStatus::Running
+        forge_harness::task::TaskStatus::Running
     );
     assert_ne!(
         store

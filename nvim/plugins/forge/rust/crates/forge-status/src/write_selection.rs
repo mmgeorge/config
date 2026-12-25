@@ -313,7 +313,7 @@ pub(crate) async fn write_selection(
             .await??;
         let mut document = document_handle.lock().await;
         document._admission.check()?;
-        // A concurrent refresh or Git write owns newer observations. Reconcile from disk
+        // A concurrent refresh or Git write owns newer snapshots. Reconcile from disk
         // rather than applying a marker result to a different document version.
         if document.revision != input.revision || !document.pending.is_empty() {
             drop(document);

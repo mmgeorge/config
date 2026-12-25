@@ -203,7 +203,7 @@ impl From<NativeCompactionResult> for forge_provider_api::compaction::Compaction
                     },
                 )
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 )
             });

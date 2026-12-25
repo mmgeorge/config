@@ -83,9 +83,9 @@ impl HarnessHost {
         let session_id = session_id.context("an explicit session_id is required")?;
         let session = registry.open_session(&session_id).await?;
         if let Some(result) = crate::session::timeline::diff_view::update(
-            session.services.observer.timeline.clone(),
+            session.services.view.timeline.clone(),
             &request,
-            session.services.observer.data_root.clone(),
+            session.services.view.data_root.clone(),
             self.diff.clone(),
             self.syntax.clone(),
             self.repositories.clone(),
@@ -130,13 +130,13 @@ impl HarnessHost {
         let registry = self.registry().await?;
         let session_id = session_id.context("an explicit session_id is required")?;
         let session = registry.open_session(&session_id).await?;
-        let action = SessionTimeline::lock(&session.services.observer.timeline)?.action(input)?;
+        let action = SessionTimeline::lock(&session.services.view.timeline)?.action(input)?;
         let forge_transcript::action::TranscriptAction::Diff { source, .. } = action else {
             crate::error::bail!("transcript target is not a saved diff")
         };
         crate::session::timeline::saved_diff::load(
             source,
-            &session.services.observer.data_root,
+            &session.services.view.data_root,
             &self.repositories.reads,
             &self.diff,
         )
@@ -148,18 +148,18 @@ impl HarnessHost {
         session: &Arc<SessionHandle>,
         request: ViewRequest,
     ) -> Result<SessionViewReply> {
-        let observer = &session.services.observer;
+        let session_view = &session.services.view;
         match &request {
             ViewRequest::Highlight { document } => {
                 let workspace = PathBuf::from(&session.services.provider.catalog.read().await.workspace);
                 crate::session::timeline::syntax::highlight(
-                    &observer.timeline,
+                    &session_view.timeline,
                     document,
                     &self.syntax,
                     Some(&workspace),
                     self.markdown_math.as_deref(),
                     crate::session::timeline::linked_diff::Reader {
-                        root: &observer.data_root,
+                        root: &session_view.data_root,
                         workspace: &workspace,
                         repositories: &self.repositories,
                         engine: &self.diff,
@@ -181,7 +181,8 @@ impl HarnessHost {
             } => {
                 let admission = session.plan_review.admit(document.clone())?;
                 let mut source = if let Some(revision) = revision {
-                    let source = observer
+                    let source = session_view
+                        .plans()
                         .capture_plan_revision(plan_id, *revision)?;
                     ensure!(
                         forge_plan::digest_serialized(&source.document)? == *digest,
@@ -189,7 +190,7 @@ impl HarnessHost {
                     );
                     source
                 } else {
-                    observer.capture_plan_review(plan_id, digest)?
+                    session_view.plans().capture_plan_review(plan_id, digest)?
                 };
                 admission.check()?;
                 if let Some(expected) = saved_source_digest {
@@ -202,7 +203,7 @@ impl HarnessHost {
                 source.analyze(&self.syntax, || Ok(admission.check()?)).await?;
                 admission.check()?;
                 session.plan_review.reuse_symbols(&mut source)?;
-                let document = crate::session::planning::review_document::ReadOnlyPlanReview::new(
+                let document = crate::plan::review_document::ReadOnlyPlanReview::new(
                     document.clone(),
                     view.clone(),
                     source,
@@ -291,7 +292,7 @@ impl HarnessHost {
         if let ViewRequest::ToolExport { document } =
             request
         {
-            let path = observer.timeline
+            let path = session_view.timeline
                 .lock()
                 .map_err(|_| {
                     crate::error::HarnessError::Poisoned("session timeline lock poisoned")
@@ -299,11 +300,11 @@ impl HarnessHost {
                 .export_tool(&document)?;
             return Ok(SessionViewReply::Export { path });
         }
-        let timeline = &observer.timeline;
+        let timeline = &session_view.timeline;
         let result = match request {
             ViewRequest::Open { document, view, width } => {
                 let (mut timeline, loaded) =
-                    SessionTimeline::lock_for_open(timeline, &observer.data_root, &width, None)?;
+                    SessionTimeline::lock_for_open(timeline, &session_view.data_root, &width, None)?;
                 session.sync_pending_input(&mut timeline)?;
                 let mut opened = timeline.open_prepared_attachment(
                     document, view, width, None, loaded,
@@ -341,8 +342,8 @@ impl HarnessHost {
         mut generation: TextGenerationConfig,
         opening_exchange_id: Option<String>,
     ) -> Result<String> {
-        let data_root = session.services.observer.data_root.clone();
-        let session_id = session.services.observer.session_id().to_owned();
+        let data_root = session.services.view.data_root.clone();
+        let session_id = session.services.view.session_id().to_owned();
         let outline = tokio::task::spawn_blocking(move || {
             let store = crate::history::ReadStore::current(&data_root)?;
             match opening_exchange_id {
@@ -382,8 +383,8 @@ impl HarnessHost {
         model: String,
     ) -> Result<String> {
         let history = {
-            let store = crate::history::ReadStore::current(&session.services.observer.data_root)?;
-            crate::session::provider::text_generation::indexed_recap(&store, session.services.observer.session_id())?
+            let store = crate::history::ReadStore::current(&session.services.view.data_root)?;
+            crate::session::provider::text_generation::indexed_recap(&store, session.services.view.session_id())?
         };
         let workspace = session
             .services.provider
@@ -399,7 +400,7 @@ impl HarnessHost {
             model,
             reasoning_effort: None,
             service_tier: Default::default(),
-            data_root: session.services.observer.data_root.clone(),
+            data_root: session.services.view.data_root.clone(),
         };
         self
             .utility_providers

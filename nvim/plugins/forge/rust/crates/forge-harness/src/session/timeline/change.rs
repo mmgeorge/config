@@ -1,17 +1,17 @@
 use forge_protocol::{contract::SessionEventName, message::SessionEvent};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeMap};
 
 use super::StatusState;
-use crate::session::phase::{SessionPhase, WorkflowActivity};
+use crate::session::phase::SessionPhase;
 
-/// Carries status changes separately from ordered transcript entry operations.
+/// Session status accompanying a transcript revision.
 #[derive(Clone, Debug)]
-pub(crate) struct StatusNotification {
+pub(crate) struct StatusChange {
     pub status: Box<SessionPhase>,
     pub active_check_run: Option<String>,
 }
 
-impl From<&StatusState> for StatusNotification {
+impl From<&StatusState> for StatusChange {
     fn from(state: &StatusState) -> Self {
         Self {
             status: Box::new(state.status.clone()),
@@ -24,13 +24,13 @@ impl From<&StatusState> for StatusNotification {
     }
 }
 
-/// The revision and status to publish after applying the transcript edits.
+/// The revision and status after applying transcript edits.
 #[derive(Debug)]
 pub struct TimelineChange {
     pub(crate) session_id: String,
     pub(super) changed: bool,
     pub(crate) revision: u64,
-    pub(crate) status: Option<StatusNotification>,
+    pub(crate) status: Option<StatusChange>,
 }
 
 impl TimelineChange {
@@ -42,13 +42,8 @@ impl TimelineChange {
         SessionEvent::new(
             self.session_id.clone(),
             SessionEventName::DocumentChanged,
-            self.notification(),
+            self,
         ).map(Some)
-    }
-
-    /// Describe the changed revision without copying exchange contents.
-    pub fn notification(&self) -> Notification<'_> {
-        Notification::new(&self.session_id, self.revision, self.status.as_ref())
     }
 
     /// Wake the editor for an independent status document change at the same transcript revision.
@@ -56,7 +51,7 @@ impl TimelineChange {
         Self { session_id, revision, status: None, changed: true }
     }
 
-    /// Skip unchanged transcript patches while keeping status-only notifications.
+    /// Skip unchanged transcript patches while keeping status changes.
     pub fn is_empty(&self) -> bool {
         !self.changed
     }
@@ -68,43 +63,21 @@ impl TimelineChange {
 
     /// Identify handoff boundaries that must reach the editor in order.
     pub(crate) fn is_handoff(&self) -> bool {
-        matches!(
-            self.status(),
-            Some(SessionPhase::Working {
-                activity: WorkflowActivity::HandingOff,
-                ..
-            })
-        )
+        self.status().is_some_and(SessionPhase::is_handoff)
     }
 }
 
-/// Revision and optional status sent with a document change.
-#[derive(Serialize)]
-pub struct Notification<'a> {
-    session_id: &'a str,
-    revision: u64,
-    #[serde(flatten)]
-    activity: Option<Activity<'a>>,
-}
-
-impl<'a> Notification<'a> {
-    fn new(session_id: &'a str, revision: u64, status: Option<&'a StatusNotification>) -> Self {
-        let activity = status.map(|update| Activity {
-            status: &update.status,
-            checks_running: update.active_check_run.is_some(),
-            active_check_run: update.active_check_run.as_deref(),
-        });
-        Self {
-            session_id,
-            revision,
-            activity,
+impl Serialize for TimelineChange {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_map(None)?;
+        fields.serialize_entry("session_id", &self.session_id)?;
+        fields.serialize_entry("revision", &self.revision)?;
+        if let Some(change) = &self.status {
+            fields.serialize_entry("status", &change.status)?;
+            fields.serialize_entry("checks_running", &change.active_check_run.is_some())?;
+            // Send null to clear the previous run. Omit the field when status is unchanged.
+            fields.serialize_entry("active_check_run", &change.active_check_run)?;
         }
+        fields.end()
     }
-}
-
-#[derive(Serialize)]
-struct Activity<'a> {
-    status: &'a SessionPhase,
-    checks_running: bool,
-    active_check_run: Option<&'a str>,
 }

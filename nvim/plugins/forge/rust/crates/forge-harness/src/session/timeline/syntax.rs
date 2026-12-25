@@ -234,7 +234,8 @@ fn markdown_syntax_ready(
         || !job.math.is_empty();
     pending
         && !linked_diff_exchange(job, open)
-            .is_some_and(|exchange| timeline.live_exchange(exchange).is_some())
+            .and_then(|id| timeline.exchange(id))
+            .is_some_and(|exchange| !exchange.is_finished())
 }
 
 fn linked_diff_exchange<'a>(

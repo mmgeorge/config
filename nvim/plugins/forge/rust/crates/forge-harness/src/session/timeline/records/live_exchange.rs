@@ -16,7 +16,7 @@ use crate::session::{
 use forge_transcript::update::{EntryChange, TimelineOperation};
 
 use super::{EntryEdits, Records};
-use super::super::change::{StatusNotification, TimelineChange};
+use super::super::change::{StatusChange, TimelineChange};
 use super::super::{SessionTimeline, TimelineEntry, running_agents};
 
 impl SessionTimeline {
@@ -147,7 +147,7 @@ impl SessionTimeline {
     }
 
     /// Publish the input already installed in the shared exchange.
-    pub(crate) fn publish_input(
+    pub(crate) fn append_input(
         &mut self,
         exchange_id: &str,
         input: &ExchangeInput,
@@ -198,15 +198,14 @@ impl SessionTimeline {
         Ok(Some(self.render(edits)))
     }
 
-    /// Publish the changed status and any rows affected by a live approval decision.
-    pub(crate) fn publish_approval(
+    /// Update the status and any rows affected by a live approval decision.
+    pub(crate) fn update_approval(
         &mut self,
         exchange: &Exchange,
         event: &PermissionApprovalEvent,
         activity_changed: bool,
         status: &SessionPhase,
     ) -> Result<Option<TimelineChange>> {
-
         let records = &mut self.records;
         let Some(index) = records.exchange_position(&exchange.id) else {
             return Ok(None);
@@ -239,8 +238,8 @@ impl SessionTimeline {
         Ok(Some(self.render(edits)))
     }
 
-    /// Publish the clock and question rows after the active waits changed.
-    pub(crate) fn publish_question_wait(
+    /// Update the clock and question rows after the active waits changed.
+    pub(crate) fn update_question_wait(
         &mut self,
         exchange: &Exchange,
         rows_changed: bool,
@@ -264,7 +263,7 @@ impl SessionTimeline {
         Ok(Some(self.render(edits)))
     }
 
-    /// Publish a durable compaction row while preserving the current foreground status.
+    /// Publish a durable compaction row while preserving the current request status.
     pub(crate) fn update_retained_exchange_compaction(
         &mut self,
         status_root: (&str, ExchangeState),
@@ -277,7 +276,7 @@ impl SessionTimeline {
     }
 
     /// Publish the clock and stop labels already applied to the shared exchange.
-    pub(crate) fn publish_exchange_pause(
+    pub(crate) fn update_exchange_pause(
         &mut self,
         exchange: &Exchange,
         changed: bool,
@@ -366,7 +365,7 @@ impl SessionTimeline {
     }
 
     /// Publish a status computed by a caller that left the retained root exchange unchanged.
-    pub(crate) fn publish_root_status(
+    pub(crate) fn update_root_status(
         &mut self,
         source: &Exchange,
         status: &SessionPhase,
@@ -476,7 +475,7 @@ impl SessionTimeline {
             let state = records.status.as_mut().expect("validated live status");
             state.status_thoughts = enabled;
             state.agents = running;
-            status_update = Some(StatusNotification::from(&*state));
+            status_update = Some(StatusChange::from(&*state));
         }
         let edits = records.patch(Vec::new(), status_update);
         Ok(self.render(edits))
@@ -635,7 +634,7 @@ mod test {
             AnswerRoute, QuestionAnswer, QuestionContent, QuestionId, QuestionRecord,
             QuestionRequirement, QuestionResolution,
         };
-        use forge_exchange::turn::test_support::{self, ObserveEvent as _};
+        use forge_exchange::turn::test_support;
         use std::sync::Arc;
 
         let mut exchange = crate::history::test::running_exchange("seedlings");
@@ -648,7 +647,7 @@ mod test {
             Some(forge_provider_api::AgentMessageRole::Commentary),
             streamed,
         );
-        assert!(exchange.observe_event(&message, 31)?);
+        assert!(exchange.apply_event(&message, 31)?);
         let mut question = QuestionRecord {
             id: QuestionId::for_operation("planting-bed", 0),
             exchange_id: exchange.id.clone(),
@@ -710,7 +709,7 @@ mod test {
     }
 
     #[test]
-    fn historical_compaction_replaces_one_retained_row_and_preserves_foreground_status()
+    fn historical_compaction_replaces_one_retained_row_and_preserves_session_status()
     -> crate::error::Result<()> {
         use crate::history::RetainedCompaction;
         use crate::session::provider::{Compaction, CompactionState};
@@ -718,7 +717,7 @@ mod test {
         use crate::session::{CompactionPredecessor, ExchangeNode, ExchangeOutcome, ExchangeState};
 
         let mut prior = crate::history::test::running_exchange("prior-compaction");
-        let foreground = crate::history::test::running_exchange("foreground");
+        let current = crate::history::test::running_exchange("request");
         let mut compaction = Compaction {
             id: "operation".into(),
             thread_id: "thread".into(),
@@ -728,7 +727,7 @@ mod test {
             completed_at_ms: None,
             result: Default::default(),
         };
-        prior.observe_compaction(compaction.clone(), 38);
+        prior.record_compaction(compaction.clone(), 38);
         prior.finish(ExchangeOutcome::Complete, 40)?;
         let previous = prior.source_node(prior.source_node_count() - 1).unwrap();
         let ExchangeNode::Compaction {
@@ -744,10 +743,10 @@ mod test {
         let tail = node.id().to_owned();
         compaction.id = "new-operation".into();
         let late_compaction = ExchangeNode::compaction(&prior.id, compaction, 45);
-        let session_id = foreground.session_id.clone();
+        let session_id = current.session_id.clone();
         let prior_id = prior.id.clone();
 
-        let foreground_id = foreground.id.clone();
+        let exchange_id = current.id.clone();
         let phase = SessionPhase::Compacting {
             started_at_ms: 42,
             turn_waiting: true,
@@ -760,7 +759,7 @@ mod test {
         };
         let mut stream = SessionTimeline::new(session_id.clone());
         stream.initialize_with_status(
-            vec![entry(prior), entry(foreground)],
+            vec![entry(prior), entry(current)],
             Some(crate::session::timeline::StatusState {
                 id: format!("{session_id}:status"),
                 status: phase.clone(),
@@ -774,7 +773,7 @@ mod test {
             node,
             predecessor,
         };
-        let status_root = (foreground_id.as_str(), ExchangeState::Running);
+        let status_root = (exchange_id.as_str(), ExchangeState::Running);
         let patch = stream
             .records.update_compaction(status_root, &edit, None, false)?
             .expect("compatible historical compaction");

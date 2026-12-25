@@ -453,7 +453,7 @@ async fn provider_error_message_survives_configuration_handoff() {
         assert_eq!(invalidated.message(), message);
         let failure = invalidated.primary_failure().unwrap();
         assert_eq!(failure.operation(), ProviderOperation::ThreadConfigure);
-        assert_eq!(failure.phase(), ProviderPhase::Observation);
+        assert_eq!(failure.phase(), ProviderPhase::ReadingResult);
         assert_eq!(failure.disposition(), FailureDisposition::Invalidated);
         assert!(
             provider

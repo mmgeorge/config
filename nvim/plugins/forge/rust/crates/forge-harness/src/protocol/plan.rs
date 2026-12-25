@@ -1,6 +1,7 @@
 //! Selection and review of a saved plan revision.
-use crate::session::planning::PlanRecord;
-pub use crate::session::tasks::command::{ExecuteSelection, PlanReviewRequest, TaskReceipt};
+use crate::plan::PlanRecord;
+pub use crate::session::tasks::command::{PlanReviewRequest, TaskReceipt};
+pub use crate::task::ExecuteSelection;
 use forge_protocol::{RpcRequest, checks::Invocation};
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,7 @@ pub struct RequestPlanChanges {
     pub operation_id: String,
     pub review: forge_buffer::input::DocumentInput,
     pub draft_source_digest: String,
-    pub draft_annotation: Vec<crate::session::planning::ReviewAnnotation>,
+    pub draft_annotation: Vec<crate::plan::ReviewAnnotation>,
 }
 
 impl RpcRequest for RequestPlanChanges {

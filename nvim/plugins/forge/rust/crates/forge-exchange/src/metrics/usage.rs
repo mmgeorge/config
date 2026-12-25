@@ -3,59 +3,35 @@
 use super::*;
 
 /// Accepted report edits and accounting changes for a compatible usage ledger.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct UsageMutation {
-    pub(super) base: AccountingFingerprint,
-    pub(super) reports: BTreeMap<usize, UsageSample>,
-    pub(super) accounting: AccountingChange,
-    pub(super) previous_report: Option<TurnUsageReport>,
+    base: AccountingFingerprint,
+    reports: BTreeMap<usize, UsageSample>,
+    accounting: AccountingChange,
+}
+
+impl UsageMutation {
+    /// Identify the original turn for this report.
+    pub fn address(&self) -> &TurnAddress {
+        &self.sample().address
+    }
+
+    fn sample(&self) -> &UsageSample {
+        self.reports.values().next().expect("accepted usage report")
+    }
 }
 
 /// The report amendments and native duration admitted when the turn ends.
 #[derive(Debug)]
 pub struct TurnUsageUpdate {
-    pub(super) base: AccountingFingerprint,
-    pub(super) reports: BTreeMap<usize, UsageSample>,
-    pub(super) previous_reports: BTreeMap<usize, TurnUsageReport>,
-    pub(super) accounting: AccountingChange,
-    pub(super) timing: Option<(usize, TurnDuration)>,
+    base: AccountingFingerprint,
+    reports: BTreeMap<usize, UsageSample>,
+    accounting: AccountingChange,
+    timing: Option<TurnDuration>,
 }
 
 /// Known subtotals and completeness for token categories and the matched cache-rate pair.
 pub type UsageBreakdown = [(Option<u128>, bool); 6];
-
-/// Scalar usage shown by the collapsed exchange after one accounting amendment.
-pub struct UsageMeasurements {
-    pub tokens: TokenUsage,
-    pub response_duration_ms: Option<u64>,
-}
-
-impl TurnUsageUpdate {
-    /// Get affected turn subtotals from the prepared update.
-    pub fn breakdowns(
-        &self,
-    ) -> impl Iterator<Item = (&forge_provider_api::TurnId, &UsageBreakdown)> {
-        self.accounting.breakdowns()
-    }
-
-    pub fn records(
-        &self,
-    ) -> impl Iterator<Item = (usize, Option<&TurnUsageReport>, &TurnUsageReport)> {
-        self.reports.iter().map(|(&position, sample)| {
-            (
-                position,
-                self.previous_reports.get(&position),
-                &sample.report,
-            )
-        })
-    }
-
-    pub fn duration(&self) -> Option<(usize, Option<u64>)> {
-        self.timing
-            .as_ref()
-            .map(|(position, timing)| (*position, timing.reported_duration_ms))
-    }
-}
 
 /// Fingerprint the ledger inputs independently of how the exchange entered memory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -92,31 +68,6 @@ impl AccountingFingerprint {
             );
         }
         self.toggle("report", position, sample);
-    }
-}
-
-impl UsageMutation {
-    /// Get affected turn subtotals after applying the prepared report.
-    pub fn breakdowns(
-        &self,
-    ) -> impl Iterator<Item = (&forge_provider_api::TurnId, &UsageBreakdown)> {
-        self.accounting.breakdowns()
-    }
-
-    pub fn address(&self) -> &TurnAddress {
-        &self.sample().address
-    }
-
-    pub fn record(&self) -> (usize, Option<&TurnUsageReport>, &TurnUsageReport) {
-        let (&position, sample) = self
-            .reports
-            .first_key_value()
-            .expect("accepted usage report");
-        (position, self.previous_report.as_ref(), &sample.report)
-    }
-
-    pub(super) fn sample(&self) -> &UsageSample {
-        self.reports.values().next().expect("accepted usage report")
     }
 }
 
@@ -431,13 +382,11 @@ impl ExchangeMetrics {
         &mut self,
         address: &TurnAddress,
         report: &TurnUsageReport,
-    ) -> Result<(UsageChanges, Option<UsageMutation>), UsageReportError> {
+    ) -> Result<UsageChanges, UsageReportError> {
         let Some(mutation) = self.prepare_usage_report(address, report)? else {
-            return Ok((Vec::new(), None));
+            return Ok(Vec::new());
         };
-        let changes =
-            self.commit_accounting(mutation.accounting.clone(), mutation.reports.clone(), None);
-        Ok((changes, Some(mutation)))
+        Ok(self.commit_accounting(mutation.accounting, mutation.reports, None))
     }
 
     /// Validate one report without changing the retained ledger.
@@ -455,12 +404,10 @@ impl ExchangeMetrics {
             &self.reports,
             reports.iter().map(|(&slot, report)| (slot, report)),
         )?;
-        let (&position, _) = reports.first_key_value().expect("accepted usage report");
         Ok(Some(UsageMutation {
             base: self.accounting_fingerprint,
             reports,
             accounting,
-            previous_report: self.reports.get(position).map(|entry| entry.report.clone()),
         }))
     }
 
@@ -502,31 +449,14 @@ impl ExchangeMetrics {
         )?;
         Ok(TurnUsageUpdate {
             base: self.accounting_fingerprint,
-            previous_reports: updates
-                .keys()
-                .filter_map(|&position| {
-                    self.reports
-                        .get(position)
-                        .map(|sample| (position, sample.report.clone()))
-                })
-                .collect(),
             reports: updates,
             accounting,
-            timing: timing.map(|duration| (self.completed_timing.len(), duration)),
+            timing,
         })
     }
 
     pub fn can_apply_turn_usage(&self, update: &TurnUsageUpdate) -> bool {
         self.accounting_fingerprint == update.base
-    }
-
-    /// Get the amended totals without updating the ledger.
-    pub fn updated_usage_measurements(&self, update: &TurnUsageUpdate) -> UsageMeasurements {
-        debug_assert!(self.can_apply_turn_usage(update));
-        self.accounting.amended_measurements(
-            &update.accounting,
-            update.timing.as_ref().map(|(_, timing)| timing),
-        )
     }
 
     /// Apply terminal accounting only when its durable predecessor still matches.
@@ -540,7 +470,7 @@ impl ExchangeMetrics {
         Some(self.commit_accounting(
             update.accounting.clone(),
             update.reports.clone(),
-            update.timing.as_ref().map(|(_, timing)| timing.clone()),
+            update.timing.clone(),
         ))
     }
 

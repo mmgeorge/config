@@ -126,7 +126,7 @@ async fn accepted_turns_include_each_context_section_once_per_change() -> Result
         .provider(providers)
         .open()
         .await?;
-    let sections = |context: &forge_provider_api::forge::TurnContext| {
+    let sections = |context: &forge_provider_api::forge::PromptSections| {
         (context.permissions.is_some(), context.task.is_some())
     };
     for (prompt, expected) in [("First", (true, true)), ("Unchanged", (false, false))] {

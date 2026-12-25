@@ -1,6 +1,6 @@
 use super::completed_event;
 use forge_exchange::error::Result;
-use forge_exchange::turn::test_support::{NativeEvent, ObserveEvent as _};
+use forge_exchange::turn::test_support::NativeEvent;
 use forge_exchange::{Exchange, ExchangeNode, InputIntent};
 
 use forge_exchange::turn::test_support;
@@ -98,7 +98,7 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
             },
         )
     };
-    exchange.observe_event(&classify("unclassified", AgentMessageRole::Commentary), 33)?;
+    exchange.apply_event(&classify("unclassified", AgentMessageRole::Commentary), 33)?;
     let NativeEvent { scope, event } = classify("later", AgentMessageRole::Response);
     exchange.update(&scope, &event, 34, vec!["test".into()])?;
     assert_eq!(
@@ -106,7 +106,7 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
         ["Answer", "Later answer"]
     );
 
-    exchange.observe_event(&test_support::message_completed(&address, "answer", ""), 35)?;
+    exchange.apply_event(&test_support::message_completed(&address, "answer", ""), 35)?;
     assert_eq!(dependent_text(&exchange, &result_id), ["Later answer"]);
     let reopened: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert_eq!(dependent_text(&reopened, &result_id), ["Later answer"]);
@@ -136,9 +136,9 @@ fn commentary_tool_groups_retain_order_after_reload() -> Result<()> {
             arguments: InspectableArguments::absent(),
         }))
     };
-    assert!(exchange.observe_event(&item_event(&first, "one", tool()), 2)?);
+    assert!(exchange.apply_event(&item_event(&first, "one", tool()), 2)?);
     let mut exchange: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
-    assert!(exchange.observe_event(&item_event(&first, "two", tool()), 3)?);
+    assert!(exchange.apply_event(&item_event(&first, "two", tool()), 3)?);
     let first_id = exchange.turn_by_address(&first).unwrap().id().to_owned();
     let one = ItemId::new("one")?;
     let (commentary, group, position) = exchange.tool_history_location(&first_id, &one).unwrap();
@@ -155,13 +155,13 @@ fn commentary_tool_groups_retain_order_after_reload() -> Result<()> {
         },
         4,
     );
-    assert!(exchange.observe_event(&completed, 4)?);
+    assert!(exchange.apply_event(&completed, 4)?);
 
     let second = address(&exchange, "second");
     exchange.start_turn(second.clone(), 5)?;
     let second_id = exchange.turn_by_address(&second).unwrap().id().to_owned();
-    assert!(exchange.observe_event(&item_event(&second, "three", tool()), 6)?);
-    assert!(exchange.observe_event(&item_event(&second, "four", tool()), 7)?);
+    assert!(exchange.apply_event(&item_event(&second, "three", tool()), 6)?);
+    assert!(exchange.apply_event(&item_event(&second, "four", tool()), 7)?);
     assert_eq!(
         exchange.tool_history_location(&second_id, &ItemId::new("three")?),
         Some((commentary.as_str(), 1, 0))

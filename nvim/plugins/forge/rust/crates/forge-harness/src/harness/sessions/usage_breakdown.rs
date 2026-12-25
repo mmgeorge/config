@@ -2,18 +2,20 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
+use forge_history::usage::TokenAmount;
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::ProviderSessionId;
 use forge_provider_api::usage::{CreditSubtotal, NativeUsageBreakdown};
 use futures_util::{StreamExt, stream};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Serialize;
 
 use super::SessionHandle;
 
-use crate::history::{HistoryStore, ReadStore, ReportedTokenAmount, TokenAmount};
+use crate::history::{HistoryStore, ReadStore};
 
-use crate::protocol::history::{UsageBreakdown as Query, UsageView as View};
+use crate::protocol::history::{UsageBreakdown, UsageReport, UsageRow, UsageView};
 
 type Counts = [(Option<u128>, bool); 6];
 
@@ -62,32 +64,14 @@ impl Usage {
         }
     }
 
-    fn row(self, name: String) -> Row {
-        Row {
+    fn row(self, name: String) -> UsageRow {
+        UsageRow {
             name,
             tokens: self.tokens.map(TokenAmount::reported),
             credits: self.credits,
             cache_writes: self.cache_writes.reported(),
         }
     }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Row {
-    pub name: String,
-    tokens: [ReportedTokenAmount; 6],
-    credits: CreditSubtotal,
-    cache_writes: ReportedTokenAmount,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Report {
-    pub total: Row,
-    main: Row,
-    subagents: Row,
-    rows: Vec<Row>,
-    pub notices: Vec<String>,
-    token_credits: Option<[f64; 3]>,
 }
 
 #[derive(Default)]
@@ -139,7 +123,7 @@ impl Breakdown {
 
     fn add_native(
         &mut self,
-        view: View,
+        view: UsageView,
         mut session_usage: SessionUsage,
         native: NativeUsageBreakdown,
     ) {
@@ -153,7 +137,7 @@ impl Breakdown {
         } else {
             self.main.add_native(&native);
         }
-        if matches!(view, View::Model) {
+        if matches!(view, UsageView::Model) {
             if let Some(amount) = native.credits.amount {
                 let attributed: f64 = native
                     .models
@@ -193,7 +177,7 @@ impl Breakdown {
         }
     }
 
-    fn report(self, view: View, notices: Vec<String>) -> Report {
+    fn report(self, view: UsageView, notices: Vec<String>) -> UsageReport {
         let token_credits = self
             .total
             .token_credits
@@ -206,12 +190,12 @@ impl Breakdown {
                 ])
             });
         let rows = match view {
-            View::Profile => self
+            UsageView::Profile => self
                 .profiles
                 .into_iter()
                 .map(|(name, usage)| usage.row(name))
                 .collect(),
-            View::Model => self
+            UsageView::Model => self
                 .models
                 .into_iter()
                 .map(|(key, mut usage)| {
@@ -221,9 +205,9 @@ impl Breakdown {
                     usage.row(key.unwrap_or_else(|| "Unattributed".into()))
                 })
                 .collect(),
-            View::Overview | View::TokenType => Vec::new(),
+            UsageView::Overview | UsageView::TokenType => Vec::new(),
         };
-        Report {
+        UsageReport {
             total: self.total.row("Total".into()),
             main: self.main.row("main".into()),
             subagents: self.subagents.row("Subagents".into()),
@@ -238,8 +222,8 @@ impl Breakdown {
 pub(super) async fn saved(
     data_root: std::path::PathBuf,
     session_id: String,
-    Query { view }: Query,
-) -> Result<Report> {
+    UsageBreakdown { view }: UsageBreakdown,
+) -> Result<UsageReport> {
     tokio::task::spawn_blocking(move || {
         let history = ReadStore::current(&data_root)?;
         let usage = read_usage(&history, &session_id, view)?;
@@ -255,11 +239,11 @@ pub(super) async fn respond_billing(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    let Query { view } = request.decode_params()?;
+    let UsageBreakdown { view } = request.decode_params()?;
     let provider = handle.provider_handle();
     let catalog = handle.services.provider.catalog.read().await.clone();
     let binding = provider.query_context(&catalog).await?;
-    let data_root = handle.services.observer.data_root.clone();
+    let data_root = handle.services.view.data_root.clone();
     let mut usage = tokio::task::spawn_blocking(move || -> Result<Breakdown> {
         let history = ReadStore::current(&data_root)?;
         history.read_snapshot(|| {
@@ -314,7 +298,7 @@ pub(super) async fn respond_billing(
                         None
                     };
                     provider
-                        .usage_breakdown(catalog, target, matches!(view, View::TokenType))
+                        .usage_breakdown(catalog, target, matches!(view, UsageView::TokenType))
                         .await
                 } else {
                     Ok(None)
@@ -356,9 +340,9 @@ pub(super) async fn respond_billing(
     Ok(())
 }
 
-fn read_usage(history: &HistoryStore, session_id: &str, view: View) -> Result<Breakdown> {
+fn read_usage(history: &HistoryStore, session_id: &str, view: UsageView) -> Result<Breakdown> {
     let mut usage = Breakdown::default();
-    history.usage_turns(session_id, matches!(view, View::Model), |turn| {
+    history.usage_turns(session_id, matches!(view, UsageView::Model), |turn| {
         usage
             .sessions
             .entry(turn.session_id.to_owned())
@@ -403,7 +387,7 @@ mod tests {
                 token_credits: Some(split),
             }
         }
-        fn report(view: View) -> Report {
+        fn report(view: UsageView) -> UsageReport {
             let mut usage = Breakdown::default();
             for (id, profile, model, tokens, amount, split) in [
                 (
@@ -446,20 +430,20 @@ mod tests {
         }
         #[derive(Serialize)]
         struct Reports {
-            model: Report,
-            profile: Report,
-            token_type: Report,
+            model: UsageReport,
+            profile: UsageReport,
+            token_type: UsageReport,
         }
-        let profile = report(View::Profile);
+        let profile = report(UsageView::Profile);
         assert_eq!(profile.rows.len(), 1);
         assert_eq!(profile.rows[0].name, "explore");
         assert_eq!(profile.rows[0].credits.amount, Some(12.24));
         forge_test_support::protocol::assert_matches_recording(
             "session-usage-breakdown.json",
             &Reports {
-                model: report(View::Model),
+                model: report(UsageView::Model),
                 profile,
-                token_type: report(View::TokenType),
+                token_type: report(UsageView::TokenType),
             },
         );
     }

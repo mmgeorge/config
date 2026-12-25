@@ -10,7 +10,7 @@ use forge_harness::history::HistoryStore;
 
 #[test]
 fn implementation_update_saves_without_rereading_the_previous_record() -> Result<()> {
-    use forge_harness::session::planning::PlanExecutionState;
+    use forge_harness::plan::PlanExecutionState;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let root = tempfile::tempdir()?;
@@ -48,7 +48,7 @@ fn implementation_update_saves_without_rereading_the_previous_record() -> Result
 
 #[test]
 fn plan_evidence_stays_with_its_session_and_preserves_admission_order() -> Result<()> {
-    use forge_harness::session::planning::{
+    use forge_harness::plan::{
         PlanDeviation, PlanDeviationDisposition, PlanResolutionKind,
     };
     let directory = tempfile::tempdir()?;
@@ -120,8 +120,8 @@ fn plan_execution_store(directory: &std::path::Path) -> Result<HistoryStore> {
     Ok(store)
 }
 
-fn pending_deviation() -> forge_harness::session::planning::PlanDeviation {
-    use forge_harness::session::planning::{
+fn pending_deviation() -> forge_harness::plan::PlanDeviation {
+    use forge_harness::plan::{
         PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
     };
     PlanDeviation {
@@ -142,7 +142,7 @@ fn pending_deviation() -> forge_harness::session::planning::PlanDeviation {
 }
 
 fn complete_audit(store: &mut HistoryStore, deviation_id: String) -> Result<()> {
-    use forge_harness::session::planning::{
+    use forge_harness::plan::{
         PlanAudit, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
     };
     let audit = PlanAudit {

@@ -59,7 +59,7 @@ pub(super) enum ConfigureError {
 pub(super) struct ThreadOptions {
     pub kind: ProviderKind,
     pub resume_session: Option<ProviderSessionId>,
-    pub control_endpoint: Option<forge_provider_api::session::HostToolEndpoint>,
+    pub tool_endpoint: Option<forge_provider_api::session::HostToolEndpoint>,
     pub mcp_servers: Vec<acp::McpServer>,
     /// Native servers used for permission routing without supplying duplicate ACP launches.
     pub native_servers: Vec<String>,
@@ -207,8 +207,8 @@ impl AcpThread {
         cancellation: Option<&crate::transport::PromptCancellation>,
         acceptance: Option<crate::input::AcceptanceSignal>,
     ) -> Result<crate::transport::response::NativePromptEnd, ProviderError> {
-        let observation: Option<&dyn crate::input::PromptObservation> = match method {
-            crate::input::AcpSubmission::Prompt => Some(self.state.as_ref()),
+        let prompt_activity = match method {
+            crate::input::AcpSubmission::Prompt => Some(&self.state.prompt_activity),
             crate::input::AcpSubmission::Steer => None,
         };
         self.transport
@@ -218,7 +218,7 @@ impl AcpThread {
                 receipt,
                 send,
                 cancellation,
-                observation,
+                prompt_activity,
                 acceptance,
             )
             .await
@@ -575,7 +575,7 @@ async fn open_native_session(
         .and_then(|support| support.system_prompt.as_ref())
         .is_some_and(|system| system.append);
     let mut servers = options.mcp_servers;
-    if let Some(endpoint) = &options.control_endpoint {
+    if let Some(endpoint) = &options.tool_endpoint {
         servers.insert(
             0,
             super::resources::http_server(

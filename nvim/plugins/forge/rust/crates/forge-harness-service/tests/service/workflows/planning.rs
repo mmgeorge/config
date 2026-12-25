@@ -4,8 +4,8 @@ use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
 use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
-use forge_harness::session::planning::{PlanFileStore, PlanRecord, PlanState};
-use forge_harness::session::tasks::TaskStatus;
+use forge_harness::plan::{PlanFileStore, PlanRecord, PlanState};
+use forge_harness::task::TaskStatus;
 use forge_protocol::message::Response;
 use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
@@ -130,7 +130,7 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
                     operation_id: format!("answer-{}", question.id),
                     target: target.clone(),
                     question_id: question.id.clone(),
-                    response: forge_harness::session::planning::PlanQuestionResponse::Selected {
+                    response: forge_harness::plan::PlanQuestionResponse::Selected {
                         option: option.label.clone(),
                         feedback: None,
                     },
@@ -412,7 +412,7 @@ async fn revision_supplies_drift_annotations_skills_and_sources_to_the_planner()
     let hold = client.hold(session).await?;
     let review = PlanReviewRequest {
         attachments: vec!["replacement.txt".into()],
-        annotations: vec![forge_harness::session::planning::PlanAnnotationInput {
+        annotations: vec![forge_harness::plan::PlanAnnotationInput {
             start_line: 1,
             end_line: 1,
             body: "$review-draft Revise this change".into(),

@@ -36,7 +36,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for AcpTurnDriver {
         Ok(())
     }
 
-    /// Join original invocation callbacks and the existing native collection lock before publication.
+    /// Join original invocation callbacks and the existing native collection lock before sending the result.
     async fn collect(&self) -> Result<(), ProviderError> {
         let _steering = self.thread.steering.write().await;
         self.thread

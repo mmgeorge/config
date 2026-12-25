@@ -92,19 +92,6 @@ impl ProfileError {
         )
         .with_source(self)
     }
-
-    /// Get the OS condition behind a filesystem failure.
-    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
-        match self {
-            Self::Io(error) => Some(error.kind()),
-            Self::IncompleteCleanup(error) => error.failures.first().map(|(_, error)| error.kind()),
-            Self::InvalidSkillName(_)
-            | Self::DuplicateSkillName(_)
-            | Self::MissingSkillSource(_)
-            | Self::MissingSkillDirectory(_)
-            | Self::InvalidDestination => None,
-        }
-    }
 }
 
 /// Own private native resource layouts without changing admitted source files.

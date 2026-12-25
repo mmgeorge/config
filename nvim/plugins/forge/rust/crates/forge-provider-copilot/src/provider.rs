@@ -19,7 +19,7 @@ mod todos;
 mod turn;
 mod usage;
 
-use self::callbacks::CallbackRouter;
+use self::callbacks::{CallbackRouter, NativeCallbackRouter};
 use crate::thread::CopilotThread;
 use crate::runtime::CopilotRuntime;
 use crate::thread_registry::ThreadRegistry;
@@ -155,15 +155,27 @@ struct ActiveInvocation {
 }
 
 impl BindingState {
-    /// Reject native context mutation while its foreground owner is running.
+    /// Subscribe to native terminal changes on the binding's ordered event stream.
+    async fn subscribe_terminals(&self, threads: &ThreadRegistry) -> crate::failure::Result<()> {
+        threads
+            .subscribe_terminals(crate::terminal::TerminalSubscription {
+                owner: self.owner.clone(),
+                sink: self.sink.clone(),
+                registry: self.terminals.clone(),
+                publisher: self.callbacks.shell().map(|shell| shell.publisher()),
+            })
+            .await
+    }
+
+    /// Reject native context mutation during a native turn.
     async fn require_native_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        let foreground = self
+        let turn_running = self
             .active
             .lock()
             .await
             .as_ref()
             .is_some_and(|active| !active.task.is_finished());
-        if foreground {
+        if turn_running {
             return Err(failure(operation, ProviderErrorKind::ExecutionActive));
         }
         Ok(())
@@ -184,7 +196,7 @@ impl BindingState {
             .unwrap_or(fallback);
         ProviderError::from(
             ProviderOperationError::new(ProviderOperation::ThreadConfigure, kind).at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Invalidated,
             ),
         )

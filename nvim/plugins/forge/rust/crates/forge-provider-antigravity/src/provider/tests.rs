@@ -138,11 +138,11 @@ async fn close_stops_the_active_prompt_before_waiting_for_queued_requests() {
         .wait()
         .await
         .expect_err("the disconnected binding rejects settlement");
-    let ProviderError::Execution(observation) = error else {
+    let ProviderError::Execution(failure) = error else {
         panic!("settlement reports observation failure");
     };
     assert_eq!(
-        observation.kind(),
+        failure.kind(),
         forge_provider_api::lifecycle::ExecutionErrorKind::EventStreamClosed
     );
 }

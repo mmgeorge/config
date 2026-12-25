@@ -3,9 +3,8 @@ use super::*;
 use crate::session::provider::ProviderRuntime;
 use crate::error::{Context, Result};
 use crate::history::{self, HistoryStore};
-use crate::session::provider::submission::{SubmissionStatus, SubmissionStore};
+use crate::session::provider::submission::{Submission, SubmissionStatus, SubmissionStore};
 use crate::session::provider::test_support::{EventFixtureProvider, ProviderTestSession};
-use crate::session::provider::SteeringInput;
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
 use forge_provider_api::{
     CoveredInput, NativeTurnStart, PromptRequest, ProviderOperationError, ProviderErrorKind,
@@ -17,7 +16,7 @@ type Coverage = Arc<Mutex<Vec<CoveredInput>>>;
 
 const ROOT_SESSION: &str = "garden-session";
 
-/// Control actual native work independently of its already persisted acceptance receipt.
+/// Observe native work separately from its persisted acceptance receipt.
 struct NativeCall {
     request: PromptRequest,
     start: NativeTurnStart,
@@ -184,8 +183,8 @@ impl Fixture {
         let (sink, stream) = crate::session::provider::events::channel(scope.clone());
         let running = engine.clone();
         let store = self.store.clone();
-        let task =
-            tokio::spawn(async move { running.run_until_ready(request, sink, &store).await });
+        let prompt = ProviderPrompt::new(request);
+        let task = tokio::spawn(async move { running.run_until_ready(prompt, sink, &store).await });
         Ok((engine, scope, stream, task))
     }
 
@@ -206,15 +205,15 @@ impl Fixture {
         opened.ordinal = history.next_exchange_ordinal(session_id)?;
         history.save_allocated_exchange_opening(&mut opened, None, None)?;
         let exchange_id = opened.id;
-        history.record_provider_turn(
+        crate::session::fixture::allocate_turn(
+            &mut history,
             request,
             forge_provider_fixtures::catalog()
                 .nonselectable_id()
                 .context("fixture provider is unavailable")?
                 .as_str(),
             exchange_id.into(),
-            None,
-            crate::session::provider::retry::now_ms(),
+            crate::clock::now_ms(),
         )
     }
 
@@ -232,7 +231,7 @@ fn threads() -> [ThreadIdentity; 2] {
     ]
 }
 /// Use a steering input registered in the submission store.
-fn steering(fixture: &Fixture, thread: &ThreadIdentity) -> Result<SteeringInput> {
+fn steering(fixture: &Fixture, thread: &ThreadIdentity) -> Result<Arc<Submission>> {
     let catalog = crate::session::provider::ProviderSessionSettings {
         harness_session_id: thread.session_id().to_string(),
         workspace: fixture.directory.path().to_string_lossy().into_owned(),
@@ -240,19 +239,12 @@ fn steering(fixture: &Fixture, thread: &ThreadIdentity) -> Result<SteeringInput>
         access: Default::default(),
         approval_mode: crate::session::ApprovalMode::Ask,
     };
-    Ok(SteeringInput::User {
-        text: "continue".into(),
-        attachments: vec![],
-        submission: Some(
-            fixture.store.prepare_steering(
-                &catalog,
-                ProviderInput::from_user_text("continue"),
-                forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
-            )?,
-        ),
-    })
+    fixture.store.prepare_input(
+        &catalog,
+        ProviderInput::from_user_text("continue"),
+        forge_provider_fixtures::catalog().nonselectable_id().unwrap(),
+        None,
+    )
 }
 
 /// Stop waiting for native dispatch when the runner has already rejected the attempt.
@@ -279,7 +271,7 @@ async fn boundary(
         let event = stream
             .recv()
             .await?
-            .context("thread observation ended before boundary")?;
+            .context("provider event stream ended before its final sequence")?;
         if let QueueItem::Event(HarnessEvent::Native {
             event: boxed_native_event,
             ..
@@ -392,6 +384,32 @@ async fn failed_thread_close_keeps_accepted_input_without_a_terminal_result() ->
     Ok(())
 }
 
+/// A replacement wait can take the same native result after the original ownership is dropped.
+#[tokio::test]
+async fn dropped_waiter_and_ticket_release_the_native_result_for_another_wait() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let thread = ThreadIdentity::root(ROOT_SESSION);
+    let (engine, scope, mut events, mut result) = fixture.run(&thread, "garden").await?;
+    let mut call = native_request(&mut fixture.calls, &mut result, "start garden plan").await?;
+    call.started().await?;
+    result.abort();
+    assert!(matches!(result.await, Err(error) if error.is_cancelled()));
+
+    call.finish(normal())?;
+    boundary(&mut events, true).await?;
+    let ready = engine.wait_ready(scope.clone()).await?;
+    ready.outcome?;
+    assert!(engine.wait_ready(scope.clone()).await.is_err());
+    drop(ready.ticket);
+
+    let ready = engine.wait_ready(scope).await?;
+    ready.outcome?;
+    ready.ticket.acknowledge().await?;
+    ready.ticket.acknowledge().await?;
+    fixture.close().await?;
+    Ok(())
+}
+
 /// A result arriving before steering acknowledgment preserves rejection or an uncertain send.
 #[tokio::test]
 async fn turn_result_racing_steering_preserves_rejection_and_uncertain_send()
@@ -403,11 +421,11 @@ async fn turn_result_racing_steering_preserves_rejection_and_uncertain_send()
             let mut call =
                 native_request(&mut fixture.calls, &mut result, "racing prompt").await?;
             call.started().await?;
-            let input = steering(&fixture, &thread)?;
-            let receipt = input.submission().unwrap();
+            let receipt = steering(&fixture, &thread)?;
+            let submission = receipt.clone();
             let running = engine.clone();
             let selected = scope.clone();
-            let mut steer = tokio::spawn(async move { running.steer(selected, input, None).await });
+            let mut steer = tokio::spawn(async move { running.steer(selected, submission, None).await });
             let pending =
                 native_request(&mut fixture.steering, &mut steer, "steering send").await?;
             call.finish(normal())?;
@@ -417,7 +435,7 @@ async fn turn_result_racing_steering_preserves_rejection_and_uncertain_send()
                 ProviderOperationError::new(ProviderOperation::TurnSteer, ProviderErrorKind::Rejected)
                     .at_phase(
                         if uncertain {
-                            forge_provider_api::ProviderPhase::Observation
+                            forge_provider_api::ProviderPhase::ReadingResult
                         } else {
                             forge_provider_api::ProviderPhase::Admission
                         },

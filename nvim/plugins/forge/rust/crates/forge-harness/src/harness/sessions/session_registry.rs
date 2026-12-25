@@ -33,7 +33,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
         content: forge_provider_api::forge::SessionMessage,
         mode: crate::session::tools::origin::OriginMessageMode,
     ) -> Result<()> {
-        use crate::session::command::{Command, CommandId, CommandRequest, InputControl, InputId};
+        use crate::session::command::{Command, CommandId, CommandRequest, ExpectedPauseRevision, InputId};
         use crate::session::input::{InputAction, InputDraft, InputIntent, InputKind, InputMessage};
         use crate::session::tools::origin::OriginMessageMode;
         let client_sink = self
@@ -53,13 +53,13 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
         handle.recover_session_events().await?;
         handle.attach_session_events(&client_sink).await?;
         handle.attach_input(&client_sink).await?;
-        // Steering carries the queue's current control revision, as the editor's own input does,
+        // Steering carries the queue's current pause revision, as the editor's own input does,
         // so it resumes a suspended queue. Explicitly queued messages leave it suspended.
-        let (intent, control_revision) = match mode {
+        let (intent, pause_revision) = match mode {
             OriginMessageMode::Queue => (InputIntent::Queue, 0),
             OriginMessageMode::Steer => (
                 InputIntent::Auto,
-                handle.services.observer.input.control_revision()?,
+                handle.services.view.input.pause_revision()?,
             ),
         };
         // The queue shows the turn's label, which names the sender; the model receives the
@@ -81,12 +81,12 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
             id: CommandId::new(input_id)?,
             command: Command::Input {
                 action: InputAction::Submit { message: Box::new(message) },
-                control: InputControl::Revision { revision: control_revision, after: None },
+                expected_revision: ExpectedPauseRevision::Exact { revision: pause_revision, after: None },
             },
         };
         let operation_id = command.id.clone();
         let admitted = handle.execute_command(command, &client_sink).await;
-        let receipt = handle.services.observer.input.operation(operation_id.as_str())?;
+        let receipt = handle.services.view.input.operation(operation_id.as_str())?;
         match (admitted, receipt) {
             (_, Some(receipt)) => match receipt.error {
                 Some(rejection) => {
@@ -144,7 +144,7 @@ impl SessionRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if client_sink.as_ref().is_none_or(MessageSender::is_closed) {
-            *client_sink = Some(message_sink.clone());
+            *client_sink = Some(message_sink.for_events());
         }
     }
 
@@ -264,7 +264,7 @@ impl SessionRegistry {
             .await
             .context("Harness session resume worker failed")??;
         crate::error::ensure!(
-            live.observer().session_id() == session_id,
+            live.view().session_id() == session_id,
             "resolved Harness session has a different ID than {session_id}"
         );
         SessionHandle::start(live)

@@ -26,7 +26,7 @@ impl<'de> serde::Deserialize<'de> for RootTarget {
     }
 }
 
-pub(crate) fn validate_root_control(value: Option<&RootTarget>) -> crate::error::Result<()> {
+pub(crate) fn validate_root_target(value: Option<&RootTarget>) -> crate::error::Result<()> {
     crate::error::ensure!(
         value.is_none(),
         "Root turn controls cannot address provider child threads."

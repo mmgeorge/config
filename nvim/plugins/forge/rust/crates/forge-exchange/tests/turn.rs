@@ -178,7 +178,7 @@ fn reasoning_preview_keeps_latest_nonempty_summary() -> Result<()> {
 }
 
 /// Allocate normalized host identities before each native fixture begins.
-use forge_exchange::turn::test_support::{ObserveEvent as _, TestTurn};
+use forge_exchange::turn::test_support::TestTurn;
 /// Admit one native tool without claiming execution has started.
 fn tool_start() -> ItemEvent {
     ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
@@ -207,7 +207,7 @@ fn tool_outcome_correction_preserves_finish_time() -> Result<()> {
     };
     turn.record_tool("survey", &correction, 13)?;
     turn.finish(TurnOutcome::Unknown, 20)?;
-    assert!(turn.requires_explicit_continuation());
+    assert!(turn.requires_user_input());
 
     let exchange = turn.into_exchange();
     let item = forge_provider_api::ItemId::new("survey")?;
@@ -260,7 +260,7 @@ fn completed_turn_rejects_late_content_and_freezes_final_state() -> Result<()> {
     let mut exchange = turn.into_exchange();
     let before = exchange.clone();
     let late = forge_exchange::turn::test_support::item_event(&original, "late", tool_start());
-    assert!(!exchange.observe_event(&late, 100)?);
+    assert!(!exchange.apply_event(&late, 100)?);
     assert_eq!(exchange, before);
     Ok(())
 }

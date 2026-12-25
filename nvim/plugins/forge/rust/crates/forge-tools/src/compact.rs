@@ -5,7 +5,7 @@
 //! shortened definition keeps the tool callable; the model reads the full contract by calling the
 //! tool with `contract` set.
 
-use super::ControlToolDefinition;
+use super::ToolDefinition;
 use crate::schema::input_schema;
 use schemars::{
     Schema,
@@ -30,17 +30,17 @@ const POINTER: &str = " Shortened listing: call this tool with {\"contract\":tru
 const ANNOTATIONS: [&str; 5] = ["description", "title", "$schema", "default", "examples"];
 
 /// Shorten every definition over the provider listing limit and leave the others unchanged.
-pub fn compact_definitions(definitions: &[ControlToolDefinition]) -> Vec<ControlToolDefinition> {
+pub fn compact_definitions(definitions: &[ToolDefinition]) -> Vec<ToolDefinition> {
     definitions.iter().map(compact_definition).collect()
 }
 
 /// Report whether `arguments` asks for the contract of a tool this module shortened.
-pub fn requests_contract(definition: &ControlToolDefinition, arguments: ContractQuery) -> bool {
+pub fn requests_contract(definition: &ToolDefinition, arguments: ContractQuery) -> bool {
     serialized_size(definition) > DEFINITION_LIMIT && arguments.contract
 }
 
 /// Render the full description and input schema of one tool for the model.
-pub fn contract(definition: &ControlToolDefinition) -> String {
+pub fn contract(definition: &ToolDefinition) -> String {
     format!(
         "Full contract of {}. Call it again with arguments that match the input schema and without \"{CONTRACT_ARGUMENT}\".\n\nDescription:\n{}\n\nInput schema:\n{}",
         definition.name,
@@ -49,7 +49,7 @@ pub fn contract(definition: &ControlToolDefinition) -> String {
     )
 }
 
-fn compact_definition(definition: &ControlToolDefinition) -> ControlToolDefinition {
+fn compact_definition(definition: &ToolDefinition) -> ToolDefinition {
     if serialized_size(definition) <= DEFINITION_LIMIT {
         return definition.clone();
     }
@@ -73,18 +73,18 @@ fn compact_definition(definition: &ControlToolDefinition) -> ControlToolDefiniti
 }
 
 fn with(
-    definition: &ControlToolDefinition,
+    definition: &ToolDefinition,
     description: &'static str,
     input_schema: Schema,
-) -> ControlToolDefinition {
-    ControlToolDefinition {
+) -> ToolDefinition {
+    ToolDefinition {
         name: definition.name,
         description,
         input_schema,
     }
 }
 
-fn serialized_size(definition: &ControlToolDefinition) -> usize {
+fn serialized_size(definition: &ToolDefinition) -> usize {
     crate::encoded_size(definition).unwrap_or(usize::MAX)
 }
 
@@ -136,7 +136,7 @@ pub struct ContractQuery {
     pub contract: bool,
 }
 
-fn first_sentence(definition: &ControlToolDefinition) -> &'static str {
+fn first_sentence(definition: &ToolDefinition) -> &'static str {
     let description: &'static str = definition.description;
     match description.find(". ") {
         Some(end) => &description[..=end],

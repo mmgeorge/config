@@ -126,7 +126,7 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     assert_eq!(retained.revision, original.revision);
     assert_eq!(retained.status(), original.status());
     assert!(message(&after, "refused-draft").is_err());
-    assert_eq!(after.control_revision, before.control_revision);
+    assert_eq!(after.pause_revision, before.pause_revision);
     test.shutdown().await
 }
 
@@ -171,7 +171,7 @@ async fn retry_after_a_failed_send_resumes_the_original_prompt_before_queued_wor
             revision: original.revision,
         },
     );
-    retry.operation.control_revision = snapshot.control_revision;
+    retry.operation.pause_revision = snapshot.pause_revision;
     let retried = test.client.rpc(Some(&test.session), retry).await?;
     assert!(
         !retried

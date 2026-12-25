@@ -1,7 +1,7 @@
 use super::HistoryStore;
 use crate::error::Result;
-use crate::session::planning::{remove_session_plan_files, remove_unreachable_submitted_revision};
-use crate::session::tasks::{Task, WorkflowSnapshot};
+use crate::plan::{capture_store::visit_objects, remove_session_plan_files, remove_unreachable_submitted_revision};
+use crate::task::{Task, WorkflowSnapshot};
 use forge_history::retention::{objects, objects::WorkflowObjects, sweep};
 use forge_history::state::{self, IdleVersion};
 use std::collections::BTreeSet;
@@ -25,7 +25,7 @@ impl WorkflowObjects for TaskObjects {
         check: &mut dyn FnMut() -> forge_history::Result<()>,
         mut mark: impl FnMut(&str) -> forge_history::Result<()>,
     ) -> forge_history::Result<()> {
-        crate::session::planning::capture_store::visit_objects(
+        visit_objects(
             directory,
             &mut || check().map_err(Into::into),
             |key| mark(key).map_err(Into::into),

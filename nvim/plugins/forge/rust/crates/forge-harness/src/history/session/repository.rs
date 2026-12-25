@@ -9,13 +9,40 @@ use crate::{
         ForkRecord, ListedSession, HistoryStore, preferences,
     },
     protocol::session::SessionScope,
-    session::rollback::ForkCheckpoints,
-    session::tasks::Task,
-    session::{ForkCreation, SessionInfo},
+    task::Task,
+    session_info::{ForkCreation, SessionInfo},
 };
 
-use super::super::{configuration, continuation, fork_lineage, session};
-use super::{SessionParent, SessionRow, SessionSettings, observation, record};
+use super::super::{configuration, fork_lineage, session};
+use super::{SessionParent, SessionRow, SessionSettings, record, resume};
+
+/// Describe the native checkpoints available from one owner in the fork picker.
+pub(crate) enum ForkCheckpoints {
+    Unavailable(&'static str),
+    Available { newest_compaction_ms: Option<i64> },
+}
+
+impl ForkCheckpoints {
+    /// Get the reason this specific finished turn cannot supply a native fork boundary.
+    pub(crate) fn unavailable(&self, turn: &forge_exchange::turn::Turn) -> Option<&'static str> {
+        let newest_compaction_ms = match self {
+            Self::Unavailable(reason) => return Some(reason),
+            Self::Available {
+                newest_compaction_ms,
+            } => newest_compaction_ms,
+        };
+        let Some(finished_at) = turn.completed_at_ms() else {
+            return Some("The selected turn has not finished");
+        };
+        if turn.provider_boundary().is_none() {
+            return Some("The selected turn has no recorded provider checkpoint");
+        }
+        if newest_compaction_ms.is_some_and(|time| time >= finished_at) {
+            return Some("The provider cannot fork before its context was compacted");
+        }
+        None
+    }
+}
 
 /// Session metadata and settings at startup.
 pub(crate) struct SessionMetadata {
@@ -116,7 +143,7 @@ impl HistoryStore {
         })
     }
 
-    /// List saved Background conversations without reading operational observations.
+    /// List saved Background conversations without reading provider resume data.
     pub(crate) fn background_catalog(
         &self,
         workspace: &str,
@@ -124,7 +151,7 @@ impl HistoryStore {
         record::background_catalog(&self.connection, &canonical_workspace(workspace))
     }
 
-    /// List active root sessions with their saved observations and local lease clients.
+    /// List active root sessions with their provider resume points and local lease clients.
     pub fn list_session(&self, workspace: Option<&str>) -> Result<Vec<SessionInfo>> {
         let workspace = workspace.map(canonical_workspace);
         self.read_snapshot(|| {
@@ -258,8 +285,8 @@ impl HistoryStore {
     }
 
     /// Read the fork picker's history in transcript order, including retained ancestor rows.
-    pub(crate) fn fork_exchanges(&self, id: &str) -> Result<Vec<crate::session::Exchange>> {
-        use crate::session::HistoryDisposition;
+    pub(crate) fn fork_exchanges(&self, id: &str) -> Result<Vec<forge_exchange::Exchange>> {
+        use forge_exchange::HistoryDisposition;
 
         let mut exchanges = Vec::new();
         for (_, exchange) in fork_lineage::inherited_exchanges(&self.connection, id)? {
@@ -280,9 +307,9 @@ impl HistoryStore {
     pub(crate) fn fork_checkpoints(
         &self,
         session: &str,
-        exchange: &crate::session::Exchange,
+        exchange: &forge_exchange::Exchange,
         provider: &str,
-        capability: &crate::session::provider::ProviderCapability,
+        capability: &forge_provider_api::ProviderCapability,
     ) -> Result<ForkCheckpoints> {
         if !capability.native_fork {
             return Ok(ForkCheckpoints::Unavailable(
@@ -296,7 +323,7 @@ impl HistoryStore {
             ));
         }
         if id == exchange.session_id
-            && exchange.disposition() != crate::session::HistoryDisposition::Current
+            && exchange.disposition() != forge_exchange::HistoryDisposition::Current
         {
             return Ok(ForkCheckpoints::Unavailable(
                 "Undo removed this checkpoint from the source conversation",
@@ -459,7 +486,7 @@ impl HistoryStore {
             false
         } else {
             ensure!(
-                view.purpose == crate::session::SessionPurpose::Chat,
+                view.purpose == crate::session_info::SessionPurpose::Chat,
                 "discussion creation requires an opening reservation"
             );
             admit_session(&transaction, view)?;
@@ -484,9 +511,9 @@ impl HistoryStore {
             .get(&view.id)
             .context("discussion has no owner")?;
         ensure!(
-            view.purpose == crate::session::SessionPurpose::InlineDiscussion
+            view.purpose == crate::session_info::SessionPurpose::InlineDiscussion
                 && !view.background
-                && view.access.write_access == crate::session::WriteScope::Off,
+                && view.access.write_access == forge_provider_api::access::WriteScope::Off,
             "standalone discussion must be read-only and interactive"
         );
         let transaction = self
@@ -505,7 +532,7 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Save settings and observations while the requesting client holds the session lease.
+    /// Save session metadata while the requesting client holds the session lease.
     pub fn save_leased_session(
         &mut self,
         view: &SessionInfo,
@@ -555,7 +582,7 @@ impl HistoryStore {
                     load_session_row(transaction, row, Some(client_id.to_owned()), None)
                         .map_err(forge_history::StorageError::from)
                 },
-                |view| lease.publish_name(&view.name),
+                |view| lease.cache_name(&view.name),
             )
             .map_err(crate::HarnessError::from)
     }
@@ -577,7 +604,7 @@ impl HistoryStore {
                 },
                 |updated| {
                     if updated.is_some() {
-                        lease.publish_name("");
+                        lease.cache_name("");
                     }
                 },
             )
@@ -625,7 +652,7 @@ impl HistoryStore {
         id: &str,
         client_id: &str,
         provider_label: &str,
-        approval_timeout: crate::session::InputTimeout,
+        approval_timeout: forge_protocol::timeout::InputTimeout,
         now_ms: i64,
     ) -> Result<(String, i64)> {
         self.session_lease(id, client_id)?;
@@ -721,8 +748,8 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Create a transcript continuation while validating that the source has no live work.
-    pub(crate) fn create_continuation(
+    /// Fork to another provider after checking that the source has no live work.
+    pub(crate) fn create_cross_provider_fork(
         &mut self,
         source_id: &str,
         child: &SessionInfo,
@@ -749,11 +776,11 @@ impl HistoryStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if source_locked_elsewhere {
             ensure!(
-                !continuation::source_has_open_exchange(&transaction, source_id)?,
+                !fork::source_has_open_exchange(&transaction, source_id)?,
                 "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
             );
             ensure!(
-                !continuation::source_has_active_check(&transaction, source_id)?,
+                !fork::source_has_active_check(&transaction, source_id)?,
                 "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
             );
         }
@@ -761,7 +788,7 @@ impl HistoryStore {
             &transaction,
             source_id,
             child,
-            &ForkCreation::Continuation,
+            &ForkCreation::CrossProvider,
             None,
             None,
         )?;
@@ -781,7 +808,7 @@ fn select_fork(
     checkpoint: Option<&forge_history::fork::ForkCheckpoint>,
 ) -> Result<ForkRecord> {
     let default_boundary = match creation {
-        ForkCreation::Continuation => fork::Boundary::Continuation,
+        ForkCreation::CrossProvider => fork::Boundary::CrossProvider,
         ForkCreation::InlineDiscussion {
             native_fork: true,
             stops_at_compaction,
@@ -808,7 +835,7 @@ fn select_fork(
     let mut child = super::to_row(child);
     child.workspace_path = canonical_workspace(&child.workspace_path);
     child.parent = match creation {
-        ForkCreation::Fork { .. } | ForkCreation::Continuation => {
+        ForkCreation::Fork { .. } | ForkCreation::CrossProvider => {
             SessionParent::Fork(source_id.to_owned())
         }
         ForkCreation::Aside { .. } => SessionParent::Aside(source_id.to_owned()),
@@ -871,21 +898,20 @@ fn load_session_row(
     if let Some(task) = &row.task {
         validate_task(connection, &row.id, task)?;
     }
-    let observations = observation::resolve(
+    let checkpoint = resume::resolve_checkpoint(
         connection,
         &row.id,
-        client_id,
         row.provider_resume_json.as_deref(),
     )?;
     let context = match inherited {
         Some(context) => context,
         None => record::inherited_context(connection, &row.id, row.parent.clone())?,
     };
-    Ok(super::from_row(row, observations, context))
+    Ok(super::from_row(row, client_id, checkpoint, context))
 }
 
 fn validate_task(connection: &Connection, id: &str, task: &Task) -> Result<()> {
-    use crate::session::tasks::WorkflowSnapshot;
+    use crate::task::WorkflowSnapshot;
 
     let (task_session, plan_id) = match &task.workflow {
         WorkflowSnapshot::Goal { .. } => return Ok(()),

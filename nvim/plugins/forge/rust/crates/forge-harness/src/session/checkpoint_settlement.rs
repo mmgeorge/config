@@ -2,7 +2,7 @@ use super::*;
 
 /// Capture final workspace evidence without retaining mutable host state.
 pub(crate) struct FinalCheckpointJob {
-    edits: Option<reported_edits::EditCapture>,
+    edits: Option<edits::EditCapture>,
     checkpoint: GitCheckpoint,
     objects: crate::history::objects::ObjectStore,
     repositories: Arc<forge_git::store::RepositoryStore>,
@@ -44,7 +44,7 @@ impl FinalCheckpointJob {
         )
         .await?;
         let checkpoint = Arc::new(checkpoint);
-        let reported_edits = match (ledger, self.before) {
+        let edits = match (ledger, self.before) {
             (Some(ledger), Some(_)) if edits_revision == Some(0) => {
                 // With no operations the existing full checkpoint comparison is sufficient.
                 use forge_exchange::change::replay::EditComparison;
@@ -84,7 +84,7 @@ impl FinalCheckpointJob {
         };
         Ok(FinalCheckpointResult {
             edits_revision,
-            reported_edits,
+            edits,
             session_id: self.session_id,
             exchange_id: self.exchange_id,
             scope: self.scope,
@@ -100,7 +100,7 @@ impl FinalCheckpointJob {
 /// Retain final workspace evidence until its authorizing host revision is validated.
 pub(crate) struct FinalCheckpointResult {
     edits_revision: Option<usize>,
-    reported_edits: Option<Arc<forge_exchange::change::replay::ReportedEdits>>,
+    edits: Option<Arc<forge_exchange::change::replay::Edits>>,
     session_id: String,
     exchange_id: String,
     scope: Option<crate::session::provider::InvocationScope>,
@@ -149,7 +149,7 @@ impl FinalCheckpointCommit {
 }
 
 struct CheckpointFields {
-    reported_edits: Option<Arc<forge_exchange::change::replay::ReportedEdits>>,
+    edits: Option<Arc<forge_exchange::change::replay::Edits>>,
     before: Option<String>,
     after: Option<String>,
     checkpoint_diff: Option<String>,
@@ -159,8 +159,8 @@ struct CheckpointFields {
 impl CheckpointFields {
     fn swap_into(&mut self, exchange: &mut Exchange) {
         std::mem::swap(
-            &mut self.reported_edits,
-            &mut exchange.metrics.reported_edits,
+            &mut self.edits,
+            &mut exchange.metrics.edits,
         );
         std::mem::swap(&mut self.before, &mut exchange.checkpoint_before);
         std::mem::swap(&mut self.after, &mut exchange.checkpoint_after);
@@ -225,10 +225,10 @@ impl Session {
         };
         let job = FinalCheckpointJob {
             edits: self
-                .reported_edits
+                .edits
                 .as_ref()
                 .filter(|edits| edits.exchange_id.as_str() == interaction.id)
-                .map(reported_edits::RootEdits::capture),
+                .map(edits::ExchangeEdits::capture),
             checkpoint: self
                 .checkpoint
                 .clone()
@@ -270,10 +270,10 @@ impl Session {
             || turn.is_some_and(|turn| !matches!(turn.state(), forge_exchange::turn::TurnState::Finished { .. }))
             || captured.edits_revision
                 != self
-                    .reported_edits
+                    .edits
                     .as_ref()
                     .filter(|edits| edits.exchange_id.as_str() == interaction.id)
-                    .map(reported_edits::RootEdits::revision)
+                    .map(edits::ExchangeEdits::revision)
             || interaction.checkpoint_before != captured.expected_before
             || interaction
                 .finalization_outcome()
@@ -310,7 +310,7 @@ impl Session {
         };
         let checkpoint_id = captured.checkpoint.id.clone();
         let mut fields = CheckpointFields {
-            reported_edits: captured.reported_edits,
+            edits: captured.edits,
             before: Some(
                 captured
                     .expected_before
@@ -336,21 +336,23 @@ impl Session {
             self.task_owns_question_gate(interaction)?
         };
         let mut decision = None;
-        let settled_children = self.prepare_child_settlement(interaction)?;
+        let children = self.child_summaries(&interaction.id)?;
+        let settled_children = self.prepare_child_settlement(interaction, &children)?;
         fields.swap_into(interaction);
         let store = &mut self.store;
         let committed = interaction.commit_finish(outcome, now, |settled| {
             if task_close {
-                decision = store.exchange_close_commit_with_children(
+                decision = store.exchange_close_commit(
                     settled,
-                    Some(crate::history::ForegroundCloseCheckpoint {
+                    Some(crate::history::ClosingCheckpoint {
                         checkpoint: &captured.checkpoint,
                         previous_before: fields.before.as_deref(),
                         previous_after: fields.after.as_deref(),
                     }),
-                    approval,
-                    phase,
                     &settled_children,
+                    |active, workspace_changed| crate::session::tasks::task_outcome_apply(
+                        active, settled, workspace_changed, approval, phase,
+                    ),
                 )?;
                 Ok(())
             } else {
@@ -374,13 +376,13 @@ impl Session {
         }
         self.review_approval_release(&interaction.id);
         self.remember_following_usage(interaction);
-        self.reported_edits.take();
+        self.edits.take();
         self.workspace_baseline.take();
         if !task_close {
-            self.store.publish_exchange_membership(interaction)?;
+            self.store.update_exchange_cache(interaction)?;
         }
         if let Some(events) = task_events {
-            self.publish_task_close(decision, events)?;
+            self.append_task_close_event(decision, events)?;
         }
         Ok(FinalCheckpointCommit::Committed)
     }
@@ -401,14 +403,15 @@ impl Session {
     }
 
     /// Close the root exchange and commit its task decision without a closing checkpoint.
-    pub(super) fn close_foreground_without_checkpoint(
+    pub(super) fn close_without_checkpoint(
         &mut self,
         exchange: &mut Exchange,
         outcome: crate::session::ExchangeOutcome,
         events: &mut Vec<SessionEvent>,
         phase: Option<&crate::session::tasks::PreparedPhaseClose>,
     ) -> Result<()> {
-        let settled_children = self.prepare_child_settlement(exchange)?;
+        let children = self.child_summaries(&exchange.id)?;
+        let settled_children = self.prepare_child_settlement(exchange, &children)?;
         let approval = self.approval_prepare(exchange, outcome)?;
         let task_close = phase.is_some()
             || approval.is_some()
@@ -417,12 +420,13 @@ impl Session {
         let store = &mut self.store;
         exchange.commit_finish(outcome, self.clock.now_ms(), |closed| {
             if task_close {
-                decision = store.exchange_close_commit_with_children(
+                decision = store.exchange_close_commit(
                     closed,
                     None,
-                    approval,
-                    phase,
                     &settled_children,
+                    |active, workspace_changed| crate::session::tasks::task_outcome_apply(
+                        active, closed, workspace_changed, approval, phase,
+                    ),
                 )?;
                 Ok(())
             } else {
@@ -430,139 +434,67 @@ impl Session {
             }
         })?;
         self.review_approval_release(&exchange.id);
-        self.reported_edits.take();
+        self.edits.take();
         self.workspace_baseline.take();
         self.remember_following_usage(exchange);
-        self.publish_task_close(decision, events)
+        self.append_task_close_event(decision, events)
     }
 
-    /// Indicate that an acknowledged Stop still owes a durable close.
+    /// Check whether Stop still owes the exchange its final workspace checkpoint.
     pub(crate) fn stopped_close_pending(&self) -> bool {
-        self.stopped_exchange.is_some()
+        self.exchange.as_ref().is_some_and(ActiveExchange::stopped)
     }
 
-    /// Capture the workspace after the provider stops the turn.
     pub(crate) fn prepare_stopped_checkpoint(&self) -> Result<Option<FinalCheckpointJob>> {
-        self.stopped_exchange
-            .as_deref()
-            .map(|exchange| {
-                self.prepare_final_checkpoint(exchange, crate::session::ExchangeOutcome::Cancelled)
-            })
+        self.exchange.as_ref()
+            .filter(|active| active.stopped())
+            .map(|active| self.prepare_final_checkpoint(active.record(), ExchangeOutcome::Cancelled))
             .transpose()
     }
 
-    /// Commit the acknowledged Stop's checkpoint, or record why comparison failed.
+    /// Keep the stopped record available if saving its checkpoint fails.
     pub(crate) fn finish_stopped_close(
         &mut self,
-        capture: Option<Result<FinalCheckpointResult>>,
-        foreground: Option<&mut ForegroundTurn>,
-    ) -> Result<Vec<SessionEvent>> {
-        let mut events = self.absorb_stopped_native_checkpoint(foreground)?;
-        let mut exchange = self
-            .stopped_exchange
-            .take()
+        capture: Result<FinalCheckpointResult>,
+    ) -> Result<Option<SessionEvent>> {
+        let mut active = self.exchange.take_if(|active| active.stopped())
             .context("missing stopped exchange for closing checkpoint")?;
-        if let Some(capture) = capture {
-            match FinalCheckpointCommit::from_capture(capture, |capture| {
-                self.commit_final_checkpoint(&mut exchange, capture)
-            }) {
-                Ok(committed) => exchange.finalization_error = committed.unavailable_reason(),
-                Err(error) => {
-                    self.stopped_exchange = Some(exchange);
-                    return Err(error);
-                }
-            }
+        if let Err(error) = self.save_stopped_checkpoint(active.record_mut(), capture) {
+            self.exchange = Some(active);
+            return Err(error);
         }
-        if exchange.checkpoint_after.is_none() {
-            let result = self.prepare_child_settlement(&mut exchange).and_then(|children| {
-                self.store.save_exchange_close(&exchange, &children)
-            });
-            if let Err(error) = result {
-                self.stopped_exchange = Some(exchange);
-                return Err(error);
-            }
-            self.remember_following_usage(&exchange);
-            self.reported_edits.take();
-            self.workspace_baseline.take();
-        }
-        events.extend(self.update_live_exchange(*exchange)?.document_event()?);
-        Ok(events)
+        Ok(self.update_shared_exchange(active.shared_mut())?.document_event()?)
     }
 
-    /// Capture any native checkpoint boundary delivered with a stopped turn's interruption
-    /// before committing its single closing transaction, without running post-settlement patching.
-    fn absorb_stopped_native_checkpoint(
+    fn save_stopped_checkpoint(
         &mut self,
-        foreground: Option<&mut ForegroundTurn>,
-    ) -> Result<Vec<SessionEvent>> {
-        let now_ms = self.clock.now_ms();
-        if let Some(
-            ForegroundTurn::Active { transaction, .. },
-        ) = foreground
-        {
-            transaction.event_claim = None;
-            if let Some(exchange) = self.stopped_exchange.as_deref_mut() {
-                read_interrupted_turns(
-                    &mut transaction.pending_session_observations,
-                    &mut transaction.native.events,
-                    |address, completed| {
-                        if let Ok(Some(terminal)) =
-                            exchange.prepare_terminal_turn(&address, completed, now_ms)
-                        {
-                            exchange.apply_terminal_turn(&terminal);
-                        }
-                    },
-                );
-            }
-        }
-        self.drain_session_events()
-    }
-
-    /// Record the native rewind checkpoint delivered by a stopped turn's interrupt completion
-    /// when Stop closed the exchange immediately (without a deferred git checkpoint).
-    pub(crate) fn record_stopped_native_checkpoint(
-        &mut self,
-        foreground: &mut ForegroundTurn,
+        exchange: &mut Exchange,
+        capture: Result<FinalCheckpointResult>,
     ) -> Result<()> {
-        let ForegroundTurn::Active { transaction, .. } =
-            foreground
-        else {
-            return Ok(());
-        };
-        let exchange = transaction.context.exchange.record();
-        let mut boundary = None;
-        read_interrupted_turns(
-            &mut transaction.pending_session_observations,
-            &mut transaction.native.events,
-            |address, completed| {
-                // Child turns share the root exchange ID but own their own checkpoints.
-                if exchange.has_turn(&address)
-                    && let Some(checkpoint_id) = completed.result().checkpoint_id()
-                {
-                    boundary = Some((address.scope.turn_id, checkpoint_id.clone()));
-                }
-            },
-        );
-        if let Some((turn_id, checkpoint_id)) = boundary {
-            self.store.save_stopped_turn_boundary(
-                &self.info.id,
-                &exchange.id,
-                turn_id.as_str(),
-                &checkpoint_id,
-            )?;
+        let committed = FinalCheckpointCommit::from_capture(capture, |capture| {
+            self.commit_final_checkpoint(exchange, capture)
+        })?;
+        exchange.finalization_error = committed.unavailable_reason();
+        if exchange.checkpoint_after.is_none() {
+            let children = self.child_summaries(&exchange.id)?;
+            let settled_children = self.prepare_child_settlement(exchange, &children)?;
+            self.store.save_exchange_close(exchange, &settled_children)?;
+            self.remember_following_usage(exchange);
+            self.edits.take();
+            self.workspace_baseline.take();
         }
         Ok(())
     }
 
-    pub(super) fn publish_task_close(
+    fn append_task_close_event(
         &self,
-        decision: Option<crate::session::tasks::TaskKind>,
+        decision: Option<crate::task::TaskKind>,
         events: &mut Vec<SessionEvent>,
     ) -> Result<()> {
         match decision {
-            Some(crate::session::tasks::TaskKind::Plan) => {
+            Some(crate::task::TaskKind::Plan) => {
                 if let Some(task) = self.tasks.current()?
-                    && let crate::session::tasks::WorkflowSnapshot::Plan { plan } = &task.workflow
+                    && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
                     && plan.artifact.state == PlanState::Failed
                 {
                     events.push(self.event(
@@ -582,7 +514,7 @@ impl Session {
                 }
             }
             Some(
-                crate::session::tasks::TaskKind::Goal | crate::session::tasks::TaskKind::Implement,
+                crate::task::TaskKind::Goal | crate::task::TaskKind::Implement,
             ) => {
                 if let Some(goal) = self.current_goal()? {
                     events.push(self.event(
@@ -594,33 +526,5 @@ impl Session {
             None => {}
         }
         Ok(())
-    }
-}
-
-/// Visit completions queued before the foreground released its native event stream.
-fn read_interrupted_turns(
-    pending: &mut std::collections::VecDeque<QueueItem>,
-    native: &mut crate::session::provider::events::HarnessEventStream,
-    mut visit: impl FnMut(forge_provider_api::TurnAddress, &forge_provider_api::CompletedTurn),
-) {
-    for observation in pending
-        .drain(..)
-        .chain(std::iter::from_fn(|| native.try_next().ok().flatten()))
-    {
-        let QueueItem::Event(ref event @ HarnessEvent::Native {
-            event: ref native_event,
-            ..
-        }) = observation
-        else {
-            continue;
-        };
-        if let ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Completed(completed),
-            ..
-        } = native_event.as_ref()
-            && let Some(address) = event.turn()
-        {
-            visit(address, completed);
-        }
     }
 }

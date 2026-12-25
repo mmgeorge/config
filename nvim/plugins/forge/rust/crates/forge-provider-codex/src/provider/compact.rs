@@ -1,4 +1,4 @@
-//! Run native context compaction and reconcile its terminal observations.
+//! Run native context compaction and read its result.
 
 use super::CodexProvider;
 use super::background::{start_background_reader, stop_background_reader};
@@ -23,10 +23,10 @@ impl CodexProvider {
             crate::operation::current().expect("compaction retains its operation owner");
         request.validate_context(&operation.context)?;
         let session = self.binding(binding).await?;
-        let observation = session.observations.read().await;
+        let queries_closed = session.queries_closed.read().await;
         let admission = session.admission.lock().await;
         session.check_input_admission(ProviderOperation::ThreadCompact)?;
-        if *observation {
+        if *queries_closed {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
                 ProviderErrorKind::BindingClosed,
@@ -76,7 +76,7 @@ impl CodexProvider {
             // The native reader can return interruption before the retained supervisor
             // selects its cleanup hook. Collect this binding's exclusive runtime here too.
             drop(admission);
-            drop(observation);
+            drop(queries_closed);
             let cleanup = crate::operation::cleanup(self.close_binding(binding)).await;
             return match (result, cleanup) {
                 (Err(primary), Err(secondary)) => Err(combine_primary(primary, secondary)),
@@ -118,7 +118,7 @@ async fn compact_session(
         .lock()
         .await
         .bind(Some(request.scope.clone()));
-    let result = observe_compaction(session, operation_id).await;
+    let result = run_compaction(session, operation_id).await;
     // Release the operation scope so later provider-initiated compaction keeps its native
     // identity and automatic provenance instead of inheriting this host attempt.
     session
@@ -130,7 +130,7 @@ async fn compact_session(
 }
 
 /// Send the native compaction request and read its terminal state.
-async fn observe_compaction(
+async fn run_compaction(
     session: &Arc<CodexBinding>,
     operation_id: &forge_provider_api::OperationId,
 ) -> Result<forge_provider_api::Compaction, ProviderError> {

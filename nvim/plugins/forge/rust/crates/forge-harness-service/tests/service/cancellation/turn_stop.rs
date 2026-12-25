@@ -625,10 +625,10 @@ async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Re
     client.hold_turn(session).await?;
     use forge_harness::protocol::input::{ApplyInput, GetInput, InputIntent};
     let queue = client.rpc(Some(session), GetInput {}).await?;
-    let mut sender = client.observer();
+    let mut sender = Client::new(&client.service);
     let mut request = ApplyInput::submit("behind", "Run next", InputIntent::Auto)?;
-    request.operation.control_revision = queue.control_revision;
-    request.operation.after_control = Some("stop".into());
+    request.operation.pause_revision = queue.pause_revision;
+    request.operation.after_pause = Some("stop".into());
     let (_, receipt) = tokio::try_join!(
         client.stop(session, "stop"),
         sender.rpc(Some(session), request)
@@ -735,7 +735,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     assert!(queued.suspended);
     let assert_retained = |snapshot: &forge_harness::protocol::input::InputSnapshot| {
         assert!(snapshot.suspended);
-        assert_eq!(snapshot.control_revision, queued.control_revision);
+        assert_eq!(snapshot.pause_revision, queued.pause_revision);
         assert_eq!(snapshot.revision, queued.revision);
         assert_eq!(snapshot.messages.len(), queued.messages.len());
         for (actual, original) in snapshot.messages.iter().zip(&queued.messages) {
@@ -748,20 +748,20 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     client
         .rpc(Some(session), crate::permissions::toggle_write())
         .await?;
-    let mut reconnected = client.observer();
+    let mut reconnected = Client::new(&client.service);
     let current = reconnected.state(session).await?;
     assert_retained(&current.input);
     assert_eq!(
-        current.live_publication.epoch,
-        initial.live_publication.epoch
+        current.event_cursor.epoch,
+        initial.event_cursor.epoch
     );
-    assert!(current.live_publication.sequence > initial.live_publication.sequence);
+    assert!(current.event_cursor.sequence > initial.event_cursor.sequence);
     let replay = reconnected.stop(session, "stop").await?;
     assert_eq!(replay.sequence, stopped.sequence);
     assert_retained(&replay.input);
     use forge_harness::protocol::input::{ApplyInput, InputAction};
     let mut operation = ApplyInput::new("resume", InputAction::Resume);
-    operation.operation.control_revision = queued.control_revision;
+    operation.operation.pause_revision = queued.pause_revision;
     let resume = reconnected.rpc(Some(session), operation).await?;
     assert!(resume.error.is_none(), "{resume:?}");
     let history = settled(&test.store, session, 2).await?;

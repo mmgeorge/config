@@ -8,8 +8,8 @@ pub(super) struct QueueMutation<'queue> {
     undo: Vec<Undo>,
     revision: u64,
     suspended: bool,
-    control_revision: u64,
-    control_operation_id: Option<Option<String>>,
+    pause_revision: u64,
+    pause_operation_id: Option<Option<String>>,
     saved: bool,
 }
 
@@ -25,8 +25,8 @@ impl<'queue> QueueMutation<'queue> {
         Self {
             revision: snapshot.revision,
             suspended: snapshot.suspended,
-            control_revision: snapshot.control_revision,
-            control_operation_id: None,
+            pause_revision: snapshot.pause_revision,
+            pause_operation_id: None,
             snapshot,
             undo: Vec::new(),
             saved: false,
@@ -105,24 +105,24 @@ impl<'queue> QueueMutation<'queue> {
         self.snapshot.suspended = suspended;
     }
 
-    pub(super) fn set_control(&mut self, operation_id: Option<String>) {
-        debug_assert!(self.control_operation_id.is_none());
-        self.control_operation_id = Some(std::mem::replace(
-            &mut self.snapshot.control_operation_id,
+    pub(super) fn record_pause_request(&mut self, operation_id: Option<String>) {
+        debug_assert!(self.pause_operation_id.is_none());
+        self.pause_operation_id = Some(std::mem::replace(
+            &mut self.snapshot.pause_operation_id,
             operation_id,
         ));
-        self.advance_control();
+        self.advance_pause_revision();
     }
 
-    pub(super) fn advance_control(&mut self) {
-        self.snapshot.control_revision += 1;
+    pub(super) fn advance_pause_revision(&mut self) {
+        self.snapshot.pause_revision += 1;
     }
 
     pub(super) fn advance(&mut self, update: &mut InputUpdate) {
         self.snapshot.revision += 1;
         update.revision = self.snapshot.revision;
         update.suspended = self.snapshot.suspended;
-        update.control_revision = self.snapshot.control_revision;
+        update.pause_revision = self.snapshot.pause_revision;
     }
 
     pub(super) fn keep_changes(mut self) {
@@ -151,9 +151,9 @@ impl Drop for QueueMutation<'_> {
         }
         self.snapshot.revision = self.revision;
         self.snapshot.suspended = self.suspended;
-        self.snapshot.control_revision = self.control_revision;
-        if let Some(previous) = self.control_operation_id.take() {
-            self.snapshot.control_operation_id = previous;
+        self.snapshot.pause_revision = self.pause_revision;
+        if let Some(previous) = self.pause_operation_id.take() {
+            self.snapshot.pause_operation_id = previous;
         }
     }
 }

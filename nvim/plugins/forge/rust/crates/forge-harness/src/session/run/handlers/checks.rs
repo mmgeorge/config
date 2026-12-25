@@ -14,14 +14,12 @@ impl SessionLoop {
         step: u64,
     ) -> Result<()> {
         let services = &env.services;
-        let observer = &services.observer;
-        if observer.input.pending.is_empty() {
+        let view = &services.view;
+        if view.input.pending.is_empty() {
             return Ok(());
         }
-        let active_scope = match &self.foreground {
-            Some(foreground) => foreground.transaction.invocation_scope()?,
-            None => None,
-        };
+        let active_scope = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref())
+            .map_or(Ok(None), InputRequest::invocation_scope)?;
         let exchange_id = if let Some(scope) = &active_scope {
             Some(scope.exchange_id.as_str().to_owned())
         } else {
@@ -35,7 +33,7 @@ impl SessionLoop {
             return Ok(());
         };
         if active_scope.is_none() {
-            let input = observer.input.snapshot()?;
+            let input = view.input.snapshot()?;
             if !input.suspended
                 && input.messages.iter().any(|message| {
                     message.steering_priority() == Some(SteeringPriority::User)
@@ -62,20 +60,18 @@ impl SessionLoop {
         };
         if self.queue.drained
             || self.input_blocked(services)
-            || observer.input_readiness()?.has_approval
+            || !services.editor.is_attached()
+            || view.input_readiness()?.has_approval
         {
             return Ok(());
         }
-        if self.command_messages.is_none() {
-            return Ok(());
-        }
-        let Ok(control) = services.control.clone().try_acquire_owned() else {
+        let Ok(command_permit) = services.command_lock.clone().try_acquire_owned() else {
             return Ok(());
         };
         let selected = SelectedMessage {
             input: InputRevision::from(&message),
             direct: Some(message),
-            control,
+            command_permit,
         };
         match services.provider_slot.try_acquire() {
             Ok(provider_permit) => {
@@ -83,7 +79,7 @@ impl SessionLoop {
                     .await?;
             }
             Err(_) => {
-                if !observer.native_steer_supported()? {
+                if !view.native_steer_supported()? {
                     return Ok(());
                 }
                 self.steer_turn(selected, env, step).await?;
@@ -93,8 +89,8 @@ impl SessionLoop {
     }
 
     /// Allow cancellation even when waiting runs fill all available slots.
-    pub(in crate::session::run) fn queue_check(&mut self, request: Option<CheckRequest>) -> WakeEnd {
-        let Some(request) = request else { return WakeEnd::Finished };
+    pub(in crate::session::run) fn queue_check(&mut self, request: Option<CheckRequest>) {
+        let Some(request) = request else { return };
         let queued = match &request {
             CheckRequest::Run { .. } => self.check_runs.queued_count(),
             CheckRequest::Cancel { .. } => 0,
@@ -104,13 +100,11 @@ impl SessionLoop {
         } else {
             request.reject(CheckRequestError::Unavailable);
         }
-        WakeEnd::Finished
     }
 
     pub(in crate::session::run) fn start_checks(
         &mut self,
         env: &SessionContext,
-        step: u64,
         waiting_for_state: &mut bool,
     ) {
         let open = self.allowed_work(&env.services).open_check_tools;
@@ -118,7 +112,7 @@ impl SessionLoop {
             if !open {
                 request.reject(CheckRequestError::Unavailable);
             } else if let Ok(mut session) = env.live.try_lock() {
-                self.start_check(request, &mut session, env, step);
+                self.start_check(request, &mut session, env);
             } else {
                 self.pending_checks.push_front(request);
                 *waiting_for_state = true;
@@ -128,7 +122,7 @@ impl SessionLoop {
             tracing::warn!(%error, "could not cancel pending checks");
         }
         self.check_runs.advance_queue(open);
-        if let Err(error) = self.check_runs.publish_queue() {
+        if let Err(error) = self.check_runs.refresh_queue() {
             tracing::warn!(%error, "could not publish the check queue");
         }
     }
@@ -138,34 +132,33 @@ impl SessionLoop {
         request: CheckRequest,
         session: &mut Session,
         env: &SessionContext,
-        step: u64,
     ) {
-        let (events, turn) = match session.drain_events_and_read_turn() {
+        let events = match session.drain_session_events() {
             Ok(current) => current,
             Err(error) => return request.reject(CheckRequestError::Worker(error)),
         };
         for event in events {
-            if retain_publication(event, &env.services, &env.session_id, step).is_err() {
-                self.fail_session(&env.services);
+            if env.services.editor.send(event).is_err() {
+                self.fail_session(&env.services, SESSION_FAILED);
                 return request.reject(CheckRequestError::Unavailable);
             }
         }
         // A check can arrive on its own channel before the session sees the turn start.
-        if turn.steering_scope() != Some(request.scope()) {
-            let Some(turn) = self.foreground.as_ref().filter(|turn| turn.transaction.running().is_some()) else {
+        let scope = session.current_exchange().and_then(|exchange| session.steering_scope(exchange.as_deref()));
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(error) => return request.reject(CheckRequestError::Worker(error)),
+        };
+        if scope.as_ref() != Some(request.scope()) {
+            let Some(input) = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref())
+                .filter(|input| input.running().is_some()) else {
                 return request.reject(CheckRequestError::StaleScope);
             };
-            match turn.transaction.invocation_scope() {
+            match input.invocation_scope() {
                 Ok(Some(scope)) if &scope == request.scope() => {}
                 Ok(_) => return request.reject(CheckRequestError::StaleScope),
                 Err(error) => return request.reject(CheckRequestError::Worker(error.into())),
             }
-        }
-        if self.check_scope.as_ref() != Some(request.scope())
-            && let Some(prior) = self.check_scope.replace(request.scope().clone())
-            && let Err(error) = self.check_runs.retire_scope(&prior)
-        {
-            tracing::warn!(%error, "could not retire the previous turn's checks");
         }
         self.check_runs.accept(request);
     }
@@ -176,38 +169,29 @@ impl SessionLoop {
         env: &SessionContext,
         step: u64,
         wake: Option<crate::session::checks::tool_runs::CheckRunResult>,
-    ) -> WakeEnd {
+    ) {
         let SessionContext {
             session_id,
             services,
             ..
         } = env;
-        let Self {
-            check_runs,
-            check_scope,
-            ..
-        } = self;
         let Some(result) = wake else {
-            return WakeEnd::Finished;
+            return;
         };
         let run_id = &result.run_id;
         if let Err(error) = &result.outcome {
             tracing::warn!(session_id, step, run_id, ?error, "check result failed");
         }
-        if !check_runs.settle(&result) {
+        if !self.check_runs.settle(&result) {
             tracing::error!(
                 session_id,
                 step,
                 run_id,
                 "check collection remains unconfirmed"
             );
-            return WakeEnd::Finished;
+            return;
         }
-        if check_scope.as_ref() != Some(&result.scope) {
-            let _ = check_runs.retire_scope(&result.scope);
-        }
-        services.observer.input.changed.notify_one();
-        WakeEnd::Finished
+        services.view.input.changed.notify_one();
     }
 }
 
@@ -221,9 +205,9 @@ impl SessionServices {
     ) -> Result<Option<crate::session::input::InputMessage>> {
         use crate::session::input::{InputDraft, InputIntent, InputKind, InputMessage};
 
-        for (message, run_id) in self.observer.input.pending.check_results(exchange_id) {
+        for (message, run_id) in self.view.input.pending.check_results(exchange_id) {
             if in_flight(&message.id)
-                || !self.submissions.can_send_pending(self.observer.session_id(), &message.id, active)?
+                || !self.submissions.can_send_pending(self.view.session_id(), &message.id, active)?
             {
                 continue;
             }

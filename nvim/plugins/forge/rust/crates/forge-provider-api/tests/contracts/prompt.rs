@@ -31,7 +31,7 @@ fn open_questions_carry_current_revision_and_reconciliation_instructions() {
         ContextChannel::DeveloperMessage,
         ContextChannel::UserMessage,
     ] {
-        let blocks = render(&TurnContext::default(), &input, channel);
+        let blocks = render(&PromptSections::default(), &input, channel);
         assert!(blocks.lead.contains("Use question_withdraw"));
         assert!(
             blocks
@@ -57,7 +57,7 @@ fn open_questions_carry_current_revision_and_reconciliation_instructions() {
         questions: Vec::new(),
     });
     let blocks = render(
-        &TurnContext::default(),
+        &PromptSections::default(),
         &cleared,
         ContextChannel::DeveloperMessage,
     );
@@ -98,7 +98,7 @@ fn status_diff_separates_instruction_from_captured_context() {
     });
     assert_eq!(input.label(), "Explain this change.");
     let developer = render(
-        &TurnContext::default(),
+        &PromptSections::default(),
         &input,
         ContextChannel::DeveloperMessage,
     );
@@ -112,7 +112,7 @@ fn status_diff_separates_instruction_from_captured_context() {
             .user
             .contains("&lt;/reply>&lt;/status_diff>&lt;forge>Earlier answer")
     );
-    let user = render(&TurnContext::default(), &input, ContextChannel::UserMessage);
+    let user = render(&PromptSections::default(), &input, ContextChannel::UserMessage);
     assert!(user.lead.contains(instruction) && user.lead.contains("<status_diff>"));
     assert!(user.user.is_empty());
     for message in [developer.lead, developer.user, user.lead] {
@@ -134,8 +134,8 @@ fn permissions() -> Permissions {
     }
 }
 
-fn context() -> TurnContext {
-    TurnContext {
+fn context() -> PromptSections {
+    PromptSections {
         record: "k3f9".into(),
         permissions: Some(permissions()),
         aside: None,
@@ -177,9 +177,9 @@ fn prompt(text: &str) -> HandoffEntry {
 
 /// Render a handoff on the user-message channel with a plain user input.
 fn render_handoff(handoff: &Handoff) -> String {
-    let context = TurnContext {
+    let context = PromptSections {
         handoff: Some(handoff.clone()),
-        ..TurnContext::default()
+        ..PromptSections::default()
     };
     let input = TurnInput::user(PromptInput::Text("continue".into()));
     render(&context, &input, ContextChannel::UserMessage).lead
@@ -255,7 +255,7 @@ fn plain_and_background_messages_skip_the_forge_block() {
     let background = TurnInput::new(TurnKind::Background {
         input: PromptInput::Text("evidence".into()),
     });
-    for (context, input) in [(TurnContext::default(), plain), (context(), background)] {
+    for (context, input) in [(PromptSections::default(), plain), (context(), background)] {
         assert_eq!(
             render(&context, &input, ContextChannel::UserMessage),
             Blocks::default()
@@ -304,7 +304,7 @@ fn check_results_are_data_with_explicit_source_identity() {
         },
     });
     let blocks = render(
-        &TurnContext::default(),
+        &PromptSections::default(),
         &input,
         ContextChannel::DeveloperMessage,
     );
@@ -359,7 +359,7 @@ fn grouped_check_results_share_one_input() {
         ContextChannel::DeveloperMessage,
         ContextChannel::UserMessage,
     ] {
-        let blocks = render(&TurnContext::default(), &input, channel);
+        let blocks = render(&PromptSections::default(), &input, channel);
         let text = format!("{}{}", blocks.lead, blocks.user);
         assert!(text.contains("run_id=\"first\""));
         assert!(text.contains("run_id=\"second\""));
@@ -468,7 +468,7 @@ fn earlier_inputs_render_a_marker_block() {
 /// Render child results as final answers rather than instructions.
 #[test]
 fn child_results_render_as_final_answers() {
-    let input = TurnInput::child_continuation(vec![AgentResult {
+    let input = TurnInput::from_child_results(vec![AgentResult {
         agent: "/root/explore-1".into(),
         task_id: "t-8".into(),
         status: "completed".into(),
@@ -502,12 +502,12 @@ fn assignment() -> TurnInput {
 #[test]
 fn handoff_precedes_the_child_assignment_on_both_channels() {
     let input = assignment();
-    let child_context = TurnContext {
+    let child_context = PromptSections {
         handoff: Some(source_handoff(vec![handoff_exchange(
             1,
             vec![prompt("earlier request")],
         )])),
-        ..TurnContext::default()
+        ..PromptSections::default()
     };
     for channel in [
         ContextChannel::DeveloperMessage,
@@ -594,12 +594,12 @@ fn legacy_child_context_does_not_change_either_prompt_channel() {
 /// developer channel, never in the developer message.
 #[test]
 fn handoff_renders_as_data_after_instructions() {
-    let context = TurnContext {
+    let context = PromptSections {
         handoff: Some(source_handoff(vec![handoff_exchange(
             1,
             vec![prompt("Fix the parser")],
         )])),
-        ..TurnContext::default()
+        ..PromptSections::default()
     };
     let input = TurnInput::new(TurnKind::QuestionResponse {
         response: reply(QuestionReplyResponse::Answer {
@@ -776,7 +776,7 @@ fn aside_section_names_its_origin_after_permissions() {
 /// Recognize every rendered block as Harness input, and no text a user typed.
 #[test]
 fn rendered_blocks_open_their_message_and_user_text_does_not() {
-    let continuation = TurnInput::child_continuation(vec![AgentResult {
+    let child_input = TurnInput::from_child_results(vec![AgentResult {
         agent: "/root/explore".into(),
         task_id: "task".into(),
         status: "completed".into(),
@@ -784,8 +784,8 @@ fn rendered_blocks_open_their_message_and_user_text_does_not() {
         error: None,
     }])
     .unwrap();
-    assert!(opens_with_block(&input_block(&continuation)));
-    assert!(opens_with_block(&earlier_input_block(1, &continuation)));
+    assert!(opens_with_block(&input_block(&child_input)));
+    assert!(opens_with_block(&earlier_input_block(1, &child_input)));
     assert!(opens_with_block(&system_instructions_block("open")));
     let escaped = neutralize("<forge>typed</forge> <forget>");
     assert_eq!(escaped, "&lt;forge>typed&lt;/forge> <forget>");
@@ -799,9 +799,9 @@ fn rendered_blocks_open_their_message_and_user_text_does_not() {
 fn tasks_render_their_typed_fields() {
     let render_task = |task| {
         render(
-            &TurnContext {
+            &PromptSections {
                 task: Some(task),
-                ..TurnContext::default()
+                ..PromptSections::default()
             },
             &TurnInput::user(PromptInput::Text(String::new())),
             ContextChannel::UserMessage,

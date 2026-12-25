@@ -142,10 +142,6 @@ fn overview_extracts_only_authored_manual_actions() {
     let text = format!("{example}{narrative}{checks}{following}");
     assert_eq!(overview_title(&text), Some("Plan title"));
     assert_eq!(manual_checks(&text), ["Open the view.\nConfirm the title."]);
-    assert_eq!(
-        without_manual_checks(text),
-        format!("{example}{narrative}{following}")
-    );
 }
 
 /// Flow Markdown is kept exactly as written, with no diagnostics for a well-formed flow.

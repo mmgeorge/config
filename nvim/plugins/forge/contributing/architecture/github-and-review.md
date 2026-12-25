@@ -24,7 +24,7 @@ Incremental sync sends two lists in one GraphQL request, both filtered by the la
 
 Forge advances the checkpoint to the newest timestamp across both lists only after both finish. An interrupted refresh can replay earlier pages without skipping closures. A closure updates only the state and timestamp of an indexed issue. Forge ignores unknown closures and excludes closed rows from the open snapshot.
 
-Each repository has an independent `issues.sqlite` cache. The host commits issue rows, labels, assignees, project memberships, typed field values, FTS5 entries and sync progress together. Field values belong to a membership so conditions on one project cannot match a different project's status. Comments stay outside the cache. A separate completion snapshot omits descriptions and uses the database revision to detect interrupted publication. The first SQLite sync starts from GitHub rather than importing a previous cache or its cursor.
+Each repository has an independent `issues.sqlite` cache. The host commits issue rows, labels, assignees, project memberships, typed field values, FTS5 entries and sync progress together. Field values belong to a membership so conditions on one project cannot match a different project's status. Comments stay outside the cache. A separate completion snapshot omits descriptions and uses the database revision to detect an interrupted snapshot write. The first SQLite sync starts from GitHub rather than importing a previous cache or its cursor.
 
 ## GitHub pickers
 

@@ -25,7 +25,7 @@ pub(super) async fn inspect(
         biased;
         interruption = context.interrupted() => Err(interruption.failure(
             OPERATION,
-            ProviderPhase::Observation,
+            ProviderPhase::ReadingResult,
             FailureDisposition::Unchanged,
         )),
         result = async {

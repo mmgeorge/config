@@ -2,26 +2,21 @@ use crate::error::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    session::provider::ServiceTier,
-    session::tasks::Task,
-    session::{
-        AccessPolicy, ApprovalMode, CheckShell, SessionInfo, InputTimeout,
-        PlanExecutor, SessionPurpose,
-    },
-    settings::{PortableSettings, SettingsApplication},
-};
+use crate::session_info::{SessionInfo, PlanExecutor, SessionPurpose};
+use crate::settings::{PortableSettings, SettingsApplication};
+use crate::task::Task;
+use forge_checks::CheckShell;
+use forge_protocol::timeout::InputTimeout;
+use forge_provider_api::{ServiceTier, access::AccessPolicy, approval::ApprovalMode};
 
-pub(in crate::history) use forge_history::session::observation;
+pub(in crate::history) use forge_history::session::resume;
 pub(super) mod record;
 mod repository;
 pub(in crate::history) use forge_history::session::SessionParent;
 use forge_history::session::row;
 pub(in crate::history) use repository::{list_saved_sessions, load};
-pub(crate) use repository::SessionMetadata;
-pub(super) use row::{
-    SessionObservations, create, latest_session, mark_deleted, rename, set_settings,
-};
+pub(crate) use repository::{ForkCheckpoints, SessionMetadata};
+pub(super) use row::{create, latest_session, mark_deleted, rename, set_settings};
 pub(crate) use row::{set_settings_application, set_settings_overrides};
 
 pub(super) type SessionRow = row::SessionRow<Task, SessionSettings>;
@@ -162,10 +157,11 @@ pub(super) fn to_row(session: &SessionInfo) -> SessionRow {
     }
 }
 
-/// Assemble the current Harness session view from metadata and caller-owned observations.
+/// Assemble the current Harness session view from stored metadata and its live lease.
 pub(super) fn from_row(
     row: SessionRow,
-    observations: SessionObservations,
+    lease_owner: Option<String>,
+    provider_checkpoint_id: Option<String>,
     inherited: record::InheritedContext,
 ) -> SessionInfo {
     let purpose = match row.parent {
@@ -192,10 +188,6 @@ pub(super) fn from_row(
         native_fork,
         native_compact,
     } = row.settings.applied;
-    let SessionObservations {
-        lease_owner,
-        provider_checkpoint_id,
-    } = observations;
     SessionInfo {
         aside,
         purpose,

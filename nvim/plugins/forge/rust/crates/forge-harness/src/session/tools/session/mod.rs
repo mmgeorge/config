@@ -1,5 +1,5 @@
-use super::error::ToolContext;
-use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use super::error::ToolErrorContext;
+use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
 
 mod inspection;
 mod logs;
@@ -10,9 +10,9 @@ pub(crate) use inspection::{HarnessInspectionScope, InspectionLease};
 
 /// Execute an admitted session operation in its authenticated scope.
 pub(super) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let scope = runtime
         .context
         .harness

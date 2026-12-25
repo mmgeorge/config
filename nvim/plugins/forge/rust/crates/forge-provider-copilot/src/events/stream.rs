@@ -17,7 +17,7 @@ pub(crate) enum StartupState {
 /// Establish whether the native session started or rejected initialization.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum StartupOutcome {
-    /// Native initialization succeeded and observation must remain available.
+    /// Native initialization succeeded and keep the event stream open.
     Started,
     /// Native initialization failed and the SDK closes its subscription.
     Failed,
@@ -25,15 +25,15 @@ pub(crate) enum StartupOutcome {
 
 /// Retain first receipt times independently of delayed decoding and send acknowledgements.
 #[derive(Clone, Default)]
-pub(crate) struct ObservationTimes {
+pub(crate) struct EventReceiptTimes {
     times: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, Instant)>>>,
 }
-impl ObservationTimes {
+impl EventReceiptTimes {
     /// Freeze the first SDK receipt time for this native event identity.
     fn record(&self, event: &SessionEvent) {
         self.times
             .lock()
-            .expect("native observation clock is not poisoned")
+            .expect("event receipt times lock is not poisoned")
             .entry(event.id.clone())
             .or_insert_with(|| (now_ms(), Instant::now()));
     }
@@ -47,7 +47,7 @@ impl ObservationTimes {
         self.record(event);
         self.times
             .lock()
-            .expect("native observation clock is not poisoned")[&event.id]
+            .expect("event receipt times lock is not poisoned")[&event.id]
     }
 }
 
@@ -74,7 +74,7 @@ pub struct SessionEventStream {
     task: Option<tokio::task::JoinHandle<Result<()>>>,
     session_id: String,
     startup: Option<tokio::sync::watch::Sender<StartupState>>,
-    observation_times: ObservationTimes,
+    receipt_times: EventReceiptTimes,
 }
 
 impl SessionEventStream {
@@ -105,8 +105,8 @@ impl SessionEventStream {
         let (startup, mut startup_state) = tokio::sync::watch::channel(initial);
         let stream_session_id = session_id.clone();
         let native_thread_id = session_id.clone();
-        let observation_times = ObservationTimes::default();
-        let observations = observation_times.clone();
+        let receipt_times = EventReceiptTimes::default();
+        let received = receipt_times.clone();
         let task = tokio::spawn(async move {
             let result: std::result::Result<(), ExecutionError> = async {
                 loop {
@@ -151,7 +151,7 @@ impl SessionEventStream {
                         session_id = %harness_session_id,
                         thread_id = %native_thread_id,
                     );
-                    observations.record(&event);
+                    received.record(&event);
                     if accepts(&event) && sender.send(event).is_err() {
                         return Ok(());
                     }
@@ -165,7 +165,7 @@ impl SessionEventStream {
             task: Some(task),
             session_id: stream_session_id,
             startup: (initial == StartupState::Pending).then_some(startup),
-            observation_times,
+            receipt_times,
         }
     }
 
@@ -179,13 +179,13 @@ impl SessionEventStream {
             task: Some(task),
             session_id: "fixture".into(),
             startup: None,
-            observation_times: ObservationTimes::default(),
+            receipt_times: EventReceiptTimes::default(),
         }
     }
 
-    /// Share immutable native receipt times with retained foreground and background decoders.
-    pub(crate) fn observation_times(&self) -> ObservationTimes {
-        self.observation_times.clone()
+    /// Share immutable native receipt times with turn and background decoders.
+    pub(crate) fn receipt_times(&self) -> EventReceiptTimes {
+        self.receipt_times.clone()
     }
 
     /// Resolve whether closure during session initialization was expected.
@@ -204,7 +204,7 @@ impl SessionEventStream {
         let result = task.await;
         self.task.take();
         match result {
-            // The producer has already published typed observation loss to the generation.
+            // The producer has already published an event-stream error to the generation.
             // Joining that failed producer proves collection; it is not a second cleanup error.
             Ok(Err(error))
                 if matches!(
@@ -223,7 +223,7 @@ impl SessionEventStream {
     /// Receive retained notifications in SDK order without doing work on the intake task.
     pub async fn recv(&mut self) -> Result<SessionEvent> {
         if let Some(event) = self.receiver.recv().await {
-            self.observation_times.record(&event);
+            self.receipt_times.record(&event);
             return Ok(event);
         }
         let result = self

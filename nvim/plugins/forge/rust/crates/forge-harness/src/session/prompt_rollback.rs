@@ -3,13 +3,13 @@ use super::{PlanExecutionRecord, PlanRecord, Session};
 use crate::error::Result;
 
 /// Retain only writes from the prompt and the model selection they ran under.
-pub(crate) struct PromptControlSnapshot {
+pub(crate) struct PromptRollback {
     model: String,
     effort: String,
     context_window: Option<String>,
     service_tier: crate::session::provider::ServiceTier,
     resolved_model: Option<String>,
-    active_task: Option<crate::session::tasks::Task>,
+    active_task: Option<crate::task::Task>,
     pub(super) plan: Vec<PromptArtifactChange<PlanRecord>>,
     pub(super) execution: Vec<PromptArtifactChange<PlanExecutionRecord>>,
 }
@@ -51,9 +51,9 @@ impl<Record: PartialEq> PromptArtifactChange<Record> {
 
 
 impl Session {
-    /// Capture rollback authority before executing the prompt workflow.
-    pub(super) fn prompt_control_snapshot(&self) -> Result<PromptControlSnapshot> {
-        Ok(PromptControlSnapshot {
+    /// Capture the writes that a cancelled prompt can undo.
+    pub(super) fn capture_prompt_rollback(&self) -> Result<PromptRollback> {
+        Ok(PromptRollback {
             model: self.info.model.clone(),
             effort: self.info.effort.clone(),
             context_window: self.info.context_window.clone(),
@@ -66,17 +66,17 @@ impl Session {
     }
 
     /// Undo provisional writes while task changes are excluded.
-    pub(super) fn restore_prompt(&mut self, snapshot: PromptControlSnapshot) -> Result<()> {
+    pub(super) fn restore_prompt(&mut self, snapshot: PromptRollback) -> Result<()> {
         let tasks = self.tasks.clone();
         tasks
-            .with_task_snapshot(|current| self.restore_retracted_host_snapshot(snapshot, current))
+            .with_task_snapshot(|current| self.restore_prompt_writes(snapshot, current))
     }
 
-    /// Restore dependent artifacts while the shared task mutation gate excludes new authority.
-    fn restore_retracted_host_snapshot(
+    /// Restore affected records while the task lock excludes new writes.
+    fn restore_prompt_writes(
         &mut self,
-        snapshot: PromptControlSnapshot,
-        current: Option<crate::session::tasks::Task>,
+        snapshot: PromptRollback,
+        current: Option<crate::task::Task>,
     ) -> Result<()> {
         let same_task = match (&current, &snapshot.active_task) {
             (Some(current), Some(original)) => {
@@ -104,7 +104,7 @@ impl Session {
                     if let Some(before) = change.before {
                         self.store.save_plan(&before)?;
                     } else {
-                        self.observer.plan_file.delete_plan(&self.info.id, &change.id)?;
+                        self.view.plan_file.delete_plan(&self.info.id, &change.id)?;
                         self.store.delete_plan(&change.id)?;
                     }
                 }

@@ -11,7 +11,7 @@ use crate::session::approvals::{
     document::PermissionDecision,
     matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget},
 };
-use crate::session::tools::ControlToolResult;
+use crate::session::tools::ToolOutput;
 use crate::session::{
     Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
     InputIntent,
@@ -125,14 +125,15 @@ struct InspectionStatus<'a> {
     approval_mode: crate::session::ApprovalMode,
     access: &'a crate::session::AccessPolicy,
     task: Option<TaskSummary<'a>>,
-    observation: &'static str,
+    #[serde(rename = "observation")]
+    source: &'static str,
 }
 
 #[derive(Serialize)]
 struct TaskSummary<'a> {
-    revision: &'a crate::session::tasks::TaskRevision,
-    kind: crate::session::tasks::TaskKind,
-    status: crate::session::tasks::TaskStatus,
+    revision: &'a crate::task::TaskRevision,
+    kind: crate::task::TaskKind,
+    status: crate::task::TaskStatus,
     title: &'a str,
 }
 
@@ -325,8 +326,8 @@ impl HarnessInspectionScope {
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         name: &str,
-        invocation: &crate::session::tools::ControlToolInvocation,
-    ) -> Result<ControlToolResult> {
+        invocation: &crate::session::tools::ToolInvocation,
+    ) -> Result<ToolOutput> {
         self.check(name)?;
         let input = invocation.request.decode()?;
         let scope = self.clone();
@@ -336,7 +337,7 @@ impl HarnessInspectionScope {
         Ok(response)
     }
 
-    fn read(&self, name: &str, mut input: Inspection) -> Result<ControlToolResult> {
+    fn read(&self, name: &str, mut input: Inspection) -> Result<ToolOutput> {
         self.check(name)?;
         ensure!(
             name == "harness_session_log" || input.limit.is_none(),
@@ -654,7 +655,7 @@ impl HarnessInspectionScope {
         id: &str,
         page: &mut InspectionPage,
         offset: u64,
-    ) -> Result<ControlToolResult> {
+    ) -> Result<ToolOutput> {
         let response = page.read(id, offset, || self.check_active())?;
         self.check_active()?;
         Ok(response)
@@ -686,7 +687,7 @@ impl HarnessInspectionScope {
                 status: task.status(),
                 title: task.title(),
             }),
-            observation: if session.id == self.session.id {
+            source: if session.id == self.session.id {
                 "authenticated_turn_start"
             } else {
                 "last_persisted"
@@ -804,7 +805,7 @@ fn exchange_messages<'source>(
         ExchangeOpening::TaskStarted { start } => ExchangeMessage::Harness {
             text: Cow::Owned(start.heading()),
         },
-        ExchangeOpening::TaskContinuation { reason } => ExchangeMessage::Harness {
+        ExchangeOpening::TaskFollowUp { reason } => ExchangeMessage::Harness {
             text: Cow::Borrowed(reason.as_str()),
         },
         _ => ExchangeMessage::User {

@@ -19,7 +19,7 @@ type Endpoint = (Option<String>, Option<String>);
 
 type FileVersion = (u32, Arc<String>);
 
-/// Relationship between the reported changes and a complete workspace capture.
+/// Relationship between the edits and the full checkpoint comparison.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditComparison {
@@ -35,9 +35,9 @@ enum Applied {
     Deleted,
 }
 
-/// Immutable facts consumed by the live and saved result headings.
+/// Net patch, line counts and checkpoint comparison for one exchange.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReportedEdits {
+pub struct Edits {
     pub stats: PatchStats,
     pub patch: Arc<String>,
     pub comparison: EditComparison,
@@ -61,7 +61,7 @@ pub struct EditLedger {
     files: BTreeMap<String, EditFile>,
     unresolved: BTreeSet<String>,
     last_write: BTreeMap<String, usize>,
-    view: Arc<ReportedEdits>,
+    view: Arc<Edits>,
 }
 
 impl Default for EditLedger {
@@ -71,7 +71,7 @@ impl Default for EditLedger {
             files: BTreeMap::new(),
             unresolved: BTreeSet::new(),
             last_write: BTreeMap::new(),
-            view: Arc::new(ReportedEdits {
+            view: Arc::new(Edits {
                 stats: EMPTY_STATS,
                 patch: Arc::default(),
                 comparison: EditComparison::Pending,
@@ -150,7 +150,7 @@ impl EditLedger {
     }
 
     /// Share the current result across views until another operation commits.
-    pub fn view(&self) -> Arc<ReportedEdits> {
+    pub fn view(&self) -> Arc<Edits> {
         self.view.clone()
     }
 
@@ -161,7 +161,7 @@ impl EditLedger {
         before: &CheckpointRecord,
         after: &CheckpointRecord,
         exchange_id: &str,
-    ) -> Arc<ReportedEdits> {
+    ) -> Arc<Edits> {
         let mut result = (*self.view).clone();
         let endpoints = self.files.iter().filter(|(_, file)| !file.patch.is_empty())
             .map(|(path, file)| (path.clone(), file.endpoints()))

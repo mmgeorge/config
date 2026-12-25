@@ -184,26 +184,6 @@ struct FixtureInvocation {
     started: Arc<AtomicBool>,
 }
 
-struct FixtureStartObserver(Arc<AtomicBool>);
-impl forge_provider_api::events::EventObserver for FixtureStartObserver {
-    /// Retain positive native start so pre-start cancellation never invalidates a reusable fixture.
-    fn before_send(
-        &self,
-        event: &forge_provider_api::ProviderEvent,
-    ) -> Result<(), forge_provider_api::events::EventSendError> {
-        if matches!(
-            event,
-            forge_provider_api::ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Started(_),
-                ..
-            }
-        ) {
-            self.0.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-}
-
 struct FixtureDriver {
     request: PromptRequest,
     session: Arc<FixtureSession>,
@@ -256,6 +236,10 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
             request.receipt.clone().record_accepted(None).await?;
             if let Some(accepted) = self.accepted.lock().expect("fixture acceptance lock is not poisoned").take() { let _ = accepted.send(Ok(InputAcceptance { submission_id: request.submission_id.clone() })); }
             let writer = self.session.sink.activity_writer().invocation_writer(&request.scope)?;
+            let started = self.invocation.started.clone();
+            let start = start.on_start_recorded(move || {
+                started.store(true, Ordering::Release);
+            });
             (self.handler)(request, writer, start, cancelled).await
         }.await;
         if let Some(accepted) = self
@@ -511,7 +495,7 @@ impl EventFixtureProvider {
         self.clone()
     }
 
-    /// Gate automatic foreground collection after the native handler has returned.
+    /// Gate automatic turn cleanup after the native handler has returned.
     pub fn with_cleanup<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
     where
         F: Fn(BindingId) -> Fut + Send + Sync + 'static,
@@ -556,7 +540,7 @@ impl EventFixtureProvider {
         self.clone()
     }
 
-    /// Gate full binding release after foreground settlement independently of invocation cleanup.
+    /// Gate full binding release after the turn result and invocation cleanup.
     pub fn with_session_close<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
     where
         F: Fn(BindingId) -> Fut + Send + Sync + 'static,
@@ -925,9 +909,6 @@ impl EventFixtureProvider {
         }
         match invocation.wait().await {
             Ok(_) | Err(ProviderError::InputNotConsumed(None)) => {}
-            Err(ProviderError::Cancelled)
-                if !invocation.started.load(Ordering::Acquire)
-                    && invocation.collected.load(Ordering::Acquire) => {}
             Err(_) if invocation.collected.load(Ordering::Acquire) => {}
             Err(error) => return Err(error),
         }
@@ -1047,10 +1028,7 @@ impl EventFixtureProvider {
         });
         let runner = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
             driver,
-            session
-                .sink
-                .clone()
-                .with_observer(Arc::new(FixtureStartObserver(invocation.started.clone()))),
+            session.sink.clone(),
             TurnAddress {
                 scope: request.scope.clone(),
                 thread_id: request.thread_id.clone(),
@@ -1197,7 +1175,7 @@ impl EventFixtureProvider {
                 result = hook(request) => result,
                 reason = context.interrupted() => Err(reason.failure(
                     ProviderOperation::TurnSteer,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Uncertain,
                 )),
             }
@@ -1656,7 +1634,7 @@ impl Provider for EventFixtureProvider {
                     Interruption::new(
                         reason.failure(
                             ProviderOperation::TurnStart,
-                            ProviderPhase::Observation,
+                            ProviderPhase::ReadingResult,
                             FailureDisposition::Uncertain,
                         ),
                         async move {
@@ -1714,7 +1692,7 @@ impl Provider for EventFixtureProvider {
                 async move { owner.steer_inner(work_context, &binding, request).await },
                 without_cleanup(
                     ProviderOperation::TurnSteer,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Uncertain,
                 ),
             )
@@ -1743,7 +1721,7 @@ impl Provider for EventFixtureProvider {
                 async move { owner.retract_inner(work_context, &binding, request).await },
                 without_cleanup(
                     ProviderOperation::InputRetract,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Uncertain,
                 ),
             )
@@ -1792,7 +1770,7 @@ impl Provider for EventFixtureProvider {
                 async move { owner.models_inner(work_context, query).await },
                 without_cleanup(
                     ProviderOperation::ModelList,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )
@@ -1848,7 +1826,7 @@ impl Provider for EventFixtureProvider {
                 async move { owner.mcp_inner(work_context, query).await },
                 without_cleanup(
                     ProviderOperation::McpList,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )
@@ -1909,7 +1887,7 @@ pub async fn call_tool(
     request: &PromptRequest,
     name: &str,
     arguments: impl serde::Serialize,
-) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
     if !request.tools.iter().any(|tool| tool.name == name) {
         return Err(fixture_error(
             ProviderOperation::TurnStart,
@@ -1920,8 +1898,8 @@ pub async fn call_tool(
         .provider_tools
         .call_reply(
             &request.scope,
-            forge_provider_api::control::ToolCall::new(
-                forge_provider_api::control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
+            forge_provider_api::host_tools::ToolCall::new(
+                forge_provider_api::host_tools::ToolCallId::new(uuid::Uuid::new_v4().to_string())
                     .expect("fixture call identity is nonempty"),
                 name,
                 arguments,

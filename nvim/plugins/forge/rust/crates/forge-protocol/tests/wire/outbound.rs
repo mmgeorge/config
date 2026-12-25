@@ -2,7 +2,7 @@ use forge_protocol::MAX_FRAME_BYTES;
 use forge_protocol::message::{Message, Response, SessionEvent};
 use forge_protocol::outbound::{FrameTrace, InlineSend, RequestTrace, SendTiming, channel, encode};
 use serde::{Deserialize, Serialize};
-use std::{io, num::NonZeroU64, sync::Arc, time::Instant};
+use std::{io, sync::Arc, time::Instant};
 
 #[tokio::test]
 async fn responses_keep_request_trace_across_reordered_output() {
@@ -49,42 +49,47 @@ async fn responses_keep_request_trace_across_reordered_output() {
     }
 }
 
-/// Verify that publishing a stamped event leaves a later plain event unchanged.
 #[test]
-fn borrowed_publication_replaces_the_stamp_without_mutating_the_event() {
+fn event_cursor_replaces_a_previous_stamp_and_preserves_the_payload() {
     let (sender, mut receiver) = channel();
-    let sequence = NonZeroU64::new(42).unwrap();
     #[derive(Serialize, Deserialize)]
     struct Payload {
         body: String,
-        #[serde(rename = "_publication", skip_serializing_if = "Option::is_none")]
-        stamp: Option<Stamp>,
+        #[serde(rename = "_live_publication", skip_serializing_if = "Option::is_none")]
+        cursor: Option<Cursor>,
     }
-    #[derive(Serialize, Deserialize)]
-    struct Stamp {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Cursor {
+        epoch: String,
         sequence: u64,
     }
 
-    for prior in [None, Some(17)] {
+    let previous_cursor = Cursor {
+        epoch: "spring".into(),
+        sequence: 17,
+    };
+    for prior in [None, Some(previous_cursor)] {
         let payload = Payload {
             body: "reference".into(),
-            stamp: prior.map(|sequence| Stamp { sequence }),
+            cursor: prior,
         };
-        let event = SessionEvent::new(
+        let mut event = SessionEvent::new(
             "session".into(),
             forge_protocol::contract::SessionEventName::ExchangeUpdated,
             payload,
         )
         .unwrap();
-        sender.try_send_publication(&event, sequence).unwrap();
+        let cursor = Cursor {
+            epoch: "summer".into(),
+            sequence: 42,
+        };
+        event.stamp_event_cursor(&cursor).unwrap();
         sender.try_send_event(&event).unwrap();
-        for expected in [Some(sequence.get()), prior] {
-            let frame = receiver.try_recv().unwrap();
-            let event: SessionEvent = frame.decode().unwrap();
-            let payload: Payload = event.decode_payload().unwrap();
-            assert_eq!(payload.stamp.map(|stamp| stamp.sequence), expected);
-            assert_eq!(payload.body, "reference");
-        }
+        let frame = receiver.try_recv().unwrap();
+        let event: SessionEvent = frame.decode().unwrap();
+        let payload: Payload = event.decode_payload().unwrap();
+        assert_eq!(payload.cursor, Some(cursor));
+        assert_eq!(payload.body, "reference");
     }
 }
 

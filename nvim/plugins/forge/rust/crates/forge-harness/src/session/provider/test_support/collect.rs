@@ -1,4 +1,4 @@
-//! Result-oriented test observers over the production session submission contract.
+//! Helpers for collecting session replies in tests.
 use std::sync::Arc;
 
 /// Keep the temporary history root alive for the adapter's entire lifetime.

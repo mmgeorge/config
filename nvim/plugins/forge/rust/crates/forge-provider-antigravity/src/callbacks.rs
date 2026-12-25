@@ -42,8 +42,8 @@ pub(super) struct AcpCallbacks {
     collected: AtomicBool,
     provider_admission: Option<Arc<AtomicBool>>,
     first_failure: Mutex<Option<ProviderError>>,
-    active: RwLock<Option<ActiveTurn>>,
-    retained: RwLock<Option<ActiveTurn>>,
+    active: RwLock<Option<PromptCallbacks>>,
+    retained: RwLock<Option<PromptCallbacks>>,
     callback_work: Arc<RwLock<()>>,
     catalog: RwLock<crate::events::Catalog>,
     mcp_server_names: OnceLock<Vec<String>>,
@@ -68,7 +68,7 @@ pub(super) struct AcpCallbacks {
     /// Notice text already surfaced on this binding; agents repeat startup notices every turn.
     reported_notices: Mutex<HashSet<String>>,
     /// Whether the agent has reported root-turn activity since the current prompt was published.
-    prompt_state: tokio::sync::watch::Sender<PromptState>,
+    pub(super) prompt_activity: PromptActivity,
     /// Accepted steers whose user message has yet to be placed in the transcript.
     steer_consumption: std::sync::Mutex<SteerConsumption>,
 }
@@ -95,25 +95,62 @@ struct PendingSteer {
     awaits_reply_end: bool,
 }
 
-/// Order a root prompt's publication against the agent's first activity for its turn.
+/// Match native activity to the prompt after the writer accepts it.
+pub(super) struct PromptActivity(tokio::sync::watch::Sender<PromptState>);
+
+impl PromptActivity {
+    fn new() -> Self {
+        Self(tokio::sync::watch::Sender::new(PromptState::NotSent))
+    }
+
+    fn reset(&self) {
+        self.0.send_replace(PromptState::NotSent);
+    }
+
+    /// Mark the point after which root activity confirms delivery.
+    pub(super) fn sent(&self) {
+        self.advance(PromptState::NotSent, PromptState::Sent);
+    }
+
+    fn record(&self) {
+        self.advance(PromptState::Sent, PromptState::ActivityReceived);
+    }
+
+    /// Wait until the provider processes the sent prompt.
+    pub(super) async fn wait(&self) {
+        let _ = self.0.subscribe().wait_for(|state| *state == PromptState::ActivityReceived).await;
+    }
+
+    fn advance(&self, expected: PromptState, next: PromptState) {
+        self.0.send_if_modified(|state| {
+            if *state != expected {
+                return false;
+            }
+            *state = next;
+            true
+        });
+    }
+}
+
+/// Check whether a root prompt was sent before the agent's first activity for its turn.
 ///
 /// ACP v1 answers `session/prompt` only when the turn ends, so the reply cannot show that a
 /// running prompt was delivered. Forge publishes a root prompt only to an idle session, so
-/// root-turn activity that follows the publication shows that the agent took that prompt.
-/// Activity before the publication proves nothing and is not counted.
+/// root-turn activity that follows the send shows that the agent took that prompt.
+/// Activity before the send proves nothing and is not counted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PromptState {
     /// No prompt of the current invocation has reached the native writer.
-    Unpublished,
+    NotSent,
     /// The native writer took the prompt and the agent has reported nothing since.
-    Published,
+    Sent,
     /// The agent reported root-turn activity after the prompt was published.
     ActivityReceived,
 }
 
-/// Capture immutable callback routing for the admitted provider turn.
+/// Route callbacks and retain native start evidence for the prompt.
 #[derive(Clone)]
-struct ActiveTurn {
+struct PromptCallbacks {
     generation: Arc<()>,
     revocation: tokio_util::sync::CancellationToken,
     sink: ProviderEventSink,
@@ -136,7 +173,7 @@ struct ChildSessions {
     logs: HashMap<String, std::path::PathBuf>,
 }
 
-/// Retain the immutable normalized item kind selected at first observation.
+/// Retain the immutable normalized item kind selected by the first native update.
 struct AcpToolItem {
     item_id: ItemId,
     kind: ToolKind,
@@ -229,7 +266,7 @@ impl AcpCallbacks {
             message: Mutex::new(HashMap::new()),
             unsupported_updates: Mutex::new(HashSet::new()),
             reported_notices: Mutex::new(HashSet::new()),
-            prompt_state: tokio::sync::watch::Sender::new(PromptState::Unpublished),
+            prompt_activity: PromptActivity::new(),
             steer_consumption: std::sync::Mutex::default(),
         }
     }
@@ -254,9 +291,8 @@ impl AcpCallbacks {
         });
         let mut active = self.active.write().await;
         self.ensure_admission(ProviderOperation::TurnStart)?;
-        self.prompt_state
-            .send_replace(PromptState::Unpublished);
-        *active = Some(ActiveTurn {
+        self.prompt_activity.reset();
+        *active = Some(PromptCallbacks {
             generation: Arc::new(()),
             revocation: tokio_util::sync::CancellationToken::new(),
             sink,
@@ -294,11 +330,9 @@ impl AcpCallbacks {
 
     /// Record positive processing evidence for the active root turn.
     ///
-    /// The evidence starts the turn. When it follows the publication of the turn's prompt, it
-    /// also shows that the agent took that prompt, which [`PromptObservation::wait_activity`] reports.
-    ///
-    /// [`PromptObservation::wait_activity`]: crate::input::PromptObservation::wait_activity
-    pub(super) async fn observe_native_start(
+    /// The evidence starts the turn. When it follows the prompt send, it
+    /// also confirms prompt delivery.
+    pub(super) async fn record_native_start(
         &self,
         received_at_ms: i64,
     ) -> Result<(), ProviderError> {
@@ -311,13 +345,7 @@ impl AcpCallbacks {
             active.execution_started = true;
             (active.native_start.clone(), first)
         };
-        self.prompt_state.send_if_modified(|state| {
-            let was_published = *state == PromptState::Published;
-            if was_published {
-                *state = PromptState::ActivityReceived;
-            }
-            was_published
-        });
+        self.prompt_activity.record();
         if let Some(start) = start {
             start.publish_started(received_at_ms).await?;
         }
@@ -377,7 +405,7 @@ impl AcpCallbacks {
             | AdapterActivity::Warning(_) => false,
         };
         if starts_root {
-            self.observe_native_start(now_ms()).await?;
+            self.record_native_start(now_ms()).await?;
         }
         if let AdapterActivity::Item { thread_id, turn_id, .. } = &event
             && root.as_ref().is_none_or(|root| &root.thread_id != thread_id)
@@ -392,7 +420,7 @@ impl AcpCallbacks {
             }
         }
         let sink = self
-            .publication_sink()
+            .event_sink()
             .await
             .ok_or_else(|| provider_failure(ProviderErrorKind::Rejected))?;
         sink.activity_writer().send_wait(event).await?;
@@ -527,7 +555,7 @@ impl AcpCallbacks {
     }
 
     /// Get the active invocation's publisher, a settled invocation's publisher, or the binding's.
-    async fn publication_sink(&self) -> Option<ProviderEventSink> {
+    async fn event_sink(&self) -> Option<ProviderEventSink> {
         if let Some(active) = self.active.read().await.as_ref() {
             return Some(active.sink.clone());
         }
@@ -541,8 +569,8 @@ impl AcpCallbacks {
             .map(|(_, sink, _)| sink.clone())
     }
 
-    /// Recognize observation context without granting permission to start new work.
-    async fn has_observation_context(&self) -> bool {
+    /// Check for an event destination without granting permission to start new work.
+    async fn has_event_sink(&self) -> bool {
         self.active.read().await.is_some()
             || self.retained.read().await.is_some()
             || self.capabilities.read().await.is_some()
@@ -554,7 +582,7 @@ impl AcpCallbacks {
 
     async fn event_scope(&self) -> Result<EventScope> {
         Ok(self
-            .publication_sink()
+            .event_sink()
             .await
             .ok_or_else(|| {
                 ProviderError::Execution(ExecutionError::new(
@@ -576,8 +604,8 @@ impl AcpCallbacks {
             .is_some_and(|root| root.session_id == session_id)
     }
 
-    /// Admit observations only for an opted-in, negotiated interactive binding.
-    pub(super) fn enable_child_observation(&self, profile: &std::path::Path) {
+    /// Accept child events only from interactive bindings with delegated agent support.
+    pub(super) fn enable_child_events(&self, profile: &std::path::Path) {
         self.children.get_or_init(|| Mutex::new(ChildSessions {
             profile: profile.to_owned(),
             announced: HashSet::new(),
@@ -653,7 +681,7 @@ impl AcpCallbacks {
     }
 
     /// Note that the reply in progress ended, so a steer accepted during it is read next.
-    fn observe_reply_end(&self) {
+    fn mark_reply_ended(&self) {
         let mut consumption = self.steer_consumption.lock_unpoisoned();
         consumption.reply_open = false;
         for steer in &mut consumption.pending {
@@ -933,7 +961,7 @@ impl AcpCallbacks {
         Ok(())
     }
 
-    /// Close unfinished foreground operations at native end before provider collection waits.
+    /// Close unfinished turn-bound operations when the provider reports the end of a turn.
     async fn finish_tools(&self, address: &TurnAddress) -> Result<(), ProviderError> {
         let keys = self
             .tool_owner
@@ -1039,7 +1067,7 @@ impl AcpCallbacks {
                     ))
                 })?,
             };
-            self.observe_native_start(now_ms()).await?;
+            self.record_native_start(now_ms()).await?;
             if parent_scope != address.scope {
                 return Err(ProviderError::failure(
                     ProviderOperation::TurnStart,
@@ -1049,7 +1077,7 @@ impl AcpCallbacks {
             if let Some(permissions) = &permissions {
                 permissions.before_tool(&address.scope).await?;
             }
-            // Combine the sparse request with the original tool observation before consulting policy.
+            // Combine the sparse request with the original tool event before consulting policy.
             let previous_tool = self.tool.lock().await.get(&tool_key).cloned();
             let mut tool = previous_tool.clone().unwrap_or_default();
             tool.merge(supplied);
@@ -1143,7 +1171,7 @@ impl AcpCallbacks {
 impl AcpCallbacks {
     async fn admit_update(&self, session_id: &str, kind: &wire::UpdateKind) -> Result<bool> {
         use wire::UpdateKind;
-        if !self.has_observation_context().await
+        if !self.has_event_sink().await
             && !matches!(
                 kind,
                 UpdateKind::AvailableCommandsUpdate
@@ -1183,7 +1211,7 @@ impl AcpCallbacks {
             | UpdateKind::ToolCall => {
                 self.release_steers_before_output().await?;
             }
-            UpdateKind::UsageUpdate => self.observe_reply_end(),
+            UpdateKind::UsageUpdate => self.mark_reply_ended(),
             _ => {}
         }
         Ok(true)
@@ -1222,7 +1250,7 @@ impl AcpCallbacks {
         };
         let log = wire::transcript::new_child_log(&profile, id).await;
         let started = now_ms();
-        self.observe_native_start(started).await?;
+        self.record_native_start(started).await?;
         let agent = AgentPublisher::start(
             &sink,
             sink.invocation_scope()?,
@@ -1316,7 +1344,7 @@ impl AcpCallbacks {
                 )
                 .await?;
             }
-            SessionUpdate::Tool(tool) => self.observe_tool(session_id, *tool).await?,
+            SessionUpdate::Tool(tool) => self.apply_tool_update(session_id, *tool).await?,
             SessionUpdate::Compaction(metadata) => {
                 let thread_id = self.event_scope().await?.thread_id().clone();
                 let update = self.compaction.lock().await.record(&thread_id, metadata);
@@ -1381,7 +1409,7 @@ impl AcpCallbacks {
 
     /// Notify the user without invoking a permission prompt for an elicitation.
     async fn reject_elicitation(&self) -> Result<()> {
-        let Some(sink) = self.publication_sink().await else { return Ok(()) };
+        let Some(sink) = self.event_sink().await else { return Ok(()) };
         sink.activity_writer()
             .send_wait(AdapterActivity::Warning(ProviderWarning {
                 scope: WarningScope::Thread {
@@ -1462,7 +1490,7 @@ impl AcpCallbacks {
     }
 
     /// Merge one native tool patch and publish changes under the original item identity.
-    async fn observe_tool(&self, session_id: &str, update: wire::Tool) -> Result<()> {
+    async fn apply_tool_update(&self, session_id: &str, update: wire::Tool) -> Result<()> {
         let id = update.tool_call_id.as_str();
         if id.is_empty() {
             return Err(provider_failure(ProviderErrorKind::Protocol));
@@ -1546,7 +1574,7 @@ impl AcpCallbacks {
                 ));
             }
         }
-        // Only a first observation makes pending prose commentary; result updates carry no new work.
+        // Only the first event makes pending prose commentary; result updates carry no new work.
         if invocation_started {
             self.classify_messages(&turn, AcpMessageRole::Commentary)
                 .await?;
@@ -1560,7 +1588,7 @@ impl AcpCallbacks {
             } else {
                 descriptor.take()
             }
-            .expect("initial observation prepared a descriptor");
+            .expect("first tool update prepared a descriptor");
             let start = match kind {
                 ToolKind::Command => ItemStart::CommandExecution(initial),
                 ToolKind::FileChange => ItemStart::FileChange(initial),
@@ -1826,7 +1854,7 @@ impl AcpHandler for AcpCallbacks {
         if method != "session/update" {
             return Ok(());
         }
-        let observation: Result<()> = async {
+        let result: Result<()> = async {
             let wire::Notification { session_id, kind } =
                 wire::Notification::deserialize(parameter).map_err(|source| {
                     ProviderError::Execution(
@@ -1871,15 +1899,15 @@ impl AcpHandler for AcpCallbacks {
             Ok(())
         }
         .await;
-        match observation {
+        match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                let observation = ExecutionError::InvalidRequiredEvent
+                let invalid_update = ExecutionError::InvalidRequiredEvent
                     .at_provider_stage("Antigravity session/update callback", &error);
                 let cause = error;
                 self.invalidate_binding(cause.clone()).await;
-                if let Some(sink) = self.publication_sink().await {
-                    sink.fail(events::EventSendError::Execution(observation));
+                if let Some(sink) = self.event_sink().await {
+                    sink.fail(events::EventSendError::Execution(invalid_update));
                 }
                 Err(AcpConnectionError::Callback(Box::new(cause)))
             }
@@ -1915,29 +1943,8 @@ impl AcpHandler for AcpCallbacks {
     }
 }
 
-#[async_trait]
-impl crate::input::PromptObservation for AcpCallbacks {
-    fn published(&self) {
-        self.prompt_state.send_if_modified(|state| {
-            let first = *state == PromptState::Unpublished;
-            if first {
-                *state = PromptState::Published;
-            }
-            first
-        });
-    }
-
-    async fn wait_activity(&self) {
-        let mut state = self.prompt_state.subscribe();
-        // The state owns the sender, so the wait ends only on an observation.
-        let _ = state
-            .wait_for(|state| *state == PromptState::ActivityReceived)
-            .await;
-    }
-}
-
 impl AcpCallbacks {
-    /// Install the binding publisher independently of any foreground invocation.
+    /// Set the event sink and capabilities for the binding.
     pub(super) async fn install_capabilities(
         &self,
         session_id: &str,
@@ -1966,7 +1973,7 @@ impl AcpCallbacks {
         let catalog = self.catalog.read().await;
         let effort = super::models::supports_effort(&catalog);
         drop(catalog);
-        let publication = {
+        let (sink, capabilities) = {
             let mut capabilities = self.capabilities.write().await;
             if !self.is_admitting() {
                 return;
@@ -1991,17 +1998,15 @@ impl AcpCallbacks {
             manifest.effective_revision = manifest.effective_revision.saturating_add(1);
             (sink.clone(), manifest.clone())
         };
-        let (sink, capabilities) = publication;
         if !self.is_admitting() {
             return;
         }
-        let event = capabilities;
-        let publication = tokio::select! {
+        let sent = tokio::select! {
             biased;
             _ = self.admission_revocation.cancelled() => return,
-            result = sink.capabilities_changed(event) => result,
+            result = sink.capabilities_changed(capabilities) => result,
         };
-        if let Err(error) = publication {
+        if let Err(error) = sent {
             sink.fail(error.clone());
             self.invalidate_binding(error.into()).await;
         }

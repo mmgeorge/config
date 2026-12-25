@@ -1,4 +1,4 @@
-//! Decode SDK notifications and route observations to the active turn.
+//! Decode SDK events and route them to their turn.
 
 pub(crate) mod decode;
 pub(crate) mod decoder;

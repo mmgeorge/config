@@ -8,30 +8,34 @@ impl SessionLoop {
         &mut self,
         env: &SessionContext,
         step: u64,
-        foreground_status: &TurnStatus,
+        input_status: &TurnStatus,
         wake: crate::session::shutdown::ShutdownEvent,
-    ) -> WakeEnd {
+    ) {
         let SessionContext {
             live,
             session_id,
             services,
             ..
         } = env;
-        let Self { shutdown, .. } = self;
+        let Self { shutdown, scheduled_input, .. } = self;
         let progress = shutdown
             .as_mut()
             .expect("shutdown event requires a shutdown in progress")
             .update(
                 wake,
-                foreground_status.clone(),
+                input_status.clone(),
                 &mut *live.lock().await,
                 services,
             );
+        let mut stop_events = progress.stop_events.into_iter();
+        drain_stop_events(scheduled_input.as_mut(), || stop_events.next());
         if let Some(input) = progress.input {
-            publish_input_update(&input, services, session_id, step);
+            if let Err(error) = services.editor.send_input_update(&input) {
+                tracing::warn!(session_id, step, %error, "could not send input queue change");
+            }
         }
         for event in progress.events {
-            let _ = retain_publication(event, services, session_id, step);
+            let _ = services.editor.send(event);
         }
         let needs_retry = shutdown.as_ref().is_some_and(|shutdown| shutdown.needs_retry());
         if let Some(failure) = progress.failure {
@@ -49,14 +53,14 @@ impl SessionLoop {
             let event = forge_protocol::message::SessionEvent::new(
                 session_id.clone(),
                 forge_protocol::contract::SessionEventName::ProviderEvent,
-                crate::session::notification::ProviderDiagnostic {
+                crate::session::event::ProviderDiagnostic {
                     code: Some("shutdown_failed"),
                     text: &reason,
                     data: None,
                 },
             )
             .expect("provider diagnostic is serializable");
-            let _ = retain_publication(event, services, session_id, step);
+            let _ = services.editor.send(event);
         } else if needs_retry {
             let cause = shutdown
                 .as_mut()
@@ -66,7 +70,6 @@ impl SessionLoop {
                 "{cause} Session work was collected. Retry closing the session."
             )));
         }
-        WakeEnd::Finished
     }
 
     /// Retry shutdown collection after it reported progress.
@@ -74,11 +77,10 @@ impl SessionLoop {
     pub(in crate::session::run) async fn shutdown_retry_wake(
         &mut self,
         env: &SessionContext,
-    ) -> WakeEnd {
+    ) {
         let SessionContext { services, .. } = env;
         if let Some(shutdown) = self.shutdown.as_mut() {
             shutdown.retry(services);
         }
-        WakeEnd::Finished
     }
 }

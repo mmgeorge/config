@@ -15,9 +15,9 @@ struct BoundarySteeringProvider {
     initial_started: Arc<tokio::sync::Semaphore>,
     initial_release: Arc<tokio::sync::Semaphore>,
     steering_deferred: Arc<tokio::sync::Semaphore>,
-    continuation_started: Arc<tokio::sync::Semaphore>,
-    continuation_accept: Arc<tokio::sync::Semaphore>,
-    continuation_release: Arc<tokio::sync::Semaphore>,
+    follow_up_started: Arc<tokio::sync::Semaphore>,
+    follow_up_accept: Arc<tokio::sync::Semaphore>,
+    follow_up_release: Arc<tokio::sync::Semaphore>,
     input: Arc<std::sync::Mutex<Vec<String>>>,
     fail_response: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -29,9 +29,9 @@ impl BoundarySteeringProvider {
             initial_started: Arc::new(tokio::sync::Semaphore::new(0)),
             initial_release: Arc::new(tokio::sync::Semaphore::new(0)),
             steering_deferred: Arc::new(tokio::sync::Semaphore::new(0)),
-            continuation_started: Arc::new(tokio::sync::Semaphore::new(0)),
-            continuation_accept: Arc::new(tokio::sync::Semaphore::new(0)),
-            continuation_release: Arc::new(tokio::sync::Semaphore::new(0)),
+            follow_up_started: Arc::new(tokio::sync::Semaphore::new(0)),
+            follow_up_accept: Arc::new(tokio::sync::Semaphore::new(0)),
+            follow_up_release: Arc::new(tokio::sync::Semaphore::new(0)),
             input: Default::default(),
             fail_response: Default::default(),
         }
@@ -58,8 +58,8 @@ fn admit_steering(
     });
     let update = queue.apply(InputOperation {
         id: format!("submit-{id}"),
-        control_revision: 0,
-        after_control: None,
+        pause_revision: 0,
+        after_pause: None,
         action: InputAction::Submit {
             message: Box::new(message),
         },
@@ -100,7 +100,7 @@ impl BoundarySteeringProvider {
         };
         let initial_started = self.initial_started.clone();
         let initial_release = self.initial_release.clone();
-        let continuation_release = self.continuation_release.clone();
+        let follow_up_release = self.follow_up_release.clone();
         let input = self.input.clone();
         let fail_response = self.fail_response.clone();
         let native_steer = capability.native_steer;
@@ -109,7 +109,7 @@ impl BoundarySteeringProvider {
             move |request, sink, start, mut cancellation| {
                 let initial_started = initial_started.clone();
                 let initial_release = initial_release.clone();
-                let continuation_release = continuation_release.clone();
+                let follow_up_release = follow_up_release.clone();
                 let input = input.clone();
                 let fail_response = fail_response.clone();
 
@@ -118,7 +118,7 @@ impl BoundarySteeringProvider {
 
                     let text = crate::session::provider::test_support::input_text(&request.input);
                     input.lock().unwrap().push(text.clone());
-                    let continuation = request.input.label() != "initial request";
+                    let follow_up = request.input.label() != "initial request";
                     let address = crate::session::provider::TurnAddress {
                         thread_id: request.scope.thread_id().clone(),
                         turn_id: request.scope.turn_id.clone(),
@@ -137,8 +137,8 @@ impl BoundarySteeringProvider {
                     )?)
                     .await?;
 
-                    let release = if continuation {
-                        &continuation_release
+                    let release = if follow_up {
+                        &follow_up_release
                     } else {
                         initial_started.add_permits(1);
                         &initial_release
@@ -156,7 +156,7 @@ impl BoundarySteeringProvider {
                     };
                     let cancelled = interrupted
                         || (fail_response.load(Ordering::Acquire)
-                            && (continuation || !native_steer));
+                            && (follow_up || !native_steer));
                     let outcome = if cancelled {
                         forge_exchange::turn::TurnOutcome::Interrupted
                     } else {
@@ -187,15 +187,15 @@ impl BoundarySteeringProvider {
                 }
             },
         );
-        let continuation_started = self.continuation_started.clone();
-        let continuation_accept = self.continuation_accept.clone();
+        let follow_up_started = self.follow_up_started.clone();
+        let follow_up_accept = self.follow_up_accept.clone();
         provider.with_pre_dispatch(move |request| {
-            let continuation_started = continuation_started.clone();
-            let continuation_accept = continuation_accept.clone();
+            let follow_up_started = follow_up_started.clone();
+            let follow_up_accept = follow_up_accept.clone();
             async move {
                 if request.input.label() != "initial request" {
-                    continuation_started.add_permits(1);
-                    crate::session::provider::test_support::wait_gate(&continuation_accept).await?;
+                    follow_up_started.add_permits(1);
+                    crate::session::provider::test_support::wait_gate(&follow_up_accept).await?;
                 }
                 Ok(())
             }
@@ -213,8 +213,8 @@ impl BoundarySteeringProvider {
     }
 }
 
-/// Exercise a receipt between its final relay and the session observer. The provider fixture
-/// cannot hold an already validated relay item until the successor owns the foreground.
+/// Exercise a receipt between its final relay and the session view. The provider fixture
+/// cannot hold an already validated relay item until the successor owns the request.
 #[tokio::test]
 async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()> {
     use super::super::SessionTimeline;
@@ -232,7 +232,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     let input_id = "north-roost";
     let text = "Include the north roost";
     let input = admit_steering(
-        &state.observer.input,
+        &state.view.input,
         input_id,
         ProviderInput::from_user_text(text),
     )?;
@@ -253,7 +253,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
         InputRoute::Steering,
         3,
     )?;
-    state.store.save_accepted_input(&original, &turn.scope, &receipt, &prepared, 3)?;
+    crate::session::fixture::save_steer(&mut state.store, &original, &turn.scope, &receipt, &prepared, 3)?;
     original.apply_accepted_input(prepared, 3);
     original.finish(ExchangeOutcome::Interrupted, 4)?;
     state.store.save_exchange_close(&original, &[])?;
@@ -267,14 +267,14 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
         Some(SessionPhase::Working { .. })
     ));
     let revision = {
-        let timeline = SessionTimeline::lock(&state.observer.timeline)?;
+        let timeline = SessionTimeline::lock(&state.view.timeline)?;
         assert!(timeline
             .exchange(&original_id)
             .is_some_and(|exchange| exchange.is_finished()));
         timeline.revision()
     };
 
-    let events = state.observe_session_event(QueueItem::InputAccepted(AcceptedInput {
+    let events = state.apply_session_event(QueueItem::InputAccepted(AcceptedInput {
         scope: turn.scope,
         receipt: Arc::clone(&receipt),
         text: text.into(),
@@ -282,7 +282,7 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     }))?;
     assert!(*receipt.input_appended().borrow());
     assert!(events.is_empty());
-    assert_eq!(SessionTimeline::lock(&state.observer.timeline)?.revision(), revision);
+    assert_eq!(SessionTimeline::lock(&state.view.timeline)?.revision(), revision);
     let saved = state.store.load_exchange(&original_id)?.context("original exchange")?;
     assert_eq!(
         saved.input_node(input_id).map(|input| input.text.as_str()),
@@ -291,7 +291,50 @@ async fn settled_steering_receipt_preserves_the_successors_status() -> Result<()
     Ok(())
 }
 
-/// A declined user steer stays prepared. A check can be accepted only after the next dispatch.
+/// Keep a request to wrap up the old turn out of the transcript and the next turn.
+#[tokio::test]
+async fn goal_change_steering_expires_with_the_original_turn() -> Result<()> {
+    use crate::session::provider::{ProviderError, events, submission::SubmissionPolicy};
+
+    let workspace = repository();
+    let data = tempfile::tempdir()?;
+    let mut live = fixture_state(workspace.path(), data.path());
+    let exchange = live.test_open_exchange("Inspect the orchard", 1).await?;
+    let turn = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 2)?;
+    let (sink, mut events) = events::channel(turn.scope.clone());
+    let mut active = live.parent_input.activate(Some(sink))?;
+    let target = live.parent_input.capture().context("missing steering target")?;
+    let text = "Finish the current row";
+    let request = live.input_submission_request(ProviderInput::from_user_text(text), PromptMode::Chat)?;
+    for accepted in [false, true] {
+        let submission = live.submission_store.prepare_input_request(
+            &request,
+            live.provider_runtime.provider.descriptor().kind.clone(),
+            SubmissionPolicy::Transient(InputId::fresh()),
+        )?;
+        let send = target.steer(submission.clone(), text.into());
+        tokio::pin!(send);
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        let command = active.receive().await.context("missing steer")?;
+        let result = if accepted {
+            submission.bind_steering_scope(submission.record()?.attempt_id.clone(), turn.scope.clone())?;
+            submission.accepted(None)?;
+            Ok(())
+        } else {
+            Err(ProviderError::InputNotConsumed(None).into())
+        };
+        assert!(command.settle_send(result)?.is_none(), "wrap-up was deferred");
+        if accepted {
+            send.await?;
+        } else {
+            assert!(matches!(send.await, Err(ProviderError::InputNotConsumed(None))));
+        }
+        assert!(events.try_next()?.is_none(), "wrap-up appeared as user input");
+    }
+    Ok(())
+}
+
+/// A declined user steer stays prepared. A check can be accepted only on the next send.
 #[tokio::test]
 async fn deferred_check_steering_preserves_its_typed_input() -> Result<()> {
     assert_deferred_steering(ProviderInput::from_user_text("boundary correction")).await?;
@@ -308,7 +351,7 @@ async fn deferred_check_steering_preserves_its_typed_input() -> Result<()> {
     .await
 }
 
-/// Retaining a cancelled foreground must release unsent commands and their durable attempts.
+/// Retaining a cancelled request must release unsent commands and their durable attempts.
 #[tokio::test]
 async fn cancelled_terminal_releases_undispatched_steering_before_retention() -> Result<()> {
     let repository = repository();
@@ -319,15 +362,15 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     fixture.fail_response.store(true, Ordering::Release);
     let provider = Arc::new(fixture);
     live.set_provider_for_test(host_fixture_provider(
-        &live.observer.data_root,
-        live.observer.approvals.clone(),
+        &live.view.data_root,
+        live.view.approvals.clone(),
         provider.fixture(),
     ));
     let lane = live.parent_input.clone();
     let catalog = live.provider_session_settings()?;
     live.turn_cancellation().arm();
     let input = admit_steering(
-        &live.observer.input,
+        &live.view.input,
         "cancelled-followup",
         ProviderInput::from_user_text("Retain café 東京"),
     )?;
@@ -356,14 +399,11 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
         started = await_boundary_barrier(&provider.initial_started) => started?,
         finished = &mut running => {
             let (_, result) = finished?;
-            crate::error::bail!("foreground ended before initial native start: {result:?}");
+            crate::error::bail!("request ended before initial native start: {result:?}");
         }
     }
-    let pending = lane.steer(crate::session::provider::SteeringInput::User {
-        text: "Retain café 東京".into(),
-        attachments: Vec::new(),
-        submission: Some(submission.clone()),
-    });
+    let target = lane.capture().context("initial turn did not accept steering")?;
+    let pending = target.steer(submission.clone(), "Retain café 東京".into());
     tokio::pin!(pending);
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     provider.initial_release.add_permits(1);
@@ -371,13 +411,8 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     assert!(result.is_err());
     let rejected = pending.await.unwrap_err();
     assert!(
-        matches!(
-            rejected.kind(),
-            crate::error::HarnessError::ProviderError(provider_error)
-                if matches!(provider_error.as_ref(), crate::session::provider::ProviderError::Cancelled)
-        ),
-        "steering failed with {}, foreground returned {result:?}",
-        crate::error::display_error_chain(&rejected),
+        matches!(rejected, crate::session::provider::ProviderError::Cancelled),
+        "steering failed with {rejected}, request returned {result:?}"
     );
     assert_eq!(
         submission.record()?.send_state,
@@ -397,18 +432,18 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
         let mut live = fixture_state(repository.path(), data.path());
         let provider = Arc::new(BoundarySteeringProvider::new());
         live.set_provider_for_test(host_fixture_provider(
-            &live.observer.data_root,
-            live.observer.approvals.clone(),
+            &live.view.data_root,
+            live.view.approvals.clone(),
             provider.fixture(),
         ));
         let provider_id = live.provider_runtime.provider.descriptor().kind.clone();
         let lane = live.parent_input.clone();
         let catalog = live.provider_session_settings()?;
-        let observer = live.observer();
+        let view = live.view();
         let history = live.history_writer.clone();
         let session_id = live.info.id.clone();
         let store = crate::history::HistoryStore::open(data.path())?;
-        let journal = crate::session::provider::submission::SubmissionStore::open(data.path())?;
+        let submissions = crate::session::provider::submission::SubmissionStore::open(data.path())?;
         let mut running = tokio::spawn(async move {
             let result = live.run_interaction("initial request".into(), PromptMode::Chat,
                 Some(ExchangeAdmission::chat("initial request".into()))).await;
@@ -418,7 +453,7 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
             started = await_boundary_barrier(&provider.initial_started) => started?,
             finished = &mut running => {
                 let (_, result) = finished?;
-                crate::error::bail!("boundary foreground ended before initial native start: {result:?}");
+                crate::error::bail!("boundary request ended before initial native start: {result:?}");
             }
         }
         let mut input = input;
@@ -435,16 +470,15 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
                 )?;
                 history.commit(|transaction| transaction.enqueue_pending(pending))?;
             } else {
-                input = admit_steering(&observer.input, "boundary-message", input)?;
+                input = admit_steering(&view.input, "boundary-message", input)?;
             }
         }
         let label = input.text();
         let wire_input = crate::session::provider::test_support::input_text(input.turn());
         let ordinary = matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::UserMessage { .. });
-        let submission = journal.prepare_input(&catalog, input, provider_id, Some("boundary-message".into()))?;
-        let mut steering = Box::pin(lane.steer(crate::session::provider::SteeringInput::User {
-            text: label, attachments: Vec::new(), submission: Some(submission.clone()),
-        }));
+        let submission = submissions.prepare_input(&catalog, input, provider_id, Some("boundary-message".into()))?;
+        let target = lane.capture().context("initial turn did not accept steering")?;
+        let mut steering = Box::pin(target.steer(submission.clone(), label));
         assert!(futures_util::poll!(steering.as_mut()).is_pending());
         tokio::select! {
             deferred = await_boundary_barrier(&provider.steering_deferred) => deferred?,
@@ -455,46 +489,42 @@ async fn assert_deferred_steering(input: ProviderInput) -> Result<()> {
             let (_, result) = running.await?;
             result?;
             let error = steering.await.expect_err("ordinary steer was dispatched in the closing exchange");
-            assert!(matches!(
-                error.kind(),
-                crate::error::HarnessError::ProviderError(provider_error)
-                    if matches!(provider_error.as_ref(), crate::session::provider::ProviderError::InputNotConsumed(None))
-            ));
+            assert!(matches!(error, crate::session::provider::ProviderError::InputNotConsumed(None)));
             assert_eq!(submission.record()?.send_state, crate::session::provider::submission::SubmissionStatus::Prepared);
             assert_eq!(*provider.input.lock().unwrap(), ["initial request"]);
             return Ok(());
         }
         tokio::select! {
-            prepared = await_boundary_barrier(&provider.continuation_started) => prepared?,
+            prepared = await_boundary_barrier(&provider.follow_up_started) => prepared?,
             finished = &mut running => {
                 let (_, result) = finished?;
-                crate::error::bail!("foreground ended before continuation preparation: {result:?}");
+                crate::error::bail!("request ended before the follow-up started: {result:?}");
             }
         }
         assert!(matches!(submission.record()?.send_state, crate::session::provider::submission::SubmissionStatus::Prepared));
         assert!(futures_util::poll!(steering.as_mut()).is_pending(),
-            "a continuation was acknowledged while its journal still allowed requeueing");
-        provider.continuation_accept.add_permits(1);
+            "the provider acknowledged the follow-up while the submission could still be queued again");
+        provider.follow_up_accept.add_permits(1);
         steering.await?;
         assert!(matches!(submission.record()?.send_state, crate::session::provider::submission::SubmissionStatus::Accepted { .. }));
         assert!(!running.is_finished(), "steering acknowledgement waited for the full provider response");
-        provider.continuation_release.add_permits(1);
+        provider.follow_up_release.add_permits(1);
         let (live, result) = running.await?;
         result?;
         let exchanges = live.store.list_exchange(&live.info.id)?;
         let [exchange] = exchanges.as_slice() else {
-            panic!("continuation created a second execution record");
+            panic!("the follow-up opened a second exchange");
         };
-        let [original, continuation] = exchange.turn.as_slice() else {
-            panic!("check delivery did not continue the original exchange");
+        let [original, follow_up] = exchange.turn.as_slice() else {
+            panic!("the check result did not resume the original exchange");
         };
         assert!(original.messages().iter().any(|message| message.text() == "handled initial request"));
         let answer = format!("handled {wire_input}");
-        assert!(continuation.messages().iter().any(|message| message.text() == answer));
+        assert!(follow_up.messages().iter().any(|message| message.text() == answer));
         assert_eq!(*provider.input.lock().unwrap(), ["initial request".to_owned(), wire_input.clone()]);
         assert_eq!(exchange.response().unwrap().1.text(), answer);
         assert!(exchange.input_node("boundary-message").is_none());
-        assert!(live.observer.input.pending.get("boundary-message").is_none());
+        assert!(live.view.input.pending.get("boundary-message").is_none());
         Ok::<(), crate::error::HarnessError>(())
     }.await
 }

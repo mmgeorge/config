@@ -781,7 +781,7 @@ impl Exchange {
     }
 
     /// Install prepared unsent steering rows for a queue transfer, rolling back on failure.
-    pub fn commit_unsent_steering<E: From<crate::error::ExchangeError>>(
+    pub fn commit_unsent_steering<E>(
         &mut self,
         rows: Vec<ExchangeInput>,
         commit: impl FnOnce(&Exchange) -> crate::error::Result<(), E>,
@@ -791,22 +791,7 @@ impl Exchange {
                 for prompt in rows {
                     exchange.append_content_node(ExchangeNode::ExchangeInput { prompt });
                 }
-                Ok(())
             },
-            commit,
-        )
-    }
-
-    /// Append resolved question feedback for the duration of its task commit.
-    pub fn commit_question_feedback<T, E: From<crate::error::ExchangeError>>(
-        &mut self,
-        text: String,
-        question: super::QuestionInput,
-        now_ms: i64,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
-    ) -> crate::error::Result<T, E> {
-        self.commit_rows(
-            |exchange| exchange.append_question_input(InputIntent::Answer, text, question, now_ms),
             commit,
         )
     }
@@ -819,10 +804,7 @@ impl Exchange {
     ) -> crate::error::Result<T, E> {
         ensure!(!self.has_content_node(&change.id), "duplicate execution artifact");
         self.commit_rows(
-            |exchange| {
-                exchange.append_content_node(ExchangeNode::ArtifactChange { change });
-                Ok(())
-            },
+            |exchange| exchange.append_content_node(ExchangeNode::ArtifactChange { change }),
             |exchange| {
                 let Some(ExchangeNode::ArtifactChange { change }) = exchange.node_list.last() else {
                     unreachable!("staged amendment")
@@ -833,14 +815,15 @@ impl Exchange {
     }
 
     /// Undo only the input or artifact rows appended by this transaction.
-    fn commit_rows<T, E: From<crate::error::ExchangeError>>(
+    fn commit_rows<T, E>(
         &mut self,
-        append: impl FnOnce(&mut Self) -> crate::error::Result<()>,
+        append: impl FnOnce(&mut Self),
         commit: impl FnOnce(&Self) -> crate::error::Result<T, E>,
     ) -> crate::error::Result<T, E> {
         let start = self.node_list.len();
         let entry_next = self.entry.next;
-        let result = append(self).map_err(E::from).and_then(|()| commit(self));
+        append(self);
+        let result = commit(self);
         if result.is_err() {
             while self.node_list.len() > start {
                 let position = self.tail_placement();

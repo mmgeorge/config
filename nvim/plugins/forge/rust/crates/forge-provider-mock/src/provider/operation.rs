@@ -53,7 +53,7 @@ impl MockOperation {
             )),
             OperationStage::InterruptedAfter(reason) => Err(reason.failure(
                 operation,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Uncertain,
             )),
             OperationStage::Started | OperationStage::Completed => Ok(()),
@@ -71,7 +71,7 @@ impl MockOperation {
             )),
             OperationStage::InterruptedAfter(reason) => Err(reason.failure(
                 operation,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Invalidated,
             )),
             OperationStage::Waiting | OperationStage::Started | OperationStage::Completed => {
@@ -118,13 +118,13 @@ impl MockOperation {
                     FailureDisposition::Uncertain
                 };
                 (
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     disposition,
                     true,
                 )
             }
             OperationStage::Completed => (
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Uncertain,
                 false,
             ),

@@ -5,7 +5,7 @@ use forge_protocol::message::SessionEvent;
 use crate::session::provider::PermissionApprovalEvent;
 use crate::session::provider::{HarnessEvent, ProviderEvent};
 
-/// Classify a presentation diagnostic without granting lifecycle authority.
+/// Set the severity shown for a provider diagnostic.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
@@ -13,7 +13,7 @@ pub enum DiagnosticSeverity {
     Warning,
     Error,
 }
-/// Preserve typed failure category and its original operational and native owners.
+/// Describe a provider error and the thread or turn that reported it.
 #[derive(Clone, Debug, Serialize)]
 pub struct DiagnosticView {
     pub kind: forge_provider_api::ProviderErrorKind,
@@ -49,11 +49,11 @@ impl DiagnosticView {
 pub enum SessionUpdate {
     /// Invalidate check catalogs after a committed check update.
     ChecksChanged,
-    /// Publish adapter-owned terminal inventory independently of foreground work.
+    /// Publish adapter-owned terminal inventory independently of provider work.
     Terminals {
         inventory: forge_provider_api::terminal::TerminalInventory,
     },
-    ExecutionState {
+    SessionChanged {
         snapshot: Box<super::LiveSessionSnapshot>,
     },
     Approval {
@@ -93,7 +93,7 @@ pub enum SessionUpdate {
         operation_id: Option<String>,
         catalog: Box<crate::session::provider::ProviderSessionSettings>,
     },
-    /// Publish cleanup observation without claiming execution failure or settlement.
+    /// Provider cleanup progress after a request ends.
     CleanupProgress {
         operation_id: String,
         policy: forge_provider_api::CleanupPolicy,
@@ -116,37 +116,14 @@ pub struct PlanProgressUpdate {
 }
 
 impl SessionUpdate {
-    /// Identify display updates whose loss leaves execution and receipt ownership intact.
-    pub(crate) fn is_observation(&self) -> bool {
-        match self {
-            Self::Agent { .. }
-            | Self::Terminals { .. }
-            | Self::ContextUsage { .. }
-            | Self::TurnStatus { .. }
-            | Self::TimelineNode { .. }
-            | Self::CleanupProgress { .. }
-            | Self::Diagnostic { .. } => true,
-            Self::DocumentChanged(change) => !change.is_handoff(),
-            Self::ChecksChanged
-            | Self::ExecutionState { .. }
-            | Self::Approval { .. }
-            | Self::Runtime { .. }
-            | Self::ContextCompacted { .. }
-            | Self::TurnStarted { .. }
-            | Self::PlanProgress { .. }
-            | Self::Configuration { .. }
-            | Self::CheckFailure { .. } => false,
-        }
-    }
-
-    /// Project already attributed native and host observations into editor notifications.
-    pub fn from_observation(observation: &HarnessEvent) -> Option<Self> {
+    /// Translate provider events that also change what the editor shows.
+    pub fn from_provider_event(event: &HarnessEvent) -> Option<Self> {
         use crate::session::provider::HostEvent;
         use forge_provider_api::{
             ProviderConnectionEvent, ProviderNoticeSeverity, ProviderWarningKind, ThreadEvent,
             TurnEvent,
         };
-        match observation {
+        match event {
             HarnessEvent::Native { scope, event, .. } => match event.as_ref() {
                 ProviderEvent::Provider { event } => match event {
                     ProviderConnectionEvent::CapabilitiesChanged(_) => None,
@@ -268,14 +245,14 @@ impl SessionUpdate {
         }
     }
 
-    pub fn wakes_input(&self) -> bool {
-        matches!(self, Self::ExecutionState { .. } | Self::TurnStarted { .. })
+    pub(super) fn changes_input_readiness(&self) -> bool {
+        matches!(self, Self::SessionChanged { .. } | Self::TurnStarted { .. })
     }
 }
 
 /// Serialize the client-facing envelope once, after selecting the update's concrete data.
 #[derive(Serialize)]
-struct Notification<'a, Data> {
+struct EventText<'a, Data> {
     kind: &'static str,
     text: Option<&'a str>,
     data: Data,
@@ -341,19 +318,19 @@ struct ChecksChanged {}
 impl Serialize for SessionUpdate {
     /// Select the wire payload at the final destination, including nested progress reports.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        fn notify<S: serde::Serializer>(
+        fn write_event<S: serde::Serializer>(
             serializer: S,
             kind: &'static str,
             text: Option<&str>,
             data: impl Serialize,
         ) -> Result<S::Ok, S::Error> {
-            Notification { kind, text, data }.serialize(serializer)
+            EventText { kind, text, data }.serialize(serializer)
         }
         match self {
             SessionUpdate::ChecksChanged => {
-                notify(serializer, "checks_changed", None, ChecksChanged {})
+                write_event(serializer, "checks_changed", None, ChecksChanged {})
             }
-            SessionUpdate::Terminals { inventory } => notify(
+            SessionUpdate::Terminals { inventory } => write_event(
                 serializer,
                 "terminals_changed",
                 None,
@@ -361,18 +338,18 @@ impl Serialize for SessionUpdate {
                     inventory.clone(),
                 ),
             ),
-            SessionUpdate::ExecutionState { snapshot } => notify(
+            SessionUpdate::SessionChanged { snapshot } => write_event(
                 serializer,
                 "execution_state",
                 None,
-                super::SessionChanged { snapshot },
+                super::event::EventDetails::Session { snapshot },
             ),
             SessionUpdate::Approval {
                 thread,
                 approval_source,
                 update,
             } => match update.as_ref() {
-                PermissionApprovalEvent::Requested(request) => notify(
+                PermissionApprovalEvent::Requested(request) => write_event(
                     serializer,
                     "approval_requested",
                     None,
@@ -382,7 +359,7 @@ impl Serialize for SessionUpdate {
                         request,
                     },
                 ),
-                PermissionApprovalEvent::Resolved(request) => notify(
+                PermissionApprovalEvent::Resolved(request) => write_event(
                     serializer,
                     "approval_resolved",
                     None,
@@ -392,7 +369,7 @@ impl Serialize for SessionUpdate {
                         request,
                     },
                 ),
-                PermissionApprovalEvent::Cancelled(request) => notify(
+                PermissionApprovalEvent::Cancelled(request) => write_event(
                     serializer,
                     "approval_cancelled",
                     None,
@@ -404,12 +381,12 @@ impl Serialize for SessionUpdate {
                 ),
             },
             SessionUpdate::Agent { snapshot } => {
-                notify(serializer, "agent_updated", None, snapshot)
+                write_event(serializer, "agent_updated", None, snapshot)
             }
             SessionUpdate::Runtime {
                 session_id,
                 runtime,
-            } => notify(
+            } => write_event(
                 serializer,
                 "runtime_resolved",
                 None,
@@ -420,15 +397,15 @@ impl Serialize for SessionUpdate {
                 },
             ),
             SessionUpdate::ContextUsage { usage } => {
-                notify(serializer, "context_usage", None, usage)
+                write_event(serializer, "context_usage", None, usage)
             }
             SessionUpdate::ContextCompacted { snapshot } => {
-                notify(serializer, "context_compacted", None, snapshot)
+                write_event(serializer, "context_compacted", None, snapshot)
             }
             SessionUpdate::TurnStarted { address } => {
-                notify(serializer, "turn_started", None, address)
+                write_event(serializer, "turn_started", None, address)
             }
-            SessionUpdate::TurnStatus { message } => notify(
+            SessionUpdate::TurnStatus { message } => write_event(
                 serializer,
                 "turn_status",
                 message
@@ -436,7 +413,7 @@ impl Serialize for SessionUpdate {
                     .map(forge_provider_api::SanitizedMessage::as_str),
                 (),
             ),
-            SessionUpdate::TimelineNode { prompt } => notify(
+            SessionUpdate::TimelineNode { prompt } => write_event(
                 serializer,
                 "timeline_node_updated",
                 None,
@@ -445,14 +422,14 @@ impl Serialize for SessionUpdate {
                 },
             ),
             SessionUpdate::PlanProgress { progress } => {
-                notify(serializer, "plan_execution_progress", None, progress)
+                write_event(serializer, "plan_execution_progress", None, progress)
             }
-            SessionUpdate::DocumentChanged(change) => change.notification().serialize(serializer),
+            SessionUpdate::DocumentChanged(change) => change.serialize(serializer),
             SessionUpdate::Configuration {
                 snapshot,
                 operation_id,
                 ..
-            } => notify(
+            } => write_event(
                 serializer,
                 "configuration_applied",
                 None,
@@ -467,7 +444,7 @@ impl Serialize for SessionUpdate {
                 progress,
             } => {
                 let message = policy.message(*progress);
-                notify(
+                write_event(
                     serializer,
                     "cleanup_progress",
                     Some(message),
@@ -485,7 +462,7 @@ impl Serialize for SessionUpdate {
                     },
                 )
             }
-            SessionUpdate::Diagnostic { diagnostic } => notify(
+            SessionUpdate::Diagnostic { diagnostic } => write_event(
                 serializer,
                 "error",
                 Some(&diagnostic.message.to_string()),
@@ -496,7 +473,7 @@ impl Serialize for SessionUpdate {
                     native_scope: &diagnostic.native_scope,
                 },
             ),
-            SessionUpdate::CheckFailure { run_id, error } => notify(
+            SessionUpdate::CheckFailure { run_id, error } => write_event(
                 serializer,
                 "checks_configuration_error",
                 None,
@@ -506,237 +483,68 @@ impl Serialize for SessionUpdate {
     }
 }
 
-/// Translate one committed update into its client event without parsing its encoded kind.
-pub(crate) fn encode_session_event(
-    session: &str,
-    update: &SessionUpdate,
-) -> Result<forge_protocol::message::SessionEvent, serde_json::Error> {
-    use forge_protocol::{contract::SessionEventName, message::SessionEvent};
-    match update {
-        SessionUpdate::ContextCompacted { snapshot } => SessionEvent::new(
-            session.to_owned(),
-            SessionEventName::ContextCompacted,
-            snapshot,
-        ),
-        SessionUpdate::ExecutionState { snapshot } => SessionEvent::new(
-            session.to_owned(),
-            SessionEventName::SessionChanged,
-            super::SessionChanged { snapshot },
-        ),
-        SessionUpdate::Configuration {
-            snapshot,
-            operation_id,
-            ..
-        } => SessionEvent::new(
-            session.to_owned(),
-            SessionEventName::SessionConfigured,
-            ConfigurationApplied {
+impl SessionUpdate {
+    /// Encode the update directly as its editor event, preserving the wire event name.
+    pub(crate) fn editor_event(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
+        use forge_protocol::contract::SessionEventName;
+
+        match self {
+            SessionUpdate::ContextCompacted { snapshot } => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::ContextCompacted,
+                snapshot,
+            ),
+            SessionUpdate::SessionChanged { snapshot } => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::SessionChanged,
+                super::event::EventDetails::Session { snapshot },
+            ),
+            SessionUpdate::Configuration {
                 snapshot,
                 operation_id,
-            },
-        ),
-        SessionUpdate::DocumentChanged(change) => SessionEvent::new(
-            session.to_owned(),
-            SessionEventName::DocumentChanged,
-            change.notification(),
-        ),
-        SessionUpdate::ChecksChanged => SessionEvent::new(
-            session.to_owned(),
-            SessionEventName::ChecksChanged,
-            ChecksChanged {},
-        ),
-        SessionUpdate::Terminals { .. }
-        | SessionUpdate::Approval { .. }
-        | SessionUpdate::Agent { .. }
-        | SessionUpdate::Runtime { .. }
-        | SessionUpdate::ContextUsage { .. }
-        | SessionUpdate::TurnStarted { .. }
-        | SessionUpdate::TurnStatus { .. }
-        | SessionUpdate::TimelineNode { .. }
-        | SessionUpdate::PlanProgress { .. }
-        | SessionUpdate::CleanupProgress { .. }
-        | SessionUpdate::Diagnostic { .. }
-        | SessionUpdate::CheckFailure { .. } => {
-            SessionEvent::new(session.to_owned(), SessionEventName::ProviderEvent, update)
-        }
-    }
-}
-
-impl super::Session {
-    /// Capture state changes before releasing the session lock for delivery.
-    pub(super) fn pending_updates(
-        &mut self,
-        updates: Vec<SessionUpdate>,
-    ) -> crate::error::Result<PendingUpdates> {
-        self.pending_updates_with_events(updates, Vec::new())
-    }
-
-    pub(super) fn pending_updates_with_events(
-        &mut self,
-        mut updates: Vec<SessionUpdate>,
-        mut events: Vec<SessionEvent>,
-    ) -> crate::error::Result<PendingUpdates> {
-        self.accept_updates(&mut updates);
-        if self.event_sink.is_none() {
-            self.encode_updates(&updates, &mut events)?;
-        }
-        Ok(PendingUpdates {
-            edits: self.take_edit_publication(),
-            sink: self.event_sink.clone(),
-            updates,
-            events,
-        })
-    }
-
-    /// The owner sends idle observations directly. Edit replay can finish after
-    /// the foreground's update stream has closed.
-    pub(super) fn observation_events(
-        &mut self,
-        mut updates: Vec<SessionUpdate>,
-    ) -> crate::error::Result<Vec<SessionEvent>> {
-        self.accept_updates(&mut updates);
-        let mut events = Vec::with_capacity(updates.len());
-        self.encode_updates(&updates, &mut events)?;
-        if self.session_updates.is_some()
-            && let Some(edits) = self.take_edit_publication()
-        {
-            let pending_updates = PendingUpdates {
-                edits: Some(edits),
-                sink: self.session_updates.clone(),
-                updates: Vec::new(),
-                events: Vec::new(),
-            };
-            tokio::spawn(async move {
-                if let Err(error) = pending_updates.publish().await {
-                    tracing::warn!(%error, "session edit update failed");
-                }
-            });
-        }
-        Ok(events)
-    }
-
-    fn accept_updates(&self, updates: &mut Vec<SessionUpdate>) {
-        updates.retain(|update| !matches!(update,
-            SessionUpdate::DocumentChanged(change) if change.is_empty()
-        ));
-        if updates.iter().any(SessionUpdate::wakes_input) {
-            self.observer.input.changed.notify_one();
-        }
-    }
-
-    fn encode_updates(
-        &self,
-        updates: &[SessionUpdate],
-        events: &mut Vec<SessionEvent>,
-    ) -> crate::error::Result<()> {
-        for update in updates {
-            events.push(encode_session_event(&self.info.id, update)?);
-        }
-        Ok(())
-    }
-
-    fn take_edit_publication(&mut self) -> Option<super::reported_edits::EditPublication> {
-        self.reported_edits
-            .as_mut()?
-            .publication(&self.info.id, &self.observer.timeline)
-    }
-}
-
-/// Own ordered session updates after the state lock is released.
-pub(crate) struct PendingUpdates {
-    edits: Option<super::reported_edits::EditPublication>,
-    sink: Option<SessionUpdateSink>,
-    pub(super) updates: Vec<SessionUpdate>,
-    pub(super) events: Vec<SessionEvent>,
-}
-
-impl PendingUpdates {
-    /// Coalesce adjacent document changes and keep the newest cumulative edit replay.
-    pub(super) fn append_to(mut self, combined: &mut Option<Self>) {
-        if self.edits.is_none() && self.updates.is_empty() && self.events.is_empty() {
-            return;
-        }
-        let target = combined.get_or_insert_with(|| Self {
-            edits: None,
-            sink: None,
-            updates: Vec::new(),
-            events: Vec::new(),
-        });
-        if self.edits.is_some() {
-            target.edits = self.edits;
-        }
-        if target.sink.is_none() {
-            target.sink = self.sink;
-        }
-        for update in self.updates {
-            push_coalesced_update(&mut target.updates, update);
-        }
-        target.events.append(&mut self.events);
-    }
-
-    /// Deliver queued updates in order and collect events for non-streaming callers.
-    pub(crate) async fn publish(mut self) -> crate::error::Result<Vec<SessionEvent>> {
-        if let Some(publication) = self.edits.take()
-            && let Some(patch) = publication.publish().await?
-            && !patch.is_empty()
-        {
-            let update = SessionUpdate::DocumentChanged(patch);
-            if self.sink.is_none() {
-                self.events.push(encode_session_event(
-                    &publication.session_id,
-                    &update,
-                )?);
-            }
-            self.updates.push(update);
-        }
-        if let Some(sink) = self.sink {
-            for update in self.updates {
-                sink.send_wait(update).await?;
+                ..
+            } => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::SessionConfigured,
+                ConfigurationApplied {
+                    snapshot,
+                    operation_id,
+                },
+            ),
+            SessionUpdate::DocumentChanged(change) => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::DocumentChanged,
+                change,
+            ),
+            SessionUpdate::ChecksChanged => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::ChecksChanged,
+                ChecksChanged {},
+            ),
+            SessionUpdate::Terminals { .. }
+            | SessionUpdate::Approval { .. }
+            | SessionUpdate::Agent { .. }
+            | SessionUpdate::Runtime { .. }
+            | SessionUpdate::ContextUsage { .. }
+            | SessionUpdate::TurnStarted { .. }
+            | SessionUpdate::TurnStatus { .. }
+            | SessionUpdate::TimelineNode { .. }
+            | SessionUpdate::PlanProgress { .. }
+            | SessionUpdate::CleanupProgress { .. }
+            | SessionUpdate::Diagnostic { .. }
+            | SessionUpdate::CheckFailure { .. } => {
+                SessionEvent::new(session.to_owned(), SessionEventName::ProviderEvent, self)
             }
         }
-        Ok(self.events)
     }
-
-    /// Transfer committed update facts to the session owner instead of a separate forwarder.
-    /// Buffered fallback events are derived from these updates and must not be sent a second time.
-    pub(crate) fn into_updates(self) -> Vec<SessionUpdate> {
-        self.updates
-    }
-
-    /// Wait until the external forwarder has consumed every update in this batch.
-    pub(crate) async fn publish_and_flush(self) -> crate::error::Result<Vec<SessionEvent>> {
-        let sink = self.sink.clone();
-        let events = self.publish().await?;
-        if let Some(sink) = sink {
-            sink.flush().await?;
-        }
-        Ok(events)
-    }
-}
-
-fn push_coalesced_update(updates: &mut Vec<SessionUpdate>, update: SessionUpdate) {
-    let SessionUpdate::DocumentChanged(change) = update else {
-        updates.push(update);
-        return;
-    };
-    if let Some(SessionUpdate::DocumentChanged(previous)) = updates.last_mut()
-        && !previous.is_handoff()
-    {
-        previous.revision = previous.revision.max(change.revision);
-        if change.status.is_some() {
-            previous.status = change.status;
-        }
-        return;
-    }
-    updates.push(SessionUpdate::DocumentChanged(change));
 }
 
 #[derive(Clone)]
-pub struct SessionUpdateSink(tokio::sync::mpsc::Sender<SessionPublication>);
+pub struct SessionUpdateSink(tokio::sync::mpsc::Sender<UpdateMessage>);
 
-pub struct SessionUpdateStream(tokio::sync::mpsc::Receiver<SessionPublication>);
+pub struct SessionUpdateStream(tokio::sync::mpsc::Receiver<UpdateMessage>);
 
-enum SessionPublication {
+enum UpdateMessage {
     Update(Box<SessionUpdate>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
@@ -749,12 +557,12 @@ pub fn channel() -> (SessionUpdateSink, SessionUpdateStream) {
 impl SessionUpdateSink {
     pub async fn send_wait(&self, update: SessionUpdate) -> Result<(), std::io::Error> {
         self.0
-            .send(SessionPublication::Update(Box::new(update)))
+            .send(UpdateMessage::Update(Box::new(update)))
             .await
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
-                    "session notification receiver closed",
+                    "session update receiver closed",
                 )
             })
     }
@@ -763,18 +571,18 @@ impl SessionUpdateSink {
     pub async fn flush(&self) -> Result<(), std::io::Error> {
         let (reply, received) = tokio::sync::oneshot::channel();
         self.0
-            .send(SessionPublication::Flush(reply))
+            .send(UpdateMessage::Flush(reply))
             .await
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
-                    "session notification receiver closed",
+                    "session update receiver closed",
                 )
             })?;
         received.await.map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "session notification flush was not consumed",
+                "session update flush was not consumed",
             )
         })
     }
@@ -783,45 +591,33 @@ impl SessionUpdateSink {
         self.0.closed().await;
         std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
-            "session notification receiver closed",
+            "session update receiver closed",
         )
     }
 }
 
 impl SessionUpdateStream {
-    pub async fn recv(&mut self) -> Result<Option<SessionUpdate>, std::io::Error> {
+    pub async fn recv(&mut self) -> Option<Box<SessionUpdate>> {
         loop {
-            match self.0.recv().await {
-                Some(SessionPublication::Update(update)) => return Ok(Some(*update)),
-                Some(SessionPublication::Flush(reply)) => {
+            match self.0.recv().await? {
+                UpdateMessage::Update(update) => return Some(update),
+                UpdateMessage::Flush(reply) => {
                     let _ = reply.send(());
                 }
-                None => return Ok(None),
             }
         }
     }
 
-    pub fn try_recv(&mut self) -> Result<SessionUpdate, std::io::Error> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn try_recv(&mut self) -> Option<Box<SessionUpdate>> {
         loop {
-            match self.0.try_recv() {
-                Ok(SessionPublication::Update(update)) => return Ok(*update),
-                Ok(SessionPublication::Flush(reply)) => {
+            match self.0.try_recv().ok()? {
+                UpdateMessage::Update(update) => return Some(update),
+                UpdateMessage::Flush(reply) => {
                     let _ = reply.send(());
-                }
-                Err(error) => {
-                    return Err({
-                        std::io::Error::new(
-                            match error {
-                                tokio::sync::mpsc::error::TryRecvError::Empty => {
-                                    std::io::ErrorKind::WouldBlock
-                                }
-                                tokio::sync::mpsc::error::TryRecvError::Disconnected => {
-                                    std::io::ErrorKind::UnexpectedEof
-                                }
-                            },
-                            "session notification queue has no available update",
-                        )
-                    });
                 }
             }
         }

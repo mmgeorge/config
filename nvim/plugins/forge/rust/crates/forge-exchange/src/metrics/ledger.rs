@@ -1,7 +1,6 @@
 use super::answer::{AnswerIndex, AnswerTotal};
 use super::{
-    ThreadUsageBaseline, TurnDuration, UsageBreakdown, UsageMeasurements, UsageSample,
-    cumulative_increment, merge_call_report,
+    ThreadUsageBaseline, TurnDuration, UsageSample, cumulative_increment, merge_call_report,
 };
 use forge_provider_api::usage::TokenUsage;
 use forge_provider_api::{ModelCallId, ThreadId, TurnAddress, TurnUsageReport, UsageReportError};
@@ -387,76 +386,13 @@ struct TurnSummary {
     duration: Option<Option<u64>>,
 }
 
-struct AmendedTurn<'turn> {
-    previous: Option<&'turn TurnTotal>,
-    tokens: TokenTotal,
-    call_time: MeasurementTotal,
-    completed: Option<Option<u64>>,
-    removed: BTreeSet<ReportPosition>,
-    inserted: BTreeSet<ReportPosition>,
-}
-
-impl<'turn> AmendedTurn<'turn> {
-    fn new(previous: Option<&'turn TurnTotal>) -> Self {
-        Self {
-            previous,
-            tokens: previous.map_or_else(TokenTotal::default, |turn| turn.token.totals.clone()),
-            call_time: previous.map_or_else(MeasurementTotal::default, |turn| turn.call_time),
-            completed: previous.and_then(|turn| turn.completed),
-            removed: BTreeSet::new(),
-            inserted: BTreeSet::new(),
-        }
-    }
-
-    fn update(&mut self, call: &Call, add: bool) {
-        if let Some(usage) = &call.contribution.usage {
-            self.tokens.replace(usage, add);
-            if add {
-                self.inserted.insert(call.position);
-            } else {
-                self.removed.insert(call.position);
-            }
-        }
-        if let Some(duration) = call.contribution.duration {
-            self.call_time.replace(duration, add);
-        }
-    }
-
-    fn summary(&self) -> TurnSummary {
-        let retained = self.previous.and_then(|turn| {
-            turn.usage_order
-                .iter()
-                .find(|position| !self.removed.contains(position))
-        });
-        let first = retained
-            .into_iter()
-            .chain(self.inserted.first())
-            .min()
-            .copied();
-        let included = first.is_some() || self.call_time.count != 0 || self.completed.is_some();
-        TurnSummary {
-            usage: first.map(|position| (position, self.tokens.value())),
-            duration: included.then(|| self.completed.flatten().or_else(|| self.call_time.value())),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingChange {
     calls: HashMap<CallKey, Option<Call>>,
     snapshots: HashMap<ThreadId, SnapshotChange>,
-    breakdowns: BTreeMap<forge_provider_api::TurnId, UsageBreakdown>,
 }
 
-impl AccountingChange {
-    pub(super) fn breakdowns(
-        &self,
-    ) -> impl Iterator<Item = (&forge_provider_api::TurnId, &UsageBreakdown)> {
-        self.breakdowns.iter()
-    }
-}
-
-/// Derived accounting indexes. Publication reads cached totals and durable history stores the
+/// Derived accounting indexes. The editor reads cached totals and durable history stores the
 /// accepted reports and final durations from which this index is restored.
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingIndex {
@@ -561,50 +497,7 @@ impl AccountingIndex {
                     call.compute(previous.map(|snapshot| &snapshot.cumulative), baseline)?;
             }
         }
-        let breakdowns = self.prepare_breakdowns(&calls);
-        Ok(AccountingChange {
-            calls,
-            snapshots,
-            breakdowns,
-        })
-    }
-
-    fn prepare_breakdowns(
-        &self,
-        calls: &HashMap<CallKey, Option<Call>>,
-    ) -> BTreeMap<forge_provider_api::TurnId, UsageBreakdown> {
-        let mut turns = HashMap::new();
-        for (key, next) in calls {
-            let previous = self
-                .calls
-                .get(key)
-                .and_then(|call| call.contribution.usage.as_ref());
-            let next = next
-                .as_ref()
-                .and_then(|call| call.contribution.usage.as_ref());
-            if previous == next {
-                continue;
-            }
-            let tokens = turns.entry(&key.turn).or_insert_with(|| {
-                self.turns
-                    .get(&key.turn)
-                    .map_or_else(TurnTokens::default, |turn| turn.token.clone())
-            });
-            if let Some(previous) = previous {
-                tokens.update(previous, false);
-            }
-            if let Some(next) = next {
-                tokens.update(next, true);
-            }
-        }
-        turns
-            .into_iter()
-            .filter_map(|(turn, tokens)| {
-                let next = tokens.breakdown().map(MeasurementTotal::reported);
-                let previous = self.turn_breakdown(turn).map(MeasurementTotal::reported);
-                (next != previous).then(|| (turn.turn_id.clone(), next))
-            })
-            .collect()
+        Ok(AccountingChange { calls, snapshots })
     }
 
     pub fn commit(
@@ -672,72 +565,6 @@ impl AccountingIndex {
             }
         }
         updates
-    }
-
-    /// Measure the affected turn contributions and reuse unchanged answer subtrees.
-    pub(super) fn amended_measurements(
-        &self,
-        change: &AccountingChange,
-        final_duration: Option<&TurnDuration>,
-    ) -> UsageMeasurements {
-        let mut amended = HashMap::new();
-        for (key, next) in &change.calls {
-            let turn = amended
-                .entry(&key.turn)
-                .or_insert_with(|| AmendedTurn::new(self.turns.get(&key.turn)));
-            if let Some(previous) = self.calls.get(key) {
-                turn.update(previous, false);
-            }
-            if let Some(next) = next {
-                turn.update(next, true);
-            }
-        }
-        if let Some(final_duration) = final_duration {
-            amended
-                .entry(&final_duration.address)
-                .or_insert_with(|| AmendedTurn::new(self.turns.get(&final_duration.address)))
-                .completed = Some(final_duration.reported_duration_ms);
-        }
-
-        let mut tokens = self.tokens.clone();
-        let mut duration = self.duration;
-        let mut answer_edits = BTreeMap::new();
-        let mut next_summaries = Vec::with_capacity(amended.len());
-        for turn in amended.into_values() {
-            let previous = turn
-                .previous
-                .map_or_else(TurnSummary::default, TurnTotal::summary);
-            if let Some((position, usage)) = previous.usage {
-                tokens.replace(&usage, false);
-                answer_edits.insert(position, None);
-            }
-            if let Some(previous_duration) = previous.duration {
-                duration.replace(previous_duration, false);
-            }
-            next_summaries.push(turn.summary());
-        }
-        for next in next_summaries {
-            if let Some((position, usage)) = next.usage {
-                tokens.replace(&usage, true);
-                answer_edits.insert(
-                    position,
-                    Some(AnswerTotal::turn(usage.output, next.duration.flatten())),
-                );
-            }
-            if let Some(next_duration) = next.duration {
-                duration.replace(next_duration, true);
-            }
-        }
-        let edits = answer_edits.into_iter().collect::<Vec<_>>();
-        let answer = self.answer.amended_total(&edits);
-        UsageMeasurements {
-            tokens: tokens.value(),
-            response_duration_ms: if answer.unknown_boundary {
-                answer.duration.value()
-            } else {
-                duration.value()
-            },
-        }
     }
 
     fn aggregate(&mut self, turn: &TurnSummary, add: bool) {

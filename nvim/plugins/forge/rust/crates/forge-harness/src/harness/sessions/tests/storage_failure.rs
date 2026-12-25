@@ -1,4 +1,4 @@
-use super::super::native_permission;
+use super::super::configuration;
 use super::super::{SessionHandle, Session, prompt};
 use super::bootstrap::initialize;
 use crate::error::{Context, Result};
@@ -85,8 +85,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     )?;
     live.set_provider_for_test(
         crate::session::provider::test_support::host_fixture_provider(
-            &live.observer().data_root,
-            live.observer().approvals.clone(),
+            &live.view().data_root,
+            live.view().approvals.clone(),
             native,
         ),
     );
@@ -111,8 +111,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     )
     .await?;
     invoked.notified().await;
-    let before = handle.services.observer.snapshot()?.session.access;
-    let command = native_permission::decode_command(
+    let before = handle.services.view.snapshot()?.session.access;
+    let command = configuration::decode_permission(
         &PermissionCommand::identified(
             "provider-cleanup-timeout",
             PermissionChange::ToggleWriteEnabled,
@@ -151,8 +151,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
         queued_state.state,
         crate::session::command_records::CommandState::Queued { .. }
     ));
-    let history = HistoryWriter::for_root(&handle.services.observer.data_root)?;
-    let session = handle.services.observer.session_id().to_owned();
+    let history = HistoryWriter::for_root(&handle.services.view.data_root)?;
+    let session = handle.services.view.session_id().to_owned();
     let scope = WriteScope::Session(session.clone());
     {
         {
@@ -221,12 +221,12 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
         ),
         "{rejected:?}"
     );
-    assert_eq!(handle.services.observer.snapshot()?.session.access, before);
+    assert_eq!(handle.services.view.snapshot()?.session.access, before);
     // Reopening the session replaces the failed handle.
     async {
         loop {
             let activity = handle
-                .services.observer
+                .services.view
                 .activity
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -243,7 +243,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     assert_eq!(release.available_permits(), 0);
     release.add_permits(1);
     handle.input_stopping.store(true, Ordering::Release);
-    handle.services.observer.input.changed.notify_one();
+    handle.services.view.input.changed.notify_one();
     async {
         while !collected.load(Ordering::Acquire) {
             tokio::task::yield_now().await;

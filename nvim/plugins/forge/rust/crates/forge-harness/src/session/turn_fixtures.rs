@@ -5,7 +5,7 @@ use forge_provider_api::{AgentMessageRole, TurnAddress};
 
 pub(crate) use native::{address, tool, tool_updates};
 
-fn observation(event: NativeEvent) -> HarnessEvent {
+fn provider_event(event: NativeEvent) -> HarnessEvent {
     crate::session::provider::test_support::native_event(event.scope, event.event)
 }
 
@@ -13,7 +13,7 @@ pub(crate) fn turn_event(
     address: &TurnAddress,
     event: forge_provider_api::TurnEvent,
 ) -> HarnessEvent {
-    observation(native::turn_event(address, event))
+    provider_event(native::turn_event(address, event))
 }
 
 /// Collect one real retained terminal fixture and preserve its original host scope.
@@ -31,24 +31,15 @@ pub(crate) fn completed_event(
     turn_event(address, forge_provider_api::TurnEvent::Completed(completed))
 }
 
-pub(crate) fn reasoning(
-    address: &TurnAddress,
-    id: impl Into<String>,
-    kind: forge_provider_api::ReasoningKind,
-    text: impl Into<String>,
-) -> HarnessEvent {
-    observation(native::reasoning(address, id, kind, text))
-}
-
 pub(crate) fn message(
     turn: &TurnAddress,
     id: impl Into<String>,
     role: Option<AgentMessageRole>,
     text: impl Into<String>,
 ) -> HarnessEvent {
-    observation(native::message(turn, id, role, text))
+    provider_event(native::message(turn, id, role, text))
 }
 
 pub(crate) fn message_completed(turn: &TurnAddress, id: &str, text: &str) -> HarnessEvent {
-    observation(native::message_completed(turn, id, text))
+    provider_event(native::message_completed(turn, id, text))
 }

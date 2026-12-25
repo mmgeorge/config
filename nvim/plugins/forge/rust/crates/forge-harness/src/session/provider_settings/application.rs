@@ -53,7 +53,7 @@ impl Session {
         command: &crate::session::command::CommandId,
         revision: u64,
     ) -> Result<()> {
-        crate::settings::SettingsStore::open(&self.observer.data_root)?.begin_application(
+        crate::settings::SettingsStore::open(&self.view.data_root)?.begin_application(
             &self.info.id,
             command.as_str(),
             revision,
@@ -70,7 +70,7 @@ impl Session {
         if captured.application_revision().is_none() {
             return Ok(Some(Box::new(captured.clone())));
         }
-        let store = crate::settings::SettingsStore::read_only(&self.observer.data_root)?;
+        let store = crate::settings::SettingsStore::read_only(&self.view.data_root)?;
         let snapshot = store.get(
             &self.info.workspace,
             &self.info.id,
@@ -91,7 +91,7 @@ impl Session {
         revision: u64,
         immutable_resources: Option<&crate::settings::SessionResources>,
     ) -> Result<()> {
-        let settings = crate::settings::SettingsStore::open(&self.observer.data_root)?;
+        let settings = crate::settings::SettingsStore::open(&self.view.data_root)?;
         let snapshot = settings.get(
             &self.info.workspace,
             &self.info.id,

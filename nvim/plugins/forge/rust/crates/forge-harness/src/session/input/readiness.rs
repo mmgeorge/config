@@ -91,11 +91,11 @@ impl crate::session::services::SessionServices {
         message: &InputMessage,
         direct: bool,
     ) -> crate::error::Result<bool> {
-        use crate::session::questions::{ReplyContext, ReplyDisposition};
-        use crate::session::tasks::{TaskInputStatus, TaskStatus};
+        use crate::session::questions::{ReplyContext, ReplyAction};
+        use crate::task::{TaskInputStatus, TaskStatus};
 
-        let observer = &self.observer;
-        let pending = direct && observer.input.pending.contains(message.id.as_str());
+        let view = &self.view;
+        let pending = direct && view.input.pending.contains(message.id.as_str());
         match &message.kind {
             InputKind::Question {
                 question_id,
@@ -106,13 +106,13 @@ impl crate::session::services::SessionServices {
                 ..
             } => {
                 if direct && !pending {
-                    return Ok(observer
+                    return Ok(view
                         .questions
                         .pending_replies()?
                         .iter()
                         .any(|reply| reply.id == message.id.as_str()));
                 }
-                if pending && observer.input.pending.awaits_tool_confirmation(message.id.as_str()) {
+                if pending && view.input.pending.awaits_tool_confirmation(message.id.as_str()) {
                     return Ok(false);
                 }
                 if !direct && (question_id.as_str() != reply.question_id
@@ -122,49 +122,47 @@ impl crate::session::services::SessionServices {
                 }
                 let task = self.tasks.current()?;
                 let (context, required) = if pending {
-                    (ReplyContext::Claimed { task: task.as_ref() }, ReplyDisposition::IncludeWithTurn)
+                    (ReplyContext::Claimed { task: task.as_ref() }, ReplyAction::IncludeWithTurn)
                 } else {
                     (
                         ReplyContext::Direct { task: task.as_ref(), active_exchange: None },
-                        ReplyDisposition::StartTurn,
+                        ReplyAction::StartTurn,
                     )
                 };
                 let replies = std::iter::once(reply).chain(additional_replies);
-                Ok(observer.questions.reply_disposition(task_id.as_deref(), replies, context)? == required)
+                Ok(view.questions.reply_disposition(task_id.as_deref(), replies, context)? == required)
             }
             _ if pending => Ok(true),
             InputKind::User | InputKind::Compact => Ok(true),
-            InputKind::ChildResults { .. } => Ok(!observer.questions.snapshot().required_pending()),
+            InputKind::ChildResults { .. } => Ok(!view.questions.snapshot().required_pending()),
             // Only the pending list can supply a check result.
             InputKind::CheckResult { .. } => Ok(false),
             InputKind::Clarification { target } => crate::session::input_target::is_current(
-                &observer.data_root, observer.session_id(), target, true,
+                &view.data_root, view.session_id(), target, true,
             ),
-            InputKind::ExplicitQuestionContinuation { exchange } => {
-                if direct && observer.questions.commands.question_continuation()
-                    .is_none_or(|input| input.id != message.id)
-                {
+            InputKind::ResumeQuestions { exchange } => {
+                if direct && !view.questions.commands.is_reserved_question_input(&message.id) {
                     return Ok(false);
                 }
-                observer.questions.workflow_continuation_is_current(exchange)
+                view.questions.question_input_is_current(exchange)
             }
-            InputKind::QuestionContinuation { exchange_id } => {
-                Ok(self.tasks.current()?.is_none() && observer.questions.can_resume_chat(exchange_id)?)
+            InputKind::QuestionFollowUp { exchange_id } => {
+                Ok(self.tasks.current()?.is_none() && view.questions.can_send_follow_up(exchange_id))
             }
-            InputKind::TaskNotice { revision } | InputKind::TaskEntry { revision, .. } => {
+            InputKind::GoalChanged { revision } | InputKind::TaskEntry { revision, .. } => {
                 Ok(self.tasks.current()?.is_some_and(|task| {
                     &task.revision == revision
                         && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
                 }))
             }
-            InputKind::TaskContinuation { revision, id, completed_turn_id, .. } => {
+            InputKind::TaskFollowUp { revision, id, completed_turn_id, .. } => {
                 Ok(self.tasks.current()?.is_some_and(|task| {
                     &task.revision == revision
                         && task.status() == TaskStatus::Running
                         && task.entry_accepted()
                         && task.turn.as_ref().is_some_and(|turn| {
                             &turn.id == completed_turn_id
-                                && turn.continuation.as_ref().is_some_and(|input| {
+                                && turn.follow_up.as_ref().is_some_and(|input| {
                                     &input.id == id && input.status != TaskInputStatus::Cancelled
                                 })
                         })
@@ -186,7 +184,7 @@ pub(crate) fn questions_block_task_work(
         || input.messages.iter().any(|message| {
             matches!(
                 message.kind,
-                InputKind::Question { .. } | InputKind::QuestionContinuation { .. }
+                InputKind::Question { .. } | InputKind::QuestionFollowUp { .. }
             ) && message.status() != InputStatus::Accepted
         }))
 }
@@ -230,15 +228,15 @@ pub(crate) fn select_pending_input<'a>(
                 message.kind,
                 InputKind::Clarification { .. }
                     | InputKind::Question { .. }
-                    | InputKind::QuestionContinuation { .. }
-                    | InputKind::ExplicitQuestionContinuation { .. }
+                    | InputKind::QuestionFollowUp { .. }
+                    | InputKind::ResumeQuestions { .. }
             )
         {
             0
         } else if queued
             && matches!(
                 message.kind,
-                InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+                InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
             )
         {
             1
@@ -254,7 +252,7 @@ pub(crate) fn select_pending_input<'a>(
             PendingInput::Empty
         });
     };
-    if matches!(message.kind, InputKind::QuestionContinuation { .. })
+    if matches!(message.kind, InputKind::QuestionFollowUp { .. })
         && questions.snapshot().required_pending()
     {
         return Ok(PendingInput::Waiting);
@@ -263,7 +261,7 @@ pub(crate) fn select_pending_input<'a>(
         && matches!(
             message.kind,
             InputKind::TaskEntry { .. }
-                | InputKind::TaskContinuation { .. }
+                | InputKind::TaskFollowUp { .. }
                 | InputKind::CheckResult { .. }
         )
     {
@@ -271,7 +269,7 @@ pub(crate) fn select_pending_input<'a>(
             !matches!(
                 message.kind,
                 InputKind::TaskEntry { .. }
-                    | InputKind::TaskContinuation { .. }
+                    | InputKind::TaskFollowUp { .. }
                     | InputKind::CheckResult { .. }
             )
         }) else {
@@ -325,13 +323,13 @@ pub(crate) fn successor_turn_pending(
 /// A running task starts its pending model input after its source exchange completes and its
 /// admission gates clear. Composer drafts can stay paused while the task continues.
 pub(crate) fn task_successor_pending(
-    task: Option<&crate::session::tasks::Task>,
+    task: Option<&crate::task::Task>,
     input: &InputSnapshot,
     questions: &SessionQuestions,
     gates: InputReadiness,
-    source_complete: impl FnOnce(&crate::session::tasks::TaskTurnId) -> crate::error::Result<bool>,
+    source_complete: impl FnOnce(&crate::task::TaskTurnId) -> crate::error::Result<bool>,
 ) -> Result<bool, ScheduleError> {
-    use crate::session::tasks::TaskStatus;
+    use crate::task::TaskStatus;
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
         return Ok(false);
     };
@@ -341,7 +339,7 @@ pub(crate) fn task_successor_pending(
     if task.pending_entry().is_some() {
         return Ok(true);
     }
-    let Some((turn, _)) = task.pending_continuation() else {
+    let Some((turn, _)) = task.pending_follow_up() else {
         return Ok(false);
     };
     source_complete(turn).map_err(ScheduleError::Queue)

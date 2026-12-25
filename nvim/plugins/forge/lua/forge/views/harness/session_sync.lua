@@ -90,9 +90,7 @@ function M.synchronize_state(callback, target_state)
   }
   state.state_sync_pending = observation
   local invalidation = state.state_invalidation or 0
-  rpc.active.state_get(session_id, {
-    publication_cursor = state.publication_cursor,
-  }, function(result, request_error, error_detail)
+  rpc.active.state_get(session_id, {}, function(result, request_error, error_detail)
     if state.state_sync_pending ~= observation then return end
     state.state_sync_pending = nil
     if client.host_get_generation() ~= generation or not state.session
@@ -119,7 +117,6 @@ function M.synchronize_state(callback, target_state)
       vim.schedule(function() M.synchronize_state(nil, state) end)
       return
     end
-    if result and result.session then snapshot.receive_publication(state, result) end
     if result and (invalidation ~= (state.state_invalidation or 0)
       or result.runtime_epoch == state.runtime_epoch
         and ((result.timeline_revision or 0) < (state.timeline_revision or 0)
@@ -130,9 +127,6 @@ function M.synchronize_state(callback, target_state)
     if request_error or not result then
       local failure = request_error or "Harness returned an empty state snapshot"
       local code = error_detail and error_detail.code
-      if code == "reconnect_invalid_cursor" then
-        state.publication_cursor, state.publication_received, state.publication_more = nil, nil, nil
-      end
       diagnostic.set(state, "sync_error", failure,
         { owner = session_id, category = "snapshot", recovery = "retry",
           severity = (not request_error or error_detail and code ~= "not_admitted" and code ~= "outcome_unknown") and "error" or "info" })
@@ -146,7 +140,7 @@ function M.synchronize_state(callback, target_state)
     snapshot.apply(state, result)
     if state.input and (state.input.runtime_epoch ~= state.runtime_epoch
       or state.input.host_generation ~= client.host_get_generation()) then input_state.refresh(state) end
-    if result.live_publication then client.adopt_live_publication(result) end
+    if result.live_publication then client.adopt_event_cursor(result) end
     require("forge.views.harness.agent_picker").refresh()
     approval.reconcile(state, M.forget_held_popup)
     local elicitation = state.active_elicitation and state.active_elicitation.elicitation
@@ -164,9 +158,6 @@ function M.synchronize_state(callback, target_state)
     if elicitation then vim.schedule(function() M.maybe_open_plan_question(state) end) end
     if #state.approval > 0 then vim.schedule(function() M.present_approval(false, state) end) end
     winbar.render(state)
-    if result.owner_publication then
-      if result.owner_publication.more then return end
-    end
     settle_state_sync(state, result, nil)
   end)
 end
@@ -186,12 +177,7 @@ local function on_event(state, event, payload)
     winbar.refresh(state)
     return
   end
-  if event == "publication_confirmed" then
-    if snapshot.confirm_publication(state, payload) and state.publication_more then
-      vim.schedule(function() M.synchronize_state(nil, state) end)
-    end
-    return
-  end
+  if event == "publication_confirmed" then return end
   -- Rollback discards the provider context that produced the retained usage figure.
   -- Snapshot adoption keeps prior usage whenever a snapshot omits it, so the stale
   -- figure must be dropped here or it would outlive the rollback.
@@ -515,7 +501,7 @@ function M.activate_snapshot(result, options, target_state)
   local prepared = type(result.attachment) == "table" and result.attachment.request and result.attachment or nil
   state.startup_attachment = prepared
   state.input_baseline = prepared and prepared.input
-  state.startup_publication = prepared and prepared.publication
+  state.startup_event_cursor = prepared and prepared.publication
   state.attachment_request_id = prepared and prepared.request_id
   state.provider_ready = prepared == nil or prepared.execution_ready == true
   local previous = state.on_provider_opened
@@ -542,7 +528,7 @@ function M.activate_snapshot(result, options, target_state)
   if not options or options.present_questions ~= false then M.present_held_prompts(state) end
 end
 
----Listen only to publications owned by the attached session.
+---Listen for events from the attached session.
 ---@param state ForgeHarnessViewState
 local function subscribe(state)
   if state.unsubscribe then state.unsubscribe() end
@@ -556,10 +542,10 @@ local function subscribe(state)
       pcall(winbar.refresh, state)
     end
   end)
-  if state.startup_publication then
-    client.adopt_live_publication({ session = state.session, live_publication = state.startup_publication,
+  if state.startup_event_cursor then
+    client.adopt_event_cursor({ session = state.session, live_publication = state.startup_event_cursor,
       timeline_revision = state.timeline_revision })
-    state.startup_publication = nil
+    state.startup_event_cursor = nil
   end
 end
 
@@ -695,7 +681,7 @@ function M.present_held_prompts(target_state)
   end
 end
 
----Attach a live view to its input queue, mappings and host publications.
+---Attach a live view to its input queue, mappings and host events.
 ---@param state ForgeHarnessViewState Live view with mounted transcript and composer buffers.
 ---@param bind fun(state: ForgeHarnessViewState)
 function M.attach(state, bind)

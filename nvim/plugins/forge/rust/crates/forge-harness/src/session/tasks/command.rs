@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Result, ensure};
+use crate::task::{ExecuteSelection, ReviewMetadata, specified};
 use serde::{Deserialize, Serialize};
 
 use forge_protocol::message::Request;
@@ -49,14 +50,14 @@ pub(crate) enum SessionAction {
     #[serde(rename = "clear")]
     Clear,
     #[serde(rename = "continue")]
-    ReserveContinuation {
+    Continue {
         #[serde(
             default,
             alias = "completed_turn_id",
             alias = "source",
             skip_serializing_if = "Option::is_none"
         )]
-        completed_turn: Option<crate::session::tasks::TaskTurnId>,
+        completed_turn: Option<crate::task::TaskTurnId>,
     },
     #[serde(rename = "request_changes")]
     RequestChanges {
@@ -68,55 +69,6 @@ pub(crate) enum SessionAction {
         #[serde(flatten)]
         review: PlanReviewRequest,
     },
-}
-
-/// Carry the editor's open review through command normalization until the service
-/// captures its immutable plan selection and saves any draft annotations.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReviewMetadata {
-    #[serde(
-        default,
-        deserialize_with = "specified",
-        skip_serializing_if = "Option::is_none"
-    )]
-    review: Option<Box<forge_buffer::input::DocumentInput>>,
-    #[serde(
-        default,
-        deserialize_with = "specified",
-        skip_serializing_if = "Option::is_none"
-    )]
-    draft_annotation: Option<Vec<crate::session::planning::ReviewAnnotation>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    draft_source_digest: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ExecuteSelection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saved_source_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_mode: Option<crate::session::ApprovalMode>,
-    #[serde(default, alias = "executor", skip_serializing_if = "Option::is_none")]
-    pub plan_executor: Option<crate::session::PlanExecutor>,
-    /// The retired plan-entry setting retained for historical receipt identity.
-    #[doc(hidden)]
-    #[serde(default, alias = "compact", skip_serializing_if = "Option::is_none")]
-    pub plan_compact: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
-    /// Ordered source selections for the overall decision comment.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachment::AttachmentSelection>,
-    /// Retain inline review feedback for revision before execution admission.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub annotations: Vec<crate::session::planning::PlanAnnotationInput>,
-    /// Capture the editor selection before the command owner validates execution.
-    #[serde(flatten)]
-    pub metadata: ReviewMetadata,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -135,7 +87,7 @@ pub struct PlanReviewRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub annotations: Vec<crate::session::planning::PlanAnnotationInput>,
+    pub annotations: Vec<crate::plan::PlanAnnotationInput>,
     #[serde(flatten)]
     pub metadata: ReviewSubmission,
 }
@@ -161,8 +113,8 @@ pub(crate) struct ResumeRequest {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continuation: Option<String>,
+    #[serde(default, rename = "continuation", skip_serializing_if = "Option::is_none")]
+    pub extra_message: Option<String>,
     /// Only unsupported field names matter for admission.
     #[serde(flatten, skip_serializing)]
     pub metadata: BTreeMap<String, serde::de::IgnoredAny>,
@@ -212,13 +164,6 @@ struct TaskObjective {
     objective: Option<String>,
     #[serde(default, deserialize_with = "specified")]
     attachments: Option<Vec<crate::attachment::AttachmentSelection>>,
-}
-
-// Only omission selects a default. Explicit null is an invalid command option.
-fn specified<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(input).map(Some)
 }
 
 impl SessionCommand {
@@ -283,11 +228,11 @@ impl SessionCommand {
     /// An acceptance recorded while the task was paused, or one that first sent saved comments
     /// back for revision, runs once the task can act on it, with the decision the reviewer
     /// already made. A refused acceptance clears the record, so it never runs twice.
-    pub(crate) fn recorded_acceptance(task: &super::Task) -> Option<&ExecuteSelection> {
-        let super::WorkflowSnapshot::Plan { plan } = &task.workflow else {
+    pub(crate) fn recorded_acceptance(task: &crate::task::Task) -> Option<&ExecuteSelection> {
+        let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
             return None;
         };
-        if plan.paused || plan.artifact.state != crate::session::planning::PlanState::AwaitingReview
+        if plan.paused || plan.artifact.state != crate::plan::PlanState::AwaitingReview
         {
             return None;
         }
@@ -299,8 +244,8 @@ impl SessionCommand {
     }
 
     /// Reconstruct an explicit reviewer's recorded decision for delivery.
-    pub(crate) fn recorded_acceptance_command(task: &super::Task) -> Option<Self> {
-        let super::WorkflowSnapshot::Plan { plan } = &task.workflow else {
+    pub(crate) fn recorded_acceptance_command(task: &crate::task::Task) -> Option<Self> {
+        let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
             return None;
         };
         let request = Self::recorded_acceptance(task)?;

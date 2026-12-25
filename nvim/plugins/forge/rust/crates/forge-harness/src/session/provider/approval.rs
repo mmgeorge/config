@@ -1,5 +1,7 @@
-use super::approval_timeout::ApprovalTimeoutFeedback;
+use super::approval_timeout::{ApprovalTimeoutFeedback, ThreadTimeoutFeedback};
 use crate::error::{Context, Result};
+pub use crate::error::TuiTestDisabledError;
+use crate::protocol::approval::ApprovalAnswer;
 use crate::session::approvals::command::{
     invokes_tui_test, normalize_command_in,
 };
@@ -9,7 +11,7 @@ use crate::session::approvals::matcher::{
     PermissionRequest, PermissionTarget,
 };
 use crate::session::approvals::store::PermissionStore;
-use crate::session::provider::ThreadScope;
+use crate::session::provider::{ThreadIdentity, ThreadScope};
 use crate::session::provider::events::{HarnessEventSink, HostEvent};
 use crate::session::provider::host_event::*;
 use crate::session::{ApprovalMode, Exchange, InputTimeout, ResolutionSource};
@@ -106,18 +108,11 @@ impl PendingApproval {
                 request_id: self.presentation.request_id.clone(),
                 scope: self.presentation.scope.clone(),
                 reason,
-                cancelled_at_ms: now_ms()?,
+                cancelled_at_ms: crate::clock::checked_now_ms()?,
             },
         ))
     }
 }
-
-/// Explain a denial inherited from the user's local tui-test toggle.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "tui-test is off for this Harness session. The user can enable it with /tui or under Permissions in /config."
-)]
-pub struct TuiTestDisabledError;
 
 /// Enforce the session capability independently of saved command rules and approval mode.
 fn require_tui_test(required: bool, policy: Option<&DirectoryPolicy>) -> Result<()> {
@@ -195,7 +190,7 @@ impl Drop for PendingApprovalGuard<'_> {
         });
         if let Some(pending) = pending
             && let Some(sink) = &pending.resolution_sink
-            && let Ok(cancelled_at_ms) = now_ms()
+            && let Ok(cancelled_at_ms) = crate::clock::checked_now_ms()
         {
             let _ = sink.send_host(HostEvent::PermissionApproval {
                 approval_source: pending.approval_source,
@@ -214,10 +209,8 @@ pub struct Approvals {
     pending_map: Mutex<BTreeMap<String, PendingApproval>>,
     store: Arc<RwLock<PermissionStore>>,
     timeout_by_session: Mutex<BTreeMap<String, InputTimeout>>,
-    feedback_by_thread:
-        Mutex<HashMap<crate::session::provider::ThreadIdentity, ApprovalTimeoutFeedback>>,
-    feedback_watch:
-        Mutex<HashMap<crate::session::provider::ThreadIdentity, tokio::sync::watch::Sender<bool>>>,
+    /// Keep pending feedback and its published presence in sync.
+    timeout_feedback: Mutex<HashMap<ThreadIdentity, ThreadTimeoutFeedback>>,
     skill_access_by_thread:
         Mutex<HashMap<crate::session::provider::ThreadIdentity, Arc<crate::skill::SkillAccess>>>,
     directory_by_scope:
@@ -248,8 +241,7 @@ impl Approvals {
             pending_map: Mutex::new(BTreeMap::new()),
             store,
             timeout_by_session: Mutex::new(BTreeMap::new()),
-            feedback_by_thread: Mutex::new(HashMap::new()),
-            feedback_watch: Mutex::new(HashMap::new()),
+            timeout_feedback: Mutex::new(HashMap::new()),
             skill_access_by_thread: Mutex::new(HashMap::new()),
             directory_by_scope: Mutex::new(HashMap::new()),
             root_write_scope: Mutex::new(HashMap::new()),
@@ -441,7 +433,7 @@ impl Approvals {
                 request_id: pending.presentation.request_id.clone(),
                 scope: pending.presentation.scope.clone(),
                 targets,
-                resolved_at_ms: now_ms()?,
+                resolved_at_ms: crate::clock::checked_now_ms()?,
             }),
         })?;
         Ok(())
@@ -452,13 +444,14 @@ impl Approvals {
         root: Option<&Path>,
         request: &crate::session::provider::ProviderRequest,
         scope: &crate::session::provider::InvocationScope,
+        amendment: Option<&crate::plan::PlanAuthoringScope>,
     ) -> Result<DirectoryPolicyGuard> {
         crate::error::ensure!(
             request.thread()? == scope.thread(),
             "directory policy belongs to a different invocation thread"
         );
         let policy = Arc::new(DirectoryPolicy {
-            amendment: request.amendment().cloned(),
+            amendment: amendment.cloned(),
             access: request.access.clone(),
             root_write_scope: Some(self.root_write_scope(&request.harness_session_id)),
             workspace: request.workspace.clone().into(),
@@ -504,48 +497,42 @@ impl Approvals {
             .unwrap_or_default())
     }
 
-    /// Consume one thread's automatic-rejection guidance at its next continuation boundary.
+    /// Consume one thread's automatic-rejection guidance when it sends the next prompt.
     pub(crate) fn take_timeout_feedback(
         &self,
-        thread: &crate::session::provider::ThreadIdentity,
+        thread: &ThreadIdentity,
     ) -> Result<Option<ApprovalTimeoutFeedback>> {
-        let feedback = self
-            .feedback_by_thread
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-            })?
-            .remove(thread);
-        self.publish_timeout_feedback(thread)?;
-        Ok(feedback)
+        let mut feedback = self.timeout_feedback()?;
+        let Some(state) = feedback.get_mut(thread) else {
+            return Ok(None);
+        };
+        let pending = std::mem::take(&mut state.pending);
+        state.publish();
+        if !state.is_retained() {
+            feedback.remove(thread);
+        }
+        Ok((!pending.is_empty()).then_some(pending))
     }
 
     /// Drop one thread's feedback for requests whose turns completed normally after expiring.
     ///
     /// The provider already received each expiry as a tool rejection inside that turn and
-    /// answered it, so a continuation turn would only repeat the answer. Feedback for a turn that
+    /// answered it, so a follow-up prompt would only repeat the answer. Feedback for a turn that
     /// failed or was interrupted, or for a request that expired after its turn settled, remains.
     pub(crate) fn discard_settled_timeout_feedback(
         &self,
-        thread: &crate::session::provider::ThreadIdentity,
+        thread: &ThreadIdentity,
         exchange: &Exchange,
     ) -> Result<()> {
-        let discarded = {
-            let mut feedback_by_thread = self.feedback_by_thread.lock().map_err(|_| {
-                crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-            })?;
-            let Some(feedback) = feedback_by_thread.get_mut(thread) else {
-                return Ok(());
-            };
-            let discarded = feedback.discard_settled_turns(exchange);
-            if feedback.is_empty() {
-                feedback_by_thread.remove(thread);
-            }
-            discarded
+        let mut feedback = self.timeout_feedback()?;
+        let Some(state) = feedback.get_mut(thread) else {
+            return Ok(());
         };
-        // Watchers wake only when feedback they could act on actually disappeared.
-        if discarded {
-            self.publish_timeout_feedback(thread)?;
+        if state.pending.discard_settled_turns(exchange) {
+            state.publish();
+        }
+        if !state.is_retained() {
+            feedback.remove(thread);
         }
         Ok(())
     }
@@ -553,48 +540,19 @@ impl Approvals {
     /// Subscribe to one thread's retained feedback without losing changes during registration.
     pub(crate) fn subscribe_timeout_feedback(
         &self,
-        thread: &crate::session::provider::ThreadIdentity,
+        thread: &ThreadIdentity,
     ) -> Result<tokio::sync::watch::Receiver<bool>> {
-        let feedback = self.feedback_by_thread.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-        })?;
-        let mut watch = self.feedback_watch.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected(
-                "approval feedback subscription lock poisoned".to_owned(),
-            )
-        })?;
-        watch.retain(|_, sender| sender.receiver_count() > 0);
-        Ok(watch
-            .entry(thread.clone())
-            .or_insert_with(|| tokio::sync::watch::channel(feedback.contains_key(thread)).0)
-            .subscribe())
+        let mut feedback = self.timeout_feedback()?;
+        feedback.retain(|_, state| state.is_retained());
+        Ok(feedback.entry(thread.clone()).or_default().subscribe())
     }
 
-    fn publish_timeout_feedback(
+    fn timeout_feedback(
         &self,
-        thread: &crate::session::provider::ThreadIdentity,
-    ) -> Result<()> {
-        let feedback = self.feedback_by_thread.lock().map_err(|_| {
+    ) -> Result<MutexGuard<'_, HashMap<ThreadIdentity, ThreadTimeoutFeedback>>> {
+        self.timeout_feedback.lock().map_err(|_| {
             crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-        })?;
-        let mut watch = self.feedback_watch.lock().map_err(|_| {
-            crate::error::HarnessError::Rejected(
-                "approval feedback subscription lock poisoned".to_owned(),
-            )
-        })?;
-        watch.retain(|_, sender| sender.receiver_count() > 0);
-        if let Some(sender) = watch.get(thread) {
-            sender.send_if_modified(|pending| {
-                let next = feedback.contains_key(thread);
-                if *pending == next {
-                    false
-                } else {
-                    *pending = next;
-                    true
-                }
-            });
-        }
-        Ok(())
+        })
     }
 
     /// Expire every timed approval that one thread awaits, exactly as its elapsed deadline would.
@@ -620,18 +578,15 @@ impl Approvals {
         Ok(expired_count)
     }
 
-    /// Check whether one thread needs a serialized continuation after denial.
+    /// Check whether one thread needs a follow-up prompt after denial.
     pub fn has_timeout_feedback(
         &self,
-        thread: &crate::session::provider::ThreadIdentity,
+        thread: &ThreadIdentity,
     ) -> Result<bool> {
         Ok(self
-            .feedback_by_thread
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-            })?
-            .contains_key(thread))
+            .timeout_feedback()?
+            .get(thread)
+            .is_some_and(|state| !state.pending.is_empty()))
     }
 
     pub fn store(&self) -> Arc<RwLock<PermissionStore>> {
@@ -941,7 +896,7 @@ impl Approvals {
             .map(|thread| thread.session_id().as_str())
             .unwrap_or_default();
         let timeout = self.approval_timeout(session_id)?;
-        view.deadline = timeout.deadline(now_ms()?)?;
+        view.deadline = timeout.deadline(crate::clock::checked_now_ms()?)?;
         let presentation =
             permission_request(&view, &subject, targets, address.as_ref(), event_sink)?;
         let expires = tokio::time::Instant::now() + timeout.duration();
@@ -1013,12 +968,10 @@ impl Approvals {
                     if let Some(pending) = &mut pending {
                         pending.view.resolution_source = ResolutionSource::Timeout;
                         if let Some(thread) = &pending.view.thread {
-                            {
-                                let mut feedback_by_thread = self.feedback_by_thread.lock().map_err(|_| crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned()))?;
-                                let feedback = feedback_by_thread.entry(thread.clone()).or_default();
-                                feedback.request_push(pending.presentation.clone());
-                            }
-                            self.publish_timeout_feedback(thread)?;
+                            let mut feedback = self.timeout_feedback()?;
+                            let state = feedback.entry(thread.clone()).or_default();
+                            state.pending.request_push(pending.presentation.clone());
+                            state.publish();
                         }
                     }
                     pending
@@ -1264,7 +1217,7 @@ impl Approvals {
                     request_id: pending.presentation.request_id.clone(),
                     scope: pending.presentation.scope.clone(),
                     grant,
-                    granted_at_ms: now_ms()?,
+                    granted_at_ms: crate::clock::checked_now_ms()?,
                 }))?;
             }
         }
@@ -1358,31 +1311,11 @@ impl Approvals {
     }
 
     pub fn cancel_all(&self, event_sink: Option<&HarnessEventSink>) -> Result<()> {
-        self.feedback_by_thread
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected("approval feedback lock poisoned".to_owned())
-            })?
-            .clear();
-        for sender in self
-            .feedback_watch
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected(
-                    "approval feedback subscription lock poisoned".to_owned(),
-                )
-            })?
-            .values()
-        {
-            sender.send_if_modified(|pending| {
-                if *pending {
-                    *pending = false;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+        self.timeout_feedback()?.retain(|_, state| {
+            state.pending = ApprovalTimeoutFeedback::default();
+            state.publish();
+            state.is_retained()
+        });
         let pending_list = {
             let mut pending_map = self.pending_map.lock().map_err(|_| {
                 crate::error::HarnessError::Rejected("approval registry lock poisoned".to_owned())
@@ -1517,7 +1450,7 @@ impl Approvals {
                 request_id: ApprovalRequestId::new(Uuid::new_v4().to_string())?,
                 scope,
                 targets,
-                resolved_at_ms: now_ms()?,
+                resolved_at_ms: crate::clock::checked_now_ms()?,
             }),
         })?;
         Ok(())
@@ -1564,7 +1497,7 @@ impl Approvals {
                 request_id: ApprovalRequestId::new(Uuid::new_v4().to_string())?,
                 scope,
                 targets,
-                resolved_at_ms: now_ms()?,
+                resolved_at_ms: crate::clock::checked_now_ms()?,
             }),
         })?;
         Ok(())
@@ -1617,7 +1550,7 @@ impl Approvals {
                     request_id: pending.presentation.request_id.clone(),
                     scope: pending.presentation.scope.clone(),
                     targets,
-                    resolved_at_ms: now_ms()?,
+                    resolved_at_ms: crate::clock::checked_now_ms()?,
                 }),
             })?;
         }
@@ -1698,7 +1631,7 @@ pub fn protected_target(request: &PermissionRequest, store: &PermissionStore) ->
 }
 
 pub use super::approval_view::{
-    ApprovalAnswer, ApprovalChoice, ApprovalCommand, ApprovalItem, ApprovalRequestView,
+    ApprovalChoice, ApprovalCommand, ApprovalItem, ApprovalRequestView,
     ApprovalResolution,
 };
 
@@ -1850,15 +1783,6 @@ fn choice_rules(choice: &ApprovalChoice) -> Result<Vec<ApprovalRulePattern>> {
             })
         })
         .collect()
-}
-
-/// Read a checked wall-clock timestamp for approval deadlines and notifications.
-fn now_ms() -> Result<i64> {
-    Ok(i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis(),
-    )?)
 }
 
 #[cfg(test)]

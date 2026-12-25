@@ -196,7 +196,7 @@ pub(crate) struct ClaudeThread {
 }
 
 impl ClaudeThread {
-    /// Read the live process's plan and latest quota and cost observations.
+    /// Read the live process's plan and latest quota and cost reports.
     pub(crate) async fn usage_snapshot(&self) -> Option<ProviderUsage> {
         let selected_model = self.events.selected_model().await;
         let live = self.live.read().await;
@@ -376,7 +376,7 @@ impl ClaudeThread {
             biased;
             interruption = context.interrupted() => Err(interruption.failure(
                 OPERATION,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             )),
             result = async {
@@ -961,7 +961,7 @@ pub(crate) fn transport_error(
         ),
     };
     ProviderError::from_failure(
-        ProviderOperationError::new(operation, kind).at_phase(ProviderPhase::Observation, disposition),
+        ProviderOperationError::new(operation, kind).at_phase(ProviderPhase::ReadingResult, disposition),
         message,
     )
     .with_source(error)

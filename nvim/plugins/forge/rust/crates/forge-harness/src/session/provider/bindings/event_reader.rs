@@ -1,5 +1,5 @@
 use forge_provider_api::{ProviderEvent, events::ProviderEventStream};
-use forge_provider_bindings::{binding::is_native_child_observation, observation::WatermarkProgress};
+use forge_provider_bindings::binding::is_native_child_event;
 
 use super::super::{HarnessEvent, NativeEventSource};
 use super::native_binding::NativeBindingLifetime;
@@ -33,12 +33,10 @@ pub(super) async fn relay_events(
 ) -> Result<(), ProviderError> {
     let binding = &lifetime.binding;
     let collection = &lifetime.collection;
-    struct ClosedObservation(Arc<ProviderThread>);
-    impl Drop for ClosedObservation {
+    struct EventReaderGuard(Arc<BindingProgress>);
+    impl Drop for EventReaderGuard {
         fn drop(&mut self) {
-            let mut state = self
-                .0
-                .observation
+            let mut state = self.0.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.close();
@@ -46,12 +44,12 @@ pub(super) async fn relay_events(
             self.0.changed.notify_waiters();
         }
     }
-    let _closed = ClosedObservation(thread.clone());
-    let sender = &thread.sender;
+    let _closed = EventReaderGuard(Arc::clone(&thread.event_progress));
+    let sender = &thread.event_progress.sender;
     loop {
         if let Some(boundary) = *stopping.borrow_and_update()
             && thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forwarded()
@@ -72,15 +70,15 @@ pub(super) async fn relay_events(
             continue;
         };
         match received {
-            Ok(Some(observation))
+            Ok(Some(incoming))
                 if stopping
                     .borrow()
-                    .is_some_and(|boundary| observation.sequence > boundary) =>
+                    .is_some_and(|boundary| incoming.sequence > boundary) =>
             {
                 return Ok(());
             }
-            Ok(Some(observation)) if &observation.binding_id == binding => {
-                let registration = match &observation.event {
+            Ok(Some(incoming)) if &incoming.binding_id == binding => {
+                let registration = match &incoming.event {
                     ProviderEvent::Agent {
                         event: forge_provider_api::AgentEvent::Interaction(interaction),
                         ..
@@ -111,7 +109,7 @@ pub(super) async fn relay_events(
                     | ProviderEvent::Thread { .. }
                     | ProviderEvent::Agent { .. } => None,
                 };
-                match &observation.event {
+                match &incoming.event {
                     // Completed or unconfirmed compaction may have summarized away earlier context.
                     ProviderEvent::Thread {
                         thread_id,
@@ -127,7 +125,7 @@ pub(super) async fn relay_events(
                     }
                     _ => {}
                 }
-                let registered_thread = match &observation.event {
+                let registered_thread = match &incoming.event {
                     ProviderEvent::Thread { thread_id, .. } => events
                         .registrations()
                         .thread_registered(thread_id)
@@ -155,12 +153,12 @@ pub(super) async fn relay_events(
                     | ProviderEvent::Agent { .. } => None,
                 };
                 if matches!(
-                    &observation.event,
+                    &incoming.event,
                     ProviderEvent::Provider {
                         event: forge_provider_api::ProviderConnectionEvent::Unavailable(_)
                     }
                 ) && let Some(registry) = thread
-                    .observation
+                    .event_progress.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .ownership()
@@ -172,10 +170,10 @@ pub(super) async fn relay_events(
                 }
                 let resolved = (|| {
                     let state = thread
-                        .observation
+                        .event_progress.state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if observation.sequence <= state.published() {
+                    if incoming.sequence <= state.published() {
                         return Err(EventSendError::InvalidTransportData);
                     }
                     let registry = state.ownership()
@@ -188,66 +186,66 @@ pub(super) async fn relay_events(
                     if let Some(address) = registration {
                         threads.admit_child(address)?;
                     }
-                    threads.resolve(&observation.binding_id, &observation.event)
+                    threads.resolve(&incoming.binding_id, &incoming.event)
                 })();
                 let scope = match resolved {
                     Ok(scope) => scope,
                     // Unlinked child traffic cannot acquire the active parent's scope.
                     // Account for its sequence so a later close can still drain.
-                    Err(_) if is_native_child_observation(&identity, &observation.event) => {
+                    Err(_) if is_native_child_event(&identity, &incoming.event) => {
                         let mut state = thread
-                            .observation
+                            .event_progress.state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if observation.sequence <= state.published() {
+                        if incoming.sequence <= state.published() {
                             return Err(EventSendError::InvalidTransportData.into());
                         }
-                        state.discard_child(observation.sequence);
+                        state.discard_child(incoming.sequence);
                         drop(state);
-                        thread.changed.notify_waiters();
+                        thread.event_progress.changed.notify_waiters();
                         continue;
                     }
                     Err(error) => {
                         let _ = sender.send(Err(error.clone()));
-                        return lifetime.retire_failed_observer(error.into()).await;
+                        return lifetime.retire_failed_reader(error.into()).await;
                     }
                 };
-                let skill_read = match thread.skill_read(&scope, &observation.event).await {
+                let skill_read = match thread.skill_read(&scope, &incoming.event).await {
                     Ok(read) => read,
                     Err(error) => {
                         let _ = sender.send(Err(error.clone()));
-                        return lifetime.retire_failed_observer(error.into()).await;
+                        return lifetime.retire_failed_reader(error.into()).await;
                     }
                 };
                 // Publish the position and its metadata only now, after every fallible step, so
                 // the close watermark names only positions sent to the session.
                 // Retain metadata first so the session can consume it on receipt.
                 {
-                    let metadata = binding_metadata(&observation.event, &identity);
+                    let metadata = binding_metadata(&incoming.event, &identity);
                     let mut state = thread
-                        .observation
+                        .event_progress.state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.publish(observation.sequence, metadata);
+                    state.publish(incoming.sequence, metadata);
                 }
                 if sender
                     .send(Ok(QueueItem::Event(HarnessEvent::Native {
                         source: NativeEventSource {
-                            binding_id: observation.binding_id,
-                            sequence: observation.sequence,
+                            binding_id: incoming.binding_id,
+                            sequence: incoming.sequence,
                         },
                         scope,
-                        event: Box::new(observation.event),
+                        event: Box::new(incoming.event),
                     })))
                     .is_err()
                 {
                     return lifetime.reader_closed(&thread).await;
                 }
-                thread.observation
+                thread.event_progress.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mark_forwarded(observation.sequence);
-                thread.changed.notify_waiters();
+                    .mark_forwarded(incoming.sequence);
+                thread.event_progress.changed.notify_waiters();
                 if let Some(read) = skill_read
                     && sender.send(Ok(QueueItem::Event(read))).is_err()
                 {
@@ -258,7 +256,7 @@ pub(super) async fn relay_events(
                 let failure = forge_provider_api::lifecycle::ExecutionError::ownership_conflict();
                 let error = EventSendError::Execution(failure);
                 let _ = sender.send(Err(error.clone()));
-                return lifetime.retire_failed_observer(error.into()).await;
+                return lifetime.retire_failed_reader(error.into()).await;
             }
             Ok(None) | Err(EventSendError::Closed)
                 if collection.lost() || lifetime.is_retiring() =>
@@ -268,11 +266,11 @@ pub(super) async fn relay_events(
             Ok(None) => {
                 let error = EventSendError::Closed;
                 let _ = sender.send(Err(error.clone()));
-                return lifetime.retire_failed_observer(error.into()).await;
+                return lifetime.retire_failed_reader(error.into()).await;
             }
             Err(error) => {
                 let _ = sender.send(Err(error.clone()));
-                return lifetime.retire_failed_observer(error.into()).await;
+                return lifetime.retire_failed_reader(error.into()).await;
             }
         }
     }
@@ -314,51 +312,6 @@ impl ProviderThread {
     }
 }
 
-/// Wait for a captured binding to consume its promised event position.
-pub(super) async fn wait_for_watermark(
-    thread: &ProviderThread,
-    watermark: forge_provider_api::EventSequence,
-) -> Result<(), ProviderError> {
-    match wait_for_consumption(thread, watermark).await? {
-        WatermarkProgress::Consumed => Ok(()),
-        WatermarkProgress::Abandoned => Err(ProviderError::Execution(
-            forge_provider_api::lifecycle::ExecutionError::EventStreamClosed,
-        )),
-    }
-}
-
-/// Wait for the session to consume events through `watermark`.
-///
-/// Return [`WatermarkProgress::Abandoned`] when the session rejects a position at or past the
-/// watermark or drops its receiver. This releases a close waiting with the thread lock held.
-/// Keep waiting on the captured binding even when the session's binding changes.
-pub(super) async fn wait_for_consumption(
-    thread: &ProviderThread,
-    watermark: forge_provider_api::EventSequence,
-) -> Result<WatermarkProgress, ProviderError> {
-    loop {
-        let notified = thread.changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        {
-            let state = thread
-                .observation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(progress) = state.watermark_progress(watermark)? {
-                return Ok(progress);
-            }
-            if thread.sender.is_closed() {
-                return Ok(WatermarkProgress::Abandoned);
-            }
-        }
-        tokio::select! {
-            () = &mut notified => {}
-            () = thread.sender.closed() => {}
-        }
-    }
-}
-
 impl Provider {
     /// Take the thread's only consumer before opening the provider or sending input.
     pub(crate) async fn session_events(
@@ -387,14 +340,14 @@ impl Provider {
     pub(crate) async fn event_consumed(&self, source: &NativeEventSource) -> Result<(), ProviderError> {
         let thread = self.thread_for_binding(&source.binding_id).await?;
         let mut state = thread
-            .observation
+            .event_progress.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.consume(source.sequence)? {
             return Ok(());
         }
         drop(state);
-        thread.changed.notify_waiters();
+        thread.event_progress.changed.notify_waiters();
         Ok(())
     }
 
@@ -402,18 +355,18 @@ impl Provider {
     pub(crate) async fn event_rejected(&self, source: &NativeEventSource) -> Result<(), ProviderError> {
         let thread = self.thread_for_binding(&source.binding_id).await?;
         let mut state = thread
-            .observation
+            .event_progress.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.reject(source.sequence)? {
             return Ok(());
         }
         drop(state);
-        thread.changed.notify_waiters();
+        thread.event_progress.changed.notify_waiters();
         Ok(())
     }
 
-    /// Wait for authoritative event consumption through an operation's publication boundary.
+    /// Wait for authoritative event consumption through the operation's last event sequence.
     pub(crate) async fn wait_watermark(
         &self,
         identity: &ThreadIdentity,
@@ -431,7 +384,7 @@ impl Provider {
                     ProviderErrorKind::SessionMissing,
                 )
             })?;
-        wait_for_watermark(&thread, watermark).await
+        thread.event_progress.wait_for_watermark(watermark).await
     }
 
     /// Find the thread that still receives events from this binding's registry.
@@ -448,7 +401,7 @@ impl Provider {
                     .get()
                     .is_some_and(|bound| &bound.binding.id == binding)
                     && thread
-                        .observation
+                        .event_progress.state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .ownership()
@@ -462,13 +415,13 @@ impl Provider {
             })
     }
 
-    /// Read durable identity already published by open or an ordered binding observation.
+    /// Read durable identity already published by open or an ordered binding event.
     pub async fn retained_session_id(
         &self,
         identity: &ThreadIdentity,
     ) -> Option<forge_provider_api::ProviderSessionId> {
         self.threads.lock().await.get(identity).and_then(|thread| {
-            thread.observation
+            thread.event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .identity()

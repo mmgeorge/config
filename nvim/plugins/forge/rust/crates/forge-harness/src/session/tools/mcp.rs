@@ -2,7 +2,7 @@ mod stdio;
 
 pub use stdio::run_stdio;
 
-use super::ControlToolDefinition;
+use super::ToolDefinition;
 use serde::{Deserialize, Serialize};
 
 /// HTTP matches string and numeric IDs exactly and rejects malformed identities.
@@ -111,7 +111,7 @@ pub(crate) struct Empty {}
 /// Borrow the canonical definitions until the transport serializes the response.
 #[derive(Serialize)]
 pub(crate) struct Tools<'a> {
-    pub(crate) tools: &'a [ControlToolDefinition],
+    pub(crate) tools: &'a [ToolDefinition],
 }
 
 /// Preserve MCP's required text content and optional structured payload.

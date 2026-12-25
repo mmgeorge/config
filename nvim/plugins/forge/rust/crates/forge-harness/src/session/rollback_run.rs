@@ -8,7 +8,7 @@ use tokio::{
 
 use super::{
     command::{CancelledInputPolicy, Command, CommandError},
-    failure::OperationError,
+    failure::{OperationError, StopError},
     command_queue::QueuedCommand,
     rollback::{RollbackError, RollbackOutcome},
     rollback_job::RollbackJobResult,
@@ -25,7 +25,7 @@ pub(super) struct RollbackRun {
     pub(super) command: QueuedCommand,
     stage: RollbackStage,
     stop: Option<ExchangeStop>,
-    control: Option<OwnedSemaphorePermit>,
+    command_permit: Option<OwnedSemaphorePermit>,
     provider_lock: Option<OwnedRwLockWriteGuard<()>>,
 }
 
@@ -33,7 +33,7 @@ impl RollbackRun {
     /// Pass Stop updates to the active turn in order.
     pub(super) fn take_collection_signal(
         &mut self,
-    ) -> Option<crate::session::ForegroundSignal> {
+    ) -> Option<crate::session::ExchangeEvent> {
         self.stop
             .as_mut()
             .and_then(ExchangeStop::take_collection_signal)
@@ -62,32 +62,19 @@ impl RollbackRun {
                 )),
             )
         } else {
-            let control = services.control.clone();
-            (
-                RollbackStage::LockingSession(tokio::spawn(async move {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(60),
-                        control.acquire_owned(),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or(CommandError::ProviderBusy)
-                })),
-                None,
-            )
+            (RollbackStage::LockingSession(services.lock_command()), None)
         };
         Self {
             command,
             stage,
             stop,
-            control: None,
+            command_permit: None,
             provider_lock: None,
         }
     }
 
     /// Wait for the next Stop update, lock acquisition, or job result.
-    pub(super) async fn next(&mut self, foreground: TurnStatus) -> RollbackEvent {
+    pub(super) async fn next(&mut self, request: TurnStatus) -> RollbackEvent {
         match &mut self.stage {
             RollbackStage::LockingSession(task) => match task.await {
                 Ok(result) => RollbackEvent::SessionLocked(result),
@@ -101,7 +88,7 @@ impl RollbackRun {
                 self.stop
                     .as_mut()
                     .expect("rollback is waiting for Stop")
-                    .next(foreground.clone())
+                    .next(request.clone())
                     .await,
             ),
             RollbackStage::StartJob => RollbackEvent::StartJob,
@@ -122,7 +109,7 @@ impl RollbackRun {
     pub(super) fn update(
         &mut self,
         event: RollbackEvent,
-        foreground: TurnStatus,
+        request: TurnStatus,
         live: &mut crate::session::Session,
         services: &SessionServices,
         can_apply: bool,
@@ -140,7 +127,7 @@ impl RollbackRun {
         if !can_apply {
             match event {
                 RollbackEvent::SessionLocked(result) => {
-                    self.control = result.ok();
+                    self.command_permit = result.ok();
                 }
                 RollbackEvent::JoinFailed(error) => {
                     return Err(OperationError::WorkerFailed(error));
@@ -165,8 +152,8 @@ impl RollbackRun {
                 Err(OperationError::WorkerFailed(error))
             }
             RollbackEvent::SessionLocked(result) => {
-                self.control = Some(result.map_err(|failure| {
-                    OperationError::Stop(super::exchange_stop::StopError::Rejected(
+                self.command_permit = Some(result.map_err(|failure| {
+                    OperationError::Stop(StopError::Rejected(
                         failure,
                     ))
                 })?);
@@ -178,7 +165,7 @@ impl RollbackRun {
                     .stop
                     .as_mut()
                     .expect("rollback waits for Stop")
-                    .update(event, foreground, live, services)
+                    .update(event, request, live, services)
                     .map_err(OperationError::Stop)?
                 {
                     StopProgress::Waiting { events, input } => {
@@ -232,7 +219,7 @@ impl RollbackRun {
             }
             RollbackEvent::ProviderLocked(result) => {
                 self.provider_lock = Some(result.map_err(|failure| {
-                    OperationError::Stop(super::exchange_stop::StopError::Rejected(
+                    OperationError::Stop(StopError::Rejected(
                         failure,
                     ))
                 })?);
@@ -271,7 +258,7 @@ impl RollbackRun {
             RollbackRecovery {
                 stage: self.stage,
                 stop: self.stop,
-                control: self.control,
+                command_permit: self.command_permit,
                 provider_lock: self.provider_lock,
             },
         )
@@ -282,7 +269,7 @@ impl RollbackRun {
 pub(super) struct RollbackRecovery {
     stage: RollbackStage,
     stop: Option<ExchangeStop>,
-    control: Option<OwnedSemaphorePermit>,
+    command_permit: Option<OwnedSemaphorePermit>,
     provider_lock: Option<OwnedRwLockWriteGuard<()>>,
 }
 
@@ -299,14 +286,14 @@ impl RollbackRecovery {
             };
         }
         if let RollbackStage::LockingSession(task) = &mut self.stage {
-            self.control = match task.await {
-                Ok(Ok(control)) => Some(control),
+            self.command_permit = match task.await {
+                Ok(Ok(command_permit)) => Some(command_permit),
                 Ok(Err(failure)) => {
-                    tracing::error!(error = %failure, "retained rollback control acquisition failed");
+                    tracing::error!(error = %failure, "retained rollback command lock acquisition failed");
                     None
                 }
                 Err(error) => {
-                    tracing::error!(error = %error, "retained rollback control worker failed to join");
+                    tracing::error!(error = %error, "retained rollback command lock worker failed to join");
                     None
                 }
             };
@@ -354,7 +341,7 @@ impl RollbackRecovery {
         drop(self.provider_lock);
         self.stop
             .map(ExchangeStop::into_retained)
-            .unwrap_or_else(|| StoppedWork::configuration(self.control))
+            .unwrap_or_else(|| StoppedWork::configuration(self.command_permit))
     }
 }
 

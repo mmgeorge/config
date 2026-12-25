@@ -59,7 +59,6 @@ fn completed_check_fixture(session: &str, id: &str) -> crate::session::checks::C
         cancelled_run_id: None,
         state: crate::session::checks::CheckState::Passed,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands: Vec::new(),
@@ -86,13 +85,13 @@ fn enqueue_check_result(
     use crate::history::pending_messages;
     use forge_provider_api::forge::TurnKind;
     let id = forge_exchange::checks::result::result_message_id(&result.run_id);
-    let session_id = handle.services.observer.session_id();
+    let session_id = handle.services.view.session_id();
     let message = pending_messages::PendingMessage::prepare(
         id,
         session_id.to_owned(),
         &crate::session::provider::ProviderInput::kind(TurnKind::CheckResult { result }),
     )?;
-    handle.services.observer.input.pending.publish(message);
+    handle.services.view.input.pending.publish(message);
     Ok(())
 }
 
@@ -105,11 +104,11 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
 
     let root = tempfile::tempdir()?;
     let handle = start_fixture_session(root.path(), "waiting-check", None)?;
-    let session = handle.services.observer.snapshot()?.session;
+    let session = handle.services.view.snapshot()?.session;
     let mut exchange = crate::history::test::running_exchange("waiting-for-check");
     exchange.session_id = session.id;
     exchange.agent_id = session.primary_agent_id;
-    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
+    let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let scope = admit_fixture_turn(
         &mut store,
@@ -120,7 +119,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     let address = native_fixture_address(scope);
     apply_fixture_turn_start(&mut store, &mut exchange, &address, 1)?;
     let run = "collected-before-stop";
-    let checks_root = handle.services.observer.data_root.clone();
+    let checks_root = handle.services.view.data_root.clone();
     let collected = completed_check_fixture(&exchange.session_id, run);
     retain_completed_check_fixture(
         &mut store,
@@ -146,7 +145,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
         .context("provider turn result")?;
     exchange.apply_terminal_turn(&terminal);
     exchange.pause(100);
-    let writer = crate::history::writer::HistoryWriter::for_root(&handle.services.observer.data_root)?;
+    let writer = crate::history::writer::HistoryWriter::for_root(&handle.services.view.data_root)?;
     {
         let mut live = handle.session.lock().await;
         crate::session::test::wait_for_input(&mut live, &exchange)?;
@@ -187,7 +186,7 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     assert!(retained.is_waiting());
     assert!(
         handle
-            .services.observer
+            .services.view
             .input.pending
             .contains(&forge_exchange::checks::result::result_message_id(run)),
         "the failed Stop retired the pending result"
@@ -223,7 +222,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     };
     let fixture = InputSession::start("check-before-next-exchange").await?;
     let handle = &fixture.handle;
-    let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
+    let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
     let timeline = handle.session.lock().await.timeline();
     let document = DocumentId("check-response-document".into());
     timeline.lock().expect("transcript lock").open(
@@ -246,7 +245,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let scope = &original.turn[0].provider().scope;
     let check = "verify-first-exchange";
     let finish_check = crate::session::checks::hold_tool_check(
-        handle.services.observer.check_runner.clone(),
+        handle.services.view.check_runner.clone(),
         &original,
         scope,
         check,
@@ -282,7 +281,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     );
 
     // The provider finished its turn. Also wait for the input receipt to retire.
-    let submissions = &handle.services.observer.input;
+    let submissions = &handle.services.view.input;
     loop {
         let changed = submissions.changed.notified();
         if submissions
@@ -310,7 +309,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     drop(permit);
     handle
         .sender
-        .schedule_next_message(fixture.sink.clone())
+        .schedule_next_message()
         .await?;
     // Wait for the provider barrier to confirm the prompt was sent.
     fixture.wait(steering).await?;
@@ -385,7 +384,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     finish_check()?;
     handle
         .sender
-        .schedule_next_message(fixture.sink.clone())
+        .schedule_next_message()
         .await?;
     drop(permit);
     fixture.wait(follow_up).await?;
@@ -408,7 +407,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         "the result did not continue its original exchange"
     );
     assert_eq!(live_exchange.state(), ExchangeState::Running);
-    let queued = handle.services.observer.input.snapshot()?;
+    let queued = handle.services.view.input.snapshot()?;
     let next = queued
         .messages
         .iter()
@@ -422,7 +421,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     // The provider barrier confirms the send. Wait for the session to accept it before
     // releasing the reply that this case expects to follow the check result.
     while !handle
-        .services.observer
+        .services.view
         .input.pending
         .finished_check_ids(&original.id)
         .is_empty()
@@ -516,9 +515,9 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
     fixture.submit("question", "What command ran?")?;
     fixture.wait(&barrier).await?;
     let handle = &fixture.handle;
-    let control = handle.services.control.clone().acquire_owned().await?;
+    let control = handle.services.command_lock.clone().acquire_owned().await?;
     submit_check_result(handle, &origin, "deferred")?;
-    let pending_inputs = &handle.services.observer.input.pending;
+    let pending_inputs = &handle.services.view.input.pending;
     drop(control);
     fixture.release(&barrier).await?;
     let exchanges = fixture.settled_exchanges(2).await?;

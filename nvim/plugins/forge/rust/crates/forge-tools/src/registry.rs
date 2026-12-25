@@ -1,4 +1,4 @@
-use crate::{ControlToolDefinition, checks::is_tool as is_check_tool, lsp, session};
+use crate::{ToolDefinition, checks::is_tool as is_check_tool, lsp, session};
 
 /// Describe which tools the turn can advertise. The executor verifies authority again at dispatch.
 #[derive(Default)]
@@ -46,7 +46,7 @@ pub fn is_read_only(name: &str) -> bool {
         )
 }
 
-/// Owns the canonical Harness control-tool catalog for every provider adapter.
+/// List Forge tools shared by all provider adapters.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog;
 
@@ -57,7 +57,7 @@ impl Catalog {
     }
 
     /// Register a stable superset without granting invocation authority to disabled tools.
-    pub fn registration_definitions(&self, root: bool) -> Vec<ControlToolDefinition> {
+    pub fn registration_definitions(&self, root: bool) -> Vec<ToolDefinition> {
         Self::definitions()
             .into_iter()
             .filter(|definition| root || self.allows_child(definition.name))
@@ -65,12 +65,12 @@ impl Catalog {
             .collect()
     }
 
-    /// Build the complete provider-neutral control-tool definition list.
-    pub fn definition_list(&self) -> Vec<ControlToolDefinition> {
+    /// Build the complete list of tool definitions before applying provider restrictions.
+    pub fn definition_list(&self) -> Vec<ToolDefinition> {
         Self::definitions()
     }
 
-    fn definitions() -> Vec<ControlToolDefinition> {
+    fn definitions() -> Vec<ToolDefinition> {
         [
             super::repository::definitions(),
             super::plan::definitions(),
@@ -92,7 +92,7 @@ impl Catalog {
         &self,
         eligibility: Eligibility,
         allows_task: impl Fn(&str) -> bool,
-    ) -> Vec<ControlToolDefinition> {
+    ) -> Vec<ToolDefinition> {
         Self::definitions().into_iter().filter(|definition| {
             let name = definition.name;
             if eligibility.discussion && !allows_discussion_tool(name) {
@@ -128,7 +128,7 @@ impl Catalog {
         &self,
         root: bool,
         lsp_tools: bool,
-    ) -> Vec<ControlToolDefinition> {
+    ) -> Vec<ToolDefinition> {
         Self::definitions()
             .into_iter()
             .filter(|definition| {
@@ -142,7 +142,7 @@ impl Catalog {
     }
 
     /// Convert the canonical definitions into the MCP tool-list shape.
-    pub fn mcp_tool_list(&self) -> Vec<ControlToolDefinition> {
+    pub fn mcp_tool_list(&self) -> Vec<ToolDefinition> {
         Self::definitions()
             .into_iter()
             .map(super::toolsets::with_requirement)

@@ -25,7 +25,7 @@ impl ChildTurn {
 
 impl DescendantTracker {
     /// Retain early turns but admit a child only through an explicit trusted relationship.
-    pub(crate) fn observe(
+    pub(crate) fn record_lifecycle(
         &mut self,
         method: &str,
         params: &NativeAddress<'_>,

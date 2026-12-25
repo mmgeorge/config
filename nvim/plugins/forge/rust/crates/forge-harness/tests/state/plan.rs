@@ -1,5 +1,5 @@
 use forge_harness::error::Result;
-use forge_harness::session::planning::{
+use forge_harness::plan::{
     PlanElicitation, PlanQuestion, PlanQuestionResponse, PlanQuestionSet, PlanReview, PlanState,
     state_machine::{PlanEvent, PlanStateMachine},
 };

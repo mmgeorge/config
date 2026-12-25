@@ -1,4 +1,4 @@
-//! Keep Copilot observation and decoding alive across foreground result waiters.
+//! Keep decoding Copilot events after the turn's result is collected.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -13,10 +13,10 @@ use tokio::task::JoinHandle;
 
 use crate::client_generation::ClientGeneration;
 use crate::events::decoder::{CopilotEventDecoder, ReplayDigest, child_event};
-use crate::events::stream::{ObservationTimes, SessionEventStream};
+use crate::events::stream::{EventReceiptTimes, SessionEventStream};
 
-/// Keep decoding and publishing events after the foreground turn returns.
-pub(crate) struct TurnContext {
+/// Keep decoding and sending events after the turn returns.
+pub(crate) struct TurnEventDecoder {
     pub(crate) decoder: CopilotEventDecoder,
     pub(crate) sink: AdapterActivityWriter,
 }
@@ -31,7 +31,7 @@ enum Command {
     },
     Attach {
         generation: IntakeGeneration,
-        context: Arc<Mutex<TurnContext>>,
+        context: Arc<Mutex<TurnEventDecoder>>,
         reply: oneshot::Sender<Result<mpsc::UnboundedReceiver<SessionEvent>, ProviderError>>,
     },
     Release {
@@ -46,10 +46,10 @@ enum IntakeState {
     Unbound(VecDeque<SessionEvent>),
     Active {
         generation: IntakeGeneration,
-        context: Arc<Mutex<TurnContext>>,
+        context: Arc<Mutex<TurnEventDecoder>>,
         sender: mpsc::UnboundedSender<SessionEvent>,
     },
-    Retained(Arc<Mutex<TurnContext>>),
+    Retained(Arc<Mutex<TurnEventDecoder>>),
 }
 
 enum TurnReceiveState {
@@ -57,24 +57,24 @@ enum TurnReceiveState {
     Failed(ExecutionError),
 }
 
-/// Own the session reader independently of each temporary foreground subscriber.
+/// Own the session reader independently of each turn subscriber.
 pub(crate) struct SessionIntake {
     pub(crate) mcp: Arc<std::sync::Mutex<crate::mcp::StatusMap>>,
     commands: mpsc::UnboundedSender<Command>,
     failure: watch::Receiver<Option<ExecutionError>>,
     client: ClientGeneration,
     task: Mutex<Option<JoinHandle<Result<(), ProviderError>>>>,
-    observation_times: ObservationTimes,
+    receipt_times: EventReceiptTimes,
 }
 
-/// Release a foreground observer while retaining its decoder for late native events.
+/// Release a turn subscriber while retaining its decoder for late native events.
 pub(crate) struct TurnReceiver {
     receiver: mpsc::UnboundedReceiver<SessionEvent>,
     commands: mpsc::UnboundedSender<Command>,
     generation: IntakeGeneration,
     failure: watch::Receiver<Option<ExecutionError>>,
     state: TurnReceiveState,
-    observation_times: ObservationTimes,
+    receipt_times: EventReceiptTimes,
 }
 
 impl SessionIntake {
@@ -82,13 +82,13 @@ impl SessionIntake {
         let (commands, mut receive) = mpsc::unbounded_channel();
         let (failed, failure) = watch::channel(None);
         let native = client.clone();
-        let observation_times = stream.observation_times();
-        let observations = observation_times.clone();
+        let receipt_times = stream.receipt_times();
+        let received = receipt_times.clone();
         let mcp = Arc::new(std::sync::Mutex::new(crate::mcp::StatusMap::default()));
         let statuses = mcp.clone();
         let task = tokio::spawn(async move {
             let mut state = IntakeState::Unbound(VecDeque::new());
-            let mut retired: Vec<Arc<Mutex<TurnContext>>> = Vec::new();
+            let mut retired: Vec<Arc<Mutex<TurnEventDecoder>>> = Vec::new();
             let mut closing = None;
             let mut binding_writer: Option<AdapterActivityWriter> = None;
             let mut session_diagnostics = HashMap::new();
@@ -151,7 +151,7 @@ impl SessionIntake {
                             })?;
                             let child = crate::events::decoder::child_event(&event);
                             if !child && mcp_event(&event) {
-                                statuses.lock().expect("MCP status lock poisoned").observe(&event);
+                                statuses.lock().expect("MCP status lock poisoned").apply(&event);
                                 if let Some(writer) = &binding_writer {
                                     publish_mcp_notice(writer, &mut session_diagnostics, &event).await?;
                                     continue;
@@ -177,7 +177,7 @@ impl SessionIntake {
                                 }
                             }
                             if let Some(original) = original {
-                                decode_retained(&original, event, &observations).await?;
+                                decode_retained(&original, event, &received).await?;
                                 continue;
                             }
                             match &mut state {
@@ -187,11 +187,11 @@ impl SessionIntake {
                                 IntakeState::Active { sender, context, .. } => {
                                     if let Err(error) = sender.send(event) {
                                         let retained = context.clone();
-                                        decode_retained(&retained, error.0, &observations).await?;
+                                        decode_retained(&retained, error.0, &received).await?;
                                         state = IntakeState::Retained(retained);
                                     }
                                 },
-                                IntakeState::Retained(context) => decode_retained(context, event, &observations).await?,
+                                IntakeState::Retained(context) => decode_retained(context, event, &received).await?,
                             }
                         },
                     }
@@ -230,7 +230,7 @@ impl SessionIntake {
             failure,
             client,
             task: Mutex::new(Some(task)),
-            observation_times,
+            receipt_times,
         }
     }
 
@@ -248,7 +248,7 @@ impl SessionIntake {
 
     pub(crate) async fn attach(
         &self,
-        context: Arc<Mutex<TurnContext>>,
+        context: Arc<Mutex<TurnEventDecoder>>,
     ) -> Result<TurnReceiver, ProviderError> {
         if let Some(failure) = self.failure.borrow().clone() {
             return Err(ProviderError::Execution(failure));
@@ -270,7 +270,7 @@ impl SessionIntake {
             generation,
             failure: self.failure.clone(),
             state: TurnReceiveState::Live,
-            observation_times: self.observation_times.clone(),
+            receipt_times: self.receipt_times.clone(),
         })
     }
 
@@ -320,10 +320,10 @@ impl Drop for SessionIntake {
 impl TurnReceiver {
     /// Get first SDK receipt time for an event held behind native send acknowledgement.
     pub(crate) fn receipt_time(&self, event: &SessionEvent) -> (i64, std::time::Instant) {
-        self.observation_times.receipt_time(event)
+        self.receipt_times.receipt_time(event)
     }
 
-    /// Preserve sticky observation loss during an auxiliary history read.
+    /// Preserve the event stream's terminal error during an auxiliary history read.
     pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         match self.failure.borrow().clone() {
             Some(failure) => Err(ProviderError::Execution(failure)),
@@ -376,12 +376,12 @@ impl Drop for TurnReceiver {
 }
 
 async fn decode_retained(
-    context: &Arc<Mutex<TurnContext>>,
+    context: &Arc<Mutex<TurnEventDecoder>>,
     event: SessionEvent,
-    observations: &ObservationTimes,
+    received: &EventReceiptTimes,
 ) -> Result<(), ProviderError> {
     let mut context = context.lock().await;
-    let TurnContext { decoder, sink } = &mut *context;
+    let TurnEventDecoder { decoder, sink } = &mut *context;
     if !crate::events::decoder::child_event(&event)
         && event.event_type == "assistant.turn_start"
         && !decoder.owns_event(&event)
@@ -394,7 +394,7 @@ async fn decode_retained(
         ));
     }
     decoder
-        .decode_at(&event, observations.received_at_ms(&event), sink)
+        .decode_at(&event, received.received_at_ms(&event), sink)
         .await
 }
 
@@ -475,7 +475,7 @@ mod tests {
     }
 
     /// Create an independent retained decoder on the same host binding.
-    async fn context(label: &str) -> (TurnContext, forge_provider_api::ProviderEventStream) {
+    async fn context(label: &str) -> (TurnEventDecoder, forge_provider_api::ProviderEventStream) {
         let scope =
             InvocationScope::new(forge_provider_api::testing::root_thread("session"), label);
         let (sink, stream) =
@@ -493,10 +493,10 @@ mod tests {
             )
             .await
             .unwrap();
-        (TurnContext { decoder, sink }, stream)
+        (TurnEventDecoder { decoder, sink }, stream)
     }
 
-    async fn decode(context: &mut TurnContext, event: SessionEvent) -> crate::failure::Result<()> {
+    async fn decode(context: &mut TurnEventDecoder, event: SessionEvent) -> crate::failure::Result<()> {
         context
             .decoder
             .decode(&event, &context.sink)

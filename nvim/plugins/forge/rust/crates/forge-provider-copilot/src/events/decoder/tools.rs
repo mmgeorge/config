@@ -31,7 +31,7 @@ enum SandboxDecision<'a> {
     Other,
 }
 
-/// Turn and publication state borrowed while applying a native tool notification.
+/// Turn and event writer borrowed while applying a native tool notification.
 pub(super) struct ToolContext<'a> {
     pub(super) source: &'a str,
     pub(super) turns: &'a HashMap<String, NativeTurn>,
@@ -79,12 +79,12 @@ impl ToolEvents {
             .map(|(_, tool)| tool.address.turn.clone())
     }
 
-    /// Check for a foreground tool whose execution has not ended.
+    /// Check for a turn-bound tool whose execution has not ended.
     pub(super) fn has_unfinished(&self, thread: &ThreadId) -> bool {
         self.calls.values().any(|tool| !tool.finished && &tool.address.turn.thread_id == thread)
     }
 
-    /// Mark interrupted foreground tools before collecting callbacks.
+    /// Mark interrupted turn-bound tools before collecting callbacks.
     pub(super) async fn interrupt(
         &mut self,
         thread: &ThreadId,
@@ -130,7 +130,7 @@ impl ToolEvents {
                     .push_str(text);
             }
         } else {
-            CopilotEventDecoder::observation_warning(sink, "Copilot sent a malformed tool input fragment. Skipped the fragment.").await;
+            CopilotEventDecoder::event_warning(sink, "Copilot sent a malformed tool input fragment. Skipped the fragment.").await;
         }
         Ok(())
     }
@@ -152,7 +152,7 @@ impl ToolEvents {
             && !self.calls.contains_key(&key)
         {
             return Err(CopilotEventDecoder::protocol(
-                "new foreground tool follows native completion",
+                "new turn-bound tool follows native completion",
             ));
         }
         let name = request
@@ -280,7 +280,7 @@ impl ToolEvents {
         };
         let shell_chunk = if event.event_type == "tool.shell_output" {
             let Some(chunk) = detail.sequence.zip(detail.text) else {
-                CopilotEventDecoder::observation_warning(sink, "Copilot sent an incomplete shell output fragment. Skipped the fragment.").await;
+                CopilotEventDecoder::event_warning(sink, "Copilot sent an incomplete shell output fragment. Skipped the fragment.").await;
                 return Ok(());
             };
             Some(chunk)
@@ -292,7 +292,7 @@ impl ToolEvents {
         if matches!(event.event_type.as_str(), "tool.execution_partial_result" | "tool.execution_progress")
             && progress.is_none() && changes.is_empty()
         {
-            CopilotEventDecoder::observation_warning(sink, "Copilot sent malformed tool progress. Skipped the observation.").await;
+            CopilotEventDecoder::event_warning(sink, "Copilot sent malformed tool progress. Skipped the observation.").await;
             return Ok(());
         }
         let key = (context.source.into(), id.to_owned());

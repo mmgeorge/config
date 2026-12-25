@@ -3,7 +3,7 @@ use crate::SessionFixture;
 use forge_harness::error::{Context, Result};
 use forge_harness::history::{objects, state};
 use forge_harness::session::checks::CheckRun;
-use forge_harness::session::planning::PlanState;
+use forge_harness::plan::PlanState;
 use forge_history::{
     check::runtime::{admit_live_check, finish_live_check},
     database::HistoryConnection,

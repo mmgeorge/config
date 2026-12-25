@@ -29,12 +29,12 @@ impl ReviewFixture {
     /// Author the report outside the revision-specific amendment.
     fn write_report(&self, text: &str) -> Result<()> {
         let task = self.task()?;
-        let crate::session::tasks::WorkflowSnapshot::Implement { execution } = &task.workflow
+        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
         else {
             crate::error::bail!("expected implementation task");
         };
-        let files = crate::session::planning::PlanFileStore::new(
-            &self.handle.services.observer.data_root,
+        let files = crate::plan::PlanFileStore::new(
+            &self.handle.services.view.data_root,
             self.root.path(),
         )?;
         let directory = files.report_directory(&self.session_id, &execution.record.id);
@@ -70,7 +70,7 @@ impl ReviewFixture {
         let digest = report.review_digest.as_str();
         let file = format!(
             "plan:design:file:{}",
-            crate::session::planning::digest(b"src/change.rs")
+            crate::plan::digest(b"src/change.rs")
         );
         for (name, action) in [("report", "viewed"), ("report-reopened", "unviewed")] {
             let opened = self
@@ -123,12 +123,12 @@ impl ReviewFixture {
                 let feedback = ViewRequest::PlanSaveAnnotations {
                     document: DocumentId(name.into()),
                     saved_source_digest: digest.into(),
-                    annotation: vec![crate::session::planning::ReviewAnnotation {
+                    annotation: vec![crate::plan::ReviewAnnotation {
                         id: "report-note".into(),
                         parent_id: None,
                         attachments: Vec::new(),
                         anchor: None,
-                        source: crate::session::planning::PlanAnnotationInput {
+                        source: crate::plan::PlanAnnotationInput {
                             start_line: 1,
                             end_line: 1,
                             body: "Explain the cache.".into(),
@@ -295,13 +295,13 @@ impl ReviewFixture {
         .with_context(|| format!("request {id} was never answered"))
     }
 
-    fn plan(&self) -> Result<Option<crate::session::planning::PlanRecord>> {
+    fn plan(&self) -> Result<Option<crate::plan::PlanRecord>> {
         Ok(self
             .handle
             .services.tasks
             .current()?
             .and_then(|task| match &task.workflow {
-                crate::session::tasks::WorkflowSnapshot::Plan { plan } => {
+                crate::task::WorkflowSnapshot::Plan { plan } => {
                     Some(plan.artifact.clone())
                 }
                 _ => None,
@@ -330,7 +330,7 @@ impl ReviewFixture {
             .ok()
             .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
         let task = self.handle.services.tasks.current().ok().flatten();
-        let queue = self.handle.services.observer.input.snapshot().ok().map(|snapshot| {
+        let queue = self.handle.services.view.input.snapshot().ok().map(|snapshot| {
             snapshot
                 .messages
                 .iter()
@@ -350,11 +350,11 @@ impl ReviewFixture {
     }
 
     /// Plan through the mock planner until its first revision awaits review.
-    async fn plan_in_review(&self) -> Result<crate::session::planning::PlanRecord> {
+    async fn plan_in_review(&self) -> Result<crate::plan::PlanRecord> {
         self.start_plan(3, "Add an isolated callable").await?;
         self.settled("planning", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| {
-                plan.state == crate::session::planning::PlanState::AwaitingReview
+                plan.state == crate::plan::PlanState::AwaitingReview
                     && plan.model_revision == 1
             }))
         })
@@ -362,7 +362,7 @@ impl ReviewFixture {
         self.plan()?.context("planning task disappeared")
     }
 
-    fn task(&self) -> Result<crate::session::tasks::Task> {
+    fn task(&self) -> Result<crate::task::Task> {
         self.handle
             .services.tasks
             .current()?
@@ -393,7 +393,7 @@ impl ReviewFixture {
                 .filter(|exchange| matches!(
                     &exchange.opening,
                     crate::session::ExchangeOpening::TaskStarted { start }
-                        if start.kind == crate::session::tasks::TaskKind::Implement
+                        if start.kind == crate::task::TaskKind::Implement
                 ))
                 .count(),
             1,
@@ -437,7 +437,7 @@ impl ReviewFixture {
     }
 
     fn store(&self) -> Result<HistoryStore> {
-        HistoryStore::open(&self.handle.services.observer.data_root)
+        HistoryStore::open(&self.handle.services.view.data_root)
     }
 
     async fn finish(self) -> Result<()> {
@@ -611,13 +611,13 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
     .await??;
     assert_eq!(
         fixture.task()?.kind(),
-        crate::session::tasks::TaskKind::Implement
+        crate::task::TaskKind::Implement
     );
     let before = fixture.store()?.list_plan_execution(&fixture.session_id)?;
     assert_eq!(before.len(), 1);
     assert_eq!(
         before[0].state,
-        crate::session::planning::PlanExecutionState::Active
+        crate::plan::PlanExecutionState::Active
     );
     assert!(before[0].implementation_report.is_none());
     let exchange = fixture
@@ -673,7 +673,7 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
         let execution = fixture.store()?.list_plan_execution(&fixture.session_id)?;
         assert_eq!(
             execution[0].state,
-            crate::session::planning::PlanExecutionState::Active
+            crate::plan::PlanExecutionState::Active
         );
         assert!(execution[0].implementation_report.is_none());
         return fixture.finish().await;
@@ -685,7 +685,7 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
     assert_eq!(after.len(), 1);
     assert_eq!(
         after[0].state,
-        crate::session::planning::PlanExecutionState::Complete
+        crate::plan::PlanExecutionState::Complete
     );
     assert_eq!(after[0].revision, revision);
     assert!(after[0].implementation_report.is_some());
@@ -714,7 +714,7 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
             .iter()
             .filter(|entry| matches!(
                 entry.event,
-                crate::session::planning::PlanExecutionLifecycleEvent::Completed { .. }
+                crate::plan::PlanExecutionLifecycleEvent::Completed { .. }
             ))
             .count(),
         1
@@ -741,19 +741,19 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
 /// Unfold changed test declarations through the same file-body request the editor sends.
 #[tokio::test]
 async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
-    use crate::session::planning::review_document::ReadOnlyPlanReview;
+    use crate::plan::review_document::ReadOnlyPlanReview;
     use crate::session::timeline::ViewRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
 
     let fixture = ReviewFixture::open(true).await?;
-    let files = crate::session::planning::PlanFileStore::new(
-        &fixture.handle.services.observer.data_root,
+    let files = crate::plan::PlanFileStore::new(
+        &fixture.handle.services.view.data_root,
         fixture.root.path(),
     )?;
     let path = "tests/editor_ui_test.rs";
     let declaration = "#[testing::test]\nasync fn private_case();\n#[test]\npub fn public_case();\n#[cfg(test)]\nmod tests {\n  pub fn nested_case();\n}\n";
-    let mut plan = crate::session::planning::test_fixture("review", "Review the editor tests.");
-    let mut design = crate::session::planning::DeclarationDesign::scratch(
+    let mut plan = crate::plan::test_fixture("review", "Review the editor tests.");
+    let mut design = crate::plan::DeclarationDesign::scratch(
         [
             (path.into(), declaration.into()),
             ("imports.rs".into(), "use std::path::Path;\n".into()),
@@ -788,7 +788,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         )?;
         let import_heading = format!(
             "plan:design:file:{}",
-            crate::session::planning::digest(b"imports.rs")
+            crate::plan::digest(b"imports.rs")
         );
         assert_eq!(
             review
@@ -801,7 +801,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         );
         let test_heading = format!(
             "plan:design:file:{}",
-            crate::session::planning::digest(path.as_bytes())
+            crate::plan::digest(path.as_bytes())
         );
         let snapshot = review.snapshot();
         assert_eq!(
@@ -829,7 +829,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                     saved_source_digest: saved_source_digest.clone(),
                     file: format!(
                         "plan:design:file:{}",
-                        crate::session::planning::digest(b"mixed.rs")
+                        crate::plan::digest(b"mixed.rs")
                     ),
                 },
                 &fixture.sink,

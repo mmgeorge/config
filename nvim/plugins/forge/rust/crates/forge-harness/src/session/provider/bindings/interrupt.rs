@@ -42,7 +42,7 @@ impl Provider {
         .await
     }
 
-    /// Collect cancellation using the foreground turn's native input policy.
+    /// Collect cancellation using the provider turn's native input policy.
     pub(crate) async fn collect_invocation_with_input(
         &self,
         scope: forge_provider_api::InvocationScope,
@@ -115,7 +115,7 @@ impl Provider {
         registrations.start_result(&turn).await
     }
 
-    /// Preserve one cancellation identity and its caller-selected observation policy until collection.
+    /// Preserve one cancellation identity and its caller-selected result policy until collection.
     async fn cancel_in_context(
         &self,
         scope: forge_provider_api::InvocationScope,
@@ -144,7 +144,7 @@ impl Provider {
         let invocation = thread.invocations.lock().await.get(&scope.turn_id).cloned();
         if let Some(invocation) = &invocation {
             invocation.require_scope(&scope)?;
-            if invocation.foreground_pending() {
+            if invocation.call_pending() {
                 invocation.cancel();
             }
         }
@@ -155,7 +155,7 @@ impl Provider {
                 started_at: tokio::time::Instant::now(),
             });
         }
-        let native = operation::observe(
+        let native = operation::run(
             &self.operations,
             ProviderOperation::TurnInterrupt,
             &context,

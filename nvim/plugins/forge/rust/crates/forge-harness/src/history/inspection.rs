@@ -1,8 +1,6 @@
 use crate::error::{Context, Result};
-use crate::{
-    session::SessionInfo,
-    session::Exchange,
-};
+use crate::session_info::SessionInfo;
+use forge_exchange::Exchange;
 use std::path::{Path, PathBuf};
 
 /// Reads committed history without initializing schemas, hydrating output, or acquiring ownership.

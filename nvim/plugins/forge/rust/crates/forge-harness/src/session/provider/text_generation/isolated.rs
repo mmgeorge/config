@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 type Collection = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
 
-enum ReceiptObservation {
+enum SendEvidence {
     Sending {
         _token: Option<api::RecoveryToken>,
     },
@@ -133,7 +133,7 @@ impl TextGenerationJobs {
     ) -> Result<PreparedGeneration, ProviderError> {
         let (send, result) = oneshot::channel();
         let (input, turn) = oneshot::channel();
-        let (cancellation, observer) = api::OperationCancellation::channel();
+        let (cancellation, cancelled) = api::OperationCancellation::channel();
         let mut state = self
             .state
             .lock()
@@ -154,7 +154,7 @@ impl TextGenerationJobs {
                 &provider,
                 access,
                 request,
-                observer,
+                cancelled,
                 &mut operations,
                 turn,
                 |text| {
@@ -236,7 +236,7 @@ struct UtilityJob {
 struct TemporaryReceipt {
     id: api::SubmissionId,
     attempt: api::SendAttemptId,
-    observations: Mutex<Vec<ReceiptObservation>>,
+    send_evidence: Mutex<Vec<SendEvidence>>,
 }
 
 #[async_trait::async_trait]
@@ -254,10 +254,10 @@ impl api::submission::InputReceipt for TemporaryReceipt {
         self: Arc<Self>,
         token: Option<api::RecoveryToken>,
     ) -> Result<(), ProviderError> {
-        self.observations
+        self.send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(ReceiptObservation::Sending { _token: token });
+            .push(SendEvidence::Sending { _token: token });
         Ok(())
     }
     /// Retain native acceptance without replacing earlier evidence.
@@ -265,26 +265,26 @@ impl api::submission::InputReceipt for TemporaryReceipt {
         self: Arc<Self>,
         receipt: Option<api::RecoveryToken>,
     ) -> Result<(), ProviderError> {
-        self.observations
+        self.send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(ReceiptObservation::Accepted { _receipt: receipt });
+            .push(SendEvidence::Accepted { _receipt: receipt });
         Ok(())
     }
     /// Retain positive native rejection without authorizing an automatic resend.
     async fn record_rejected(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError> {
-        self.observations
+        self.send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(ReceiptObservation::Rejected { _reason: reason });
+            .push(SendEvidence::Rejected { _reason: reason });
         Ok(())
     }
     /// Retain an uncertain failure separately from delivery evidence.
     async fn record_failure(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError> {
-        self.observations
+        self.send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(ReceiptObservation::Failed { _reason: reason });
+            .push(SendEvidence::Failed { _reason: reason });
         Ok(())
     }
 }
@@ -312,12 +312,12 @@ impl api::permissions::ProviderPermissions for IsolatedCallbacks {
 }
 
 #[async_trait::async_trait]
-impl api::control::ProviderTools for IsolatedCallbacks {
+impl api::host_tools::ProviderTools for IsolatedCallbacks {
     /// Reject callbacks without giving utility work access to host tools.
     async fn call(
         &self,
         _: &api::InvocationScope,
-        _: api::control::ToolCall,
+        _: api::host_tools::ToolCall,
     ) -> Result<String, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
@@ -327,7 +327,7 @@ impl api::control::ProviderTools for IsolatedCallbacks {
 }
 
 #[async_trait::async_trait]
-impl api::turn_control::TurnControl for IsolatedCallbacks {
+impl api::turn_guard::TurnGuard for IsolatedCallbacks {
     /// Permit only the single explicit utility input.
     async fn before_send(&self, _: &api::InvocationScope) -> Result<(), ProviderError> {
         Ok(())
@@ -359,7 +359,7 @@ async fn shutdown_after_cleanup_failure(
     instance: &api::registry::ProviderLease,
     primary: ProviderError,
 ) -> Result<(), ProviderError> {
-    match crate::session::provider::bindings::recovery::shutdown_instance(instance).await {
+    match crate::session::provider::operation::shutdown_instance(instance).await {
         Ok(()) => {
             tracing::warn!(error = %primary, "collected temporary generation through provider shutdown");
             Ok(())
@@ -399,7 +399,7 @@ async fn generate(
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
     operations.open = Some(open_operation.context().id().clone());
     let provider = instance.admit(ProviderOperation::ThreadOpen, None)?;
-    let opened = observe_operation(
+    let opened = wait_for_operation(
         &open_operation,
         &cancellation,
         api::ProviderPhase::TransportSetup,
@@ -455,10 +455,10 @@ async fn generate(
         let input = wait_for_input(input, &cancellation, &binding, &mut events).await?;
         let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
         operations.submit = Some(submit_operation.context().id().clone());
-        let work = observe_operation(
+        let work = wait_for_operation(
             &submit_operation,
             &cancellation,
-            api::ProviderPhase::Observation,
+            api::ProviderPhase::ReadingResult,
             api::FailureDisposition::Uncertain,
             invoke(
                 instance.session(&binding),
@@ -591,7 +591,7 @@ async fn invoke(
     let receipt = Arc::new(TemporaryReceipt {
         id: submission_id.clone(),
         attempt: attempt_id.clone(),
-        observations: Default::default(),
+        send_evidence: Default::default(),
     });
     let (send, _) = api::submission::SendReporter::channel(
         binding.clone(),
@@ -622,7 +622,7 @@ async fn invoke(
         receipt,
         permissions: callbacks.clone(),
         provider_tools: callbacks.clone(),
-        turn_control: callbacks,
+        turn_guard: callbacks,
     };
     let (accepted, text) = tokio::try_join!(
         session.turn_start(operation.context(), prompt),
@@ -645,10 +645,10 @@ async fn resolve_model(
     binding: &api::BindingId,
     requested: api::ModelSelection,
 ) -> Result<api::ModelSelection, ProviderError> {
-    let models = observe_operation(
+    let models = wait_for_operation(
         catalog_operation,
         cancellation,
-        api::ProviderPhase::Observation,
+        api::ProviderPhase::ReadingResult,
         api::FailureDisposition::Unchanged,
         provider.model_list(
             catalog_operation.context(),
@@ -696,7 +696,7 @@ async fn resolve_model(
 }
 
 /// Observe the operation policy and explicit utility shutdown without imposing a generation deadline.
-async fn observe_operation<T>(
+async fn wait_for_operation<T>(
     control: &OperationControl,
     cancellation: &api::OperationCancellation,
     phase: api::ProviderPhase,

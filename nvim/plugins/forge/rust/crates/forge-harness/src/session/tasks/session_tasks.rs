@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
+use crate::task::progress::{exchange_progress_record, goal_request_record, question_gate_record};
+use crate::task::{TaskSnapshot, suspension_reason};
 use crate::session::{
     command::TaskCommandError,
-    command_records::{CommandRecordError, CommandRecords, QuestionContinuationInput},
+    command_records::{CommandRecordError, CommandRecords, PendingCommandState},
 };
 
 use crate::{
@@ -12,12 +14,13 @@ use crate::{
         session_cache::{RuntimeSnapshot, SessionCache},
     },
     session::goals::GoalState,
-    session::planning::PlanExecutionState,
+    plan::PlanExecutionState,
     session::timeline::TimelinePlacement,
 };
 
-use super::{
-    ReviewTask, ReviewedPlan, Task, TaskContinuation, TaskInputId, TaskKind, TaskPermit, TaskReceiptInput,
+use super::{ReviewTask, ReviewedPlan};
+use crate::task::{
+    Task, TaskFollowUp, TaskInputId, TaskKind, TaskPermit, TaskInputKind,
     TaskReceiptPermit, TaskRevision, TaskStatus, WorkflowSnapshot,
 };
 
@@ -42,7 +45,7 @@ impl SessionTasks {
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
-        event: super::TaskEvent,
+        event: crate::task::TaskEvent,
         now_ms: i64,
     ) -> Result<()> {
         self.apply_with_records(store, permit, event, Default::default(), now_ms)
@@ -53,7 +56,7 @@ impl SessionTasks {
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
-        event: super::TaskEvent,
+        event: crate::task::TaskEvent,
         records: crate::history::TaskRecords<'_>,
         now_ms: i64,
     ) -> Result<()> {
@@ -68,8 +71,8 @@ impl SessionTasks {
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
-        document: crate::session::planning::WorkingDocumentGuard<'_>,
-        event: super::TaskEvent,
+        document: crate::plan::WorkingDocumentGuard<'_>,
+        event: crate::task::TaskEvent,
         records: crate::history::TaskRecords<'_>,
         now_ms: i64,
     ) -> Result<()> {
@@ -176,8 +179,8 @@ impl SessionTasks {
             .filter(|plan| {
                 !matches!(
                     plan.state,
-                    crate::session::planning::PlanState::Cancelled
-                        | crate::session::planning::PlanState::Rejected
+                    crate::plan::PlanState::Cancelled
+                        | crate::plan::PlanState::Rejected
                 ) && !keeps(plan.created_at_ms)
             })
             .collect::<Vec<_>>();
@@ -204,7 +207,7 @@ impl SessionTasks {
                     if records.plan.iter().any(|written| written.id == plan.id) {
                         continue;
                     }
-                    plan.state = crate::session::planning::PlanState::Cancelled;
+                    plan.state = crate::plan::PlanState::Cancelled;
                     plan.updated_at_ms = now_ms;
                     records.plan.push(plan);
                 }
@@ -219,7 +222,7 @@ impl SessionTasks {
         store: &mut HistoryStore,
         permit: &TaskPermit,
         now_ms: i64,
-        change: impl FnOnce(&mut super::task::TaskSnapshot) -> Result<Output>,
+        change: impl FnOnce(&mut TaskSnapshot) -> Result<Output>,
     ) -> Result<Output> {
         self.update_with_records(store, permit, now_ms, |task| {
             Ok((change(task)?, TaskRecords::default()))
@@ -262,24 +265,24 @@ impl SessionTasks {
         store: &mut HistoryStore,
         permit: &TaskPermit,
         now_ms: i64,
-        change: impl FnOnce(&mut super::TaskSnapshot) -> Result<Output>,
+        change: impl FnOnce(&mut crate::task::TaskSnapshot) -> Result<Output>,
     ) -> Result<Output> {
         self.mutate(store, permit, now_ms, change)
     }
 
-    /// Reserves one exact continuation after a finalized turn without replaying a prior reservation.
-    pub(crate) fn reserve_continuation(
+    /// Reserve the next input once for the completed turn.
+    pub(crate) fn reserve_follow_up(
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
-        completed_turn: super::TaskTurnId,
+        completed_turn: crate::task::TaskTurnId,
         instruction: forge_provider_api::forge::TurnInput,
         reason: String,
         now_ms: i64,
     ) -> Result<bool> {
         ensure!(
             !instruction.label().trim().is_empty(),
-            "continuation instruction is required"
+            "a follow-up instruction is required"
         );
         self.mutate(store, permit, now_ms, |task| {
             ensure!(
@@ -291,42 +294,42 @@ impl SessionTasks {
                 "task cannot continue in its current state"
             );
             if task.turn.as_ref().is_some_and(|turn| {
-                turn.id > completed_turn || turn.id == completed_turn && turn.continuation.is_some()
+                turn.id > completed_turn || turn.id == completed_turn && turn.follow_up.is_some()
             }) {
                 return Ok(false);
             }
-            task.turn = Some(super::TaskTurn {
+            task.turn = Some(crate::task::TaskTurn {
                 id: completed_turn,
-                continuation: Some(TaskContinuation::pending(reason, instruction)),
+                follow_up: Some(TaskFollowUp::pending(reason, instruction)),
             });
             Ok(true)
         })
     }
 
-    /// Attach timeout feedback to an existing continuation without changing its identity.
-    pub(crate) fn continuation_timeout_record(
+    /// Attach timeout feedback to the pending input without changing its identity.
+    pub(crate) fn add_timeout_to_follow_up(
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
-        source: &super::TaskTurnId,
+        source: &crate::task::TaskTurnId,
         feedback: String,
         display: String,
         now_ms: i64,
     ) -> Result<bool> {
         self.mutate(store, permit, now_ms, |task| {
-            let Some(continuation) = task
+            let Some(follow_up) = task
                 .turn
                 .as_mut()
                 .filter(|turn| &turn.id == source)
-                .and_then(|turn| turn.continuation.as_mut())
-                .filter(|continuation| continuation.status == super::TaskInputStatus::Pending)
+                .and_then(|turn| turn.follow_up.as_mut())
+                .filter(|follow_up| follow_up.status == crate::task::TaskInputStatus::Pending)
             else {
                 return Ok(false);
             };
-            continuation
+            follow_up
                 .instruction_mut()
                 .push_notice(forge_provider_api::forge::Notice::PermissionTimeout { feedback });
-            continuation.display = Some(display);
+            follow_up.display = Some(display);
             Ok(true)
         })
     }
@@ -340,7 +343,7 @@ impl SessionTasks {
         now_ms: i64,
     ) -> Result<()> {
         self.mutate(store, permit, now_ms, |task| {
-            super::close::question_gate_record(task, exchange_id);
+            question_gate_record(task, exchange_id);
             Ok(())
         })
     }
@@ -360,7 +363,7 @@ impl SessionTasks {
                 && task.owns_exchange_progress(exchange_id)
         }) {
             self.mutate(store, permit, now_ms, |task| {
-                super::close::exchange_progress_record(task, exchange_id, false, Some(reason));
+                exchange_progress_record(task, exchange_id, false, Some(reason));
                 Ok(())
             })?;
         }
@@ -374,7 +377,7 @@ impl SessionTasks {
         permit: &TaskPermit,
         now_ms: i64,
         change: impl FnOnce(
-            &mut super::task::TaskSnapshot,
+            &mut TaskSnapshot,
         ) -> Result<(Output, crate::history::TaskRecords<'exchange>)>,
     ) -> Result<Output> {
         store
@@ -417,7 +420,7 @@ impl SessionTasks {
     pub(crate) fn acknowledge_input(
         &self,
         store: &mut HistoryStore,
-        kind: TaskReceiptInput,
+        kind: TaskInputKind,
         revision: &TaskRevision,
         id: &TaskInputId,
         receipt: Option<&TaskReceiptPermit>,
@@ -458,11 +461,11 @@ impl SessionTasks {
         permit: &TaskPermit,
         exchange: &crate::session::Exchange,
         workspace_changed: bool,
-        control: Option<&crate::session::goals::GoalControl>,
+        goal_request: Option<&crate::session::goals::GoalRequest>,
         workspace: Option<(&crate::session::checkpoints::CheckpointRecord, Option<&str>)>,
         now_ms: i64,
-    ) -> Result<Option<super::GoalSnapshot>> {
-        let completed_turn = super::TaskTurnId {
+    ) -> Result<Option<crate::task::GoalSnapshot>> {
+        let completed_turn = crate::task::TaskTurnId {
             exchange_ordinal: exchange.ordinal,
             turn_ordinal: exchange.turn.len(),
         };
@@ -496,14 +499,14 @@ impl SessionTasks {
                     );
                     goal.workspace_checkpoint = checkpoint_identity;
                 }
-                super::close::exchange_progress_record(
+                exchange_progress_record(
                     &mut task,
                     &exchange.id,
                     workspace_changed,
-                    control.and_then(|control| control.refusal.as_deref()),
+                    goal_request.and_then(|goal_request| goal_request.refusal.as_deref()),
                 );
-                if let Some(control) = control {
-                    super::close::goal_request_record(&mut task, &completed_turn, control);
+                if let Some(goal_request) = goal_request {
+                    goal_request_record(&mut task, &completed_turn, goal_request);
                 }
                 let goal = goal_view(&task)?;
                 task.record_update(current, now_ms);
@@ -512,14 +515,14 @@ impl SessionTasks {
                 let mut records = crate::history::TaskRecords::default();
                 if task.status().terminal() {
                     let completed = task.status() == TaskStatus::Completed;
-                    let outcome = super::TaskOutcome {
+                    let outcome = crate::task::TaskOutcome {
                         id: task.id.clone(),
                         kind,
                         title: task.title().into(),
                         state: if completed {
-                            super::TaskOutcomeState::Complete
+                            crate::task::TaskOutcomeState::Complete
                         } else {
-                            super::TaskOutcomeState::Cancelled
+                            crate::task::TaskOutcomeState::Cancelled
                         },
                         summary: if completed {
                             "Task completed".into()
@@ -550,7 +553,7 @@ impl SessionTasks {
         progressed: bool,
         now_ms: i64,
     ) -> Result<()> {
-        let completed = super::TaskTurnId {
+        let completed = crate::task::TaskTurnId {
             exchange_ordinal: exchange.ordinal,
             turn_ordinal: exchange.turn.len(),
         };
@@ -564,7 +567,7 @@ impl SessionTasks {
                     .is_none_or(|last| last < &completed)
             {
                 task.edit(|task| {
-                    super::close::exchange_progress_record(task, &exchange.id, progressed, None);
+                    exchange_progress_record(task, &exchange.id, progressed, None);
                     task.last_recorded_turn = Some(completed);
                     task.updated_at_ms = now_ms;
                     Ok(())
@@ -575,7 +578,7 @@ impl SessionTasks {
     }
 
     /// Save a pause, clear, or approval policy change with its command result.
-    pub(crate) fn commit_local_control(
+    pub(crate) fn save_local_change(
         &self,
         store: &mut HistoryStore,
         id: &crate::session::command::CommandId,
@@ -584,14 +587,14 @@ impl SessionTasks {
         now_ms: i64,
         notice_placement: Option<&TimelinePlacement>,
     ) -> std::result::Result<crate::session::command::TaskCommandOutcome, TaskCommandError> {
-        use crate::session::command::{TaskCommand, TaskCommandOutcome, TaskSelection};
-        let committed = store.commit_task(self.session_cache.session_id(), TaskFence::Turn(permit), now_ms, |active| {
+        use crate::session::command::{TaskCommand, TaskCommandOutcome};
+        let committed = self.commit_task_command(store, TaskFence::Turn(permit), now_ms, |active| {
             let current = active.as_ref().ok_or(TaskCommandError::MissingTask)?;
             let (previous, outcome) = match command {
                 TaskCommand::Pause(_) if current.status().terminal() => (
                     None,
                     TaskCommandOutcome::Unchanged {
-                        task: TaskSelection::capture(current),
+                        task: current.selection(),
                     },
                 ),
                 TaskCommand::Pause(_) => {
@@ -600,18 +603,18 @@ impl SessionTasks {
                     (
                         None,
                         TaskCommandOutcome::Paused {
-                            task: TaskSelection::capture(task),
+                            task: task.selection(),
                         },
                     )
                 }
                 TaskCommand::Clear(target) => (
                     active.take(),
                     TaskCommandOutcome::Cleared {
-                        task: target.id().clone(),
+                        task: target.id.clone(),
                     },
                 ),
                 TaskCommand::SetAutoAccept(policy) => {
-                    policy.target.validate_identity(Some(current))?;
+                    crate::task_selection::validate_id(&policy.target, Some(current))?;
                     if !matches!(current.kind(), TaskKind::Plan | TaskKind::Implement) {
                         return Err(TaskCommandError::InvalidPolicyTask.into());
                     }
@@ -620,7 +623,7 @@ impl SessionTasks {
                     (
                         None,
                         TaskCommandOutcome::AutoAcceptChanged {
-                            task: TaskSelection::capture(task),
+                            task: task.selection(),
                             enabled: policy.enabled,
                         },
                     )
@@ -638,15 +641,15 @@ impl SessionTasks {
                     unreachable!("only pause, clear and automatic acceptance are local controls")
                 }
             };
-            let mut records = cancelled_task_records(
+            let records = cancelled_task_records(
                 self.session_cache.session_id(),
                 previous.as_ref(),
                 active.as_ref(),
                 now_ms,
                 notice_placement,
             );
-            records.command = Some(self.commands.stage_task_result(id, outcome.clone())?);
-            Ok((outcome, records))
+            let command = self.commands.stage_task_result(id, outcome.clone())?;
+            Ok((outcome, records, command))
         });
         committed
             .map_err(task_commit_failure)
@@ -661,26 +664,26 @@ impl SessionTasks {
         source: &crate::session::command::PlanSelection,
         now_ms: i64,
     ) -> std::result::Result<crate::session::command::TaskCommandOutcome, TaskCommandError> {
-        use crate::session::command::{PlanSourceGuard, TaskCommandOutcome, TaskSelection};
+        use crate::session::command::{PlanSourceGuard, TaskCommandOutcome};
         source.validate_attachment()?;
-        store
-            .commit_task(self.session_cache.session_id(), TaskFence::Turn(permit), now_ms, |active| {
+        self
+            .commit_task_command(store, TaskFence::Turn(permit), now_ms, |active| {
                 let task = active.as_ref().ok_or(TaskCommandError::MissingTask)?;
                 let WorkflowSnapshot::Plan { plan } = &task.workflow else {
                     return Err(TaskCommandError::Changed.into());
                 };
                 source.validate(&plan.artifact)?;
-                let selected = TaskSelection::capture(task);
+                let selected = task.selection();
                 let outcome = TaskCommandOutcome::Attached {
                     task: selected.clone(),
                     plan: source.id().clone(),
                 };
                 let records = crate::history::TaskRecords {
                     source_plan: Some(PlanSourceGuard::Working(source.clone())),
-                    command: Some(self.commands.stage_attachment(id, selected, source)?),
                     ..Default::default()
                 };
-                Ok((outcome, records))
+                let command = self.commands.stage_attachment(id, selected, source)?;
+                Ok((outcome, records, command))
             })
             .map_err(task_commit_failure_with_conflict)
     }
@@ -695,18 +698,18 @@ impl SessionTasks {
     ) -> std::result::Result<crate::session::command::TaskCommandCheckpoint, TaskCommandError> {
         let TaskCommitContext { id, permit, now_ms, notice_placement } = context;
         use crate::session::command::{
-            PlanSourceGuard, TaskCommandCheckpoint, TaskCommandOutcome, TaskSelection,
+            PlanSourceGuard, TaskCommandCheckpoint, TaskCommandOutcome,
         };
         let commit = |active: &mut Option<Task>| -> Result<_> {
             let mut records = TaskRecords { source_plan: source, ..Default::default() };
             let task = self.replace_task(active, task, now_ms, notice_placement, &mut records)?;
-            let selected = TaskSelection::capture(task);
+            let selected = task.selection();
             if task.status().can_request_turn() && let Some(entry) = task.pending_entry() {
                 let input = entry.id.clone();
-                records.command = Some(self.commands.stage_task_input(
+                let command = self.commands.stage_task_input(
                     id, selected.clone(), input.clone(), task.kind(), records.source_plan.as_ref(),
-                )?);
-                return Ok((TaskCommandCheckpoint::InputPending { task: selected, input }, records));
+                )?;
+                return Ok((TaskCommandCheckpoint::InputPending { task: selected, input }, records, command));
             }
             let waiting = task.plan_awaiting_decision().ok_or(TaskCommandError::CommandUnavailable)?;
             let Some(PlanSourceGuard::Working(source)) = &records.source_plan else {
@@ -715,11 +718,11 @@ impl SessionTasks {
             if source.id().as_str() != waiting.id {
                 return Err(TaskCommandError::IdentityConflict.into());
             }
-            records.command = Some(self.commands.stage_attachment(id, selected.clone(), source)?);
+            let command = self.commands.stage_attachment(id, selected.clone(), source)?;
             let outcome = TaskCommandOutcome::Attached { task: selected, plan: source.id().clone() };
-            Ok((TaskCommandCheckpoint::Control { outcome: Box::new(outcome) }, records))
+            Ok((TaskCommandCheckpoint::Finished { outcome: Box::new(outcome) }, records, command))
         };
-        store.commit_task(self.session_cache.session_id(), permit.into(), now_ms, commit)
+        self.commit_task_command(store, permit.into(), now_ms, commit)
             .map_err(task_commit_failure_with_conflict)
     }
 
@@ -739,55 +742,45 @@ impl SessionTasks {
             notice_placement,
         } = context;
         use crate::session::command::{
-            PlanSourceGuard, TaskCommandCheckpoint, TaskCommandOutcome, TaskSelection,
+            PlanSourceGuard, TaskCommandCheckpoint, TaskCommandOutcome,
         };
         let ReviewedPlan { task, mut records } = prepared;
         records.source_plan = Some(PlanSourceGuard::Working(selection.source().clone()));
         let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             self.apply_review(active, task, now_ms, notice_placement, &mut records)?;
-            let checkpoint = if let Some(question_set) = question_set {
+            let (checkpoint, command) = if let Some(question_set) = question_set {
                 let selected = active
                     .as_ref()
                     .filter(|task| task.plan_id() == Some(selection.source().id().as_str()))
-                    .map(TaskSelection::capture);
+                    .map(Task::selection);
                 let outcome = TaskCommandOutcome::AwaitingInput {
                     task: selected,
                     source: selection.source().clone(),
                     question_set,
                 };
-                records.command = Some(self.commands.stage_task_result(id, outcome.clone())?);
-                TaskCommandCheckpoint::Control {
-                    outcome: Box::new(outcome),
-                }
+                let command = self.commands.stage_task_result(id, outcome.clone())?;
+                (TaskCommandCheckpoint::Finished { outcome: Box::new(outcome) }, command)
             } else {
                 let task = active.as_ref().ok_or(TaskCommandError::MissingTask)?;
-                let selected = TaskSelection::capture(task);
+                let selected = task.selection();
                 if task.status().can_request_turn() && let Some(entry) = task.pending_entry() {
-                    records.command = Some(self.commands.stage_task_input(
-                        id,
-                        selected.clone(),
-                        entry.id.clone(),
-                        task.kind(),
-                        Some(&PlanSourceGuard::Working(selection.source().clone())),
-                    )?);
-                    TaskCommandCheckpoint::InputPending {
-                        task: selected,
-                        input: entry.id.clone(),
-                    }
+                    let input = entry.id.clone();
+                    let command = self.commands.stage_task_input(
+                        id, selected.clone(), input.clone(), task.kind(), records.source_plan.as_ref(),
+                    )?;
+                    (TaskCommandCheckpoint::InputPending { task: selected, input }, command)
                 } else {
                     let outcome = TaskCommandOutcome::ExecutionUpdated {
                         task: selected,
                         source: selection.source().clone(),
                     };
-                    records.command = Some(self.commands.stage_task_result(id, outcome.clone())?);
-                    TaskCommandCheckpoint::Control {
-                        outcome: Box::new(outcome),
-                    }
+                    let command = self.commands.stage_task_result(id, outcome.clone())?;
+                    (TaskCommandCheckpoint::Finished { outcome: Box::new(outcome) }, command)
                 }
             };
-            Ok((checkpoint, records))
+            Ok((checkpoint, records, command))
         };
-        store.commit_task(self.session_cache.session_id(), permit.into(), now_ms, commit)
+        self.commit_task_command(store, permit.into(), now_ms, commit)
             .map_err(task_commit_failure_with_conflict)
     }
 
@@ -806,7 +799,7 @@ impl SessionTasks {
             notice_placement,
         } = context;
         use crate::session::command::{
-            TaskCommand, TaskCommandCheckpoint, TaskCommandOutcome, TaskSelection,
+            TaskCommand, TaskCommandCheckpoint, TaskCommandOutcome,
         };
         let ReviewedPlan { task, mut records } = prepared;
         records.source_plan = intent.plan_source();
@@ -825,24 +818,25 @@ impl SessionTasks {
                     .pending_entry()
                     .map(|entry| entry.id.clone())
                     .or_else(|| {
-                        task.pending_continuation()
+                        task.pending_follow_up()
                             .map(|(_, input)| input.id.clone())
                     });
                 if let Some(input) = input {
-                    let selected = TaskSelection::capture(task);
-                    records.command = Some(self.commands.stage_task_input(
+                    let selected = task.selection();
+                    let command = self.commands.stage_task_input(
                         id,
                         selected.clone(),
                         input.clone(),
                         task.kind(),
-                        intent.plan_source().as_ref(),
-                    )?);
+                        records.source_plan.as_ref(),
+                    )?;
                     return Ok((
                         TaskCommandCheckpoint::InputPending {
                             task: selected,
                             input,
                         },
                         records,
+                        command,
                     ));
                 }
             }
@@ -859,34 +853,35 @@ impl SessionTasks {
                         plan: Box::new(plan),
                         task: task
                             .filter(|task| task.plan_id() == Some(request.source().id().as_str()))
-                            .map(TaskSelection::capture),
+                            .map(Task::selection),
                     }
                 }
                 TaskCommand::RequestPlanChanges(request) => {
                     TaskCommandOutcome::PlanChangesRequested {
-                        source: request.selection().source().clone(),
-                        task: task.map(TaskSelection::capture),
+                        source: request.source().clone(),
+                        task: task.map(Task::selection),
                     }
                 }
                 TaskCommand::CancelPlan(request) => TaskCommandOutcome::PlanCancelled {
-                    source: request.selection().source().clone(),
+                    source: request.source().clone(),
                     task: if cancelled_other_plan {
                         None
                     } else {
-                        task.map(TaskSelection::capture)
+                        task.map(Task::selection)
                     },
                 },
                 _ => return Err(TaskCommandError::IdentityConflict.into()),
             };
-            records.command = Some(self.commands.stage_task_result(id, outcome.clone())?);
+            let command = self.commands.stage_task_result(id, outcome.clone())?;
             Ok((
-                TaskCommandCheckpoint::Control {
+                TaskCommandCheckpoint::Finished {
                     outcome: Box::new(outcome),
                 },
                 records,
+                command,
             ))
         };
-        store.commit_task(self.session_cache.session_id(), permit.into(), now_ms, commit)
+        self.commit_task_command(store, permit.into(), now_ms, commit)
             .map_err(task_commit_failure)
     }
 
@@ -896,15 +891,24 @@ impl SessionTasks {
         store: &mut HistoryStore,
         id: &crate::session::command::CommandId,
         permit: &TaskPermit,
-        request: &super::command::ResumeRequest,
+        request: &crate::session::command::TaskResumeRequest,
         now_ms: i64,
     ) -> std::result::Result<crate::session::command::TaskCommandCheckpoint, TaskCommandError> {
-        use crate::session::command::{TaskCommandCheckpoint, TaskCommandOutcome, TaskSelection};
-        store
-            .commit_task(self.session_cache.session_id(), TaskFence::Turn(permit), now_ms, |active| {
+        use crate::session::command::{TaskCommandCheckpoint, TaskCommandOutcome};
+        self
+            .commit_task_command(store, TaskFence::Turn(permit), now_ms, |active| {
                 let task = active.as_mut().ok_or(TaskCommandError::MissingTask)?;
-                task.resume(task.resume_input(request), now_ms)?;
-                let selected = TaskSelection::capture(task);
+                if !task.status().can_resume()
+                    && let WorkflowSnapshot::Plan { plan } = &task.workflow
+                    && let Some(questions) = plan.artifact.review_questions().filter(|questions| questions.has_pending_decisions())
+                {
+                    return Err(TaskCommandError::AwaitingAnswer {
+                        question_set: questions.question_set.id.clone(),
+                    }.into());
+                }
+                let input = task.resume_input(request.message.as_deref(), request.extra_message.as_deref());
+                task.resume(input, now_ms)?;
+                let selected = task.selection();
                 let (checkpoint, command) =
                     if task.status().can_request_turn() && let Some(entry) = task.pending_entry() {
                         let input = entry.id.clone();
@@ -915,19 +919,19 @@ impl SessionTasks {
                     } else {
                         let outcome = TaskCommandOutcome::Resumed { task: selected };
                         let command = self.commands.stage_task_result(id, outcome.clone())?;
-                        (TaskCommandCheckpoint::Control { outcome: Box::new(outcome) }, command)
+                        (TaskCommandCheckpoint::Finished { outcome: Box::new(outcome) }, command)
                     };
-                Ok((checkpoint, TaskRecords { command: Some(command), ..Default::default() }))
+                Ok((checkpoint, TaskRecords::default(), command))
             })
             .map_err(task_commit_failure)
     }
 
-    /// Reserve exactly one captured workflow continuation and its input in the same commit.
+    /// Save the selected workflow and reserve its next input together.
     pub(crate) fn reserve_workflow_input(
         &self,
         store: &mut HistoryStore,
         context: TaskCommitContext<'_>,
-        request: &crate::session::command::WorkflowContinuationRequest,
+        request: &crate::session::command::ResumeWorkflowRequest,
         next_task: Option<Task>,
         mut records: TaskRecords<'static>,
         instruction: forge_provider_api::forge::TurnInput,
@@ -935,82 +939,110 @@ impl SessionTasks {
         let TaskCommitContext {
             id, permit, now_ms, ..
         } = context;
-        use crate::session::command::{InputId, TaskCommandCheckpoint, TaskSelection};
-        records.continuation_guard = Some(request.clone());
+        use crate::session::command::{InputId, TaskCommandCheckpoint};
+        records.workflow = Some(request.target.clone());
+        records.clears_waiting_questions = request.target.question_exchange().is_some();
         let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             if let Some(next) = next_task {
                 let current = active.as_ref().ok_or(TaskCommandError::MissingTask)?;
                 *active = Some(current.revise(next, now_ms)?);
             }
-            let selected = active.as_ref().map(TaskSelection::capture);
+            let selected = active.as_ref().map(Task::selection);
             let (input, question) = match active.as_ref() {
                 Some(task) => {
-                    let (_, continuation) = task
-                        .pending_continuation()
+                    let (_, follow_up) = task
+                        .pending_follow_up()
                         .ok_or(TaskCommandError::CommandUnavailable)?;
-                    (InputId::from(&continuation.id), None)
+                    (InputId::from(&follow_up.id), None)
                 }
                 None => {
-                    let exchange = request.question_exchange()
+                    let exchange = request.target.question_exchange()
                         .ok_or(TaskCommandError::IdentityConflict)?;
                     let input = InputId::fresh();
-                    let question = QuestionContinuationInput {
+                    use crate::session::input::{InputDraft, InputIntent, InputKind, InputMessage};
+                    let question = InputMessage::queued(InputDraft {
                         id: input.clone(),
-                        exchange: exchange.clone(),
-                        instruction: instruction.clone(),
-                    };
+                        text: instruction.label(),
+                        kind: InputKind::ResumeQuestions { exchange: exchange.clone() },
+                        attachments: Vec::new(),
+                        config: None,
+                        intent: InputIntent::Auto,
+                    }).with_turn(instruction);
                     (input, Some(question))
                 }
             };
-            records.command = Some(self.commands.stage_workflow_input(
+            let command = self.commands.stage_workflow_input(
                 id,
                 selected.clone(),
                 input.clone(),
                 question,
-            )?);
+            )?;
             Ok((
                 TaskCommandCheckpoint::WorkflowInputPending {
                     task: selected,
                     input,
                 },
                 records,
+                command,
             ))
         };
-        store.commit_task(self.session_cache.session_id(), permit.into(), now_ms, commit)
+        self.commit_task_command(store, permit.into(), now_ms, commit)
             .map_err(task_commit_failure)
     }
 
-    /// Complete unresolved question continuation without creating input or changing its workflow.
+    /// Save the pending questions when the workflow still needs an answer.
     pub(crate) fn commit_question_wait(
         &self,
         store: &mut HistoryStore,
         id: &crate::session::command::CommandId,
-        request: &crate::session::command::WorkflowContinuationRequest,
+        request: &crate::session::command::ResumeWorkflowRequest,
         permit: Option<&TaskPermit>,
         questions: crate::session::command::PlanQuestionSetSelection,
         now_ms: i64,
     ) -> std::result::Result<crate::session::command::TaskCommandOutcome, TaskCommandError> {
-        use crate::session::command::{TaskCommandOutcome, TaskSelection};
+        use crate::session::command::{TaskCommandOutcome};
         let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             let outcome = TaskCommandOutcome::WorkflowAwaitingInput {
-                task: active.as_ref().map(TaskSelection::capture),
+                task: active.as_ref().map(Task::selection),
                 question_set: questions,
             };
             Ok((
                 outcome.clone(),
                 crate::history::TaskRecords {
-                    continuation_guard: Some(request.clone()),
-                    command: Some(self.commands.stage_task_result(id, outcome)?),
+                    workflow: Some(request.target.clone()),
                     ..Default::default()
                 },
+                self.commands.stage_task_result(id, outcome)?,
             ))
         };
-        store.commit_task(self.session_cache.session_id(), permit.into(), now_ms, commit)
-            .map_err(TaskCommandError::from_commit_error)
+        self.commit_task_command(store, permit.into(), now_ms, commit)
+            .map_err(task_write_error)
+    }
+
+    fn commit_task_command<'exchange, Output>(
+        &self,
+        store: &mut HistoryStore,
+        fence: TaskFence<'_>,
+        now_ms: i64,
+        change: impl FnOnce(&mut Option<Task>) -> Result<(Output, TaskRecords<'exchange>, PendingCommandState)>,
+    ) -> Result<Output> {
+        store.commit_task_and_publish(
+            self.session_cache.session_id(),
+            fence,
+            now_ms,
+            |active| {
+                let (output, records, command) = change(active)?;
+                Ok(((output, command), records))
+            },
+            |(output, command)| {
+                command.publish();
+                output
+            },
+        )
     }
 
     /// Apply a turn failure while its task revision is still current.
-    pub(crate) fn observe_foreground_failure(
+    pub(crate) fn record_exchange_failure(
         &self,
         store: &mut HistoryStore,
         permit: &TaskPermit,
@@ -1022,7 +1054,7 @@ impl SessionTasks {
             let paused = match task.kind() {
                 TaskKind::Plan => {
                     task.update(now_ms, |draft| {
-                        draft.apply_event(super::TaskEvent::PlanGenerationFailed, now_ms)
+                        draft.apply_event(crate::task::TaskEvent::PlanGenerationFailed, now_ms)
                     })?;
                     None
                 }
@@ -1134,7 +1166,25 @@ fn task_commit_failure(error: crate::HarnessError) -> TaskCommandError {
     if matches!(error.kind(), crate::HarnessError::StaleTaskError(_)) {
         return TaskCommandError::Changed;
     }
-    TaskCommandError::from_commit_error(error)
+    task_write_error(error)
+}
+
+/// Preserve typed failures and distinguish an uncertified write from a rejected command.
+fn task_write_error(error: crate::HarnessError) -> TaskCommandError {
+    match error.into_kind() {
+        crate::HarnessError::TaskCommandError(failure) => *failure,
+        error if error.chain().any(|cause| {
+            forge_history::is_storage_error(cause)
+                || cause.is::<CommandRecordError>()
+                || matches!(
+                    cause.downcast_ref::<TaskCommandError>(),
+                    Some(TaskCommandError::StateUnavailable)
+                )
+        }) => TaskCommandError::StateUnavailable,
+        error => TaskCommandError::RejectedBecause {
+            reason: format!("{error:#}"),
+        },
+    }
 }
 
 fn task_commit_failure_with_conflict(error: crate::HarnessError) -> TaskCommandError {
@@ -1159,11 +1209,11 @@ fn cancelled_task_records(
     if let Some(task) = previous.filter(|previous| {
         !previous.status().terminal() && active.is_none_or(|current| current.id != previous.id)
     }) {
-        let outcome = super::TaskOutcome {
+        let outcome = crate::task::TaskOutcome {
             id: task.id.clone(),
             kind: task.kind(),
             title: task.title().into(),
-            state: super::TaskOutcomeState::Cancelled,
+            state: crate::task::TaskOutcomeState::Cancelled,
             summary: if active.is_some() {
                 "Task replaced"
             } else {
@@ -1182,8 +1232,8 @@ fn cancelled_task_records(
 
 pub(super) fn task_outcome_records(
     placement: TimelinePlacement,
-    task: &super::task::TaskSnapshot,
-    outcome: super::TaskOutcome,
+    task: &TaskSnapshot,
+    outcome: crate::task::TaskOutcome,
     now_ms: i64,
 ) -> crate::history::TaskRecords<'static> {
     let session_id = placement.session_id();
@@ -1202,9 +1252,9 @@ pub(super) fn task_outcome_records(
         WorkflowSnapshot::Plan { plan } => {
             let mut artifact = plan.artifact.clone();
             artifact.state = match terminal {
-                super::TaskOutcomeState::Complete => crate::session::planning::PlanState::Accepted,
-                super::TaskOutcomeState::Cancelled => {
-                    crate::session::planning::PlanState::Cancelled
+                crate::task::TaskOutcomeState::Complete => crate::plan::PlanState::Accepted,
+                crate::task::TaskOutcomeState::Cancelled => {
+                    crate::plan::PlanState::Cancelled
                 }
             };
             artifact.updated_at_ms = now_ms;
@@ -1213,8 +1263,8 @@ pub(super) fn task_outcome_records(
         WorkflowSnapshot::Implement { execution } => {
             let mut record = execution.record.clone();
             record.state = match terminal {
-                super::TaskOutcomeState::Complete => PlanExecutionState::Complete,
-                super::TaskOutcomeState::Cancelled => PlanExecutionState::Cancelled,
+                crate::task::TaskOutcomeState::Complete => PlanExecutionState::Complete,
+                crate::task::TaskOutcomeState::Cancelled => PlanExecutionState::Cancelled,
             };
             record.completed_at_ms = Some(now_ms);
             records.execution.push(record);
@@ -1229,11 +1279,11 @@ pub(super) fn task_outcome_records(
 /// The winbar only reads `blocked`, so the transcript row carries the cause: the model's own
 /// report, the exchange allowance, or successive exchanges without workspace progress. Either
 /// stop is recoverable: `/task resume` starts a new allowance and `/task clear` ends the task.
-/// The status row names the same cause through [`super::Task::blocked_cause`].
+/// The status row names the same cause through [`crate::task::Task::blocked_cause`].
 pub(super) fn blocked_notice(
-    task: &super::task::TaskSnapshot,
-    decision: crate::session::goals::ContinuationDecision,
-    control: Option<&crate::session::goals::GoalControl>,
+    task: &TaskSnapshot,
+    decision: crate::session::goals::GoalDecision,
+    goal_request: Option<&crate::session::goals::GoalRequest>,
 ) -> Option<String> {
     let label = match &task.workflow {
         WorkflowSnapshot::Goal { .. } => "Goal",
@@ -1242,22 +1292,22 @@ pub(super) fn blocked_notice(
     };
     if !matches!(
         decision,
-        crate::session::goals::ContinuationDecision::Blocked
-            | crate::session::goals::ContinuationDecision::Stalled
+        crate::session::goals::GoalDecision::Blocked
+            | crate::session::goals::GoalDecision::Stalled
     ) {
         return None;
     }
-    let cause = super::state::suspension_reason(&task.workflow, TaskStatus::Blocked)
-        .blocked_cause(control.map(|control| control.message.as_str()))?;
+    let cause = suspension_reason(&task.workflow, TaskStatus::Blocked)
+        .blocked_cause(goal_request.map(|goal_request| goal_request.message.as_str()))?;
     Some(format!(
         "{label} blocked: {cause}. Run /task resume to continue with a new allowance, or /task clear to end it."
     ))
 }
 
-pub(super) fn goal_view(task: &super::task::TaskSnapshot) -> Result<super::GoalSnapshot> {
+pub(super) fn goal_view(task: &TaskSnapshot) -> Result<crate::task::GoalSnapshot> {
     Ok(match &task.workflow {
         WorkflowSnapshot::Goal { goal } => goal.clone(),
-        WorkflowSnapshot::Implement { execution } => super::GoalSnapshot {
+        WorkflowSnapshot::Implement { execution } => crate::task::GoalSnapshot {
             objective: execution.title.clone(),
             state: match execution.record.state {
                 PlanExecutionState::Active => GoalState::Active,
@@ -1267,7 +1317,7 @@ pub(super) fn goal_view(task: &super::task::TaskSnapshot) -> Result<super::GoalS
                 PlanExecutionState::Complete => GoalState::Complete,
                 PlanExecutionState::Cancelled => GoalState::Cleared,
             },
-            continuation: execution.continuation.clone(),
+            budget: execution.budget.clone(),
             workspace_checkpoint: execution.record.workspace_checkpoint.clone(),
             reported_status: None,
         },

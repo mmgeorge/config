@@ -384,7 +384,8 @@ impl ToolKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ToolExecutionLifetime {
-    Foreground,
+    #[serde(rename = "foreground")]
+    TurnBound,
     Background,
 }
 
@@ -692,7 +693,7 @@ impl ToolStore {
                     kind,
                     initial_descriptor: Arc::clone(&descriptor),
                     final_snapshot: None,
-                    lifetime: ToolExecutionLifetime::Foreground,
+                    lifetime: ToolExecutionLifetime::TurnBound,
                     saved_tool_id: OnceLock::new(),
                 };
                 let tool = ToolCall {

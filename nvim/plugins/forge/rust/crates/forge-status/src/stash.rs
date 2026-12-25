@@ -7,7 +7,7 @@ use forge_buffer::identity::DocumentId;
 use forge_diff_view::view::DiffViewOptions;
 use forge_git::{
     repository::RepositoryState,
-    revision::comparison::{ComparisonRequest, observe_stash},
+    revision::comparison::{ComparisonRequest, compare_stash},
     stash::{self, StashDestination, StashEntry, StashSide, StashTarget, StashWrite},
     writer::{GitWriteAction, WriteTargetState},
 };
@@ -72,10 +72,10 @@ impl StatusService {
         id.validate()?;
         let repository = self.stash_repository(parent).await?;
         let admission = self.admitted.admit(id.clone())?;
-        let observation =
-            observe_stash(&self.store, Arc::clone(&repository), target.clone(), side).await?;
+        let snapshot =
+            compare_stash(&self.store, Arc::clone(&repository), target.clone(), side).await?;
         let comparison = ComparisonRequest {
-            reference: observation.commit.to_string(),
+            reference: snapshot.commit.to_string(),
             head: None,
             worktree: false,
             path: None,
@@ -83,7 +83,7 @@ impl StatusService {
         let mut document = StatusDocument::comparison(
             id,
             repository,
-            &observation,
+            &snapshot,
             comparison,
             admission,
             "Stash".to_owned(),
@@ -121,9 +121,9 @@ impl StatusService {
                     capture.input.document == *document,
                     "stash selection belongs to another document"
                 );
-                let (path, head, observation) =
+                let (path, head, snapshot) =
                     self.stash_paths(&repository, capture, None).await?;
-                expected = Some((head, observation));
+                expected = Some((head, snapshot));
                 let destination = match (target, message) {
                     (Some(target), None) => StashDestination::Saved(target),
                     (None, Some(message)) => StashDestination::New { message },
@@ -155,8 +155,8 @@ impl StatusService {
         let intent = self
             .writer
             .reserve(repository, GitWriteAction::Stash(Box::new(action)))?;
-        if let Some((head, observation)) = expected {
-            intent.validate_source_snapshots(&head, observation)?;
+        if let Some((head, snapshot)) = expected {
+            intent.validate_source_snapshots(&head, snapshot)?;
         }
         let outcome = self.writer.execute(intent).await?;
         let diagnostic = outcome

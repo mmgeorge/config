@@ -1,161 +1,170 @@
 ---
 name: refactoring
 description: >-
-  Plan, review, and carry out behavior-preserving refactors. Use when asked to
-  simplify existing code, review architecture, reorganize modules, reduce
-  coupling, or consolidate duplicated logic across implementations. Also use
-  when a fix or feature requires substantial restructuring. Routine local fixes,
-  additive features, and disposable experiments alone do not require this skill.
+  Review architecture, plan or implement behavior-preserving refactors, and
+  simplify existing code. Use for ownership, naming, module boundaries, tangled
+  control flow, redundant state, duplication, and dependency cycles. Also use
+  when a fix or feature requires substantial restructuring. Skip for routine
+  local fixes, purely additive changes, and disposable prototypes.
 ---
 
 # Refactoring
 
-Make the next change easier to understand, implement, and verify. A useful result lets a reader find the owner of a decision, follow the operation, and change one part without learning the whole system.
+Choose a design that lets a reader find a rule, understand it locally, and change it once. Start with what the software must do. Treat the current architecture as one possible solution.
 
-## Establish scope first
+For a small change, apply the relevant reasoning locally. For a substantial change, work through the design, investigation, and verification below. Respect the requested scope. Reviews and plans are read-only. For a fix or feature, separate the intended behavior change from the behavior the refactor must preserve.
 
-Identify what the user wants examined, what can change, and what must stay stable. For reviews and plans, leave the implementation unchanged. A request to implement a refactor authorizes changes within the agreed scope.
+## Start with the simplest design that could work
 
-- **Whole codebase.** Map the major subsystems, shared contracts, entry points, and dependencies between them. Cover less visible paths such as background work, alternate implementations, and cleanup. A heavily used subsystem or a large recent diff can draw attention away from the rest of the request.
-- **One subsystem or operation.** Start at the named boundary. Follow callers and dependencies far enough to understand the contracts. A request to simplify search ranking can require reading the index and the results view without redesigning either.
-- **Part of a fix or feature.** Identify the structural problem that prevents a complete, straightforward change. Consolidate a duplicated rule or isolate a real variation. Keep the intended behavior change explicit and leave unrelated cleanup out.
+Describe one real operation without using the project's internal type names. Name the caller, the result, what must happen in order, and what the caller sees if the operation fails. Pick one realistic future change to use as a test of the design.
 
-Use the request and repository structure to resolve scope. If two plausible interpretations would authorize materially different work, ask a focused question. When an issue crosses an explicit boundary, explain the dependency and ask before expanding the work.
+Sketch the direct implementation before drawing the existing module tree. A few lines of pseudocode are enough. Then trace the real path through callers, storage, background work, and tests. For each extra step, ask what would break if it disappeared. Look for evidence in contracts, consumers, and reachable failure paths.
 
-## Investigate before delegating
-
-The main agent does the initial research. Establish enough of the architecture to give researchers distinct questions and concrete starting points. Leave the detailed investigation of each area to its assigned researcher.
-
-1. **Map the code.** Read the relevant directory tree, entry points, public interfaces, and representative tests. Identify the actual owners of state, policy, side effects, and cleanup. Check callers outside the immediate directory.
-2. **Trace a real operation.** Follow the call path from input to observable result. Include queues, callbacks, subscriptions, and background tasks. Follow a failure or cancellation path when it affects ordering, resource ownership, or recovery.
-3. **Establish a baseline.** Record behavior that must survive and a representative change that is difficult today. Before a substantial refactor, record code size, distinct module dependencies, and cycles. Use the same module boundaries and counting method for comparison where possible. Account for existing working-tree changes.
-4. **Divide the investigation.** List the areas to cover, the shared boundaries between them, and the questions that remain. Give each area and each important cross-module interaction an owner.
-
-For a small, self-contained refactor, use this map to work locally. A single subsystem can still warrant several researchers when it spans independent implementations, state lifecycles, or complex caller relationships.
-
-## Use research agents extensively for broad work
-
-After the initial investigation, use the `multi-agent` skill and launch parallel, read-only `research` agents for the independent parts of a codebase-wide or substantial refactor. Size the assignments to the depth of investigation required. Use additional waves when coverage exceeds the available slots or new findings expose unexplored areas.
-
-Split by the decisions researchers need to investigate. A directory split works when the boundaries already make sense. If the problem crosses directories, assign the operation or dependency itself. A document import refactor might have these independent assignments.
-
-| Assignment | Decision to investigate |
-|---|---|
-| Readers and adapters | Which differences belong to file formats, and which parsing or validation rules are duplicated? |
-| Import control flow | Who owns cancellation, ordering, retries, and cleanup? Which queues or callbacks can disappear? |
-| Storage and callers | Which intermediate objects protect a persistence contract, and which copy the same fields? |
-| Cross-module dependencies | Where do lower-level components call back into the importer or UI? Which owner could coordinate the sequence directly? |
-
-Give each researcher the overall scope, their assignment and exclusions, verified paths and symbols, relevant tests, and the decision their findings will inform. Researchers may need to read the same shared contracts. Assign the analysis of each issue once. Keep the final design, integration, and automated checks with the main agent. If delegation is unavailable, cover the same questions locally.
-
-### Ask for specific changes
-
-A useful brief names the behavior, the evidence to inspect, and the expected depth. Replace the illustrative names below with verified locations from the initial investigation.
-
-> Trace CSV and JSON imports from `import_rows` through both readers to `save_rows`. Compare how each handles missing values and reports row numbers. Inspect the callers and tests for intentional differences. Identify repeated decisions, unnecessary types, and calls that could disappear. Propose the resulting call path and names. Explain what could break and which tests would detect it. Leave transaction handling to the storage researcher. Stay read-only.
-
-Require actionable findings. For each significant opportunity, ask for the following evidence.
-
-- **Location and cost.** Cite paths, symbols, and the call sequence. Show what a maintainer has to understand or change today.
-- **Specific change.** Name the functions, types, files, and dependencies to delete, merge, split, move, or rename. Show who calls whom afterward and where the decision will live.
-- **Behavior at risk.** Identify real constraints, intentional differences, and a counterexample that would make the proposed simplification wrong. Name the relevant tests or observable checks.
-
-For example, “centralize validation” leaves the important work unresolved. A concrete finding might read, “Both readers reject duplicate column names after decoding. Move that check into `validate_columns` before the first write. Keep JSON key decoding in `read_json`. Verify both readers still report the original column and leave storage unchanged on failure.”
-
-Have researchers finish their assigned area after the first useful finding. Accept evidence that a boundary should stay. Distinguish reviewed areas with no recommended changes from unexamined areas.
-
-## Decide what to change
-
-The main agent reconciles the findings against the original scope. Follow up on any gaps that could change the design. Verify consequential claims in the source, merge overlapping proposals, and resolve conflicts by tracing the combined design. A simplification in one module can move a repeated decision into every caller.
-
-Sketch the proposed call path before assigning edits. Choose the version that preserves required behavior with the fewest responsibilities a reader must follow. Use the following tests to challenge the design.
-
-### Remove layers that only pass work along
-
-Trace the values, errors, and effects at each step. If the middle components only forward the same arguments and result, call the owner directly.
+For example, a build waits for all required reviews. Optional reviews can arrive later. An operator can cancel the build.
 
 ```text
-Before  Editor.save → DocumentService.save → DocumentManager.save → DocumentStore.save
-After   Editor.save → DocumentStore.save
+Existing   BuildManager → ReviewCoordinator → ReadinessState → ResumeAction
+Direct     build.can_start() → executor.start(build)
 ```
 
-If saving must publish a revision only after a successful commit, keep one owner for that sequence. A short function can enforce an important ordering guarantee.
+```rust
+impl Build {
+    fn can_start(&self) -> bool {
+        !self.cancelled && self.reviews.iter().all(|r| !r.required || r.approved)
+    }
+}
+```
 
-Apply the same test to data. Collapse identical copies passed through `ProductRecord → ProductData → ProductModel → ProductViewData`. Keep a conversion that validates stored currency or excludes private supplier costs from a public response.
+A new review rule now has one home. Remove a separate `waiting_for_reviews` flag if it repeats the same decision. Keep cancellation because approval records cannot tell you whether someone cancelled. If two workers can claim a build, the check and claim must still be atomic. A readable predicate alone does not protect that race.
 
-### Put each decision in one place
+Use this comparison throughout the review. **Which objects would you never have created if you were implementing this behavior today?** Which ones would a real failure force you to add back?
 
-If parsing, validation, and writing all switch on the input format, select the reader once. Let each reader translate its format into the shared meaning of a row.
+## Find the owner by following the data
+
+For each important fact, find who creates it, who can change it, who reads it, and when it becomes invalid. Follow one successful operation and the failure, cancellation, retry, or replacement path most likely to expose the wrong owner.
+
+### Read the call site before the implementation
 
 ```text
-import
-  ├── read_csv  ──┐
-  └── read_json ──┴── validate_rows → save_rows
+Before
+  workspace.collect_download_events(transfer)
+  workspace.record_download_failure(transfer, error)
+  workspace.release_download_socket(transfer)
+
+After
+  attempt.drain_events()
+  download.fail(error)
+  attempt.close()
 ```
 
-Check the meaning of apparently identical code before sharing it. If a missing field means “leave unchanged” in one format and “clear the value” in another, preserve that distinction. Avoid a shared type full of flags that forces later stages to rediscover the format.
+Inspect the bodies. If a method never reads its receiver, or reaches through another object to change that object's private fields, move it to the data it uses. Use a private function for a calculation with no natural receiver. Leave orchestration at the smallest scope that already knows both participants.
 
-### Break cycles at the common owner
+In this example a retry replaces the connection while preserving the download's destination and verified byte ranges. Put the socket and cancellation handle on the attempt. Keep verified progress on the download. A late failure from the old attempt must never close the new socket. Keep an attempt ID if delayed messages can cross that boundary.
 
-A settings panel saves preferences. The store calls the toolbar, which asks the panel what changed. The storage code now depends on a particular screen being open.
+Repeatedly passing the same arguments can reveal a missing owner. Group them when they describe one thing with a clear lifetime. If a helper needs only the destination, pass the destination. Giving it a workspace context would make unrelated services available and hide its dependency.
+
+### Remove parallel representations
+
+Trace one value from its origin to its last consumer. Mark where its meaning changes.
 
 ```text
-Before  SettingsPanel → PreferenceStore → Toolbar → SettingsPanel
-
-After   apply_preferences
-          ├── PreferenceStore.save
-          ├── Theme.apply
-          └── Toolbar.refresh
+Before   Request → ImportCommand → ImportAction → JSON → Request → ImportJob
+After    Request → validated Import → importer.run(import)
 ```
 
-Have the store return the committed preferences. Pass them to the theme and toolbar only after a successful save. If independently created windows must observe changes, publish the committed change and let each window own its subscription. Check that the publisher no longer depends on subscriber identity or order.
+Delete internal encode/decode round trips and copies that carry the same fields. Keep decoding at the external boundary. If a job must survive a process restart, serialize once at the durable queue and load the same validated representation when work resumes. Keep retry identity and compatibility with existing records.
 
-### Simplify control flow without losing guarantees
+Check duplicate state by imagining a missed update. If a count can disagree with its list, derive it from the list. If recomputing is expensive, measure the hot path, keep the cache beside the data, and make the mutation that invalidates it explicit. A snapshot deliberately frozen for review is an independent historical fact.
 
-Trace all producers and consumers before deleting a queue. A caller that enqueues a calculation and immediately waits may be able to call `evaluate` directly. Check whether the queue also serializes writers, bounds work, or lets a job outlive its caller. Preserve any required guarantee.
+### Make invalid combinations hard to express
 
-Check whether state can express impossible combinations. If every send inspects two flags and an optional socket, consider `Disconnected`, `Connecting(attempt)`, and `Connected(socket)`. If a live connection can serve traffic while a replacement connects, model the two lifetimes separately.
+If every caller checks `connected`, `connecting`, and `socket`, try `Disconnected`, `Connecting(attempt)`, and `Connected(socket)`. First check whether the old socket can serve traffic while its replacement connects. If so, model those two lifetimes separately.
 
-### Merge or split around independent changes
+Use a state-specific type when the caller knows the state and the available operations differ. For state selected by incoming events or a saved record, a private enum and methods on the owner often keep transitions easier to follow. Avoid copying the same lifecycle into a second enum for the UI.
 
-A search function can make the entire sequence visible while leaving the details private.
+## Make the normal path visible
+
+Write the sequence as direct calls. Add indirection only where the real execution path branches, waits, crosses a boundary, or must outlive its caller.
 
 ```text
-search
-  ├── parse_query(text) → query
-  ├── index.lookup(query) → candidates
-  ├── rank(query, candidates) → results
-  └── highlight(query, results) → display rows
+Before   Save → SaveJob → SavedEvent → RefreshAction → RefreshJob → Toolbar
+After    apply_preferences
+           ├── saved = store.save(changes)?
+           └── toolbar.refresh(saved)
 ```
 
-A ranking change should be understandable and testable with a query and candidates. If parsing and normalization share a cursor, token rules, and error positions, keep them together. Separating them would expose parser internals and require more coordination.
+The store has no dependency on the toolbar. A failed save cannot refresh it. If the save is asynchronous, awaiting it can preserve that order in the same function. If several independently opened windows need changes, a subscription may be the smallest solution. Let each window own its subscription and release it on close.
 
-Rewrite a tangled path when doing so removes the need to understand its old machinery. Keep nearby helpers private until a separate module offers useful isolation.
+### Challenge queues, events, and retries
 
-### Name the responsibility readers will look for
+Trace the producer, consumer, capacity, and acknowledgement point. Does success mean queued, written, received, or applied? Check who owns a pending item after failure and whether an existing writer already provides ordering and backpressure.
 
-Read a directory tree without opening the files. Check whether a maintainer can predict where a behavior lives from each name and its parent.
+Consider a text editor that receives document revisions and permission prompts.
 
-| Before | After | What a reader can find |
+- The editor can fetch all edits since its current revision. Several pending redraw requests can collapse into the newest revision. Keep the incremental read so a keystroke never reloads the entire document.
+- Each permission prompt needs a distinct answer. Keep its identity until the answer arrives. Replacing two pending prompts with the latest one would strand a caller.
+- If a writer accepts a batch for retry, the producer must release its retry copy. If the writer rejects it before accepting ownership, the producer still owns it. A timeout after a possible write needs evidence of receipt or an idempotent operation before resending.
+
+For a proposed queue deletion, trace a slow consumer, a disconnect during a write, and shutdown where those cases are supported. Keep the smallest mechanism that protects the proven guarantee. Do not hold a shared lock across a wait that prevents cancellation or progress.
+
+## Choose module boundaries by what changes together
+
+Try the future change you chose at the start. Which files need edits? Which other modules must the reader open to predict the result?
+
+- **Merge** when two modules routinely inspect each other's internals, repeat a decision, or must change together for the same reason. A file split that adds imports without hiding a decision makes navigation harder.
+- **Split** when a caller can rely on a small contract while ignoring a substantial implementation. Keep the entry point above its private helpers in call order. Give a helper its own module when it can change independently.
+- **Isolate variation** at the first place it matters. If three file formats use different timestamp units, each reader should produce the same timestamp type. Downstream code should never switch on the format again. Keep distinct meanings such as a missing field that clears a value versus one that leaves it unchanged.
+
+### Break cycles by moving the decision
+
+```text
+Before   Request → LiveSession → InputQueue → Request
+After    LiveSession → InputQueue → Request
+         LiveSession → Request
+```
+
+Suppose `StopRequest.matches(session)` reads the current job ID and checks whether the session is idle. Now a request definition imports the live session, including everything it needs to execute work. Move the comparison to `session.matches_stop(request)`. Keep the request as data and run the check where the job selection is still protected against replacement.
+
+Look beyond direct calls. A shared error enum importing every adapter, a field holding a high-level service, or a callback signature naming a concrete screen can close a cycle. Trace the shortest path back. Move a misplaced rule, narrow a parameter, or translate a local error at the boundary that understands it. Preserve typed causes and caller-visible error distinctions. A generic interface that leaves the same two-way reasoning in place achieves little.
+
+## Treat a vague name as a design question
+
+Ask what the thing does in one sentence using domain terms. Try deleting it, moving its work, or separating its jobs before choosing a new name. Read the directory tree and a representative call site again. Can a reader predict where the behavior lives and what the call changes?
+
+| Clue | Investigate | Possible outcome |
 |---|---|---|
-| `host/preparation.rs` | `connection/session_queue.rs` | Where a connection keeps mutations in arrival order for each session |
-| `service/owner_commands.rs` | `harness/sessions/rollback.rs` | Where the harness handles requests to roll back a session |
-| `view/projection.rs` | `view/paging.rs` | Where the view divides a comparison into pages |
+| `ReportManager` → `ReportService` | Does it do anything beyond building and saving? | Let `export_report` call the renderer and store directly. |
+| `OrderContext`, `OrderRuntime` | Which fields always travel with the order? Which expire sooner? | Put order rules on `Order` and retries on the payment attempt. |
+| `ActiveUpload`, `UploadOwner` | Can the containing object refer to any other upload? | Use `session.upload` for its only upload. Keep `active` when distinguishing it from queued uploads. |
+| `Continuation`, `Effect`, `Disposition` | Is this data needed later or an instruction immediately decoded by the caller? | Recheck outstanding work before finishing. Keep a pending request if it carries unsent input. |
+| `Observer`, `Publication`, `Delivery` | Who subscribes? What crosses a boundary? What must be acknowledged? | Return a value directly, send a specific event, or retain a real subscription. |
+| `Transaction`, `Receipt`, `Journal` | What must commit atomically, survive a crash, or prevent duplicate work? | Keep the database transaction. Call an ordinary pending write `pending_write`. |
+| `Generation`, `Revision` | Which stale result does the identifier reject? | Keep `document_revision` if an old render can arrive after a new edit. |
 
-`preparation` says when something happens. It gives no clue that two writes to the same session must keep their order. Follow the responsibility into the types too. `SessionQueue` replaces `PreparationOrder`, and the queue issues a `Ticket` for each position. Inside that module, `Ticket` needs no further qualification.
+Sometimes the design is sound and only the name needs to change. A module that orders writes per session is easier to find at `connection/session_queue.rs` than `host/preparation.rs`. Within `SessionQueue`, a position can simply be a `Ticket`. A file handling rollback belongs under `rollback`, and code that loads another page belongs under `paging`.
 
-Apply the same test to `delivery`. Can a reader tell what moves and whether this code queues it, sends it or records an acknowledgment? If those operations belong to different components, name each for its part. If no concise name fits, check whether the component combines unrelated responsibilities.
+These words are clues, never a blacklist. Use established terms when a reader can infer the contract from them.
 
-At a call site, name the full effect. Use `validate_import` when validation is the whole job. If the operation also reserves a path and launches a worker, use `start_import` and make those steps visible inside it.
+## Investigate substantial changes across boundaries
 
-## Implement and verify
+Map the area yourself before delegating. Identify entry points, real callers, data owners, background work, external contracts, and relevant tests. Record a baseline before editing, including existing working-tree changes and any performance-sensitive path.
 
-For a review or plan, stop at the verified findings and proposed changes. For implementation, order the work so each changed path can be checked against the behavior it replaces.
+For broad architecture reviews and substantial refactors, use the `multi-agent` skill and parallel read-only `research` agents where available. Divide the investigation by decision. Give each researcher one primary area and the adjacent producers and consumers they must trace. Assign each cross-module interaction once. Keep small changes local.
 
-1. **Protect behavior.** Identify the smallest observable boundary that covers the change. Retain tests for outcomes, errors, event order, and resource lifetimes. Add focused coverage for gaps that could conceal a regression. For a combined fix or feature, distinguish the expected behavior change from behavior the refactor must preserve.
-2. **Migrate complete paths.** Settle shared interfaces before dividing edits. Move callers to the new owner, update names and construction, and remove superseded paths in the same change unless compatibility requires them. Check re-exports, registration, configuration, docs, and tests for references to removed code.
-3. **Check the result.** Run focused checks and trace the original operation again. Verify the failure path where relevant. Walk through the representative maintenance task again. Which files would change now? Which decisions can be understood in isolation?
-4. **Compare like with like.** For substantial work, repeat the baseline measurements over the same logical area. Include new and moved files and separate production code from tests. Count distinct directed dependencies between modules separately from individual call sites. Compare cycles independently.
-5. **Report the evidence.** Explain the most consequential simplifications, preserved constraints, checks, and unresolved gaps. Distinguish observed results from estimates. If a dependency count fell because several modules became one file, show whether the control flow actually became easier to follow.
+A useful brief includes verified paths and symbols, the operation, constraints, exclusions, and the decision at stake. For example:
 
-Use resolved references when available. Label counts from textual searches as estimates and account for indirect calls they can miss. Fewer lines or dependencies alone cannot establish a runtime improvement.
+> Trace export cancellation from the toolbar through the worker to temporary-file cleanup. Include a retry while the first worker is exiting. Which objects would you omit if writing this today? Show the calls and state that could disappear, the resulting owner, one case that would invalidate your design, and the test that would catch it. Leave output encoding to the format researcher. Stay read-only.
+
+Have researchers finish their assigned paths and report justified boundaries as well as removals. Distinguish reviewed areas from gaps. Verify consequential claims yourself. Trace the combined proposal to catch two components both claiming the same retry or each expecting the other to clean up. Follow up on gaps that could change the design. Work through the same questions locally if delegation is unavailable.
+
+## Deliver and verify
+
+For a **review**, rank concrete findings by impact. Show the current path, the proposed owner, what disappears, and what could break. For a **plan**, resolve design choices and specify migration order, preserved contracts, and acceptance tests. Keep both read-only.
+
+For **implementation**:
+
+1. Protect behavior at the smallest observable boundary. Cover relevant ordering, failure, cancellation, resource lifetime, and compatibility guarantees. Use outcome tests that survive the proposed deletion.
+2. Migrate complete operations. Establish shared contracts before dividing edits. Update callers, field names, tests, registrations, documentation, and exports. Delete superseded code and dependencies unless an existing compatibility requirement needs them.
+3. Run focused checks and trace the original operation again. Repeat the maintenance exercise. Look for one more decision or dependency that can disappear. Stop when further removal would obscure a rule or sacrifice a required guarantee.
+4. For substantial changes, compare the same logical area before and after, including new and moved files. Separate production lines from tests, distinct directed module dependencies from call sites, and cycles from edge counts. Report the size and reach of the largest cycle. Prefer resolved references and label text-based estimates. Distinguish simulated cuts from measured results.
+5. Explain what changed for the next reader. Report material costs, checks and remaining uncertainty. If a hot path changed, measure it under comparable conditions. Neither fewer lines nor a smaller dependency graph proves it became faster.

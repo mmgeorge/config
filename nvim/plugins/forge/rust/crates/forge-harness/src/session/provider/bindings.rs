@@ -13,8 +13,8 @@ use forge_provider_api::{
 };
 use tokio::sync::{Mutex, OnceCell, watch};
 
-use crate::session::tools::control_endpoint::BindingControl;
-use crate::session::tools::control_server::ControlServer;
+use crate::session::tools::mcp_endpoint::BindingTools;
+use crate::session::tools::mcp_server::McpServer;
 
 use super::{
     ProviderInput, ProviderRequest,
@@ -23,6 +23,8 @@ use super::{
 };
 
 use super::lifecycle_error::combine_cleanup_errors;
+mod binding_progress;
+use binding_progress::BindingProgress;
 mod configuration;
 pub(crate) use configuration::{
     ConfigurationResources, SettingsChange, ThreadConfiguration, ThreadSettings,
@@ -42,10 +44,10 @@ pub(super) mod recovery;
 #[cfg(test)]
 pub(super) mod tests;
 
-use super::events::{EventSender, QueueItem};
+use super::events::QueueItem;
 use forge_provider_bindings::binding::BindingCollection;
 use forge_provider_bindings::ownership::NativeBindingStatus;
-use forge_provider_bindings::observation::{ObservationState, binding_metadata};
+use forge_provider_bindings::binding_events::binding_metadata;
 
 /// Connect one provider to its open threads, callbacks and native event streams.
 pub struct Provider {
@@ -75,12 +77,10 @@ struct ProviderThread {
     /// Serialize turn submission and fork adoption for this thread.
     send_lock: Mutex<()>,
     closing: std::sync::atomic::AtomicBool,
-    sender: EventSender,
+    event_progress: Arc<BindingProgress>,
     /// Whether the session deliberately stopped reading from this thread.
     reader_stopped: Arc<std::sync::atomic::AtomicBool>,
-    observation: std::sync::Mutex<ObservationState>,
-    changed: tokio::sync::Notify,
-    observers: std::sync::Mutex<usize>,
+    readers: std::sync::Mutex<usize>,
     receiver: Mutex<Option<ThreadEvents>>,
     invocations:
         Mutex<HashMap<forge_provider_api::TurnId, Arc<super::host_invocation::HostInvocation>>>,
@@ -116,8 +116,8 @@ impl ProviderThread {
 }
 
 struct BindingEndpoint {
-    server: ControlServer,
-    control: Arc<BindingControl>,
+    server: McpServer,
+    tools: Arc<BindingTools>,
 }
 
 struct NativeProcessLease(Arc<dyn forge_process::process::ProcessOwner>);
@@ -220,7 +220,7 @@ impl Provider {
         let _thread_lock = self.lock_thread_shared(&identity).await;
         self.admit_binding_open(&identity)?;
         let thread = self.thread(identity.clone()).await;
-        let bound = self.open_binding(&identity, &thread, &request).await?;
+        let bound = self.open_binding(&identity, &thread, &request, &request.access).await?;
         Ok(bound.binding.provider_session_id.clone())
     }
 
@@ -318,9 +318,9 @@ impl Provider {
         self.binding_collection.lease().healthy()
     }
 
-    /// Join the retiring binding's relay after the registry stops native publication.
+    /// Join the retiring binding's relay after the registry stops native events.
     /// The session must keep reading events while the relay drains.
-    pub(super) async fn collect_lost_observations(
+    pub(super) async fn join_lost_event_reader(
         &self,
         identity: &ThreadIdentity,
     ) -> Result<(), ProviderError> {
@@ -409,12 +409,29 @@ impl Provider {
         })
     }
 
+    /// Verify that the initial native open and session admission share the captured settings.
+    pub(crate) fn check_startup_resources(&self, identity: &ThreadIdentity) -> crate::error::Result<()> {
+        self.startup_resources.check(identity, self.descriptor())
+    }
+
+    /// Keep opening selections when the native binding has no live resource mutation.
+    pub(super) fn retains_resource_snapshot(&self) -> bool {
+        use forge_provider_api::capability::CapabilityId;
+        let manifest =
+            forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone());
+        self.descriptor().capability.integration.native_resources
+            && [CapabilityId::SkillMutation, CapabilityId::McpMutation]
+                .into_iter()
+                .all(|id| !manifest.supports(id))
+    }
+
     /// Initialize while the caller holds shared provider and thread locks.
     async fn open_binding<'binding>(
         &self,
         identity: &ThreadIdentity,
         thread: &'binding Arc<ProviderThread>,
         request: &ProviderRequest,
+        access: &crate::session::AccessPolicy,
     ) -> Result<&'binding NativeBinding, ProviderError> {
         if thread.closing.load(std::sync::atomic::Ordering::Acquire) {
             return Err(failure(
@@ -434,11 +451,11 @@ impl Provider {
                 if self.closed.load(std::sync::atomic::Ordering::Acquire)
                     || thread.closing.load(std::sync::atomic::Ordering::Acquire)
                 {
-                    thread.changed.notify_waiters();
+                    thread.event_progress.changed.notify_waiters();
                     thread.open_operation.cancel();
                 }
                 let (opening_request, resources) =
-                    self.prepare_binding_open(identity, thread, request).await?;
+                    self.prepare_binding_open(identity, thread, request, access).await?;
                 let (opened, resources) = thread
                     .open_operation
                     .open(
@@ -480,12 +497,12 @@ impl Provider {
                 ProviderErrorKind::WrongInvocation,
             )
             .at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Invalidated,
             )
             .into());
         }
-        if thread.sender.is_closed() {
+        if thread.event_progress.sender.is_closed() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
                 ProviderErrorKind::Transport,
@@ -506,6 +523,7 @@ impl Provider {
         identity: &ThreadIdentity,
         thread: &Arc<ProviderThread>,
         request: &ProviderRequest,
+        access: &crate::session::AccessPolicy,
     ) -> Result<(SessionRequest, Arc<crate::settings::SessionResources>), ProviderError> {
         let descriptor = self.descriptor();
         let scope: super::ResourceCatalogScope<'_> = request.into();
@@ -534,11 +552,11 @@ impl Provider {
             let endpoint = thread
                 .endpoint
                 .get_or_try_init(|| async {
-                    let control = Arc::new(BindingControl::new(
+                    let tools = Arc::new(BindingTools::new(
                         tools.clone(),
                         descriptor.capability.integration.compact_tool_definitions,
                     ));
-                    let server = ControlServer::start(control.clone())
+                    let server = McpServer::start(tools.clone())
                         .await
                         .map_err(|error| {
                             ProviderError::from_failure(
@@ -551,7 +569,7 @@ impl Provider {
                                 )),
                             )
                         })?;
-                    Ok::<_, ProviderError>(BindingEndpoint { server, control })
+                    Ok::<_, ProviderError>(BindingEndpoint { server, tools })
                 })
                 .await?;
             Some(HostToolEndpoint {
@@ -579,20 +597,12 @@ impl Provider {
             },
             configuration: forge_provider_api::SessionConfiguration {
                 model: request.model_selection(),
-                access: request.provider_access(),
+                access: access.clone(),
                 approval: request.approval_mode,
                 resources: resources.selection(),
             },
-            resource_lease: request
-                .control_context
-                .as_ref()
-                .and_then(|context| context.repository_process.clone())
-                .or_else(|| {
-                    thread
-                        .process_scope
-                        .as_ref()
-                        .map(|scope| scope.clone() as Arc<dyn forge_process::process::ProcessOwner>)
-                })
+            resource_lease: thread.process_scope.as_ref()
+                .map(|scope| scope.clone() as Arc<dyn forge_process::process::ProcessOwner>)
                 .map(|process_owner| {
                     Arc::new(NativeProcessLease(process_owner)) as Arc<dyn ResourceLease>
                 }),
@@ -624,7 +634,7 @@ impl Provider {
                     open_binding: OnceCell::new(),
                     endpoint: OnceCell::new(),
                     open_operation: Default::default(),
-                    sender,
+                    event_progress: Arc::new(BindingProgress::new(sender)),
                     reader_stopped: reader_stopped.clone(),
                     send_lock: Mutex::new(()),
                     closing: std::sync::atomic::AtomicBool::new(false),
@@ -637,9 +647,7 @@ impl Provider {
                     accepted_context: std::sync::Mutex::new(
                         super::accepted_context::AcceptedContext::new(),
                     ),
-                    observation: Default::default(),
-                    changed: Default::default(),
-                    observers: Default::default(),
+                    readers: Default::default(),
                 })
             })
             .clone()
@@ -815,7 +823,7 @@ async fn collect_invocations(thread: &ProviderThread) -> Result<(), ProviderErro
     collect_selected_invocations(invocations).await
 }
 
-/// Bound collection to the invocations whose foreground lifetime is being retired.
+/// Bound collection to the invocations whose provider calls are ending.
 async fn collect_selected_invocations(
     invocations: impl IntoIterator<Item = Arc<super::host_invocation::HostInvocation>>,
 ) -> Result<(), ProviderError> {

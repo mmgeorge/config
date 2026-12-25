@@ -10,7 +10,7 @@ use forge_buffer::{
 };
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::plan::RequestPlanChanges;
-use forge_harness::session::planning::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
+use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
 use forge_harness::session::timeline::ViewRequest;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::input::UserInputContent;
+use crate::metrics::UserWait;
 
 use forge_plan::PlanElicitation;
 use forge_thread_identity::ThreadScope;
@@ -142,7 +143,8 @@ pub enum ExchangeOpening {
     TaskStarted {
         start: TaskStart,
     },
-    TaskContinuation {
+    #[serde(rename = "task_continuation")]
+    TaskFollowUp {
         reason: String,
     },
 }
@@ -160,8 +162,8 @@ impl ExchangeOpening {
         }
     }
 
-    pub fn task_continuation(reason: impl Into<String>) -> Self {
-        Self::TaskContinuation {
+    pub fn task_follow_up(reason: impl Into<String>) -> Self {
+        Self::TaskFollowUp {
             reason: reason.into(),
         }
     }
@@ -585,7 +587,7 @@ impl Exchange {
     }
 
     /// Retain one compaction at its original position and merge terminal evidence.
-    pub fn observe_compaction(
+    pub fn record_compaction(
         &mut self,
         compaction: forge_provider_api::Compaction,
         now_ms: i64,
@@ -597,7 +599,7 @@ impl Exchange {
             let ExchangeNode::Compaction { compaction: existing, .. } = &mut self.node_list[position] else {
                 unreachable!("indexed compaction");
             };
-            existing.observe(compaction, now_ms);
+            existing.merge_update(compaction, now_ms);
             self.node_list.rank(position)
         } else {
             let position = self.node_list.len();
@@ -708,20 +710,6 @@ impl Exchange {
                 && scope.thread().session_id().as_str() == self.session_id
                 && scope.thread().agent_id().as_str() == self.agent_id
         })
-    }
-
-    /// Reduce native evidence without deriving ownership from the currently visible turn.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn observe_provider_event(
-        &mut self,
-        scope: &forge_provider_api::EventScope,
-        event: &forge_provider_api::ProviderEvent,
-        now_ms: i64,
-    ) -> crate::error::Result<bool> {
-        Ok(!matches!(
-            self.update(scope, event, now_ms, Vec::new())?,
-            ExchangeChange::Unchanged
-        ))
     }
 
     /// Apply addressed evidence in memory when the caller persists the resulting record.
@@ -1086,7 +1074,7 @@ impl Exchange {
             self.state() == ExchangeState::Running,
             "only an open exchange can pause for restart"
         );
-        self.settle_running_turns(ExchangeOutcome::Interrupted, now_ms)?;
+        self.finish_open_turns(ExchangeOutcome::Interrupted, now_ms)?;
         self.settle_tools(now_ms);
         // The restarted provider cannot report what the interrupted invocation consumed.
         self.close_input_consumption();
@@ -1099,10 +1087,10 @@ impl Exchange {
     /// A continuation stopped before its provider answered has only its opening notice and an
     /// empty heading, so closing it would record a row with no content. Exchanges that a user
     /// prompt or a task start opened carry input of their own and never qualify.
-    pub fn is_output_free_continuation(&self) -> bool {
+    pub fn is_empty_task_follow_up(&self) -> bool {
         matches!(
             self.opening,
-            ExchangeOpening::TaskContinuation { .. }
+            ExchangeOpening::TaskFollowUp { .. }
         ) && self.is_output_free()
     }
 
@@ -1116,7 +1104,7 @@ impl Exchange {
         matches!(
             self.opening,
             ExchangeOpening::TaskStarted { .. }
-                | ExchangeOpening::TaskContinuation { .. }
+                | ExchangeOpening::TaskFollowUp { .. }
         ) && matches!(
             self.state(),
             ExchangeState::Complete | ExchangeState::Cancelled
@@ -1170,8 +1158,8 @@ impl Exchange {
     }
 
     /// Check whether the latest turn requires the user to resume this exchange.
-    pub fn requires_explicit_continuation(&self) -> bool {
-        self.turn.last().is_some_and(|turn| turn.requires_explicit_continuation())
+    pub fn requires_user_input(&self) -> bool {
+        self.turn.last().is_some_and(|turn| turn.requires_user_input())
     }
 
     /// Report an open exchange whose execution is paused with no provider turn still running.
@@ -1284,15 +1272,14 @@ impl Exchange {
     /// An approval and a question a running tool waits on both stop the clock, so neither the
     /// heading, the status, nor a tool's duration counts the user's time. The clock resumes when
     /// the last such wait ends, if it was running when the first began.
-    pub fn observe_blocker(&mut self, id: String, running: bool, now_ms: i64) {
-        let user_wait = crate::metrics::UserWait::of(&id).is_some();
-        if user_wait && running && !self.metrics.awaiting_user() {
+    fn set_user_wait(&mut self, id: String, running: bool, now_ms: i64) {
+        if running && !self.metrics.awaiting_user() {
             let resume = self.execution_started_at_ms().is_some();
             self.pause(now_ms);
             self.metrics.user_wait_resume = resume;
         }
         self.metrics.block(id, running, self.elapsed(now_ms));
-        if user_wait && !running && !self.metrics.awaiting_user() {
+        if !running && !self.metrics.awaiting_user() {
             let resume = std::mem::take(&mut self.metrics.user_wait_resume);
             if resume
                 && self.collection.is_none()
@@ -1329,7 +1316,7 @@ impl Exchange {
     }
 
     /// Apply an approval wait or terminal decision and report whether the exchange changed.
-    pub fn observe_approval(
+    pub fn record_approval(
         &mut self,
         scope: &forge_provider_api::EventScope,
         event: &crate::approval::PermissionApprovalEvent,
@@ -1350,13 +1337,13 @@ impl Exchange {
         if duplicate {
             return Ok(false);
         }
-        self.observe_blocker(blocker, pending, now_ms);
+        self.set_user_wait(blocker, pending, now_ms);
         Ok(true)
     }
 
     /// Match the exchange's answer waits to its running tools and required questions.
     /// Report whether any wait began or ended.
-    pub fn observe_question_waits(
+    pub fn set_question_waits(
         &mut self,
         waiting: &std::collections::BTreeSet<String>,
         now_ms: i64,
@@ -1375,10 +1362,10 @@ impl Exchange {
         let changed = !ended.is_empty() || !began.is_empty();
         // Start new waits first so a change of questions cannot restart the clock.
         for blocker in began {
-            self.observe_blocker(blocker, true, now_ms);
+            self.set_user_wait(blocker, true, now_ms);
         }
         for blocker in ended {
-            self.observe_blocker(blocker, false, now_ms);
+            self.set_user_wait(blocker, false, now_ms);
         }
         changed
     }
@@ -1399,16 +1386,16 @@ impl Exchange {
         self.phase.set_disposition(disposition)
     }
 
-    /// Settle provider turns whose native terminal will not arrive with the exchange outcome.
+    /// Finish open provider turns with the exchange outcome when their terminal event won't arrive.
     ///
-    /// Collection that closes the observation stream can drop a turn's terminal event. Failure
-    /// finalization settles those turns before its checkpoint, which requires terminal native work.
-    pub fn settle_running_turns(
+    /// Closing the provider event stream can drop the terminal event. Before taking a checkpoint,
+    /// finish the turns that still lack a result.
+    pub fn finish_open_turns(
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
     ) -> crate::error::Result<()> {
-        finish::settle_running_turns(self, outcome, now_ms)
+        finish::finish_turns(self, outcome, now_ms, None)
     }
 
     /// Settle every execution segment before publishing the terminal outcome.
@@ -1421,7 +1408,7 @@ impl Exchange {
             );
             return Ok(());
         }
-        self.settle_running_turns(outcome, now_ms)?;
+        self.finish_open_turns(outcome, now_ms)?;
         self.settle_tools(now_ms);
         self.settle_input_consumption();
         self.settle_activity(now_ms);

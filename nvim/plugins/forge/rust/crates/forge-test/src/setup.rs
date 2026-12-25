@@ -141,7 +141,7 @@ impl SessionFixture {
         self.settled(&prompt).await
     }
 
-    /// Wait for the source owner to leave the foreground after durable settlement.
+    /// Wait for the source session to finish saving and closing its exchange.
     pub async fn wait_idle(&mut self) -> Result<()> {
         while self.client.state(&self.session).await?.status
             != forge_harness::protocol::input::SessionStatus::Idle

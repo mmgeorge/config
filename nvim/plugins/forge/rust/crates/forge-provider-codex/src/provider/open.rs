@@ -5,7 +5,7 @@ use super::background::start_background_reader;
 use super::configure::{resolve_model, validate_model_selection};
 use super::history::{NativeHistory, lacks_saved_thread};
 use super::session::{CodexBinding, ThreadReply, native_model_confirmation};
-use super::terminal::start_terminal_observer;
+use super::terminal::start_terminal_monitor;
 use crate::error::{combine_errors, combine_primary, connection_failure, failure};
 use crate::events::normalization::CodexNormalization;
 use crate::resources::CodexResources;
@@ -229,10 +229,10 @@ impl CodexProvider {
             active: Mutex::new(None),
             admitting: Mutex::new(None),
             background_reader: Mutex::new(None),
-            terminal_observer: Mutex::new(None),
+            terminal_monitor: Mutex::new(None),
             pending_name: std::sync::Mutex::new(resume.is_none().then(String::new)),
             admission: Mutex::new(()),
-            observations: Arc::new(tokio::sync::RwLock::new(false)),
+            queries_closed: Arc::new(tokio::sync::RwLock::new(false)),
             fenced: AtomicBool::new(false),
             invalidated: AtomicBool::new(false),
             closing: AtomicBool::new(false),
@@ -248,7 +248,7 @@ impl CodexProvider {
             settlement_lock: Mutex::new(()),
             retired_rpcs: Mutex::new(Vec::new()),
             rollback: Mutex::new(None),
-            turn_context: Mutex::new(Default::default()),
+            developer_messages: Mutex::new(Default::default()),
         });
         {
             // A competing resume must see the pending writer or the published binding.
@@ -269,7 +269,7 @@ impl CodexProvider {
                 .insert(request.thread_id, binding_id.clone());
             openings.remove(&binding_id);
         }
-        *retained.terminal_observer.lock().await = Some(start_terminal_observer(&retained));
+        *retained.terminal_monitor.lock().await = Some(start_terminal_monitor(&retained));
         if let Some(start) = start_background_reader(&retained).await? {
             let _ = start.send(());
         }

@@ -5,7 +5,7 @@ use crate::{
     security::{CodexSecurity, SandboxConfig, ThreadSecurity, TurnSecurity},
     tools::policy::ToolPolicy,
 };
-use forge_provider_api::{ServiceTier, control::ControlToolDefinition};
+use forge_provider_api::{ServiceTier, host_tools::ToolDefinition};
 use serde::Serialize;
 
 /// Empty parameter object, distinct from a null method argument.
@@ -62,7 +62,7 @@ pub(crate) enum History<'a> {
         ephemeral: bool,
         history_mode: &'static str,
         experimental_raw_events: bool,
-        dynamic_tools: &'a [ControlToolDefinition],
+        dynamic_tools: &'a [ToolDefinition],
     },
     Existing {
         thread_id: &'a str,
@@ -76,7 +76,7 @@ impl<'a> History<'a> {
     /// Choose the start or resume parameters for a complete thread configuration.
     pub(crate) fn open(
         thread: Option<&'a str>,
-        tools: &'a [ControlToolDefinition],
+        tools: &'a [ToolDefinition],
         isolated: bool,
     ) -> Self {
         match thread {

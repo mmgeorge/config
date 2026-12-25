@@ -3,7 +3,7 @@ use super::*;
 use crate::session::provider::{Compaction, CompactionState, ThreadIdentity, TurnAddress};
 
 mod manual;
-pub use manual::CompactionEvidenceError;
+pub use crate::error::CompactionEvidenceError;
 pub(crate) use manual::CompactionResult;
 
 /// Select which context totals a provider update can change.
@@ -26,8 +26,8 @@ impl Compactions {
         self.active.as_ref().filter(|active| active.matches(thread, id))
     }
 
-    fn active_mut(&mut self, observation: &Compaction) -> Option<&mut ActiveCompaction> {
-        self.active.as_mut().filter(|active| active.matches(&observation.thread_id, &observation.id))
+    fn active_mut(&mut self, update: &Compaction) -> Option<&mut ActiveCompaction> {
+        self.active.as_mut().filter(|active| active.matches(&update.thread_id, &update.id))
     }
 
     fn restart(&self, exchange: &str) -> Option<&Compaction> {
@@ -125,7 +125,7 @@ impl Session {
             now_ms,
         )?;
         self.compactions.clear_running(root_thread.as_str());
-        self.observer
+        self.view
             .record_compaction_start(&self.info.id, None)
     }
 
@@ -142,7 +142,7 @@ impl Session {
         {
             return Ok(());
         }
-        self.observer.record_compaction_start(&self.info.id, next.started_at_ms)?;
+        self.view.record_compaction_start(&self.info.id, next.started_at_ms)?;
         self.compactions.latest = Some(next);
         Ok(())
     }
@@ -176,18 +176,18 @@ impl Session {
     /// Check whether the update belongs to the current manual request.
     fn matches_manual_compaction(
         &self,
-        observation: &crate::session::provider::Compaction,
+        update: &crate::session::provider::Compaction,
     ) -> bool {
-        self.compactions.active(&observation.thread_id, &observation.id).is_some()
+        self.compactions.active(&update.thread_id, &update.id).is_some()
     }
 
     /// Save a progress update for the current manual compaction.
     fn save_manual_compaction_update(
         &mut self,
-        observation: &crate::session::provider::Compaction,
+        update: &crate::session::provider::Compaction,
         now: i64,
     ) -> Result<Option<SavedCompaction>> {
-        let Some(active) = self.compactions.active_mut(observation)
+        let Some(active) = self.compactions.active_mut(update)
         else {
             return Ok(None);
         };
@@ -199,16 +199,16 @@ impl Session {
             &self.info.id,
             exchange_id,
             &active.compaction,
-            observation,
+            update,
             now,
         )?;
         match &active.record {
             CompactionRow::Standalone { display_at_ms, .. } => {
                 let latest = StandaloneCompaction::new(&active.compaction, *display_at_ms);
-                self.update_standalone_clock(&observation.thread_id, latest)?;
+                self.update_standalone_clock(&update.thread_id, latest)?;
                 Ok(Some(SavedCompaction::Standalone {
-                    thread_id: observation.thread_id.clone(),
-                    operation_id: observation.id.clone(),
+                    thread_id: update.thread_id.clone(),
+                    operation_id: update.id.clone(),
                 }))
             }
             CompactionRow::Exchange(exchange) => Ok(Some(
@@ -217,7 +217,7 @@ impl Session {
         }
     }
 
-    fn publish_standalone_compaction(
+    fn update_standalone_compaction(
         &self,
         thread_id: &str,
         operation_id: &str,
@@ -228,14 +228,14 @@ impl Session {
         let CompactionRow::Standalone { row_id, display_at_ms, .. } = &active.record else {
             return Ok(None);
         };
-        let snapshot = self.observer.publish_live(self)?;
-        let patch = SessionTimeline::lock(&self.observer.timeline)?
-            .publish_compaction(
+        let snapshot = self.live_snapshot()?;
+        let patch = SessionTimeline::lock(&self.view.timeline)?
+            .update_compaction(
                 *row_id,
                 *display_at_ms,
                 &active.compaction,
                 snapshot.status.clone(),
-                self.observer.status_thoughts.load(Ordering::Relaxed),
+                self.view.status_thoughts.load(Ordering::Relaxed),
             )?;
         Ok(Some((snapshot, patch)))
     }
@@ -254,13 +254,13 @@ impl Session {
         let mut events = Vec::new();
         if manual
             && let SavedCompaction::RestartedExchange(id) = &saved
-            && let Some(patch) = self.publish_restart_compaction(id, None)?
+            && let Some(patch) = self.refresh_restart_compaction(id, None)?
         {
             events.extend(patch.document_event()?);
             return Ok(events);
         }
         let patch = match &saved {
-            SavedCompaction::Exchange(edit) => match self.publish_idle_exchange_compaction(edit)? {
+            SavedCompaction::Exchange(edit) => match self.update_idle_compaction(edit)? {
                 Some(patch) => patch,
                 None => self.reconcile_timeline()?,
             },
@@ -280,7 +280,6 @@ impl Session {
 
     pub(super) fn apply_running_compaction(
         &mut self,
-        runtime: &mut ExchangeRuntime,
         active: &mut ActiveExchange,
         provider_event: HarnessEvent,
     ) -> Result<Option<TimelineChange>> {
@@ -314,7 +313,7 @@ impl Session {
                 &root,
             ) {
                 Ok(changed) => {
-                    runtime.can_restore_prompt = false;
+                    active.can_restore_prompt = false;
                     return if changed {
                         self.refresh_live_exchange(active).map(Some)
                     } else {
@@ -349,7 +348,7 @@ impl Session {
         let saved = self.save_compaction_update(compaction, turn.as_ref(), now_ms)?;
         if manual_attempt
             && let SavedCompaction::RestartedExchange(id) = &saved
-            && let Some(patch) = self.publish_restart_compaction(id, Some(active))?
+            && let Some(patch) = self.refresh_restart_compaction(id, Some(active))?
         {
             return Ok(Some(patch));
         }
@@ -359,12 +358,12 @@ impl Session {
             && let SavedCompaction::Exchange(edit) = &saved
             && edit.exchange_id != interaction.id
         {
-            let patch = SessionTimeline::lock(&self.observer.timeline)?
+            let patch = SessionTimeline::lock(&self.view.timeline)?
                 .update_retained_exchange_compaction(
                     (&interaction.id, ExchangeState::Running),
                     edit,
                     None,
-                    self.observer.status_thoughts.load(Ordering::Relaxed),
+                    self.view.status_thoughts.load(Ordering::Relaxed),
                 )?;
             if let Some(patch) = patch {
                 return Ok(Some(patch));
@@ -387,7 +386,7 @@ impl Session {
         Ok(Some(patch))
     }
 
-    /// Save an observation first so a native identity collision cannot alter the live turn.
+    /// Save an update first so a native identity collision cannot alter the live turn.
     fn record_root_compaction(
         &mut self,
         active: &mut ActiveExchange,
@@ -402,7 +401,7 @@ impl Session {
         let retained = self.store.retain_active_exchange_compaction(
             &self.info.id, exchange, compaction, now_ms, origin,
         )?;
-        let mut timeline = SessionTimeline::lock(&self.observer.timeline)?;
+        let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
         active.update(&mut timeline, |exchange| {
             let (_, changed) = exchange.update_compaction(&retained.node)
                 .context("committed compaction lost its live source row")?;
@@ -412,17 +411,17 @@ impl Session {
         })
     }
 
-    /// Publish a committed restart attempt from its owning exchange.
-    fn publish_restart_compaction(
+    /// Refresh the restarting exchange’s compaction row.
+    fn refresh_restart_compaction(
         &mut self,
         exchange_id: &str,
-        foreground: Option<&mut ActiveExchange>,
+        active_exchange: Option<&mut ActiveExchange>,
     ) -> Result<Option<TimelineChange>> {
         let Some(compaction) = self.compactions.restart(exchange_id).cloned()
         else {
             return Ok(None);
         };
-        if let Some(active) = foreground.filter(|active| active.record().id == exchange_id) {
+        if let Some(active) = active_exchange.filter(|active| active.record().id == exchange_id) {
             return self.update_restart_compaction(active, compaction, false).map(Some);
         }
         if self.waiting_exchange_id() != Some(exchange_id) {
@@ -442,9 +441,9 @@ impl Session {
         clear_collection: bool,
     ) -> Result<TimelineChange> {
         {
-            let mut timeline = SessionTimeline::lock(&self.observer.timeline)?;
+            let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
             active.update(&mut timeline, |exchange| {
-                exchange.observe_compaction(compaction, self.clock.now_ms());
+                exchange.record_compaction(compaction, self.clock.now_ms());
                 if clear_collection {
                     exchange.collection = None;
                 }
@@ -471,16 +470,14 @@ impl CompactionTarget {
     ) {
         match self {
             Self::Running(address) => {
-                if let Some(turn) = forge_exchange::RunningTurn::current(
-                    exchange, &address.scope, &address.thread_id,
-                ) {
-                    turn.observe_context(
-                        tracker,
-                        forge_exchange::metrics::context::ContextObservation::Compacted {
-                            pre: compaction.result.pre_compaction_tokens,
-                        },
-                    );
-                }
+                exchange.record_context_sample(
+                    &address.scope,
+                    &address.thread_id,
+                    tracker,
+                    forge_exchange::metrics::context::ContextSample::Compacted {
+                        pre: compaction.result.pre_compaction_tokens,
+                    },
+                );
             }
             Self::BetweenTurns => tracker.invalidate(),
             Self::Ignore => {}
@@ -591,9 +588,7 @@ impl Session {
         if let Some(size) = size
             && let Some(context) = ContextUsage::reported(used, size)
         {
-            self.observer
-                .record_context_usage(&self.info.id, Some(&context))?;
-            self.info.context_usage = Some(context);
+            self.record_context_usage(Some(context))?;
         }
         Ok(())
     }
@@ -695,11 +690,11 @@ impl Session {
                     compaction: existing,
                 } = &mut record.detail
                 {
-                    existing.observe(compaction, now_ms);
+                    existing.merge_update(compaction, now_ms);
                 }
                 record
             } else {
-                // The observer can receive a turn's first compaction event after its foreground
+                // The view can receive a turn's first compaction event after its request
                 // has released the inbox. The retained invocation still owns that event.
                 if let Some(address) = address
                     && let Some(edit) = self.store.admit_late_exchange_compaction(
@@ -739,10 +734,10 @@ impl Session {
         thread_id: &str,
         operation_id: &str,
     ) -> Result<TimelineChange> {
-        if let Some((_, patch)) = self.publish_standalone_compaction(thread_id, operation_id)? {
+        if let Some((_, patch)) = self.update_standalone_compaction(thread_id, operation_id)? {
             return Ok(patch);
         }
-        let document = SessionTimeline::lock(&self.observer.timeline)?
+        let document = SessionTimeline::lock(&self.view.timeline)?
             .refresh_indexed_compaction(&self.store, thread_id, operation_id)?;
         let status = self.reconcile_timeline()?;
         Ok(if status.is_empty() {
@@ -752,7 +747,7 @@ impl Session {
         })
     }
 
-    fn publish_idle_exchange_compaction(
+    fn update_idle_compaction(
         &self,
         edit: &crate::history::RetainedCompaction,
     ) -> Result<Option<TimelineChange>> {
@@ -763,7 +758,7 @@ impl Session {
             // Required questions and session operations can override the finished exchange's
             // compaction phase. Reconcile their composed status when either is active.
             if self.standalone_compaction_start().is_some()
-                || self.observer.questions.snapshot().required_pending()
+                || self.view.questions.snapshot().required_pending()
             {
                 return Ok(None);
             }
@@ -771,12 +766,12 @@ impl Session {
         } else {
             None
         };
-        SessionTimeline::lock(&self.observer.timeline)?
+        SessionTimeline::lock(&self.view.timeline)?
             .update_retained_exchange_compaction(
                 (&root, state),
                 edit,
                 settled_phase,
-                self.observer.status_thoughts.load(Ordering::Relaxed),
+                self.view.status_thoughts.load(Ordering::Relaxed),
             )
     }
 }

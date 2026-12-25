@@ -12,7 +12,6 @@ pub struct CheckRunFacts {
     running_since_ms: Vec<i64>,
     pub state: CheckState,
     pub commands: CheckCounts,
-    pub unresolved: Option<String>,
     skipped: Option<String>,
     finding: Option<String>,
     selected_skip: bool,
@@ -28,10 +27,6 @@ pub struct CheckCounts {
 impl CheckRunFacts {
     /// Capture only the facts used by the Checks heading.
     pub fn capture(run: &CheckRun) -> Self {
-        let unresolved = run
-            .planned_tests
-            .as_ref()
-            .and_then(|planned| planned.resolution_findings().into_iter().next());
         let selected = || {
             run.commands
                 .iter()
@@ -40,7 +35,6 @@ impl CheckRunFacts {
         let commands = CheckCounts::capture(run.commands.iter());
         let skipped = selected().find_map(|command| command.error.clone());
         let finding = (commands.count == 0
-            && unresolved.is_none()
             && skipped.is_none()
             && matches!(run.state, CheckState::Failed | CheckState::Blocked))
         .then(|| run.findings().into_iter().next())
@@ -65,7 +59,6 @@ impl CheckRunFacts {
             running_since_ms,
             state: run.state,
             commands,
-            unresolved,
             skipped,
             finding,
             selected_skip: selected().next().is_some(),
@@ -82,11 +75,10 @@ impl CheckRunFacts {
             duration_ms = duration_ms.saturating_add(run.duration_ms);
         }
         let diagnostic = if aggregate.definitions.is_empty() {
-            latest.diagnostic()
+            latest.diagnostic().map(str::to_owned)
         } else {
-            latest.unresolved.as_deref()
-        }
-        .map(str::to_owned);
+            None
+        };
         let (definitions, cases) = aggregate.totals();
         Some(CheckGroupFacts {
             state: latest.state,
@@ -101,10 +93,7 @@ impl CheckRunFacts {
 
     /// Get the first blocker in display order for the admitted commands.
     pub fn diagnostic(&self) -> Option<&str> {
-        self.unresolved
-            .as_deref()
-            .or(self.skipped.as_deref())
-            .or(self.finding.as_deref())
+        self.skipped.as_deref().or(self.finding.as_deref())
     }
 }
 

@@ -14,16 +14,6 @@ pub enum PermissionResponse {
     Cancelled,
 }
 
-/// Authorize a native tool whose event identifies its root or child invocation.
-#[async_trait]
-pub trait ScopedPermissions: Send + Sync {
-    async fn authorize(
-        &self,
-        address: crate::TurnAddress,
-        request: PermissionRequest,
-    ) -> Result<PermissionResponse, ProviderError>;
-}
-
 /// Enforce host task, checkpoint, and permission policy for provider callbacks.
 #[async_trait]
 pub trait ProviderPermissions: Send + Sync {

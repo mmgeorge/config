@@ -1,4 +1,4 @@
-//! Build provider input from the queue or the pending inbox.
+//! Build provider input from a queued draft or a saved prompt.
 
 use crate::{
     attachment::InputAttachment,
@@ -11,16 +11,14 @@ use crate::{
 
 use super::super::{InputKind, InputMessage};
 
-/// Keep the pending inbox's original provider payload when one exists.
+/// Reuse the saved provider input when retrying a prompt.
 pub(super) fn provider_input(
     message: &InputMessage,
     pending: Option<&PendingMessage>,
     attachments: Vec<InputAttachment>,
-) -> Result<(ProviderInput, Vec<InputAttachment>), OperationError> {
+) -> Result<ProviderInput, OperationError> {
     if let Some(pending) = pending {
-        let input = pending.input.clone();
-        let attachments = input.attachments().to_vec();
-        return Ok((input, attachments));
+        return Ok(pending.input.clone());
     }
     let input = match &message.kind {
         InputKind::ChildResults { .. } => return Err(OperationError::ProviderUnavailable),
@@ -31,13 +29,13 @@ pub(super) fn provider_input(
         InputKind::Clarification { .. }
         | InputKind::User
         | InputKind::CheckResult { .. }
-        | InputKind::QuestionContinuation { .. }
-        | InputKind::ExplicitQuestionContinuation { .. }
-        | InputKind::TaskNotice { .. }
+        | InputKind::QuestionFollowUp { .. }
+        | InputKind::ResumeQuestions { .. }
+        | InputKind::GoalChanged { .. }
         | InputKind::TaskEntry { .. }
-        | InputKind::TaskContinuation { .. } => ProviderInput::from_message(message),
+        | InputKind::TaskFollowUp { .. } => ProviderInput::from_message(message),
     };
-    Ok((input.with_attachments(attachments.clone()), attachments))
+    Ok(input.with_attachments(attachments))
 }
 
 /// Keep user steering tied to the original prompt saved for recall.
@@ -54,7 +52,7 @@ pub(super) fn validate_steering_prompt(
         && request.input.prompt_id().is_none()
     {
         return Err(OperationError::Domain(crate::error::HarnessError::Rejected(
-            "user steering requires its original authored prompt before dispatch".to_owned(),
+            "user steering requires the original prompt before sending".to_owned(),
         )));
     }
     Ok(())

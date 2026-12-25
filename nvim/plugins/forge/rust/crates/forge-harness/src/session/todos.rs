@@ -1,6 +1,6 @@
-//! Keep a root turn's todo list live only while its foreground owns the binding.
+//! Keep a root turn's todo list live only while its request owns the binding.
 
-use super::{RunningTurn, QueueItem, Session};
+use super::{ProviderStream, QueueItem};
 use crate::error::Result;
 use crate::session::timeline::{SessionTimeline, TimelineChange};
 use crate::session::provider::{
@@ -76,13 +76,15 @@ impl Drop for TodoRefresh {
     }
 }
 
-/// Consume todo signals before ordinary observation delivery, including stale and child signals.
-pub(super) fn observe(
-    live: &Session,
-    transaction: &mut RunningTurn,
-    observation: &QueueItem,
+/// Consume todo events here, including stale and child events.
+pub(super) fn apply_change(
+    provider: &Arc<Provider>,
+    timeline: &Arc<Mutex<SessionTimeline>>,
+    exchange: &crate::session::Exchange,
+    stream: &mut ProviderStream,
+    event_item: &QueueItem,
 ) -> bool {
-    let QueueItem::Event(native @ HarnessEvent::Native { source, event, .. }) = observation else {
+    let QueueItem::Event(native @ HarnessEvent::Native { source, event, .. }) = event_item else {
         return false;
     };
     if !matches!(
@@ -98,34 +100,23 @@ pub(super) fn observe(
         return true;
     };
     let binding = &source.binding_id;
-    if !current(
-        transaction,
-        &turn,
-        binding,
-        &live.provider_runtime.provider,
-    ) {
+    if !current(exchange, stream, &turn, binding, provider) {
         return true;
     }
-    if transaction
+    if stream
         .todos
         .as_ref()
         .is_some_and(|refresh| refresh.turn != turn || &refresh.binding != binding)
     {
-        transaction.todos = None;
+        stream.todos = None;
     }
-    let refresh = transaction.todos.get_or_insert_with(|| TodoRefresh {
+    let refresh = stream.todos.get_or_insert_with(|| TodoRefresh {
         turn,
         binding: binding.clone(),
         state: RefreshState::Idle,
-        timeline: live.observer.timeline.clone(),
+        timeline: Arc::clone(timeline),
     });
-    refresh.state.signal(|| {
-        start(
-            &live.provider_runtime.provider,
-            &refresh.turn,
-            binding,
-        )
-    });
+    refresh.state.signal(|| start(provider, &refresh.turn, binding));
     true
 }
 
@@ -139,60 +130,48 @@ pub(super) async fn read(refresh: &mut Option<TodoRefresh>) {
 
 /// Reject late replies and collapse changes during one read into one replacement read.
 pub(super) fn complete(
-    live: &Session,
-    transaction: &mut RunningTurn,
+    provider: &Arc<Provider>,
+    exchange: &crate::session::Exchange,
+    stream: &mut ProviderStream,
 ) -> Result<Option<TimelineChange>> {
-    retain_current(live, transaction);
-    let Some(refresh) = transaction.todos.as_mut() else {
+    retain_current(provider, exchange, stream);
+    let Some(refresh) = stream.todos.as_mut() else {
         return Ok(None);
     };
-    let Some(result) = refresh.state.complete(|| {
-        start(
-            &live.provider_runtime.provider,
-            &refresh.turn,
-            &refresh.binding,
-        )
-    }) else {
+    let Some(result) = refresh.state.complete(|| start(provider, &refresh.turn, &refresh.binding)) else {
         return Ok(None);
     };
     refresh.apply(result)
 }
 
-/// Cancel an obsolete read and remove its rows at the same foreground transition.
+/// Cancel an obsolete read and remove its rows at the same request transition.
 pub(super) fn retain_current(
-    live: &Session,
-    transaction: &mut RunningTurn,
+    provider: &Provider,
+    exchange: &crate::session::Exchange,
+    stream: &mut ProviderStream,
 ) {
-    if transaction.todos.as_ref().is_some_and(|refresh| {
-        !current(
-            transaction,
-            &refresh.turn,
-            &refresh.binding,
-            &live.provider_runtime.provider,
-        )
+    if stream.todos.as_ref().is_some_and(|refresh| {
+        !current(exchange, stream, &refresh.turn, &refresh.binding, provider)
     }) {
-        transaction.todos = None;
+        stream.todos = None;
     }
 }
 
 fn current(
-    transaction: &RunningTurn,
+    exchange: &crate::session::Exchange,
+    stream: &ProviderStream,
     turn: &TurnAddress,
     binding: &BindingId,
     provider: &Provider,
 ) -> bool {
     let thread = turn.scope.thread();
     thread.is_root()
-        && turn.scope == transaction.context.scope
-        && transaction.collection.is_none()
-        && !transaction.failure_cleanup_active
-        && transaction.finalization.is_none()
-        && !transaction.native.cancellation.is_requested()
-        && transaction
-            .context
-            .exchange
-            .record()
-            .turn
+        && turn.scope == stream.scope
+        && stream.collection.is_none()
+        && stream.failure.is_none()
+        && stream.finalization.is_none()
+        && !stream.cancellation.is_requested()
+        && exchange.turn
             .last()
             .is_some_and(|active| active.provider() == turn && active.completed().is_none())
         && matches!(

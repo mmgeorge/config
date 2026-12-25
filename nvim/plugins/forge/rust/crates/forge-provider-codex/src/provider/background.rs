@@ -1,4 +1,4 @@
-//! Drain native observations while a binding has no foreground reader.
+//! Read native events when no turn owns the binding reader.
 
 use super::session::{BackgroundReader, CodexBinding};
 use super::turn::publish_event;
@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
-/// Revoke local authority before publishing fatal idle-observer loss and retain its first native cause.
-pub(super) async fn invalidate_background_observer(
+/// Revoke local authority when the idle event reader fails and retain its first native cause.
+pub(super) async fn invalidate_after_reader_failure(
     session: &CodexBinding,
     error: ProviderError,
-    observation: forge_provider_api::ExecutionError,
+    stream_error: forge_provider_api::ExecutionError,
 ) -> ProviderError {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
@@ -27,26 +27,26 @@ pub(super) async fn invalidate_background_observer(
         ProviderError::Failure { failure, .. } => *failure,
         _ => ProviderOperationError::new(
             ProviderOperation::TurnStart,
-            observation.provider_kind(),
+            stream_error.provider_kind(),
         )
         .at_phase(
-            forge_provider_api::ProviderPhase::Observation,
+            forge_provider_api::ProviderPhase::ReadingResult,
             forge_provider_api::FailureDisposition::Invalidated,
         ),
     };
-    let observation = if observation.causes().next().is_none() {
-        observation.with_cause(
+    let stream_error = if stream_error.causes().next().is_none() {
+        stream_error.with_cause(
             "Codex idle app-server event intake or delivery",
             error.clone(),
         )
     } else {
-        observation
+        stream_error
     };
-    session.sink.unavailable_because(failure, observation).await;
+    session.sink.unavailable_because(failure, stream_error).await;
     error
 }
 
-/// Observe delayed accounting, thread errors, and identified background work while the binding is idle.
+/// Read delayed accounting, thread errors, and identified background work while the binding is idle.
 pub(super) async fn start_background_reader(
     session: &Arc<CodexBinding>,
 ) -> Result<Option<tokio::sync::oneshot::Sender<()>>, ProviderError> {
@@ -85,11 +85,11 @@ pub(super) async fn start_background_reader(
                         return Ok(());
                     }
                     let socket_lost = retained.rpc.lock().await.transport_lost();
-                    let observation = match &error {
-                        ProviderError::Execution(observation)
+                    let stream_error = match &error {
+                        ProviderError::Execution(stream_error)
                         | ProviderError::EventSend(events::EventSendError::Execution(
-                            observation,
-                        )) => observation.clone(),
+                            stream_error,
+                        )) => stream_error.clone(),
                         ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderErrorKind::Transport =>
                         {
@@ -102,7 +102,7 @@ pub(super) async fn start_background_reader(
                         }
                         _ => forge_provider_api::ExecutionError::ResultUnconfirmed,
                     };
-                    let error = invalidate_background_observer(&retained, error, observation).await;
+                    let error = invalidate_after_reader_failure(&retained, error, stream_error).await;
                     return if socket_lost { Ok(()) } else { Err(error) };
                 }
             };
@@ -131,7 +131,7 @@ pub(super) async fn start_background_reader(
                 Ok(Some(events)) => {
                     for event in events {
                         if let Err(error) = publish_event(&retained, event).await {
-                            return Err(invalidate_background_observer(
+                            return Err(invalidate_after_reader_failure(
                                 &retained,
                                 error,
                                 forge_provider_api::ExecutionError::ResultUnconfirmed,
@@ -143,12 +143,12 @@ pub(super) async fn start_background_reader(
                 Ok(None) => {}
                 Err(error) => {
                     let error = crate::events::normalization::decode_failure(error);
-                    let observation = forge_provider_api::ExecutionError::InvalidRequiredEvent
+                    let stream_error = forge_provider_api::ExecutionError::InvalidRequiredEvent
                         .with_cause("Codex idle event normalization", error.clone());
-                    return Err(invalidate_background_observer(
+                    return Err(invalidate_after_reader_failure(
                         &retained,
                         error,
-                        observation,
+                        stream_error,
                     )
                     .await);
                 }

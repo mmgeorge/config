@@ -1,7 +1,8 @@
+use crate::session::provider::lifecycle_error::turn_protocol_error;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::{SettlementTicket, protocol};
+use super::{SettlementTicket};
 use crate::session::provider::{ProviderError, TurnReport, TurnUpdate};
 
 /// Retain one noncloneable ticket across cancellable host and provider futures.
@@ -19,7 +20,7 @@ pub(crate) enum TurnMutationKind {
     FileChange,
     /// A validated plan submission.
     PlanSubmit,
-    /// Goal or task continuation evidence derived from a completed native turn.
+    /// Goal or task progress derived from a completed native turn.
     GoalEvidence,
 }
 
@@ -49,11 +50,11 @@ enum MutationState {
 pub(crate) struct CommittedMutation {
     pub(crate) nodes: Vec<crate::session::ExchangeNode>,
     pub(crate) events: Vec<forge_protocol::message::SessionEvent>,
-    pub(crate) elicitation: Option<crate::session::planning::PlanElicitation>,
+    pub(crate) elicitation: Option<crate::plan::PlanElicitation>,
     pub(crate) awaiting_input: bool,
-    pub(crate) publication_drained: bool,
+    pub(crate) editor_updated: bool,
     pub(crate) plan_document: Option<(String, u64, String)>,
-    pub(crate) plan_record: Option<crate::session::planning::PlanRecord>,
+    pub(crate) plan_record: Option<crate::plan::PlanRecord>,
 }
 
 /// Return either a retained result or an exclusive new mutation reservation.
@@ -81,19 +82,19 @@ impl TurnMutationGuard {
             .cell
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         ledger.receipts.remove(&self.id);
         self.complete = true;
         Ok(())
     }
 
-    /// Retain an applied mutation's exact output until the editor publication is acknowledged.
+    /// Retain an applied mutation's exact output until the editor update is acknowledged.
     pub(crate) fn record_output(mut self, output: CommittedMutation) -> Result<(), ProviderError> {
         let mut ledger = self
             .cell
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         if let Some(document) = &output.plan_document {
             ledger.document = Some(document.clone());
         }
@@ -145,12 +146,10 @@ impl SettlementCell {
         let ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         match ledger.receipts.get(&id) {
             Some(MutationState::Applied(output)) => Ok(Some(output.clone())),
-            Some(MutationState::Applying | MutationState::Ambiguous) => Err(protocol(
-                "host effect application is incomplete or ambiguous",
-            )),
+            Some(MutationState::Applying | MutationState::Ambiguous) => Err(turn_protocol_error()),
             None => Ok(None),
         }
     }
@@ -159,7 +158,7 @@ impl SettlementCell {
         let ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         Ok(matches!(
             ledger.receipts.get(&id),
             Some(MutationState::Ambiguous)
@@ -176,7 +175,7 @@ impl SettlementCell {
         let mut ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         if matches!(ledger.receipts.get(&id), Some(MutationState::Applied(_))) {
             return Ok(());
         }
@@ -218,15 +217,13 @@ impl SettlementCell {
         let mut ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         match ledger.receipts.get(&id) {
             Some(MutationState::Applied(output)) => {
                 return Ok(MutationAdmission::Applied(output.clone()));
             }
             Some(MutationState::Applying | MutationState::Ambiguous) => {
-                return Err(protocol(
-                    "host effect application is incomplete or ambiguous",
-                ));
+                return Err(turn_protocol_error());
             }
             None => {}
         }
@@ -236,9 +233,7 @@ impl SettlementCell {
         ) = (document, &ledger.document)
             && (previous_plan != plan || *previous_version != version || previous_digest != digest)
         {
-            return Err(protocol(
-                "plan document changed after a retained host effect",
-            ));
+            return Err(turn_protocol_error());
         }
         ledger.receipts.insert(id, MutationState::Applying);
         ledger.sealed = false;
@@ -258,13 +253,13 @@ impl SettlementCell {
         let mut ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         match ledger.receipts.get_mut(&id) {
             Some(MutationState::Applied(output)) => {
-                output.publication_drained = true;
+                output.editor_updated = true;
                 Ok(())
             }
-            _ => Err(protocol("turn mutation has no retained output")),
+            _ => Err(turn_protocol_error()),
         }
     }
 
@@ -273,28 +268,26 @@ impl SettlementCell {
         let ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         Ok(match ledger.receipts.get(&id) {
-            Some(MutationState::Applied(output)) => output.publication_drained,
+            Some(MutationState::Applied(output)) => output.editor_updated,
             Some(MutationState::Applying | MutationState::Ambiguous) | None => false,
         })
     }
 
-    /// Reject final settlement while a mutation or its publication remains unresolved.
+    /// Reject final settlement while a mutation or its editor update remains unresolved.
     pub(crate) fn validate_mutations(&self) -> Result<(), ProviderError> {
         let ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         if !ledger.sealed
             || ledger.receipts.values().any(|state| match state {
                 MutationState::Applying | MutationState::Ambiguous => true,
-                MutationState::Applied(output) => !output.publication_drained,
+                MutationState::Applied(output) => !output.editor_updated,
             })
         {
-            return Err(protocol(
-                "host effect mutation or publication is not settled",
-            ));
+            return Err(turn_protocol_error());
         }
         Ok(())
     }
@@ -304,7 +297,7 @@ impl SettlementCell {
         let mut ledger = self
             .mutations
             .lock()
-            .map_err(|_| protocol("turn mutation record unavailable"))?;
+            .map_err(|_| turn_protocol_error())?;
         if expected
             .iter()
             .any(|id| !matches!(ledger.receipts.get(id), Some(MutationState::Applied(_))))
@@ -315,9 +308,7 @@ impl SettlementCell {
                 )
             })
         {
-            return Err(protocol(
-                "applicable host effects have not been fully applied",
-            ));
+            return Err(turn_protocol_error());
         }
         ledger.sealed = true;
         Ok(())
@@ -331,7 +322,7 @@ impl SettlementCell {
         let mut current = self
             .batches
             .lock()
-            .map_err(|_| protocol("settlement batch ledger poisoned"))?;
+            .map_err(|_| turn_protocol_error())?;
         if current
             .iter()
             .map(|batch| batch.revision)
@@ -339,7 +330,7 @@ impl SettlementCell {
         {
             self.mutations
                 .lock()
-                .map_err(|_| protocol("turn mutation record unavailable"))?
+                .map_err(|_| turn_protocol_error())?
                 .sealed = false;
         }
         *current = batches;
@@ -363,7 +354,7 @@ impl SettlementCell {
         Ok(self
             .batches
             .lock()
-            .map_err(|_| protocol("settlement batch ledger poisoned"))?
+            .map_err(|_| turn_protocol_error())?
             .clone())
     }
 
@@ -372,7 +363,7 @@ impl SettlementCell {
         let state = self
             .state
             .lock()
-            .map_err(|_| protocol("settlement cell poisoned"))?;
+            .map_err(|_| turn_protocol_error())?;
         Ok(matches!(*state, SettlementCellState::Empty))
     }
 
@@ -381,12 +372,12 @@ impl SettlementCell {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| protocol("settlement cell poisoned"))?;
+            .map_err(|_| turn_protocol_error())?;
         let ticket = match std::mem::replace(&mut *state, SettlementCellState::CheckedOut) {
             SettlementCellState::Empty => None,
             SettlementCellState::Available(ticket) => Some(ticket),
             SettlementCellState::CheckedOut => {
-                return Err(protocol("settlement ticket is already checked out"));
+                return Err(turn_protocol_error());
             }
         };
         Ok(SettlementCheckout {

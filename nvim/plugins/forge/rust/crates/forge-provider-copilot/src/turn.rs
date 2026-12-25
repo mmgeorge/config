@@ -1,5 +1,5 @@
 mod send;
-pub(super) use send::ActiveTurn;
+pub(super) use send::TurnReaderGuard;
 use send::PendingSend;
 
 use crate::failure::Result;
@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
-/// Describe the terminal state established by a native idle observation.
+/// Describe the terminal state established by a native idle event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IdleOutcome {
     Completed,
@@ -55,7 +55,7 @@ struct ConsumedInput {
 
 enum InputPlacement {
     AwaitingStart,
-    RunningTurn { start_event: String },
+    ExistingTurn { start_event: String },
     FollowingStart { start_event: String },
 }
 
@@ -85,9 +85,9 @@ impl TurnLedger {
     }
 
     /// Attach the native invocation before submitting its prompt.
-    pub fn activate(&self, scope: InvocationScope) -> Result<ActiveTurn<'_>> {
+    pub fn activate(&self, scope: InvocationScope) -> Result<TurnReaderGuard<'_>> {
         self.reset_to(TurnSlot::Active(scope))?;
-        Ok(ActiveTurn { turn: self })
+        Ok(TurnReaderGuard { turn: self })
     }
 
     fn reset_to(&self, slot: TurnSlot) -> Result<()> {
@@ -159,12 +159,6 @@ impl TurnLedger {
         Ok(write())
     }
 
-    /// Snapshot a fixture's native idle at its immediate observation boundary.
-    #[cfg(test)]
-    pub(crate) fn observe_idle_at(&self, event: &SessionEvent, outcome: IdleOutcome) -> Result<()> {
-        self.record_idle(event, outcome, forge_provider_runtime::error::now_ms())
-    }
-
     /// Freeze terminal idle and its first SDK receipt time before any acknowledgement wait.
     pub(crate) fn record_idle(
         &self,
@@ -199,7 +193,7 @@ impl TurnLedger {
     /// Settle an interrupted execution on its root abort when Copilot discarded queued input.
     ///
     /// Copilot queues a sent message until its next turn boundary, for example a steer during a
-    /// model call or input sent while a foreground MCP load is in flight. An abort discards that
+    /// model call or input sent while an MCP load is in flight. An abort discards that
     /// queue and reports no `user.message` for it, and whether an idle follows is not part of the
     /// native contract. Once every send has settled and no root turn is still running after the
     /// abort, the abort is terminal evidence: each accepted input that never reached a turn ends
@@ -343,7 +337,7 @@ impl TurnLedger {
             })?;
             let root = input_root(&idle.root_turns, input).ok_or_else(|| {
                 crate::CopilotError::Rejected(
-                    "Copilot input has no correlated foreground start".into(),
+                    "Copilot input has no matching native turn start".into(),
                 )
             })?;
             let terminal = match (&root.phase, idle.outcome) {
@@ -520,10 +514,10 @@ impl TurnLedger {
     ///
     /// Copilot acknowledges a sent message before it begins the turn for it. An abort in that
     /// moment reaches a session with no turn running: Copilot reports the abort and then runs the
-    /// message anyway, after the foreground observer has settled the input as discarded, so the
+    /// message anyway, after the caller recorded the input as discarded, so the
     /// late turn has no owner and fails the client generation. Stopping after the start instead
     /// interrupts a running turn. The wait ends once a root turn started, the invocation reached
-    /// its terminal boundary, its foreground observer left, or no accepted input awaits a turn.
+    /// its terminal boundary, its caller left, or no accepted input awaits a turn.
     /// A send still in flight may yet be accepted, so it is waited for as well.
     pub(crate) async fn wait_native_start(&self) {
         loop {
@@ -582,7 +576,7 @@ impl TurnLedger {
     }
 
     /// Match the admitted input to a later root start in the native event chain.
-    pub fn foreground_anchor(&self) -> Result<Option<(String, String)>> {
+    pub fn input_start_marker(&self) -> Result<Option<(String, String)>> {
         let state = self
             .state
             .lock()
@@ -602,7 +596,7 @@ impl TurnLedger {
     }
 
     /// Retain the actual first root user event rather than an SDK request or reminder identity.
-    pub fn observe(&self, event: &SessionEvent) -> Result<()> {
+    pub fn record_event(&self, event: &SessionEvent) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -715,7 +709,7 @@ impl TurnLedger {
                                 && matches!(turn.phase, RootTurnPhase::Running)
                         })
                         .map_or(InputPlacement::AwaitingStart, |turn| {
-                            InputPlacement::RunningTurn {
+                            InputPlacement::ExistingTurn {
                                 start_event: turn.start_event.clone(),
                             }
                         });
@@ -793,7 +787,7 @@ impl TurnLedger {
         Ok(())
     }
 
-    /// Get the sole accepted foreground submission under the native send fence.
+    /// Get the sole accepted submission under the native send fence.
     pub(super) fn withdrawal_candidate(
         &self,
     ) -> Result<Option<(String, String, forge_provider_api::CoveredInput)>> {
@@ -999,7 +993,7 @@ fn input_root<'a>(
     input: &ConsumedInput,
 ) -> Option<&'a RootTurnEvidence> {
     let start_event = match &input.placement {
-        InputPlacement::RunningTurn { start_event }
+        InputPlacement::ExistingTurn { start_event }
         | InputPlacement::FollowingStart { start_event } => start_event,
         InputPlacement::AwaitingStart => return None,
     };
@@ -1167,12 +1161,13 @@ mod tests {
             )?,
         ];
         for event in events {
-            turn.observe(&event)?;
+            turn.record_event(&event)?;
             if event.id == "idle" {
-                turn.observe_idle_at(&event, IdleOutcome::Completed)?;
+                turn.record_idle(&event, IdleOutcome::Completed, 7)?;
             }
         }
         turn.idle_settled().await?;
+        assert_eq!(turn.completed_at_ms()?, 7);
         let covered = turn.covered_submissions()?;
         assert_eq!(covered.len(), 2);
         assert!(covered.contains(&first) && covered.contains(&second));
@@ -1206,20 +1201,20 @@ mod tests {
                     Ok(("native-steer".into(), String::new()))
                 }).await?;
             }
-            turn.observe(&live_event(
+            turn.record_event(&live_event(
                 "user",
                 None,
                 "user.message",
                 crate::test_peer::message("native-prompt", Some("0")),
             )?)?;
-            turn.observe(&live_event(
+            turn.record_event(&live_event(
                 "start",
                 Some("user"),
                 "assistant.turn_start",
                 crate::test_peer::turn("0"),
             )?)?;
             let abort = live_event("abort", Some("start"), "abort", crate::fixture::abort())?;
-            turn.observe(&abort)?;
+            turn.record_event(&abort)?;
             assert!(!turn.settle_on_abort(&abort, 1)?);
             let end = live_event(
                 "end",
@@ -1227,7 +1222,7 @@ mod tests {
                 "assistant.turn_end",
                 crate::test_peer::turn("0"),
             )?;
-            turn.observe(&end)?;
+            turn.record_event(&end)?;
             if idle {
                 if !queued {
                     assert!(!turn.settle_on_abort(&end, 2)?);
@@ -1238,13 +1233,13 @@ mod tests {
                     "session.idle",
                     crate::fixture::aborted(),
                 )?;
-                turn.observe(&event)?;
-                turn.observe_idle_at(&event, IdleOutcome::Aborted)?;
+                turn.record_event(&event)?;
+                turn.record_idle(&event, IdleOutcome::Aborted, 2)?;
             } else {
                 assert!(turn.settle_on_abort(&end, 2)?);
-                assert_eq!(turn.completed_at_ms()?, 2);
             }
             turn.idle_settled().await?;
+            assert_eq!(turn.completed_at_ms()?, 2);
             assert_eq!(turn.terminal_outcome()?, IdleOutcome::Aborted);
             let covered = turn.covered_submissions()?;
             assert_eq!(covered.len(), if queued { 2 } else { 1 });
@@ -1272,13 +1267,13 @@ mod tests {
                 Ok("message".into())
             })
             .await?;
-        turn.observe(&live_event(
+        turn.record_event(&live_event(
             "user",
             None,
             "user.message",
             crate::test_peer::message("message", Some("0")),
         )?)?;
-        turn.observe(&live_event(
+        turn.record_event(&live_event(
             "start",
             Some("user"),
             "assistant.turn_start",
@@ -1290,8 +1285,8 @@ mod tests {
             "session.idle",
             crate::fixture::aborted(),
         )?;
-        turn.observe(&idle)?;
-        turn.observe_idle_at(&idle, IdleOutcome::Aborted)?;
+        turn.record_event(&idle)?;
+        turn.record_idle(&idle, IdleOutcome::Aborted, 2)?;
         turn.request_stop()?;
         drop(guard);
         assert!(turn.checked_retraction(&submission, "idle")?.is_some());

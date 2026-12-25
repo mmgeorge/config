@@ -25,7 +25,7 @@ pub(super) async fn terminal_list(
             },
             without_cleanup(
                 ProviderOperation::TerminalList,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ),
         )
@@ -53,7 +53,7 @@ pub(super) async fn terminal_terminate(
             },
             without_cleanup(
                 ProviderOperation::TerminalTerminate,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ),
         )

@@ -135,7 +135,7 @@ impl Session {
         selection.apply(&mut selected);
         self.store.save_leased_session(&selected, &self.client_id)?;
         self.info = selected;
-        self.observer
+        self.view
             .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
         Ok(selection)
     }
@@ -149,7 +149,7 @@ impl Session {
         self.prepare_model_catalog().map(Some)
     }
 
-    /// Capture a model catalog read for foreground admission or startup.
+    /// Capture a model catalog read for request admission or startup.
     pub(in crate::session) fn prepare_model_catalog(&self) -> Result<InheritedModelCatalog> {
         Ok(InheritedModelCatalog {
             provider: Arc::clone(&self.provider_runtime.provider),
@@ -267,9 +267,9 @@ impl Session {
         self.store.save_leased_session(&selected, &self.client_id)?;
         self.new_session_model_verified = true;
         self.info = selected;
-        self.observer
+        self.view
             .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
-        self.configuration_event(self.observer.publish_live(self)?)
+        self.configuration_event(self.live_snapshot()?)
             .map(Some)
     }
 

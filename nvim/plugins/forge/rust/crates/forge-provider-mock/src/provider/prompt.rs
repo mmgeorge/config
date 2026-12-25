@@ -122,7 +122,7 @@ impl MockProvider {
             return Err(reject_before_send(&request.receipt, error).await);
         }
         let before_send = tokio::select! {
-            result = request.turn_control.before_send(&request.scope) => result,
+            result = request.turn_guard.before_send(&request.scope) => result,
             () = pending.cancelled() => return Err(pending.check_admission(ProviderOperation::TurnStart)
                 .expect_err("pending cancellation is sticky before send")),
         };

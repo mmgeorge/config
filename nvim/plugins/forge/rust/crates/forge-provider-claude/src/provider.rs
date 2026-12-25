@@ -119,7 +119,7 @@ impl HistoryTip {
 }
 
 impl ClaudeBinding {
-    /// Check whether a prompt has been admitted and still owns the foreground invocation.
+    /// Check whether a prompt has been admitted and still owns the invocation.
     fn has_active_prompt(&self) -> bool {
         self.active.lock_unpoisoned().is_some()
     }
@@ -153,7 +153,7 @@ impl ClaudeBinding {
             return Err(operation_failure(
                 operation,
                 &error,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Invalidated,
             ));
         }
@@ -164,7 +164,7 @@ impl ClaudeBinding {
                     failure, message, ..
                 } => {
                     let classified = ProviderError::from_failure(
-                        failure.at_phase(ProviderPhase::Observation, failure.disposition()),
+                        failure.at_phase(ProviderPhase::ReadingResult, failure.disposition()),
                         message.clone(),
                     );
                     Err(classified.with_source(error))
@@ -174,7 +174,7 @@ impl ClaudeBinding {
         }
     }
 
-    /// Require no foreground turn, compaction, or other operation before a native mutation.
+    /// Require an idle thread before a native mutation.
     async fn require_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         if self.has_active_prompt() || self.events.has_active_work().await {
             return Err(failure(operation, ProviderErrorKind::ExecutionActive));

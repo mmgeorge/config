@@ -39,7 +39,7 @@ impl ClaudeProvider {
                         cleanup_binding,
                         ProviderOperation::ThreadCompact,
                         interruption,
-                        ProviderPhase::Observation,
+                        ProviderPhase::ReadingResult,
                     )
                 },
             )
@@ -117,7 +117,7 @@ impl ClaudeProvider {
                     ProviderOperation::ThreadCompact,
                     ProviderErrorKind::Protocol,
                 )
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
+                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
             );
             bound.invalidate(cause.clone()).await;
             return Err(cause);

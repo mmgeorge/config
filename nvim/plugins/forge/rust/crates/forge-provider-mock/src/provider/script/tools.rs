@@ -306,8 +306,8 @@ struct SearchArguments<'a> {
     query: &'a str,
 }
 
-pub(super) fn mock_call_id() -> control::ToolCallId {
-    control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
+pub(super) fn mock_call_id() -> host_tools::ToolCallId {
+    host_tools::ToolCallId::new(uuid::Uuid::new_v4().to_string())
         .expect("allocated tool identity is nonempty")
 }
 
@@ -317,7 +317,7 @@ pub(super) async fn run_tool_call(
     request: &PromptRequest,
     sink: &AdapterActivityWriter,
     turn: &TurnAddress,
-    mut call: control::ToolCall,
+    mut call: host_tools::ToolCall,
 ) -> Result<Option<String>, ProviderError> {
     let name = call.name.as_str();
     if !request.tools.iter().any(|tool| tool.name == name) {
@@ -469,7 +469,7 @@ pub(super) async fn configure_unset_checks(
         request,
         sink,
         turn,
-        control::ToolCall::new(mock_call_id(), "check_definition_list", Empty {})
+        host_tools::ToolCall::new(mock_call_id(), "check_definition_list", Empty {})
             .map_err(|_| protocol())?,
     )
     .await?
@@ -485,7 +485,7 @@ pub(super) async fn configure_unset_checks(
             request,
             sink,
             turn,
-            control::ToolCall::new(
+            host_tools::ToolCall::new(
                 mock_call_id(),
                 "check_definition_details",
                 DefinitionRequest {
@@ -504,7 +504,7 @@ pub(super) async fn configure_unset_checks(
         request,
         sink,
         turn,
-        control::ToolCall::new(
+        host_tools::ToolCall::new(
             mock_call_id(),
             "check_definition_edit",
             Edit {

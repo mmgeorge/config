@@ -431,7 +431,7 @@ function M.open(options, callback)
     assert(options.composer_window == nil, "transcript composer is already bound")
     options.composer_window, status_options.composer_window = composer_window, composer_window
     local status_view = owner.status_view
-    status_view.release_geometry = require("forge.views.harness.layout").observe_composer(composer_window,
+    status_view.release_geometry = require("forge.views.harness.layout").watch_composer_geometry(composer_window,
       function() status_view:resize() end)
     status_view:resize()
   end

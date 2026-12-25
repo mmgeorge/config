@@ -5,9 +5,9 @@ use forge_exchange::{
 use forge_exchange::{
     HostFileChange,
     test_support::running_exchange,
-    turn::test_support::{ObserveEvent as _, address, item_event},
+    turn::test_support::{address, item_event},
 };
-use forge_provider_api::control::ToolCallId;
+use forge_provider_api::host_tools::ToolCallId;
 use forge_provider_api::{
     InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderChangeKind,
     ProviderChangeSet, ProviderFileChange, ToolSnapshot, ToolDescriptor, ToolOutcome, TurnAddress,
@@ -121,14 +121,14 @@ fn observe_orchard_edit(
         semantics: Default::default(),
     };
     let start = ItemEvent::Started(ItemStart::FileChange(descriptor));
-    exchange.observe_event(&item_event(turn, id, start), 2)?;
+    exchange.apply_event(&item_event(turn, id, start), 2)?;
     let complete = ItemEvent::Completed(FinishedItem::FileChange(ToolSnapshot {
         outcome: ToolOutcome::Succeeded,
         descriptor: None,
         output: None,
         changes,
     }));
-    exchange.observe_event(&item_event(turn, id, complete), 3)?;
+    exchange.apply_event(&item_event(turn, id, complete), 3)?;
     Ok(())
 }
 

@@ -85,13 +85,6 @@ pub struct ApprovalItem {
 
 pub use forge_exchange::approval::ApprovalCommand;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-/// An explicit choice for one item in a pending approval request.
-pub struct ApprovalAnswer {
-    pub item_id: String,
-    pub choice_id: String,
-}
-
 impl ApprovalRequestView {
     /// Build the view from the pending policy targets.
     pub(super) fn from_evaluation(

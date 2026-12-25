@@ -88,8 +88,8 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         }
     });
     let provider = host_fixture_provider(
-        &handle.services.observer.data_root,
-        handle.services.observer.approvals.clone(),
+        &handle.services.view.data_root,
+        handle.services.view.approvals.clone(),
         provider,
     );
     handle.services.provider.replace(provider.clone());
@@ -112,17 +112,17 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     .await?;
     let (exchange, opening_inputs) = starts.recv().await.context("provider did not start")?;
     assert!(opening_inputs.is_empty());
-    while !handle.parent_input.is_active() {
+    while !handle.parent_input.accepts_input() {
         tokio::task::yield_now().await;
     }
-    let paused = handle.services.observer.input.suspend(true, None)?;
+    let paused = handle.services.view.input.suspend(true, None)?;
     handle
         .input_request(
             forge_protocol::RpcRequest::into_request(
                 {
                     let mut input =
                         ApplyInput::submit("held-followup", "Later", InputIntent::Queue)?;
-                    input.operation.control_revision = paused.control_revision;
+                    input.operation.pause_revision = paused.pause_revision;
                     input
                 },
                 2,
@@ -131,7 +131,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
             &sink,
         )
         .await?;
-    let questions = handle.services.observer.questions.ask(
+    let questions = handle.services.view.questions.ask(
         "outbox-question",
         exchange.as_str(),
         QuestionOrigin::Tool(None),
@@ -143,11 +143,11 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         }],
     )?;
     let control = if stop_before_reply {
-        Some(handle.services.control.acquire().await?)
+        Some(handle.services.command_lock.acquire().await?)
     } else {
         None
     };
-    handle.services.observer.questions.apply(QuestionCommand {
+    handle.services.view.questions.apply(QuestionCommand {
         operation_id: "outbox-answer".into(),
         attachments: Vec::new(),
         question_id: questions[0].clone(),
@@ -172,7 +172,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         assert!(futures_util::poll!(stop.as_mut()).is_pending());
         drop(control);
         stop.await?;
-        assert_eq!(handle.services.observer.questions.pending_replies()?[0].id, "outbox-answer");
+        assert_eq!(handle.services.view.questions.pending_replies()?[0].id, "outbox-answer");
         assert!(steers.try_recv().is_err());
         submit_input(
             &service,
@@ -207,16 +207,16 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
             if response.question_id == questions[0].as_str() && response.revision == 1
     ));
     assert_eq!(reply.label(), "Workspace");
-    while !handle.services.observer.questions.pending_replies()?.is_empty() {
+    while !handle.services.view.questions.pending_replies()?.is_empty() {
         tokio::task::yield_now().await;
     }
     assert!(
         steers.try_recv().is_err(),
         "the accepted reply was sent again"
     );
-    let queued = handle.services.observer.input.snapshot()?;
+    let queued = handle.services.view.input.snapshot()?;
     assert!(!crate::session::input::has_admitted_input(
-        &handle.services.observer.input,
+        &handle.services.view.input,
         "outbox-answer"
     )?);
     if !stop_before_reply {
@@ -232,7 +232,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         );
     }
     release.notify_one();
-    let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
+    let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
     while !history
         .load_exchange(receiving_exchange.as_str())?
         .is_some_and(|exchange| exchange.is_finished())
@@ -240,7 +240,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         tokio::task::yield_now().await;
     }
     handle.input_stopping.store(true, Ordering::Release);
-    handle.services.observer.input.changed.notify_one();
+    handle.services.view.input.changed.notify_one();
     handle.finish_session_task().await?;
     reader.abort();
     Ok(())

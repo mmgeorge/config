@@ -1,6 +1,6 @@
 //! Complete immutable replay keys which do not retain callback or resource ownership.
 
-use crate::{control::ControlToolDefinition, *};
+use crate::{host_tools::ToolDefinition, *};
 use std::sync::{Arc, Weak};
 
 struct AuthorityIdentity<T: ?Sized>(Weak<T>);
@@ -37,7 +37,7 @@ pub struct SessionRequestIdentity {
     history: SessionHistory,
     configuration: SessionConfiguration,
     resource_lease: Option<AuthorityIdentity<dyn ResourceLease>>,
-    tools: Vec<ControlToolDefinition>,
+    tools: Vec<ToolDefinition>,
     tool_endpoint: Option<HostToolEndpoint>,
     system_instructions: String,
 }
@@ -81,7 +81,7 @@ pub struct PromptRequestIdentity {
     scope: InvocationScope,
     execution: ExecutionMode,
     configuration: InvocationConfiguration,
-    tools: Vec<ControlToolDefinition>,
+    tools: Vec<ToolDefinition>,
     tool_endpoint: Option<HostToolEndpoint>,
     resource_lease: Option<AuthorityIdentity<dyn ResourceLease>>,
     submission_id: SubmissionId,
@@ -89,12 +89,12 @@ pub struct PromptRequestIdentity {
     input: crate::forge::TurnInput,
     send: submission::SendIdentity,
     recovered_inputs: Vec<RecoveredInput>,
-    context: crate::forge::TurnContext,
+    context: crate::forge::PromptSections,
     attachments: Arc<[FileAttachment]>,
     receipt: AuthorityIdentity<dyn submission::InputReceipt>,
     permissions: AuthorityIdentity<dyn permissions::ProviderPermissions>,
-    provider_tools: AuthorityIdentity<dyn control::ProviderTools>,
-    turn_control: AuthorityIdentity<dyn turn_control::TurnControl>,
+    provider_tools: AuthorityIdentity<dyn host_tools::ProviderTools>,
+    turn_guard: AuthorityIdentity<dyn turn_guard::TurnGuard>,
 }
 impl From<&PromptRequest> for PromptRequestIdentity {
     /// Snapshot every input and authority field, making future fields a compile-time obligation.
@@ -118,7 +118,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             receipt,
             permissions,
             provider_tools,
-            turn_control,
+            turn_guard,
         } = request;
         Self {
             thread_id: thread_id.clone(),
@@ -139,7 +139,7 @@ impl From<&PromptRequest> for PromptRequestIdentity {
             receipt: AuthorityIdentity::new(receipt),
             permissions: AuthorityIdentity::new(permissions),
             provider_tools: AuthorityIdentity::new(provider_tools),
-            turn_control: AuthorityIdentity::new(turn_control),
+            turn_guard: AuthorityIdentity::new(turn_guard),
         }
     }
 }

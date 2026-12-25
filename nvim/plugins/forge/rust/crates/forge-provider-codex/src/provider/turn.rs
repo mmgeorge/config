@@ -1,4 +1,4 @@
-//! Collect foreground execution and publish native results through the retained turn owner.
+//! Read native turn results and collect invocation resources.
 
 use super::background::start_background_reader;
 use super::callback::handle_native_request;
@@ -6,7 +6,7 @@ use super::interrupt::{interrupt_native, interrupt_turn, record_interrupt_attemp
 use super::session::{CodexBinding, RollbackAuthorization};
 use super::terminal::stop_background_commands;
 use crate::error::{combine_errors, failure};
-use crate::events::decode::Observation;
+use crate::events::decode::OptionalField;
 use crate::transport::protocol::NativeMessage;
 use async_trait::async_trait;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
@@ -120,7 +120,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
         if self.invalid_model {
             publish_event(
                 &self.session,
-                crate::events::normalization::observation_warning(
+                crate::events::normalization::invalid_event_warning(
                     &self.address,
                     "Codex reported an invalid model ID in the turn admission.",
                 ),
@@ -135,20 +135,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             self.initial_messages.lock().await.take().ok_or_else(|| {
                 failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
             })?;
-        observe_execution(NativeTurnObservation {
-            session: self.session.clone(),
-            request: self.request.clone(),
-            address: self.address.clone(),
-            native_address: NativeTurnAddress {
-                thread_id: self.native_address.thread_id.clone(),
-                turn_id: self.native_address.turn_id.clone(),
-            },
-            submissions: self.submissions.clone(),
-            cancel,
-            initial_messages: initial,
-            retained_cleanup: self.cleanup_errors.clone(),
-        })
-        .await
+        self.read_until_turn_end(cancel, initial).await
     }
     /// Signal the original invocation without touching a successor's native resources.
     async fn interrupt(&self) -> Result<(), ProviderError> {
@@ -168,7 +155,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
         }
         Ok(())
     }
-    /// Transfer certified background observation after foreground callbacks have joined.
+    /// Transfer certified background event intake after turn callbacks have joined.
     async fn collect(&self) -> Result<(), ProviderError> {
         if self.session.forced.load(Ordering::Acquire) {
             return combine_errors(std::mem::take(&mut *self.cleanup_errors.lock().await));
@@ -240,7 +227,7 @@ pub(super) async fn collect_invocation(
         .await
         .insert(scope.clone(), result.clone());
     // The control socket needs the exact native turn ID until it can interrupt
-    // the writer that survived a disconnected foreground reader.
+    // the writer that survived a disconnected turn reader.
     if result.is_err() && session.rpc.lock().await.transport_lost() {
         return collection_result(&session, result.map(|_| ()));
     }
@@ -309,13 +296,13 @@ struct TurnEndParameters<'a> {
     #[serde(borrow)]
     turn: Option<TurnEndFields<'a>>,
     #[serde(borrow)]
-    error: Option<Observation<crate::events::retry::Failure<'a>>>,
+    error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize)]
 struct TurnEndFields<'a> {
     #[serde(borrow)]
-    error: Option<Observation<crate::events::retry::Failure<'a>>>,
+    error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Default)]
@@ -329,7 +316,7 @@ impl TurnEndParameters<'_> {
         let error = self
             .turn
             .map_or(self.error, |turn| turn.error)
-            .and_then(Observation::known);
+            .and_then(OptionalField::known);
         TurnErrorDetails {
             message: error
                 .as_ref()
@@ -342,7 +329,7 @@ impl TurnEndParameters<'_> {
     }
 }
 
-/// Collect terminal publication without cancelling a native turn that is still running.
+/// Collect the terminal result without cancelling a native turn that is still running.
 pub(super) async fn collect_settled_execution(
     session: &Arc<CodexBinding>,
 ) -> Result<(), ProviderError> {
@@ -381,521 +368,507 @@ pub(super) async fn collect_finished_execution(
     Ok(())
 }
 
-/// Own the native reader, cancellation input, and retained collection proof for one turn.
-struct NativeTurnObservation {
-    session: Arc<CodexBinding>,
-    request: Arc<PromptRequest>,
-    address: forge_provider_api::TurnAddress,
-    native_address: NativeTurnAddress,
-    submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
-    cancel: mpsc::UnboundedReceiver<()>,
-    initial_messages: Vec<NativeMessage>,
-    retained_cleanup: Arc<Mutex<Vec<ProviderError>>>,
-}
-
-/// Observe the exact native turn through its retained terminal and collection boundaries.
-async fn observe_execution(
-    observation: NativeTurnObservation,
-) -> Result<forge_provider_api::TurnResult, ProviderError> {
-    let NativeTurnObservation {
-        session,
-        request,
-        address,
-        native_address,
-        submissions,
-        mut cancel,
-        initial_messages,
-        retained_cleanup,
-    } = observation;
-    let mut cancelled = false;
-    // Codex acknowledges `turn/start` before its thread state registers the active turn and
-    // rejects an interrupt in that window with "no active turn to interrupt". The driver
-    // retries such a rejected interrupt once the root `turn/started` notification arrives.
-    let mut parent_started = false;
-    let mut retry_interrupt_on_start = false;
-    let mut native_cleanup_failed = false;
-    let mut cleanup_errors = Vec::new();
-    let mut descendants = crate::events::descendants::DescendantTracker::default();
-    let mut children = super::children::Children::default();
-    let native_agents = session.native_agents.load(Ordering::Acquire);
-    if native_agents {
-        children.threads = std::mem::take(&mut *session.child_threads.lock().await);
-    }
-    let mut parent_terminal = None::<TurnErrorDetails>;
-    let mut root_result = None;
-    let mut active_parent_turn = Some(native_address.turn_id.clone());
-    let mut queued = std::mem::take(&mut *session.pending_messages.lock().await);
-    queued.extend(initial_messages);
-    let result = loop {
-        if active_parent_turn.is_none()
-            && children.settled()
-            && (!native_agents || queued.is_empty())
-            && let Some(terminal) = parent_terminal.take()
-        {
-            if children.unlinked() {
-                publish_event(&session, crate::events::normalization::observation_warning(
-                    &address, "Codex child activity omitted because no matching launch arrived before Main completed.",
-                )).await?;
-            }
-            if native_agents {
-                *session.child_threads.lock().await = children.into_threads();
-            }
-            break terminal;
+impl CodexTurnDriver {
+    /// Read the native turn through its terminal and cleanup boundaries.
+    async fn read_until_turn_end(
+        &self,
+        mut cancel: mpsc::UnboundedReceiver<()>,
+        initial_messages: Vec<NativeMessage>,
+    ) -> Result<forge_provider_api::TurnResult, ProviderError> {
+        let session = &self.session;
+        let request = &self.request;
+        let address = &self.address;
+        let native_address = &self.native_address;
+        let mut cancelled = false;
+        // Codex acknowledges `turn/start` before its thread state registers the active turn and
+        // rejects an interrupt in that window with "no active turn to interrupt". The driver
+        // retries such a rejected interrupt once the root `turn/started` notification arrives.
+        let mut parent_started = false;
+        let mut retry_interrupt_on_start = false;
+        let mut native_cleanup_failed = false;
+        let mut cleanup_errors = Vec::new();
+        let mut descendants = crate::events::descendants::DescendantTracker::default();
+        let mut children = super::children::Children::default();
+        let native_agents = session.native_agents.load(Ordering::Acquire);
+        if native_agents {
+            children.threads = std::mem::take(&mut *session.child_threads.lock().await);
         }
-        let native = if let Some(message) = queued.pop_front() {
-            Ok(message)
-        } else {
-            tokio::select! {
-                signal = cancel.recv(), if !cancelled => {
-                    if signal.is_some() {
-                        cancelled = true;
-                        children.stop_role_reads();
-                        let mut errors = Vec::new();
-                        record_interrupt_attempt(interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
-                        if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
-                    }
-                    continue;
-                }
-                reply = children.role_reply(), if native_agents && !cancelled => {
-                    children.apply_role_reply(reply).await?;
-                    continue;
-                }
-                message = async { session.rpc.lock().await.receive().await } => message,
-            }
-        };
-        let mut message = match native {
-            Ok(message) => message,
-            Err(error) => {
-                if session.runtime.report_exit().await {
-                    return Err(ProviderError::Interrupted);
-                }
-                if session.rpc.lock().await.transport_lost() {
-                    return Err(close_lost_socket(&session, error).await);
-                }
-                return Err(lose_observation(
-                    &session,
-                    "Codex app-server receive during active turn",
-                    &native_address,
-                    &descendants,
-                    error,
-                    forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected),
-                )
-                .await);
-            }
-        };
-        session.mcp_context.lock().await.normalize(&mut message);
-        let method = (!message.method.is_empty()).then_some(message.method.as_str());
-        let id = message.id.clone();
-        let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
-        if native_agents && id.is_none()
-            && let (Some(thread), Some(turn)) = (params.thread_id, params.turn_id())
-            && children.mismatched_turn(thread, turn)
-        {
-            publish_event(&session, crate::events::normalization::observation_warning(
-                &address, "Codex child event named a different turn on an active child thread. Skipped the event.",
-            )).await?;
-            continue;
-        }
-        if native_agents && method == Some("thread/started") && id.is_none() {
-            children.thread_started(&message, &native_address.thread_id).await?;
-            continue;
-        }
-        if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
-            && params.thread_id.is_none_or(|id| id == native_address.thread_id)
-        {
-            let result = async {
-                let events = session
-                    .normalization
-                    .lock()
-                    .await
-                    .normalize_retained(&message, &session.workspace)
-                    .map_err(crate::events::normalization::decode_failure)?
-                    .unwrap_or_default();
-                for event in events {
-                    publish_event(&session, event).await?;
-                }
-                Ok::<(), ProviderError>(())
-            }
-            .await;
-            if let Err(error) = result {
-                return Err(lose_observation(
-                    &session,
-                    "Codex retained activity delivery",
-                    &native_address,
-                    &descendants,
-                    error,
-                    forge_provider_api::ExecutionError::InvalidRequiredEvent,
-                )
-                .await);
-            }
-            continue;
-        }
-        if id.is_none()
-            && let Ok(event_address) = crate::events::decode::NativeAddress::deserialize(&message.params)
-        {
-            let mut warnings = Vec::new();
-            let mut lifecycle = match crate::events::decode::agent_lifecycle_list(
-                &message,
-                &message.method,
-                &event_address,
-                &mut warnings,
-            ) {
-                Ok(events) => events,
-                Err(_) if native_agents => {
-                    warnings.push("Codex collaboration item could not be decoded. Skipped child attribution for this item.");
-                    Vec::new()
-                }
-                Err(_) => Vec::new(),
-            };
-            if native_agents && !lifecycle.is_empty() {
-                session.normalization.lock().await.replay_sensitive = true;
-                let rpc = session.rpc.lock().await;
-                children.link(
-                    &rpc,
-                    &native_address,
-                    &request.scope,
-                    &params,
-                    &mut lifecycle,
-                    &mut queued,
-                    &mut warnings,
-                );
-            }
-            if native_agents {
-                for event in children.interactions(&native_address, &address, &params, &event_address, &message) {
-                    publish_event(&session, event).await?;
-                }
-            }
-            if native_agents && !warnings.is_empty()
-                && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())
+        let mut parent_terminal = None::<TurnErrorDetails>;
+        let mut root_result = None;
+        let mut active_parent_turn = Some(native_address.turn_id.clone());
+        let mut queued = std::mem::take(&mut *session.pending_messages.lock().await);
+        queued.extend(initial_messages);
+        let result = loop {
+            if active_parent_turn.is_none()
+                && children.settled()
+                && (!native_agents || queued.is_empty())
+                && let Some(terminal) = parent_terminal.take()
             {
-                use crate::events::normalization::observation_warning;
-                for detail in warnings {
-                    if sender == native_address.thread_id && turn == native_address.turn_id.as_str() {
-                        publish_event(&session, observation_warning(&address, detail)).await?;
-                    } else if let Some(child) = children.caller(sender, turn) {
-                        child.agent.writer().send_wait(observation_warning(child.agent.address(), detail)).await?;
-                    }
+                if children.unlinked() {
+                    publish_event(session, crate::events::normalization::invalid_event_warning(
+                        address, "Codex child activity omitted because no matching launch arrived before Main completed.",
+                    )).await?;
                 }
-            }
-            descendants.observe(
-                &message.method,
-                &event_address,
-                lifecycle,
-                &native_address.thread_id,
-            );
-        }
-        session.approval_context.observe(&message);
-        if method.is_some()
-            && let Some(callback_id) = id
-        {
-            if cancelled || session.is_fenced() {
-                session
-                    .rpc
-                    .lock()
-                    .await
-                    .reject_request(&callback_id)
-                    .await?;
-                continue;
-            }
-            let request_thread = params.thread_id;
-            let child = request_thread
-                .zip(params.turn_id())
-                .and_then(|(thread, turn)| children.caller(thread, turn));
-            if request_thread.is_some_and(|thread| thread != native_address.thread_id)
-                && child.is_none()
-            {
-                session
-                    .rpc
-                    .lock()
-                    .await
-                    .reject_request(&callback_id)
-                    .await?;
-                continue;
-            }
-
-            let callback_stage = match method {
-                Some("item/tool/call") => "Codex dynamic tool callback",
-                Some("item/commandExecution/requestApproval") => "Codex command approval callback",
-                Some("item/fileChange/requestApproval") => "Codex file change approval callback",
-                Some("item/permissions/requestApproval") => "Codex permissions approval callback",
-                Some("mcpServer/elicitation/request") => "Codex MCP elicitation callback",
-                _ => "Codex app-server request handling",
-            };
-            let handled = tokio::select! {
-                biased;
-                signal = cancel.recv(), if !cancelled => {
-                    if signal.is_some() {
-                        cancelled = true;
-                        let mut errors = Vec::new();
-                        if let Err(error) = session.rpc.lock().await.reject_request(&callback_id).await { errors.push(error); }
-                        record_interrupt_attempt(interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
-                        if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
-                    }
-                    Ok(())
+                if native_agents {
+                    *session.child_threads.lock().await = children.into_threads();
                 }
-                handled = handle_native_request(&session, &request, message, child) => handled,
-            };
-            if cancelled {
-                children.stop_role_reads();
+                break terminal;
             }
-            if let Err(error) = handled {
-                return Err(lose_observation(
-                    &session,
-                    callback_stage,
-                    &native_address,
-                    &descendants,
-                    error,
-                    forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
-                )
-                .await);
-            }
-            continue;
-        }
-        let terminal = if params.thread_id == Some(native_address.thread_id.as_str())
-            && method == Some("turn/completed")
-            && params.turn_id().map(NativeTurnId::new).transpose()? == active_parent_turn
-        {
-            Some(
-                TurnEndParameters::deserialize(&message.params)
-                    .map(TurnEndParameters::error_details)
-                    .map_err(|source| {
-                        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-                            .with_source(source)
-                    })?,
-            )
-        } else {
-            None
-        };
-        if let Some(thread_id) = params.thread_id
-            && thread_id != native_address.thread_id
-        {
-            if native_agents {
-                let unsupported = session.normalization.lock().await.normalize_unsupported(&message);
-                if let Some(warning) = unsupported {
-                    if let Some(warning) = warning {
-                        publish_event(&session, warning).await?;
-                    }
-                    continue;
-                }
-                if method == Some("turn/completed") && !cancelled
-                    && active_parent_turn.is_some() && queued.is_empty()
-                {
-                    match children.recover_reply(&session, thread_id, &message, &mut queued, &mut cancel).await {
-                        Ok(true) => {
+            let native = if let Some(message) = queued.pop_front() {
+                Ok(message)
+            } else {
+                tokio::select! {
+                    signal = cancel.recv(), if !cancelled => {
+                        if signal.is_some() {
                             cancelled = true;
                             children.stop_role_reads();
                             let mut errors = Vec::new();
-                            record_interrupt_attempt(
-                                interrupt_native(&session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await,
-                                &mut retry_interrupt_on_start, &mut errors,
-                            );
-                            if !errors.is_empty() {
-                                native_cleanup_failed = true;
-                                cleanup_errors.extend(errors);
-                            }
+                            record_interrupt_attempt(interrupt_native(session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
+                            if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
                         }
-                        Ok(false) => {}
-                        Err(error) => return Err(lose_observation(
-                            &session, "Codex child completion reply recovery", &native_address, &descendants, error,
-                            forge_provider_api::ExecutionError::InvalidRequiredEvent,
-                        ).await),
+                        continue;
                     }
+                    reply = children.role_reply(), if native_agents && !cancelled => {
+                        children.apply_role_reply(reply).await?;
+                        continue;
+                    }
+                    message = async { session.rpc.lock().await.receive().await } => message,
                 }
-                if let Err(error) = children.observe(&session, thread_id, &message).await {
-                    return Err(lose_observation(
-                        &session, "Codex child turn observation", &native_address, &descendants, error,
+            };
+            let mut message = match native {
+                Ok(message) => message,
+                Err(error) => {
+                    if session.runtime.report_exit().await {
+                        return Err(ProviderError::Interrupted);
+                    }
+                    if session.rpc.lock().await.transport_lost() {
+                        return Err(close_lost_socket(session, error).await);
+                    }
+                    return Err(fail_turn_reader(
+                        session,
+                        "Codex app-server receive during active turn",
+                        native_address,
+                        &descendants,
+                        error,
+                        forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected),
+                    )
+                    .await);
+                }
+            };
+            session.mcp_context.lock().await.normalize(&mut message);
+            let method = (!message.method.is_empty()).then_some(message.method.as_str());
+            let id = message.id.clone();
+            let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
+            if native_agents && id.is_none()
+                && let (Some(thread), Some(turn)) = (params.thread_id, params.turn_id())
+                && children.mismatched_turn(thread, turn)
+            {
+                publish_event(session, crate::events::normalization::invalid_event_warning(
+                    address, "Codex child event named a different turn on an active child thread. Skipped the event.",
+                )).await?;
+                continue;
+            }
+            if native_agents && method == Some("thread/started") && id.is_none() {
+                children.thread_started(&message, &native_address.thread_id).await?;
+                continue;
+            }
+            if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
+                && params.thread_id.is_none_or(|id| id == native_address.thread_id)
+            {
+                let result = async {
+                    let events = session
+                        .normalization
+                        .lock()
+                        .await
+                        .normalize_retained(&message, &session.workspace)
+                        .map_err(crate::events::normalization::decode_failure)?
+                        .unwrap_or_default();
+                    for event in events {
+                        publish_event(session, event).await?;
+                    }
+                    Ok::<(), ProviderError>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    return Err(fail_turn_reader(
+                        session,
+                        "Codex retained activity delivery",
+                        native_address,
+                        &descendants,
+                        error,
                         forge_provider_api::ExecutionError::InvalidRequiredEvent,
-                    ).await);
+                    )
+                    .await);
                 }
-                if cancelled && method == Some("turn/started")
-                    && let Some(turn) = params.turn_id()
-                    && children.caller(thread_id, turn).is_some()
-                    && let Err(error) = interrupt_turn(&session, thread_id, turn, "late_child").await
+                continue;
+            }
+            if id.is_none()
+                && let Ok(event_address) = crate::events::decode::NativeAddress::deserialize(&message.params)
+            {
+                let mut warnings = Vec::new();
+                let mut lifecycle = match crate::events::decode::agent_lifecycle_list(
+                    &message,
+                    &message.method,
+                    &event_address,
+                    &mut warnings,
+                ) {
+                    Ok(events) => events,
+                    Err(_) if native_agents => {
+                        warnings.push("Codex collaboration item could not be decoded. Skipped child attribution for this item.");
+                        Vec::new()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                if native_agents && !lifecycle.is_empty() {
+                    session.normalization.lock().await.replay_sensitive = true;
+                    let rpc = session.rpc.lock().await;
+                    children.link(
+                        &rpc,
+                        native_address,
+                        &request.scope,
+                        &params,
+                        &mut lifecycle,
+                        &mut queued,
+                        &mut warnings,
+                    );
+                }
+                if native_agents {
+                    for event in children.interactions(native_address, address, &params, &event_address, &message) {
+                        publish_event(session, event).await?;
+                    }
+                }
+                if native_agents && !warnings.is_empty()
+                    && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())
                 {
-                    native_cleanup_failed = true;
-                    cleanup_errors.push(error);
-                }
-            }
-            continue;
-        }
-        match method {
-            Some("turn/started") => {
-                if let Some(turn_id) = params.turn_id() {
-                    if turn_id != native_address.turn_id.as_str() {
-                        return Err(lose_observation(
-                            &session,
-                            "Codex turn/started reported a different root turn",
-                            &native_address,
-                            &descendants,
-                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol),
-                            forge_provider_api::lifecycle::ExecutionError::UnexpectedExecution,
-                        )
-                        .await);
+                    use crate::events::normalization::invalid_event_warning;
+                    for detail in warnings {
+                        if sender == native_address.thread_id && turn == native_address.turn_id.as_str() {
+                            publish_event(session, invalid_event_warning(address, detail)).await?;
+                        } else if let Some(child) = children.caller(sender, turn) {
+                            child.agent.writer().send_wait(invalid_event_warning(child.agent.address(), detail)).await?;
+                        }
                     }
-                    active_parent_turn = Some(NativeTurnId::new(turn_id)?);
-                    if let Some(execution) = session.active.lock().await.as_mut() {
-                        execution.native_turn_id = turn_id.to_owned();
-                        execution
-                            .turn_updates
-                            .send_replace(Some(turn_id.to_owned()));
-                    }
-                    parent_started = true;
                 }
-            }
-            Some("turn/completed") => {
-                let completed_id = params.turn_id().map(NativeTurnId::new).transpose()?;
-                if active_parent_turn.is_some() && active_parent_turn == completed_id {
-                    active_parent_turn = None;
-                }
-            }
-            _ => {}
-        }
-        // Codex announces `turn/started` slightly before the turn accepts interrupts, so a
-        // rejected interrupt is retried on each later root notification until it is delivered
-        // or the turn completes on its own.
-        if parent_started
-            && active_parent_turn.is_some()
-            && std::mem::take(&mut retry_interrupt_on_start)
-        {
-            let mut errors = Vec::new();
-            record_interrupt_attempt(
-                interrupt_native(
-                    &session,
+                descendants.record_lifecycle(
+                    &message.method,
+                    &event_address,
+                    lifecycle,
                     &native_address.thread_id,
-                    active_parent_turn.as_ref(),
-                    &descendants,
-                )
-                .await,
-                &mut retry_interrupt_on_start,
-                &mut errors,
-            );
-            if !errors.is_empty() {
-                native_cleanup_failed = true;
-                cleanup_errors.extend(errors);
+                );
             }
+            session.approval_context.update_proposals(&message);
+            if method.is_some()
+                && let Some(callback_id) = id
+            {
+                if cancelled || session.is_fenced() {
+                    session
+                        .rpc
+                        .lock()
+                        .await
+                        .reject_request(&callback_id)
+                        .await?;
+                    continue;
+                }
+                let request_thread = params.thread_id;
+                let child = request_thread
+                    .zip(params.turn_id())
+                    .and_then(|(thread, turn)| children.caller(thread, turn));
+                if request_thread.is_some_and(|thread| thread != native_address.thread_id)
+                    && child.is_none()
+                {
+                    session
+                        .rpc
+                        .lock()
+                        .await
+                        .reject_request(&callback_id)
+                        .await?;
+                    continue;
+                }
+
+                let callback_stage = match method {
+                    Some("item/tool/call") => "Codex dynamic tool callback",
+                    Some("item/commandExecution/requestApproval") => "Codex command approval callback",
+                    Some("item/fileChange/requestApproval") => "Codex file change approval callback",
+                    Some("item/permissions/requestApproval") => "Codex permissions approval callback",
+                    Some("mcpServer/elicitation/request") => "Codex MCP elicitation callback",
+                    _ => "Codex app-server request handling",
+                };
+                let handled = tokio::select! {
+                    biased;
+                    signal = cancel.recv(), if !cancelled => {
+                        if signal.is_some() {
+                            cancelled = true;
+                            let mut errors = Vec::new();
+                            if let Err(error) = session.rpc.lock().await.reject_request(&callback_id).await { errors.push(error); }
+                            record_interrupt_attempt(interrupt_native(session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await, &mut retry_interrupt_on_start, &mut errors);
+                            if !errors.is_empty() { native_cleanup_failed = true; cleanup_errors.extend(errors); }
+                        }
+                        Ok(())
+                    }
+                    handled = handle_native_request(session, request, message, child) => handled,
+                };
+                if cancelled {
+                    children.stop_role_reads();
+                }
+                if let Err(error) = handled {
+                    return Err(fail_turn_reader(
+                        session,
+                        callback_stage,
+                        native_address,
+                        &descendants,
+                        error,
+                        forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
+                    )
+                    .await);
+                }
+                continue;
+            }
+            let terminal = if params.thread_id == Some(native_address.thread_id.as_str())
+                && method == Some("turn/completed")
+                && params.turn_id().map(NativeTurnId::new).transpose()? == active_parent_turn
+            {
+                Some(
+                    TurnEndParameters::deserialize(&message.params)
+                        .map(TurnEndParameters::error_details)
+                        .map_err(|source| {
+                            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
+                                .with_source(source)
+                        })?,
+                )
+            } else {
+                None
+            };
+            if let Some(thread_id) = params.thread_id
+                && thread_id != native_address.thread_id
+            {
+                if native_agents {
+                    let unsupported = session.normalization.lock().await.normalize_unsupported(&message);
+                    if let Some(warning) = unsupported {
+                        if let Some(warning) = warning {
+                            publish_event(session, warning).await?;
+                        }
+                        continue;
+                    }
+                    if method == Some("turn/completed") && !cancelled
+                        && active_parent_turn.is_some() && queued.is_empty()
+                    {
+                        match children.recover_reply(session, thread_id, &message, &mut queued, &mut cancel).await {
+                            Ok(true) => {
+                                cancelled = true;
+                                children.stop_role_reads();
+                                let mut errors = Vec::new();
+                                record_interrupt_attempt(
+                                    interrupt_native(session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await,
+                                    &mut retry_interrupt_on_start, &mut errors,
+                                );
+                                if !errors.is_empty() {
+                                    native_cleanup_failed = true;
+                                    cleanup_errors.extend(errors);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => return Err(fail_turn_reader(
+                                session, "Codex child completion reply recovery", native_address, &descendants, error,
+                                forge_provider_api::ExecutionError::InvalidRequiredEvent,
+                            ).await),
+                        }
+                    }
+                    if let Err(error) = children.route_event(session, thread_id, &message).await {
+                        return Err(fail_turn_reader(
+                            session, "Codex child turn observation", native_address, &descendants, error,
+                            forge_provider_api::ExecutionError::InvalidRequiredEvent,
+                        ).await);
+                    }
+                    if cancelled && method == Some("turn/started")
+                        && let Some(turn) = params.turn_id()
+                        && children.caller(thread_id, turn).is_some()
+                        && let Err(error) = interrupt_turn(session, thread_id, turn, "late_child").await
+                    {
+                        native_cleanup_failed = true;
+                        cleanup_errors.push(error);
+                    }
+                }
+                continue;
+            }
+            match method {
+                Some("turn/started") => {
+                    if let Some(turn_id) = params.turn_id() {
+                        if turn_id != native_address.turn_id.as_str() {
+                            return Err(fail_turn_reader(
+                                session,
+                                "Codex turn/started reported a different root turn",
+                                native_address,
+                                &descendants,
+                                failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol),
+                                forge_provider_api::lifecycle::ExecutionError::UnexpectedExecution,
+                            )
+                            .await);
+                        }
+                        active_parent_turn = Some(NativeTurnId::new(turn_id)?);
+                        if let Some(execution) = session.active.lock().await.as_mut() {
+                            execution.native_turn_id = turn_id.to_owned();
+                            execution
+                                .turn_updates
+                                .send_replace(Some(turn_id.to_owned()));
+                        }
+                        parent_started = true;
+                    }
+                }
+                Some("turn/completed") => {
+                    let completed_id = params.turn_id().map(NativeTurnId::new).transpose()?;
+                    if active_parent_turn.is_some() && active_parent_turn == completed_id {
+                        active_parent_turn = None;
+                    }
+                }
+                _ => {}
+            }
+            // Codex announces `turn/started` slightly before the turn accepts interrupts, so a
+            // rejected interrupt is retried on each later root notification until it is delivered
+            // or the turn completes on its own.
+            if parent_started
+                && active_parent_turn.is_some()
+                && std::mem::take(&mut retry_interrupt_on_start)
+            {
+                let mut errors = Vec::new();
+                record_interrupt_attempt(
+                    interrupt_native(
+                        session,
+                        &native_address.thread_id,
+                        active_parent_turn.as_ref(),
+                        &descendants,
+                    )
+                    .await,
+                    &mut retry_interrupt_on_start,
+                    &mut errors,
+                );
+                if !errors.is_empty() {
+                    native_cleanup_failed = true;
+                    cleanup_errors.extend(errors);
+                }
+            }
+            let mut normalization = session.normalization.lock().await;
+            let output = match normalization.normalize(&message, &session.workspace) {
+                Ok(events) => events,
+                Err(error) => {
+                    drop(normalization);
+                    return Err(fail_turn_reader(
+                        session,
+                        "Codex root event normalization",
+                        native_address,
+                        &descendants,
+                        crate::events::normalization::decode_failure(error),
+                        forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
+                    )
+                    .await);
+                }
+            };
+            if let Some(outcome) = normalization.terminal_evidence(address) {
+                root_result = Some(outcome);
+            }
+            drop(normalization);
+            for event in output {
+                if let Err(error) = publish_event(session, event).await {
+                    return Err(fail_turn_reader(
+                        session,
+                        "Codex root event publication",
+                        native_address,
+                        &descendants,
+                        error,
+                        forge_provider_api::lifecycle::ExecutionError::EventStreamClosed,
+                    )
+                    .await);
+                }
+            }
+            if let Some(terminal) = terminal {
+                parent_terminal.get_or_insert(terminal);
+            }
+        };
+
+        session.finish_first_turn();
+        session
+            .pending_messages
+            .lock()
+            .await
+            .extend(queued);
+        if let Some(execution) = session.active.lock().await.as_mut() {
+            execution.turn_updates.send_replace(None);
         }
-        let mut normalization = session.normalization.lock().await;
-        let output = match normalization.normalize(&message, &session.workspace) {
-            Ok(events) => events,
-            Err(error) => {
-                drop(normalization);
-                return Err(lose_observation(
-                    &session,
-                    "Codex root event normalization",
-                    &native_address,
+
+        let covered_inputs = self.submissions.lock().await.clone();
+        let (native_outcome, completed_at_ms) = match root_result {
+            Some(outcome) => outcome,
+            None => {
+                return Err(fail_turn_reader(
+                    session,
+                    "Codex turn/completed lacked terminal evidence",
+                    native_address,
                     &descendants,
-                    crate::events::normalization::decode_failure(error),
+                    crate::events::normalization::protocol_error(
+                        "Codex turn/completed lacked terminal evidence",
+                    ),
                     forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
                 )
                 .await);
             }
         };
-        if let Some(outcome) = normalization.terminal_evidence(&address) {
-            root_result = Some(outcome);
-        }
-        drop(normalization);
-        for event in output {
-            if let Err(error) = publish_event(&session, event).await {
-                return Err(lose_observation(
-                    &session,
-                    "Codex root event publication",
-                    &native_address,
-                    &descendants,
-                    error,
-                    forge_provider_api::lifecycle::ExecutionError::EventStreamClosed,
-                )
-                .await);
+        let native_outcome = match native_outcome {
+            forge_provider_api::turn::TurnOutcome::Failed { error, retry: _ } => {
+                let category = result.category;
+                let replay_sensitive = session.normalization.lock().await.replay_sensitive;
+                let permitted = category.filter(|_| !replay_sensitive);
+                let retry = match permitted {
+                    Some(_) => forge_provider_api::turn::RetryDecision::Allowed { retry_after: None },
+                    None => forge_provider_api::turn::RetryDecision::NotAllowed,
+                };
+                forge_provider_api::turn::TurnOutcome::Failed { error, retry }
             }
-        }
-        if let Some(terminal) = terminal {
-            parent_terminal.get_or_insert(terminal);
-        }
-    };
-
-    session.finish_first_turn();
-    session
-        .pending_messages
-        .lock()
-        .await
-        .extend(queued);
-    if let Some(execution) = session.active.lock().await.as_mut() {
-        execution.turn_updates.send_replace(None);
-    }
-
-    let covered_inputs = submissions.lock().await.clone();
-    let (native_outcome, completed_at_ms) = match root_result {
-        Some(outcome) => outcome,
-        None => {
-            return Err(lose_observation(
-                &session,
-                "Codex turn/completed lacked terminal evidence",
-                &native_address,
-                &descendants,
-                crate::events::normalization::protocol_error(
-                    "Codex turn/completed lacked terminal evidence",
-                ),
-                forge_provider_api::lifecycle::ExecutionError::InvalidRequiredEvent,
+            outcome @ (forge_provider_api::turn::TurnOutcome::Completed { .. }
+            | forge_provider_api::turn::TurnOutcome::Interrupted
+            | forge_provider_api::turn::TurnOutcome::Unknown) => outcome,
+        };
+        if cancelled
+            && matches!(
+                native_outcome,
+                forge_provider_api::turn::TurnOutcome::Interrupted
             )
-            .await);
+            && covered_inputs.as_slice()
+                == [forge_provider_api::CoveredInput::new(
+                    request.submission_id.clone(),
+                    request.attempt_id.clone(),
+                )]
+            && !native_cleanup_failed
+        {
+            *session.rollback.lock().await = Some(RollbackAuthorization {
+                thread_id: native_address.thread_id.clone(),
+                scope: request.scope.clone(),
+                turn_id: native_address.turn_id.clone(),
+                submission_id: request.submission_id.clone(),
+                attempt_id: request.attempt_id.clone(),
+            });
         }
-    };
-    let native_outcome = match native_outcome {
-        forge_provider_api::turn::TurnOutcome::Failed { error, retry: _ } => {
-            let category = result.category;
-            let replay_sensitive = session.normalization.lock().await.replay_sensitive;
-            let permitted = category.filter(|_| !replay_sensitive);
-            let retry = match permitted {
-                Some(_) => forge_provider_api::turn::RetryDecision::Allowed { retry_after: None },
-                None => forge_provider_api::turn::RetryDecision::NotAllowed,
-            };
-            forge_provider_api::turn::TurnOutcome::Failed { error, retry }
+        if native_cleanup_failed {
+            self.cleanup_errors.lock().await.extend(cleanup_errors);
         }
-        outcome @ (forge_provider_api::turn::TurnOutcome::Completed { .. }
-        | forge_provider_api::turn::TurnOutcome::Interrupted
-        | forge_provider_api::turn::TurnOutcome::Unknown) => outcome,
-    };
-    if cancelled
-        && matches!(
+        forge_provider_api::TurnResult::new(
             native_outcome,
-            forge_provider_api::turn::TurnOutcome::Interrupted
+            completed_at_ms,
+            None,
+            covered_inputs,
+            session.normalization.lock().await.final_usage(address),
+            Some(
+                forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
+                    |source| {
+                        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
+                            .with_source(source)
+                    },
+                )?,
+            ),
         )
-        && covered_inputs.as_slice()
-            == [forge_provider_api::CoveredInput::new(
-                request.submission_id.clone(),
-                request.attempt_id.clone(),
-            )]
-        && !native_cleanup_failed
-    {
-        *session.rollback.lock().await = Some(RollbackAuthorization {
-            thread_id: native_address.thread_id.clone(),
-            scope: request.scope.clone(),
-            turn_id: native_address.turn_id.clone(),
-            submission_id: request.submission_id.clone(),
-            attempt_id: request.attempt_id.clone(),
-        });
+        .map(|turn| turn.with_failure_message(result.message))
+        .map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
+        })
     }
-    if native_cleanup_failed {
-        retained_cleanup.lock().await.extend(cleanup_errors);
-    }
-    forge_provider_api::TurnResult::new(
-        native_outcome,
-        completed_at_ms,
-        None,
-        covered_inputs,
-        session.normalization.lock().await.final_usage(&address),
-        Some(
-            forge_provider_api::CheckpointId::new(native_address.turn_id.as_str()).map_err(
-                |source| {
-                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-                        .with_source(source)
-                },
-            )?,
-        ),
-    )
-    .map(|turn| turn.with_failure_message(result.message))
-    .map_err(|source| {
-        failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
-    })
 }
 
 async fn close_lost_socket(session: &CodexBinding, cause: ProviderError) -> ProviderError {
@@ -906,11 +879,11 @@ async fn close_lost_socket(session: &CodexBinding, cause: ProviderError) -> Prov
         forge_provider_api::ExecutionErrorKind::TransportDisconnected,
     )
     .at_provider_stage("Codex binding socket disconnected", &cause);
-    let error = super::background::invalidate_background_observer(session, cause, failure).await;
+    let error = super::background::invalidate_after_reader_failure(session, cause, failure).await;
     ProviderError::Interrupted.with_source(error)
 }
 
-async fn lose_observation(
+async fn fail_turn_reader(
     session: &CodexBinding,
     stage: &'static str,
     native_address: &NativeTurnAddress,

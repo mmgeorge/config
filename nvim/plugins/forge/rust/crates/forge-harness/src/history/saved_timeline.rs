@@ -209,7 +209,7 @@ impl HistoryStore {
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
         heading_display: HeadingDisplay,
-        checks: Option<&crate::session::checks::LiveCheckRuns>,
+        checks: Option<&forge_exchange::checks::model::LiveCheckRuns>,
     ) -> Result<Option<RenderedEntry>> {
         let exchange_id = exchange_id
             .parse::<i64>()
@@ -271,7 +271,7 @@ impl HistoryStore {
         oldest: Option<DisplayOrder>,
         rows: Option<usize>,
         expanded: &HashMap<String, HashSet<FoldId>>,
-        checks: &crate::session::checks::LiveCheckRuns,
+        checks: &forge_exchange::checks::model::LiveCheckRuns,
     ) -> Result<DocumentPage> {
         self.read_snapshot(|| {
             let reader = HistoryReader::new(&self.connection);
@@ -343,7 +343,7 @@ impl HistoryStore {
         view: HistoryView<'_>,
         source: &forge_transcript::SavedNode,
         request: &forge_transcript::nodes::NodeRequest,
-        checks: &crate::session::checks::LiveCheckRuns,
+        checks: &forge_exchange::checks::model::LiveCheckRuns,
     ) -> Result<forge_transcript::NodePage> {
         self.read_snapshot(|| {
             let reader = HistoryReader::new(&self.connection);

@@ -11,9 +11,9 @@ use forge_buffer::{
 };
 use forge_diff::{RawHunkId, cache::AnalysisHandle};
 use forge_git::{
-    repository::RepositoryState,
+    repository::{RepositorySnapshot, RepositoryState},
     snapshot::{
-        ChangeKind, HeadState, PathRecord, PathState, RepositoryObservation, WorktreeStamp,
+        ChangeKind, HeadState, PathRecord, PathState, WorktreeStamp,
     },
 };
 use forge_syntax::syntax::HighlightedSource;
@@ -337,7 +337,7 @@ impl StatusDocument {
     pub fn new(
         id: DocumentId,
         repository: Arc<RepositoryState>,
-        observation: &RepositoryObservation,
+        snapshot: &RepositorySnapshot,
         admission: DocumentAdmission,
         context: crate::context::StatusContext,
         ignored: crate::ignored::IgnoredPathSet,
@@ -345,8 +345,8 @@ impl StatusDocument {
         Self::create(
             id,
             repository,
-            observation.head.clone(),
-            &observation.path,
+            snapshot.head.clone(),
+            &snapshot.path,
             admission,
             Some(context),
             ignored,
@@ -359,7 +359,7 @@ impl StatusDocument {
     pub fn comparison(
         id: DocumentId,
         repository: Arc<RepositoryState>,
-        observation: &forge_git::revision::comparison::ComparisonObservation,
+        snapshot: &forge_git::revision::comparison::ComparisonSnapshot,
         request: forge_git::revision::comparison::ComparisonRequest,
         admission: DocumentAdmission,
         title: String,
@@ -368,9 +368,9 @@ impl StatusDocument {
             id,
             repository,
             HeadState::Detached {
-                target: observation.commit,
+                target: snapshot.commit,
             },
-            &observation.path,
+            &snapshot.path,
             admission,
             None,
             Default::default(),
@@ -380,19 +380,19 @@ impl StatusDocument {
         )?;
         document
             .comparison_checkout
-            .clone_from(&observation.checkout);
+            .clone_from(&snapshot.checkout);
         Ok(document)
     }
 
     pub fn local(
         id: DocumentId,
         repository: Arc<RepositoryState>,
-        observation: &RepositoryObservation,
+        snapshot: &RepositorySnapshot,
         path: forge_git::RepositoryPath,
         admission: DocumentAdmission,
         ignored: crate::ignored::IgnoredPathSet,
     ) -> Result<Self> {
-        let scoped_paths: Vec<_> = observation
+        let scoped_paths: Vec<_> = snapshot
             .path
             .iter()
             .filter(|snapshot| snapshot.change.affects(&path))
@@ -401,7 +401,7 @@ impl StatusDocument {
         Self::create(
             id,
             repository,
-            observation.head.clone(),
+            snapshot.head.clone(),
             &scoped_paths,
             admission,
             None,

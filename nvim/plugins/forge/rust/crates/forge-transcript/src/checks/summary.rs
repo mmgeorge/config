@@ -178,12 +178,7 @@ pub fn check_summary(run: &CheckRun) -> String {
     let facts = CheckRunFacts::capture(run);
 
     if let Some(summary) = label(&facts.commands, SummaryLabels::Latest) {
-        return match &facts.unresolved {
-            Some(cause) if facts.state == CheckState::Failed => {
-                format!("failed · {cause} · {summary}")
-            }
-            _ => summary,
-        };
+        return summary;
     }
     let state = match facts.state {
         CheckState::Failed => "failed",

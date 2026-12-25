@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use crate::schema::input_schema;
 
 pub const BLOCKED: &str = "goal_blocked";
@@ -6,7 +6,7 @@ pub const COMPLETE: &str = "goal_complete";
 pub const STATUS: &str = "goal_status";
 
 /// List the goals tools in presentation order.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![complete(), blocked(), status()]
 }
 
@@ -16,8 +16,8 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 /// Describe the goal_blocked tool and its accepted inputs.
-fn blocked() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn blocked() -> ToolDefinition {
+    ToolDefinition {
         name: BLOCKED,
         description: "Report an active Goal or Implement task blocked when no authorized progress remains, with a \
                 concrete cause and what is needed to resume. Do not use for ordinary effort or user \
@@ -27,8 +27,8 @@ fn blocked() -> ControlToolDefinition {
 }
 
 /// Describe the goal_complete tool and its accepted inputs.
-fn complete() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn complete() -> ToolDefinition {
+    ToolDefinition {
         name: COMPLETE,
         description: "Complete an active Goal task only when its objective and all required work are satisfied. Not for \
                 Implement tasks, which use plan_complete. This records a request for Harness to resolve when the exchange closes.",
@@ -37,8 +37,8 @@ fn complete() -> ControlToolDefinition {
 }
 
 /// Describe the goal_status tool and its accepted inputs.
-fn status() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn status() -> ToolDefinition {
+    ToolDefinition {
         name: STATUS,
         description: "Report observed nonterminal progress toward an active Goal or Implement task. This does not complete an \
                 Execute phase or change permissions.",

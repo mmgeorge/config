@@ -82,7 +82,7 @@ struct Settings<'a> {
     auto_memory_enabled: bool,
     permissions: Permissions,
     #[serde(skip_serializing_if = "Option::is_none")]
-    env: Option<Foreground>,
+    env: Option<DisableBackgroundTasks>,
     #[serde(flatten)]
     resources: &'a ResourceSettings,
 }
@@ -135,7 +135,7 @@ impl ResourceSettings {
 }
 
 #[derive(Serialize)]
-struct Foreground {
+struct DisableBackgroundTasks {
     #[serde(rename = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")]
     disable_background: &'static str,
 }
@@ -156,7 +156,7 @@ pub(crate) struct LaunchSpec {
 }
 
 /// Native tools whose effects bypass Harness ownership of agents, goals, schedules, shells,
-/// worktrees, and questions. Harness supplies each of these through its own control tools.
+/// worktrees, and questions. Harness supplies each of these through its own Forge tools.
 pub(crate) const DISALLOWED_TOOLS: &[&str] = &[
     "Agent",
     "Task",
@@ -211,7 +211,7 @@ impl LaunchSpec {
                 "--settings={}",
                 serde_json::to_string(&Settings {
                     auto_memory_enabled: false,
-                    env: delegation.then_some(Foreground {
+                    env: delegation.then_some(DisableBackgroundTasks {
                         disable_background: "1"
                     }),
                     permissions: Permissions { ask: ["*"] },
@@ -404,7 +404,7 @@ impl ClaudeLauncher for ProcessLauncher {
             result = finished => result?,
             interruption = context.interrupted() => return Err(interruption.failure(
                 ProviderOperation::Inspect,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             )),
             _ = probe.closing.cancelled() => return Err(version_failure(ProviderErrorKind::BindingClosed)),

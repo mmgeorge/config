@@ -143,7 +143,7 @@ impl CodexProvider {
         if turn_ids(history).as_slice() != &turns[..retained] {
             return Err(ProviderError::from(
                 ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol).at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
             )
@@ -154,9 +154,9 @@ impl CodexProvider {
         // The rewind is complete. A runtime without injection keeps context inside each turn,
         // where the revert removed it, so only an injecting runtime needs the note; a failed
         // note leaves the rewind itself intact and is only traced.
-        let note = [crate::turn_context::ROLLBACK_NOTE.to_owned()];
+        let note = [crate::developer_messages::ROLLBACK_NOTE.to_owned()];
         let delivered = session
-            .turn_context
+            .developer_messages
             .lock()
             .await
             .inject(&rpc, &session.history_id(), &note, || {})

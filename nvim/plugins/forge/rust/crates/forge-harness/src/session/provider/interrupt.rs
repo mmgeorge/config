@@ -1,6 +1,6 @@
 use super::{InvocationScope, ProviderError};
 
-/// Track the adapter call independently of dispatch, host collection, and watermark observation.
+/// Track the adapter call independently of dispatch, host collection, and event consumption.
 #[derive(Clone, Default)]
 pub(crate) enum NativeInterrupt {
     /// No adapter call has started.

@@ -29,7 +29,7 @@ impl SessionHandle {
             let Some(started_handle) = handle.upgrade() else {
                 return;
             };
-            let session_id = started_handle.services.observer.session_id().to_owned();
+            let session_id = started_handle.services.view.session_id().to_owned();
             // Discovery must not keep a closed session's handle alive.
             drop(started_handle);
             let result = match catalog {
@@ -48,16 +48,16 @@ impl SessionHandle {
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
-                Err(error) => ProviderNotice::error(
-                    format!(
+                Err(error) => provider_error(
+                    &session_id,
+                    &format!(
                         "The saved model settings do not match the provider's model list: \
                              {error:#}. Choose a model with /model."
                     ),
                     None,
-                )
-                .event(session_id.clone()),
+                ),
             };
-            let _ = handle.services.publications.publish(event);
+            let _ = handle.services.editor.send(event);
         }));
     }
 }

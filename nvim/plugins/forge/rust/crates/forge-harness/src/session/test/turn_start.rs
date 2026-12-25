@@ -1,6 +1,6 @@
 use super::super::{
-    PlanQuestionSource, ExchangeState, ForegroundTurn, PromptMode, phase::SessionPhase,
-    turn::start::TurnStart, updates,
+    PlanQuestionSource, ExchangeState, InputRequest, PromptMode, phase::SessionPhase,
+    exchange::start::InputStart, updates,
 };
 use super::test_support::{fixture_state, repository};
 use crate::error::{Context, Result};
@@ -26,11 +26,11 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
             .test_open_exchange("Choose a format then produce a sample", 1)
             .await?;
 
-        live.begin_exchange_runtime(&mut original, 1)?;
+        live.start_exchange(&mut original, 1)?;
         live.update_live_exchange(original.clone())?;
 
         let optional = live
-            .observer.questions
+            .view.questions
             .ask(
                 "optional-tool",
                 &original.id,
@@ -44,7 +44,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
             )?
             .remove(0);
         let question_id = live
-            .observer.questions
+            .view.questions
             .ask(
                 "required-tool",
                 &original.id,
@@ -70,7 +70,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
         };
         if answer_before_turn_end {
             let answer = Arc::new(std::sync::Mutex::new(Some(answer.clone())));
-            let questions = live.observer.questions.clone();
+            let questions = live.view.questions.clone();
             let descriptor = live.provider_runtime.provider.descriptor().clone();
             let provider = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
                 let answer = answer.clone();
@@ -96,8 +96,8 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
                 }
             });
             live.set_provider_for_test(host_fixture_provider(
-                &live.observer.data_root,
-                live.observer.approvals.clone(),
+                &live.view.data_root,
+                live.view.approvals.clone(),
                 provider,
             ));
         }
@@ -138,10 +138,10 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
         );
 
         if !answer_before_turn_end {
-            live.observer.questions.apply(answer)?;
+            live.view.questions.apply(answer)?;
         }
         let packet = live
-            .observer.questions
+            .view.questions
             .pending_replies()?
             .into_iter()
             .find(|message| message.kind == QuestionMessageKind::Answer)
@@ -155,13 +155,13 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
             reply: packet.reply.clone(),
         };
         let (sink, updates) = updates::channel();
-        let answer_turn = ForegroundTurn::Starting(TurnStart::begin(
+        let answer_turn = InputRequest::new(InputStart::begin(
             &mut live,
             packet.text,
             kind,
             sink,
         )?);
-        let result = live.drive_local_foreground(answer_turn, updates).await?;
+        let result = live.run_local_input(answer_turn, updates).await?;
         assert!(
             result.response.is_ok(),
             "answer_before_turn_end={answer_before_turn_end}: {:?}",
@@ -176,7 +176,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
         assert_eq!(exchanges[0].turn.len(), 2);
         assert!(
             live
-                .observer.questions
+                .view.questions
                 .snapshot()
                 .questions
                 .iter()
@@ -192,7 +192,7 @@ async fn detached_required_answer_resumes_the_original_exchange() -> Result<()> 
 
 #[tokio::test]
 async fn rejected_clarification_restores_the_session_model() -> Result<()> {
-    use crate::session::command::{ApprovalQuestionSetId, InputSubmissionTarget};
+    use forge_exchange::input::{ApprovalQuestionSetId, InputSubmissionTarget};
     use crate::session::input::InputKind;
 
     let workspace = repository();
@@ -207,9 +207,9 @@ async fn rejected_clarification_restores_the_session_model() -> Result<()> {
         },
     };
     let (sink, updates) = updates::channel();
-    let start = TurnStart::begin(&mut session, "Which tray?".into(), kind, sink)?;
-    let turn = ForegroundTurn::Starting(start);
-    let Err(error) = session.drive_local_foreground(turn, updates).await else {
+    let start = InputStart::begin(&mut session, "Which tray?".into(), kind, sink)?;
+    let turn = InputRequest::new(start);
+    let Err(error) = session.run_local_input(turn, updates).await else {
         crate::error::bail!("accepted a clarification for a closed exchange");
     };
     assert!(
@@ -224,10 +224,9 @@ async fn rejected_clarification_restores_the_session_model() -> Result<()> {
 /// Preserve the author's question once across clarification and a configuration restart.
 #[tokio::test]
 async fn configuration_restart_reuses_the_original_clarification() -> Result<()> {
-    use crate::session::command::{ApprovalQuestionSetId, InputSubmissionTarget};
+    use forge_exchange::input::{ApprovalQuestionSetId, InputSubmissionTarget};
     use crate::session::input::InputKind;
-    use crate::session::planning::{PlanElicitation, PlanQuestion, PlanQuestionSet};
-    use crate::session::provider_settings::SelectedContinuation;
+    use crate::plan::{PlanElicitation, PlanQuestion, PlanQuestionSet};
 
     let workspace = repository();
     let data = tempfile::tempdir()?;
@@ -258,18 +257,18 @@ async fn configuration_restart_reuses_the_original_clarification() -> Result<()>
     };
     let (sink, _updates) = updates::channel();
     let text = "Which time zone?";
-    let mut start = TurnStart::begin(&mut state, text.into(), kind, sink)?;
-    let staged = state.prepare_selected_clarification(&mut start)?
+    let mut start = InputStart::begin(&mut state, text.into(), kind, sink)?;
+    let staged = state.ask_about_choice(&mut start)?
         .context("clarification was not admitted")?;
     let mut clarification_exchange = Arc::unwrap_or_clone(staged.exchange);
     clarification_exchange.pause_for_restart(3)?;
     state.update_live_exchange(clarification_exchange)?;
-    let SelectedContinuation::Staged { interaction, .. } =
-        state.prepare_selected_continuation(&id, "Local time".into(), None)?
-    else {
-        crate::error::bail!("clarification did not resume");
-    };
-    let questions: Vec<_> = interaction.exchange.input_nodes()
+    let (sink, _resumed_updates) = updates::channel();
+    let mut restart = InputStart::begin(&mut state, "Local time".into(), InputKind::User, sink)?;
+    let resumed = state
+        .resumed_prompt(&mut restart, &id, None)?
+        .context("clarification did not resume")?;
+    let questions: Vec<_> = resumed.exchange.input_nodes()
         .filter(|input| input.intent == crate::session::InputIntent::Clarification)
         .map(|input| input.text.as_str())
         .collect();
@@ -301,13 +300,13 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
     exchange.pause_for_restart(4)?;
     state.update_live_exchange(exchange)?;
     let document = DocumentId("meadow".into());
-    let opened = SessionTimeline::lock(&state.observer.timeline)?.open(
+    let opened = SessionTimeline::lock(&state.view.timeline)?.open(
         document.clone(), ViewId("map".into()), WidthProfile::default(),
     )?;
     let delay = opened.activity_due_in_ms.context("missing pending steering")?;
     tokio::time::advance(std::time::Duration::from_millis(delay + 1)).await;
     let revision = opened.transcript.revision;
-    let before = SessionTimeline::lock(&state.observer.timeline)?.sync(&document, revision)?
+    let before = SessionTimeline::lock(&state.view.timeline)?.sync(&document, revision)?
         .status.context("missing steering row")?;
     assert!(before.block.iter().any(|block| block.text.wire_rows().iter().any(|row| row.contains(text))));
 
@@ -317,7 +316,7 @@ async fn restarted_steering_leaves_status_before_the_next_provider_event() -> Re
         "Finish the map", PromptMode::Chat, TurnTarget::Resume(&turn.scope.exchange_id), input, None,
     )?;
     assert!(staged.exchange.pending_status_inputs().next().is_none());
-    let after = SessionTimeline::lock(&state.observer.timeline)?.sync(&document, revision)?
+    let after = SessionTimeline::lock(&state.view.timeline)?.sync(&document, revision)?
         .status.context("steering row was not removed")?;
     assert!(!after.block.iter().any(|block| block.text.wire_rows().iter().any(|row| row.contains(text))));
     Ok(())

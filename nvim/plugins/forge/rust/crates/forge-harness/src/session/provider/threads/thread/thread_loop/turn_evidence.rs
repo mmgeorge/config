@@ -3,9 +3,11 @@
 use crate::session::provider::{InvocationScope, ProviderError, ThreadScope, TurnMetadata, TurnReport, TurnUpdate};
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
 use forge_provider_api::{
-    CompletedTurn, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderEvent, ProviderOperationError,
-    SanitizedMessage, ThreadEvent, ToolOutcome, TurnAddress, TurnEvent,
+    CompletedTurn, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderEvent, SanitizedMessage,
+    ThreadEvent, ToolOutcome, TurnAddress, TurnEvent,
 };
+
+use super::super::TurnReportDetails;
 
 /// Native evidence used to interpret a terminal result.
 #[derive(Default)]
@@ -15,21 +17,11 @@ pub(super) struct TurnEvidence {
     last_tool: LastTool,
 }
 
-/// Resolved outcome and facts used to settle or continue the host turn.
-pub(super) struct TurnDisposition {
-    /// Native outcome merged with host effect reports.
-    pub(super) outcome: Result<TurnReport, ProviderError>,
-    /// Last tool denial when the model ended without answering it.
-    pub(super) unanswered_denial: Option<SanitizedMessage>,
-    /// Native failure from a turn with a checkpoint and acknowledged inputs.
-    pub(super) terminal_failure: Option<ProviderOperationError>,
-}
-
 impl TurnEvidence {
-    /// Accumulate only the native observations needed to interpret the result.
-    pub(super) fn observe(&mut self, event: &ProviderEvent) {
+    /// Accumulate only the native events needed to interpret the result.
+    pub(super) fn record(&mut self, event: &ProviderEvent) {
         match event {
-            ProviderEvent::Item { item_id, event, .. } => self.observe_item(item_id, event),
+            ProviderEvent::Item { item_id, event, .. } => self.record_item(item_id, event),
             ProviderEvent::Turn { event: TurnEvent::ModelResolved(model), .. } => {
                 self.metadata.runtime.model = Some(model.model_id.to_string());
             }
@@ -49,10 +41,10 @@ impl TurnEvidence {
         scope: &InvocationScope,
         terminal: Result<&CompletedTurn, ProviderError>,
         batches: &[TurnUpdate],
-    ) -> TurnDisposition {
+    ) -> TurnReportDetails {
         let turn = match terminal {
             Ok(turn) => turn.result(),
-            Err(error) => return TurnDisposition {
+            Err(error) => return TurnReportDetails {
                 outcome: Err(error),
                 unanswered_denial: None,
                 terminal_failure: None,
@@ -86,10 +78,10 @@ impl TurnEvidence {
                 if !turn.covered_inputs().is_empty() && turn.checkpoint_id().is_some() => Some(error),
             _ => None,
         };
-        TurnDisposition { outcome, unanswered_denial, terminal_failure }
+        TurnReportDetails { outcome, unanswered_denial, terminal_failure }
     }
 
-    fn observe_item(&mut self, id: &ItemId, event: &ItemEvent) {
+    fn record_item(&mut self, id: &ItemId, event: &ItemEvent) {
         self.has_model_output |= has_model_output(event);
         match event {
             ItemEvent::Started(

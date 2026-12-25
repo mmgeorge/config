@@ -5,7 +5,7 @@ mod prompt;
 pub(crate) mod response;
 
 pub(super) use cli::AcpCliLaunch;
-pub(super) use prompt::{PromptCancellation, PublishedPrompt};
+pub(super) use prompt::{PromptCancellation, SentPrompt};
 
 use agent_client_protocol::{ByteStreams, ConnectionTo, UntypedMessage, UntypedRole};
 use async_trait::async_trait;
@@ -773,23 +773,22 @@ impl AcpConnection {
 
     /// Hand a prompt to the native driver and stamp its reply before later replies can pass it.
     ///
-    /// A missing result means prompt admission closed before the request published.
-    /// `observation` learns of the publication before any reply or later activity is awaited.
-    /// Publishing is synchronous, so a caller can act on the request's order among published
-    /// requests before awaiting its reply with [`Self::await_prompt_reply`].
-    pub(super) fn publish_prompt(
+    /// A missing result means prompt admission closed before the request was sent.
+    /// `prompt_activity` records the send before awaiting a reply or later activity.
+    /// Enqueue synchronously so the caller can establish request order before awaiting its reply with [`Self::await_prompt_reply`].
+    pub(super) fn send_prompt(
         &self,
         method: &str,
         parameter: agent_client_protocol::v1::schema::PromptRequest,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&PromptCancellation>,
-        observation: Option<&dyn crate::input::PromptObservation>,
-    ) -> Result<Option<PublishedPrompt>, AcpConnectionError> {
+        prompt_activity: Option<&crate::callbacks::PromptActivity>,
+    ) -> Result<Option<SentPrompt>, AcpConnectionError> {
         let message = request_message(method, parameter)?;
         let prepared = self.connection.prepare_request(message);
         let response_method = method.to_owned();
         let order = self.prompt_end_count.clone();
-        let publication = cancellation.cloned();
+        let pending_prompts = cancellation.cloned();
         let replied: ReplyFlag = Arc::new(watch::Sender::new(false));
         let reply_flag = replied.clone();
         let (sender, receiver) = oneshot::channel();
@@ -808,15 +807,15 @@ impl AcpConnection {
                         source: Box::new(source),
                     })
                 });
-                if let Some(publication) = publication {
-                    publication.reply_finished(Some(&reply_flag));
+                if let Some(pending_prompts) = pending_prompts {
+                    pending_prompts.reply_finished(Some(&reply_flag));
                 }
                 let _ = sender.send(result);
                 Ok(())
             })
         };
-        let published = if let Some(cancellation) = cancellation {
-            cancellation.publish(&replied, send_request)
+        let sent = if let Some(cancellation) = cancellation {
+            cancellation.enqueue(&replied, send_request)
         } else {
             send_request().map(|()| Some(((), None)))
         }
@@ -825,7 +824,7 @@ impl AcpConnection {
             failure: remote_failure(&source),
             source: Box::new(source),
         })?;
-        let Some(((), handoff)) = published else {
+        let Some(((), handoff)) = sent else {
             return Ok(None);
         };
         tracing::trace!(
@@ -835,13 +834,13 @@ impl AcpConnection {
             direction = "outgoing",
             method,
         );
-        if let Some(observation) = observation {
-            observation.published();
+        if let Some(prompt_activity) = prompt_activity {
+            prompt_activity.sent();
         }
         if let Some(send) = send {
             send.confirm();
         }
-        Ok(Some(PublishedPrompt {
+        Ok(Some(SentPrompt {
             receiver,
             method: method.to_owned(),
             replied,
@@ -849,7 +848,7 @@ impl AcpConnection {
         }))
     }
 
-    /// Await the reply of a published prompt, interrupting the session if the invocation stops.
+    /// Await the reply of a sent prompt, interrupting the session if the invocation stops.
     ///
     /// The result is the stamped native terminal fact for exactly that request.
     #[tracing::instrument(
@@ -860,23 +859,23 @@ impl AcpConnection {
             event_name = "provider.response",
             provider = "antigravity",
             direction = "incoming",
-            method = %published.method,
+            method = %sent.method,
         ),
         ret,
         err(level = "trace"),
     )]
     pub(super) async fn await_prompt_reply(
         &self,
-        published: PublishedPrompt,
+        sent: SentPrompt,
         session_id: &str,
         cancellation: Option<&PromptCancellation>,
     ) -> Result<response::NativePromptEnd, AcpConnectionError> {
-        let PublishedPrompt {
+        let SentPrompt {
             mut receiver,
             method,
             replied,
             handoff: _,
-        } = published;
+        } = sent;
         let mut cancel_error = None;
         let result = if let Some(cancellation) = cancellation {
             tokio::select! {
@@ -915,7 +914,7 @@ impl AcpConnection {
         }
     }
 
-    /// Enqueue before releasing the publication gate; await the reply outside it.
+    /// Enqueue before releasing the send lock; await the reply outside it.
     fn send_request<'a>(
         &'a self,
         method: &'a str,
@@ -993,7 +992,7 @@ pub(super) enum ConfigOptionError {
     InvalidOptions,
 }
 
-/// Move prebuilt parameters into the SDK envelope before taking the publication gate.
+/// Move prebuilt parameters into the SDK envelope before taking the send lock.
 fn request_message(
     method: &str,
     parameter: impl serde::Serialize,

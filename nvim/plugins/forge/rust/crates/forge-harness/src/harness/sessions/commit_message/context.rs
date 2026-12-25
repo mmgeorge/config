@@ -38,7 +38,7 @@ pub async fn collect(
         .await?
         .context("generation requires a Git worktree")?;
     let paths = if request.comparison == Comparison::LatestCommit {
-        forge_git::revision::comparison::observe(
+        forge_git::revision::comparison::compare(
             store,
             Arc::clone(&repository),
             forge_git::revision::comparison::ComparisonRequest {
@@ -325,7 +325,7 @@ pub(super) fn generation_was_superseded(failure: &crate::HarnessError) -> bool {
         crate::HarnessError::GitError(source) => source,
         _ => return false,
     };
-    forge_git::repository::transient_observation_failure(source)
+    forge_git::repository::can_retry_snapshot(source)
 }
 
 async fn source(

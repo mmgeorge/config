@@ -5,14 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     history::HistoryStore,
-    session::planning::{
+    plan::{
         PlanAudit, PlanDeviation, PlanElicitation, PlanExecutionRecord, PlanFileStore,
         PlanGeneration, PlanLifecycleRecord, PlanQuestionLedger, PlanRecord, PlanResolutionRecord,
         PlanReview, PlanViolation,
     },
-    session::tasks::{Task, WorkflowSnapshot},
-    session::timeline::{SessionEventKind, SessionEventRecord},
+    task::{Task, WorkflowSnapshot},
 };
+
+use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
 
 use super::super::{configuration, notice};
 use super::write;
@@ -65,6 +66,36 @@ impl From<&PlanRecord> for PlanRuntime {
 }
 
 impl HistoryStore {
+    /// Validate a selected working plan or historical revision in its allowed session or workspace.
+    pub(crate) fn validate_plan_source(
+        &self,
+        session_id: &str,
+        source: &crate::task_selection::PlanSourceGuard,
+    ) -> std::result::Result<(), crate::task_selection::TaskCommandError> {
+        use crate::task_selection::{PlanSourceGuard, TaskCommandError};
+
+        let plan = self.load_plan(source.id().as_str())
+            .map_err(|_| TaskCommandError::StateUnavailable)?
+            .ok_or(TaskCommandError::PlanMissing)?;
+        source.validate(&plan)?;
+        if plan.session_id == session_id {
+            return Ok(());
+        }
+        if matches!(source, PlanSourceGuard::Working(_)) {
+            return Err(TaskCommandError::PlanForeignSession);
+        }
+        let owner = self.load_session(&plan.session_id)
+            .map_err(|_| TaskCommandError::StateUnavailable)?
+            .ok_or(TaskCommandError::PlanMissing)?;
+        let current = self.load_session(session_id)
+            .map_err(|_| TaskCommandError::StateUnavailable)?
+            .ok_or(TaskCommandError::StateUnavailable)?;
+        if owner.workspace != current.workspace {
+            return Err(TaskCommandError::PlanForeignWorkspace);
+        }
+        Ok(())
+    }
+
     /// Keep plan files under the same disposable directory as this history handle.
     pub(in crate::history) fn plan_files(&self) -> Result<PlanFileStore> {
         PlanFileStore::with_state(
@@ -121,18 +152,18 @@ impl HistoryStore {
     }
 
     /// Check a captured continuation against the indexed exchange and review state.
-    pub(in crate::history) fn validate_task_continuation(
+    pub(in crate::history) fn validate_workflow_selection(
         connection: &Connection,
         files: &PlanFileStore,
         session_id: &str,
-        request: &crate::session::command::WorkflowContinuationRequest,
+        target: &crate::task_selection::WorkflowSelection,
         task: Option<&Task>,
     ) -> Result<()> {
-        use crate::session::command::{
-            QuestionWorkflow, TaskCommandError, WorkflowContinuationTarget,
+        use crate::task_selection::{
+            QuestionWorkflow, TaskCommandError, WorkflowSelection,
         };
 
-        let load_exchange = |id: &str| -> Result<crate::session::Exchange> {
+        let load_exchange = |id: &str| -> Result<forge_exchange::Exchange> {
             let latest = records::latest_exchange(connection, session_id)?;
             ensure!(
                 latest.as_deref() == Some(id),
@@ -146,12 +177,12 @@ impl HistoryStore {
                 .filter(|record| record.session_id == session_id)
                 .ok_or_else(|| TaskCommandError::PlanMissing.into())
         };
-        match &request.target {
-            WorkflowContinuationTarget::Plan(selection) => selection.validate_target(task)?,
-            WorkflowContinuationTarget::Questions(selection) => match &selection.workflow {
+        match target {
+            WorkflowSelection::Plan(selection) => selection.validate_target(task)?,
+            WorkflowSelection::Questions(selection) => match &selection.workflow {
                 QuestionWorkflow::Exchange(source) => {
                     let exchange = load_exchange(source.id.as_str())?;
-                    crate::session::command::validate_question_exchange(source, &exchange, task)?;
+                    crate::task_selection::validate_question_exchange(source, &exchange, task)?;
                     selection
                         .questions
                         .validate(exchange.elicitation().ok_or(TaskCommandError::Changed)?)?;
@@ -167,7 +198,7 @@ impl HistoryStore {
                     source,
                     task: selected,
                 } => {
-                    selected.validate(task)?;
+                    crate::task_selection::validate(selected, task)?;
                     let plan = plan(source.id().as_str())?;
                     source.validate(&plan)?;
                     selection.questions.validate(
@@ -311,26 +342,6 @@ impl HistoryStore {
         self.refresh_session_cache(&record.session_id)
     }
 
-    /// Write one immutable plan lifecycle event.
-    pub fn save_plan_lifecycle(&mut self, record: &PlanLifecycleRecord) -> Result<()> {
-        let files = self.plan_files()?;
-        let cache = self.session_cache(&record.session_id)?;
-        let runtime = cache.runtime()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::append_plan_lifecycle(
-            &transaction,
-            &files,
-            record,
-            runtime
-                .active_plan()
-                .filter(|plan| plan.id == record.plan_id),
-        )?;
-        transaction.commit()?;
-        cache.publish_plan_lifecycle(record)
-    }
-
     /// Append lifecycle evidence in the caller's plan or task transaction.
     pub(in crate::history) fn append_plan_lifecycle(
         connection: &Connection,
@@ -358,7 +369,7 @@ impl HistoryStore {
     pub(crate) fn plan_submission_placement(
         &self,
         session_id: &str,
-        selection: &crate::session::command::PlanSelection,
+        selection: &crate::task_selection::PlanSelection,
     ) -> Result<Option<forge_exchange::timeline::TimelinePlacement>> {
         records::submission_placement(
             &self.connection,
@@ -392,37 +403,13 @@ impl HistoryStore {
         records::lifecycle(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
-    /// Load the current planning input notices once when attaching the owner.
-    pub(in crate::history) fn load_plan_input_notices(
-        &self,
-        plan: &PlanRecord,
-    ) -> Result<crate::history::session_cache::PlanNotices> {
-        let latest = |kind, user_revision| {
-            records::latest_input(
-                &self.connection,
-                &plan.session_id,
-                &plan.id,
-                plan.model_revision,
-                kind,
-                user_revision,
-            )
-        };
-        Ok(crate::history::session_cache::PlanNotices {
-            revision_request: latest(
-                notice::PlanNotice::RevisionRequested,
-                Some(plan.user_revision),
-            )?,
-            question_withdrawal: latest(notice::PlanNotice::QuestionWithdrawn, None)?,
-        })
-    }
-
     /// Bind an unanchored review decision to the exchange admitted in this transaction.
     pub(in crate::history) fn anchor_plan_revision(
         transaction: &rusqlite::Transaction<'_>,
-        exchange: &crate::session::Exchange,
+        exchange: &forge_exchange::Exchange,
         decision: &str,
     ) -> Result<()> {
-        let anchor = crate::session::planning::ExchangeAnchor::capture(exchange);
+        let anchor = crate::plan::ExchangeAnchor::capture(exchange);
         records::anchor_revision(
             transaction,
             &exchange.session_id,
@@ -643,7 +630,7 @@ impl HistoryStore {
     pub(in crate::history) fn save_task_checkpoint(
         connection: &Connection,
         objects: &crate::history::objects::ObjectStore,
-        checkpoint: &crate::session::checkpoints::CheckpointRecord,
+        checkpoint: &forge_checkpoint::CheckpointRecord,
         _now_ms: i64,
     ) -> Result<()> {
         super::super::artifact::checkpoint_put(connection, objects, checkpoint)?;
@@ -653,7 +640,7 @@ impl HistoryStore {
 
 fn preserve_review_state(
     record: &mut PlanRecord,
-    previous_state: crate::session::planning::PlanState,
+    previous_state: crate::plan::PlanState,
     previous: PlanRuntime,
 ) {
     let withdrawals: Vec<_> = previous
@@ -661,7 +648,7 @@ fn preserve_review_state(
         .resolution
         .into_iter()
         .filter(|resolution| {
-            resolution.kind == crate::session::planning::PlanQuestionResolutionKind::Withdrawn
+            resolution.kind == crate::plan::PlanQuestionResolutionKind::Withdrawn
         })
         .collect();
     let retired = |elicitation: &PlanElicitation| {
@@ -673,7 +660,7 @@ fn preserve_review_state(
     };
     if record.elicitation.as_ref().is_some_and(retired) {
         record.elicitation = None;
-        if record.state == crate::session::planning::PlanState::AwaitingInput {
+        if record.state == crate::plan::PlanState::AwaitingInput {
             record.state = previous_state;
         }
     } else {

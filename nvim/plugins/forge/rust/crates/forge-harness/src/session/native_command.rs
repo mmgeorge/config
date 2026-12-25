@@ -5,19 +5,19 @@ use super::command::{
     ContextCompactionOutcome, InputId, InvocationDisposition, PermissionChange,
 };
 use super::compaction::{CompactionEvent, CompactionProgress, ContextCompactionRun};
-use super::failure::OperationError;
+use super::failure::{OperationError, StopError};
 use super::command_queue::QueuedCommand;
 use super::provider::ProviderReadGuard;
 use super::services::SessionServices;
 use super::settings::{SettingsEvent, SettingsProgress, SettingsRun};
 use super::exchange_stop::{
-    ExchangeStop, StoppedWork, StopIntent, StopEvent, StopError,
+    ExchangeStop, StoppedWork, StopIntent, StopEvent,
     StopOutcome, StopProgress, TurnStatus,
 };
 use crate::session::provider::ExchangeId;
 use crate::session::provider_slot::ProviderPermit;
 use crate::session::{
-    Session, ForegroundTurn,
+    Session, InputRequest,
     updates::{SessionUpdate, SessionUpdateStream},
 };
 use forge_protocol::message::SessionEvent;
@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 /// Retain one configuration command through validation, collection, commit, and replacement scheduling.
 pub(super) struct NativeCommandRun {
-    /// Durable command identity and every attached completion observer.
+    /// Durable command identity and every attached completion view.
     pub(super) command: QueuedCommand,
     /// A submit admitted before replacement dispatch and still preparing its draft.
     pub(super) handoff_input: Option<super::input_command::InputCommandRun>,
@@ -42,7 +42,7 @@ pub(super) struct NativeCommandRun {
     policy_baseline: Option<crate::session::PolicyBaseline>,
     provider_permit: Option<ProviderPermit>,
     provider_guard: Option<ProviderReadGuard>,
-    control: Option<tokio::sync::OwnedSemaphorePermit>,
+    command_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -53,12 +53,12 @@ struct SteeringReplacement {
 
 impl NativeCommandRun {
     /// Identify the stopped attempt while the replacement has not yet been dispatched.
-    pub(super) fn steering_foreground(&self) -> Option<uuid::Uuid> {
+    pub(super) fn steering_request(&self) -> Option<uuid::Uuid> {
         if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
             self.command
                 .stop_target
                 .as_ref()
-                .map(|target| target.foreground)
+                .map(|target| target.operation_id)
         } else {
             None
         }
@@ -90,13 +90,13 @@ impl NativeCommandRun {
             )
     }
 
-    /// Authorize only the replacement foreground prepared by this active command's current stage.
-    pub(super) fn authorizes_foreground(&self, work: uuid::Uuid) -> bool {
+    /// Authorize only the replacement request prepared by this active command's current stage.
+    pub(super) fn allows_prompt(&self, work: uuid::Uuid) -> bool {
         matches!(self.stage, NativeCommandStage::Scheduled { work: expected }
             | NativeCommandStage::AwaitingReplay { work: expected, .. } if expected == work)
     }
 
-    /// Fail the committed change's replay if its foreground ended without accepting input.
+    /// Fail the committed change's replay if its request ended without accepting input.
     pub(super) fn command_not_started(&mut self, work: uuid::Uuid) {
         if matches!(&self.stage, NativeCommandStage::AwaitingReplay { work: expected, acceptance }
             if *expected == work && !*acceptance.borrow())
@@ -104,10 +104,10 @@ impl NativeCommandRun {
             self.stage = NativeCommandStage::ReplayFailed;
         }
     }
-    /// Transfer collection decisions to the owner-held foreground in source order.
+    /// Transfer collection decisions to the owner-held request in source order.
     pub(super) fn take_collection_signal(
         &mut self,
-    ) -> Option<crate::session::ForegroundSignal> {
+    ) -> Option<crate::session::ExchangeEvent> {
         self.stop
             .as_mut()
             .and_then(ExchangeStop::take_collection_signal)
@@ -136,7 +136,7 @@ impl NativeCommandRun {
     pub(super) fn consume_completed_worker(&mut self, event: &NativeCommandEvent) {
         if matches!(
             event,
-            NativeCommandEvent::Control(_)
+            NativeCommandEvent::SessionLocked(_)
                 | NativeCommandEvent::ProviderRead(_)
                 | NativeCommandEvent::ProviderSlot(_)
                 | NativeCommandEvent::ReplacementAuthorized { .. }
@@ -150,9 +150,9 @@ impl NativeCommandRun {
         matches!(&self.work, NativeWork::Compaction(run) if run.awaiting_start())
     }
 
-    /// Acquire exclusive control before locking the provider for settings changes.
+    /// Acquire the command lock before locking the provider for settings changes.
     pub(super) fn start(command: QueuedCommand, services: &SessionServices) -> Self {
-        let (work, requires_control) = match &command.request.command {
+        let (work, requires_command_lock) = match &command.request.command {
             Command::CancelExchange(request) if !request.steering.is_empty() => (
                 NativeWork::SteeringInterrupt {
                     inputs: request.steering.clone(),
@@ -165,7 +165,7 @@ impl NativeCommandRun {
                     patch.as_ref().clone(),
                     command.admitted_at,
                 ))),
-                patch.requires_provider_control(),
+                patch.requires_command_lock(),
             ),
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::ExecutionPolicy { .. },
@@ -190,10 +190,10 @@ impl NativeCommandRun {
         };
         let stage = if matches!(work, NativeWork::SteeringInterrupt { .. }) {
             NativeCommandStage::ReadingProvider(services.provider.start_read())
-        } else if requires_control {
-            let control = services.control.clone();
-            NativeCommandStage::AcquiringControl(tokio::spawn(async move {
-                control
+        } else if requires_command_lock {
+            let command_lock = services.command_lock.clone();
+            NativeCommandStage::LockingSession(tokio::spawn(async move {
+                command_lock
                     .acquire_owned()
                     .await
                     .map_err(|_| CommandError::ProviderBusy)
@@ -217,13 +217,13 @@ impl NativeCommandRun {
             policy_baseline: None,
             provider_permit: None,
             provider_guard: None,
-            control: None,
+            command_permit: None,
             deadline,
         }
     }
 
     /// Await one fact while the session driver continues consuming provider events and commands.
-    pub(super) async fn next(&mut self, foreground: TurnStatus) -> NativeCommandEvent {
+    pub(super) async fn next(&mut self, status: TurnStatus) -> NativeCommandEvent {
         let deadline = self.deadline.filter(|_| {
             !matches!(
                 self.stage,
@@ -232,7 +232,7 @@ impl NativeCommandRun {
         });
         tokio::select! {
             biased;
-            event = self.next_stage(foreground) => event,
+            event = self.next_stage(status) => event,
             () = async { match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending().await,
@@ -241,9 +241,9 @@ impl NativeCommandRun {
     }
 
     /// Consume available stage evidence before observing configuration expiry.
-    async fn next_stage(&mut self, foreground: TurnStatus) -> NativeCommandEvent {
+    async fn next_stage(&mut self, status: TurnStatus) -> NativeCommandEvent {
         match &mut self.stage {
-            NativeCommandStage::AcquiringControl(task) => NativeCommandEvent::Control(
+            NativeCommandStage::LockingSession(task) => NativeCommandEvent::SessionLocked(
                 task.await
                     .unwrap_or(Err(CommandError::ProviderBusy)),
             ),
@@ -263,11 +263,11 @@ impl NativeCommandRun {
                 self.stop
                     .as_mut()
                     .expect("the provider command is waiting for Stop")
-                    .next(foreground.clone())
+                    .next(status.clone())
                     .await,
             ),
             NativeCommandStage::DrainingWriteScope => {
-                let result = match (foreground, &self.write_drain) {
+                let result = match (status, &self.write_drain) {
                     (TurnStatus::Idle | TurnStatus::Blocked, _) => Ok(()),
                     (_, Some(drain)) => drain.settled().await,
                     (_, None) => unreachable!("write drain must own its admission state"),
@@ -304,7 +304,7 @@ impl NativeCommandRun {
     pub(super) fn update(
         &mut self,
         event: NativeCommandEvent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         running: Option<(uuid::Uuid, &super::Exchange)>,
         live: &mut Session,
         services: &SessionServices,
@@ -325,8 +325,8 @@ impl NativeCommandRun {
                 }
                 Err(OperationError::JobDeadline)
             }
-            NativeCommandEvent::Control(result) => {
-                self.control = Some(result.map_err(|error| {
+            NativeCommandEvent::SessionLocked(result) => {
+                self.command_permit = Some(result.map_err(|error| {
                     OperationError::Stop(StopError::Rejected(error))
                 })?);
                 // Writers take these locks in the same order.
@@ -341,12 +341,12 @@ impl NativeCommandRun {
                     OperationError::Stop(StopError::Rejected(error))
                 })?);
                 if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
-                    if matches!(foreground, TurnStatus::Blocked) {
+                    if matches!(status, TurnStatus::Blocked) {
                         return Ok(no_steering_work());
                     }
                     return self.begin_collection(
                         StopIntent::SteeringInterrupt,
-                        foreground,
+                        status,
                         services,
                     );
                 }
@@ -356,7 +356,7 @@ impl NativeCommandRun {
                         StopIntent::Reconfigure {
                             checks: super::exchange_stop::CheckCollectionPolicy::Preserve,
                         },
-                        foreground,
+                        status,
                         services,
                     );
                 }
@@ -399,7 +399,7 @@ impl NativeCommandRun {
                             matches!(checks, super::exchange_stop::CheckCollectionPolicy::Preserve);
                         self.begin_collection(
                             StopIntent::Reconfigure { checks },
-                            foreground,
+                            status,
                             services,
                         )
                     }
@@ -407,7 +407,7 @@ impl NativeCommandRun {
                         self.write_scope_change = true;
                         self.policy_baseline
                             .get_or_insert_with(|| live.permission_baseline());
-                        self.begin_write_scope(foreground, services)
+                        self.begin_write_scope(status, services)
                     }
                     SettingsProgress::Committed { updates } => {
                         self.finish_settings_change(live, updates)
@@ -416,7 +416,7 @@ impl NativeCommandRun {
             }
             NativeCommandEvent::WriteScopeDrained(result) => {
                 result.map_err(OperationError::Domain)?;
-                self.begin_write_scope(foreground, services)
+                self.begin_write_scope(status, services)
             }
             NativeCommandEvent::Compaction(event) => {
                 let NativeWork::Compaction(compaction) = &mut self.work else {
@@ -425,7 +425,7 @@ impl NativeCommandRun {
                 match compaction.update(event, live, storage_available, self.selected.as_ref())? {
                     CompactionProgress::Collect(checks) => self.begin_collection(
                         StopIntent::Reconfigure { checks },
-                        foreground,
+                        status,
                         services,
                     ),
                     CompactionProgress::Waiting { updates } => Ok(NativeCommandProgress::Waiting {
@@ -443,8 +443,8 @@ impl NativeCommandRun {
                         StopEvent::Acquired(super::exchange_stop::Acquisition::Ready(_))
                     )
                 {
-                    let (Some((foreground_id, exchange)), TurnStatus::Running(scope)) =
-                        (running, &foreground)
+                    let (Some((operation_id, exchange)), TurnStatus::Running(scope)) =
+                        (running, &status)
                     else {
                         return Ok(no_steering_work());
                     };
@@ -453,7 +453,7 @@ impl NativeCommandRun {
                     let (pending, events) = match live.pending_restart_steering(
                         scope,
                         exchange,
-                        &services.observer.input,
+                        &services.view.input,
                         inputs,
                     ) {
                         Ok(prepared) => prepared,
@@ -470,8 +470,8 @@ impl NativeCommandRun {
                             updates: Vec::new(),
                         });
                     }
-                    self.command.stop_target = Some(super::command_queue::CapturedTurn {
-                        foreground: foreground_id,
+                    self.command.stop_target = Some(super::command_queue::StopTargetId {
+                        operation_id,
                         invocation: Some(scope.clone()),
                     });
                 }
@@ -479,7 +479,7 @@ impl NativeCommandRun {
                     .stop
                     .as_mut()
                     .expect("the command is stopping an exchange")
-                    .update(event, foreground, live, services)?
+                    .update(event, status, live, services)?
                 {
                     StopProgress::Waiting { events, input } => {
                         pending_events.extend(events);
@@ -545,7 +545,7 @@ impl NativeCommandRun {
                         let stop = self
                             .stop
                             .as_ref()
-                            .expect("steering collected before continuation");
+                            .expect("steering collected before resuming the exchange");
                         self.stage = match stop.authorize_replacement(&scope.exchange_id)? {
                             Some(task) => {
                                 NativeCommandStage::AuthorizingReplacement { task, prompt }
@@ -637,7 +637,7 @@ impl NativeCommandRun {
                     NativeCommandStage::PreparingReplacement { prompt } => {
                         let drafts = if matches!(self.work, NativeWork::SteeringInterrupt { .. }) {
                             services
-                                .observer.input
+                                .view.input
                                 .snapshot()
                                 .map_err(OperationError::Domain)?
                                 .messages
@@ -698,7 +698,7 @@ impl NativeCommandRun {
                                 inputs.extend(new_inputs);
                                 events = match live.adopt_restart_steering(
                                     scope,
-                                    &services.observer.input,
+                                    &services.view.input,
                                     &self.command.request.id,
                                     inputs,
                                 ) {
@@ -712,15 +712,15 @@ impl NativeCommandRun {
                             } else {
                                 None
                             };
-                        let (publication, updates) = crate::session::updates::channel();
-                        let transaction = live.begin_continuation(
-                            selected.expect("eligible continuation retains its selected exchange"),
+                        let (sink, updates) = crate::session::updates::channel();
+                        let request = live.resume_prompt(
+                            selected.expect("resuming requires the selected exchange"),
                             prompt,
                             steering,
-                            publication,
+                            sink,
                         );
-                        let transaction = match transaction {
-                            Ok(Some(transaction)) => transaction,
+                        let request = match request {
+                            Ok(Some(request)) => request,
                             Ok(None) if steering.is_some() => {
                                 return self.restore_steering_after_error(
                                     services,
@@ -743,7 +743,7 @@ impl NativeCommandRun {
                         self.stage = if self.settings_committed_before_replacement()
                             || matches!(self.work, NativeWork::SteeringInterrupt { .. })
                         {
-                            let submission = transaction
+                            let submission = request
                                 .prepared_submission()
                                 .expect("prepared replacement retains input");
                             let acceptance = submission.acceptance();
@@ -758,7 +758,7 @@ impl NativeCommandRun {
                             NativeCommandStage::Scheduled { work }
                         };
                         Ok(NativeCommandProgress::Replacement(NativeCommandReplacement {
-                            id: work, transaction, updates,
+                            id: work, request, updates,
                             events,
             provider_permit: self.provider_permit.take().expect("policy changes hold the provider slot"),
                         }))
@@ -818,7 +818,7 @@ impl NativeCommandRun {
                         };
                         Ok(NativeCommandProgress::Finished(outcome))
                     }
-                    NativeCommandStage::AcquiringControl(_)
+                    NativeCommandStage::LockingSession(_)
                     | NativeCommandStage::ReadingProvider(_)
                     | NativeCommandStage::Work
                     | NativeCommandStage::Collecting
@@ -853,7 +853,7 @@ impl NativeCommandRun {
     ) -> Result<NativeCommandProgress, OperationError> {
         if !super::failure::storage_failure(&error) {
             services
-                .observer.input
+                .view.input
                 .restore_unsent_steering(unsent, &format!("{error:#}"))
                 .map_err(OperationError::Domain)?;
             return Err(OperationError::SteeringUnsent(error));
@@ -883,15 +883,14 @@ impl NativeCommandRun {
     /// Drain write callbacks before changing the permission scope.
     fn begin_write_scope(
         &mut self,
-        foreground: TurnStatus,
+        status: TurnStatus,
         services: &SessionServices,
     ) -> Result<NativeCommandProgress, OperationError> {
-        let wait = match &foreground {
+        let wait = match &status {
             TurnStatus::Running(scope) => {
                 if !matches!(self.stage, NativeCommandStage::DrainingWriteScope) {
                     let tool_admission = services
-                        .observer
-                        .session_events()
+                        .provider_events.current()
                         .tool_admission(scope)
                         .map_err(|error| OperationError::Domain(error.into()))?
                         .ok_or(OperationError::ProviderUnavailable)?;
@@ -917,8 +916,8 @@ impl NativeCommandRun {
             let deadline = now + std::time::Duration::from_secs(30);
             self.deadline = Some(deadline);
             settings.reset_deadline(deadline);
-            if !matches!(foreground, TurnStatus::Idle) {
-                return self.begin_collection(StopIntent::WriteScope, foreground, services);
+            if !matches!(status, TurnStatus::Idle) {
+                return self.begin_collection(StopIntent::WriteScope, status, services);
             }
             settings.collected();
             self.stage = NativeCommandStage::Work;
@@ -929,19 +928,19 @@ impl NativeCommandRun {
         })
     }
 
-    /// Hold the provider and control locks while the session stops the current turn.
+    /// Hold the provider and command permits while the session stops the current turn.
     fn begin_collection(
         &mut self,
         intent: StopIntent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         services: &SessionServices,
     ) -> Result<NativeCommandProgress, OperationError> {
         if self.provider_guard.is_none()
-            || self.control.is_none() && !matches!(intent, StopIntent::SteeringInterrupt)
+            || self.command_permit.is_none() && !matches!(intent, StopIntent::SteeringInterrupt)
         {
             return Err(OperationError::ProviderUnavailable);
         }
-        if matches!(foreground, TurnStatus::Blocked) {
+        if matches!(status, TurnStatus::Blocked) {
             return Err(OperationError::Stop(StopError::Rejected(
                 CommandError::StopFailed,
             )));
@@ -951,7 +950,7 @@ impl NativeCommandRun {
             intent,
             services,
             self.provider_guard.clone(),
-            self.control.take(),
+            self.command_permit.take(),
             if matches!(intent, StopIntent::WriteScope) {
                 tokio::time::Instant::now()
             } else {
@@ -965,23 +964,23 @@ impl NativeCommandRun {
         })
     }
 
-    /// Publish committed operation state and let the owner select any surviving exchange continuation.
+    /// Send the updated settings and resume the selected exchange if it is still open.
     fn finish_settings_change(
         &mut self,
         live: &mut Session,
         mut updates: Vec<SessionUpdate>,
     ) -> Result<NativeCommandProgress, OperationError> {
-        let completed = live
+        let resume = live
             .finish_configuration(
                 Some(&self.command.request.id),
                 self.selected.as_ref(),
                 self.policy_baseline.as_ref(),
+                &mut updates,
             )
             .map_err(OperationError::Domain)?;
         self.write_drain.take();
-        updates.extend(completed.updates.into_updates());
         self.stage = match (
-            completed.resume,
+            resume,
             self.selected.as_ref(),
             self.stop.as_ref(),
         ) {
@@ -1008,10 +1007,10 @@ impl NativeCommandRun {
         let mut work = self
             .stop
             .map(ExchangeStop::into_retained)
-            .unwrap_or_else(|| StoppedWork::configuration(self.control));
+            .unwrap_or_else(|| StoppedWork::configuration(self.command_permit));
         work.retain_provider(self.provider_guard);
         match self.stage {
-            NativeCommandStage::AcquiringControl(task) => work.retain_worker(task),
+            NativeCommandStage::LockingSession(task) => work.retain_worker(task),
             NativeCommandStage::ReadingProvider(task) => work.retain_worker(task),
             NativeCommandStage::AcquiringProviderSlot(task) => work.retain_worker(task),
             NativeCommandStage::AuthorizingReplacement { task, .. } => {
@@ -1046,7 +1045,7 @@ impl NativeCommandRun {
 pub(super) enum NativeCommandEvent {
     /// End command observation while every stage retains its native or host worker.
     Deadline,
-    Control(Result<tokio::sync::OwnedSemaphorePermit, CommandError>),
+    SessionLocked(Result<tokio::sync::OwnedSemaphorePermit, CommandError>),
     ProviderRead(Result<ProviderReadGuard, CommandError>),
     Settings(SettingsEvent),
     WriteScopeDrained(crate::error::Result<()>),
@@ -1067,7 +1066,7 @@ impl NativeCommandEvent {
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Deadline => "configuration_deadline",
-            Self::Control(_) => "configuration_control_acquired",
+            Self::SessionLocked(_) => "configuration_control_acquired",
             Self::ProviderRead(_) => "configuration_observation_acquired",
             Self::Settings(event) => event.name(),
             Self::WriteScopeDrained(_) => "write_scope_drained",
@@ -1095,17 +1094,17 @@ pub(super) enum NativeCommandProgress {
     CompactionUnsuccessful(super::compaction::CompactionAttemptError),
 }
 
-/// Transfer replacement resources into foreground ownership before confirming command completion.
+/// Transfer replacement resources into request ownership before confirming command completion.
 pub(super) struct NativeCommandReplacement {
     pub(super) id: uuid::Uuid,
     pub(super) events: Vec<SessionEvent>,
-    pub(super) transaction: ForegroundTurn,
+    pub(super) request: InputRequest,
     pub(super) updates: SessionUpdateStream,
     pub(super) provider_permit: ProviderPermit,
 }
 
 enum NativeCommandStage {
-    AcquiringControl(
+    LockingSession(
         tokio::task::JoinHandle<Result<tokio::sync::OwnedSemaphorePermit, CommandError>>,
     ),
     ReadingProvider(tokio::task::JoinHandle<ProviderReadGuard>),
@@ -1144,7 +1143,7 @@ enum NativeWork {
     Compaction(ContextCompactionRun),
 }
 
-/// Finish a stale steering command without stopping or reviving any foreground work.
+/// Finish a stale steering command without stopping or reviving any provider work.
 fn no_steering_work() -> NativeCommandProgress {
     NativeCommandProgress::Finished(CommandOutcome::Cancelled(
         super::command::CancellationOutcome::NoWork,

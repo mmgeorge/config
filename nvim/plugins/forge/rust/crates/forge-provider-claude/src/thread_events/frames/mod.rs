@@ -47,11 +47,11 @@ impl FrameHandler for ThreadEvents {
             StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
         };
         if let Err(error) = self.handle_frame(frame).await {
-            let observation = lifecycle::ExecutionError::InvalidRequiredEvent.at_provider_stage(stage, &error);
-            if let Some(sink) = self.publication_sink().await {
-                sink.fail(events::EventSendError::Execution(observation.clone()));
+            let invalid_event = lifecycle::ExecutionError::InvalidRequiredEvent.at_provider_stage(stage, &error);
+            if let Some(sink) = self.event_sink().await {
+                sink.fail(events::EventSendError::Execution(invalid_event.clone()));
             }
-            self.invalidate_binding(ProviderError::Execution(observation)).await;
+            self.invalidate_binding(ProviderError::Execution(invalid_event)).await;
         }
     }
 
@@ -85,7 +85,7 @@ impl FrameHandler for ThreadEvents {
         };
         let cause = ProviderError::from_failure(
             ProviderOperationError::new(ProviderOperation::TurnStart, kind)
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
+                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
             Some(reason.to_owned()),
         );
         let cause = match failure {

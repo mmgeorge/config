@@ -21,11 +21,11 @@ pub fn settle_stopped_exchange(
     tool::settle_unfinished_for_exchange(connection, exchange_id, stopped_at_ms, cause)
 }
 
-/// Interrupt unresolved foreground rows after saving a paused or failed invocation.
+/// Interrupt unresolved turn tools after saving a paused or failed invocation.
 ///
 /// Run inside the same transaction that saved the exchange's in-memory work.
 /// Background tool rows remain open for the owner's callbacks.
-pub fn settle_unfinished_foreground(
+pub fn settle_unfinished_turn_tools(
     connection: &Connection,
     exchange_id: &str,
     occurred_at_ms: i64,
@@ -33,5 +33,5 @@ pub fn settle_unfinished_foreground(
     let exchange_id = row_id(exchange_id)?;
     record::interrupt_requested_for_exchange(connection, exchange_id, occurred_at_ms, None)?;
     message::interrupt_detached_for_exchange(connection, exchange_id, occurred_at_ms)?;
-    tool::settle_unfinished_foreground(connection, exchange_id, occurred_at_ms, None)
+    tool::settle_unfinished_turn_tools(connection, exchange_id, occurred_at_ms, None)
 }

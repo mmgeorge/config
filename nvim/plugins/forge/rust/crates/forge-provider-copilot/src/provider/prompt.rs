@@ -8,7 +8,7 @@ use crate::events::decoder::CopilotEventDecoder;
 use crate::thread::CopilotThread;
 use crate::input::{self, NativeHistoryBoundary};
 use crate::transport::wire::{Identity, fields};
-use crate::turn::{ActiveTurn, TurnLedger};
+use crate::turn::{TurnReaderGuard, TurnLedger};
 use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use copilot_sdk::session::Session;
 use forge_provider_api::SessionHistory;
@@ -208,7 +208,7 @@ impl CopilotProvider {
             generation: 0,
             permissions: request.permissions.clone(),
             tools: request.provider_tools.clone(),
-            control: request.turn_control.clone(),
+            guard: request.turn_guard.clone(),
             allowed_tools,
             _resource_lease: request.resource_lease.clone(),
             session_directory: crate::session_directory::SessionDirectory::from_session(&session),
@@ -296,7 +296,7 @@ impl CopilotProvider {
             .await;
             task_state
                 .callbacks
-                .finish_foreground_scope(&grant_scope, callback_generation)
+                .release_turn_callbacks(&grant_scope, callback_generation)
                 .await;
             drop(guard);
             result
@@ -351,7 +351,7 @@ impl CopilotProvider {
                     .is_err_and(ProviderError::is_clean_cancellation)
                     && collecting
                         .turn
-                        .foreground_anchor()
+                        .input_start_marker()
                         .is_ok_and(|anchor| anchor.is_none())
             {
                 Ok(())
@@ -417,7 +417,7 @@ struct NativeToolWaits {
 }
 
 impl NativeToolWaits {
-    fn observe(&mut self, event: &copilot_sdk::SessionEvent, at: Instant) {
+    fn record(&mut self, event: &copilot_sdk::SessionEvent, at: Instant) {
         let kind = event.event_type.as_str();
         if event.agent_id.is_some()
             || !matches!(
@@ -495,7 +495,7 @@ struct TurnOptions {
 
 async fn run(
     thread: &Arc<CopilotThread>,
-    turn_event_guard: &ActiveTurn<'_>,
+    turn_event_guard: &TurnReaderGuard<'_>,
     native_start: &forge_provider_api::NativeTurnStart,
     mut options: TurnOptions,
     owner_sink: &forge_provider_api::ProviderEventSink,
@@ -575,7 +575,7 @@ async fn run(
     .with_instructions(thread.instructions.clone())
     .with_reported_event_types(options.reported_event_types.clone());
     let retained_context = Arc::new(tokio::sync::Mutex::new(
-        crate::events::intake::TurnContext {
+        crate::events::intake::TurnEventDecoder {
             decoder,
             sink: sink.clone(),
         },
@@ -620,7 +620,7 @@ async fn run(
             async {
                 thread.ensure_healthy()?;
                 native_callbacks.callbacks(&options.scope).await?
-                    .control.before_send(&options.scope).await?;
+                    .guard.before_send(&options.scope).await?;
                 if let Some(submission) = &options.receipt {
                     input::record_sending(
                         submission,
@@ -704,8 +704,8 @@ async fn run(
                         decoder.decode_at(&provider_event, received_at_ms, sink).await?;
                         continue;
                     }
-                    native_tool_waits.observe(&provider_event, received_at);
-                    normalize_internal(turn_event.observe(&provider_event), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
+                    native_tool_waits.record(&provider_event, received_at);
+                    normalize_internal(turn_event.record_event(&provider_event), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
                     if provider_event.agent_id.is_none()
                         && provider_event.event_type == "user.message"
                         && let Some(submission) = fields::<Identity>(&provider_event.data).message_id
@@ -1011,7 +1011,7 @@ mod tests {
                     crate::test_peer::encode(ToolCall { tool_call_id: id })
                 },
             );
-            waits.observe(&event, at(second));
+            waits.record(&event, at(second));
         }
         assert_eq!(waits.finish(), Some(vec![(at(1), at(6))]));
         assert_eq!(NativeToolWaits::default().finish(), None);

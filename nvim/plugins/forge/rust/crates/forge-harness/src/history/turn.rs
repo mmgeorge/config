@@ -61,7 +61,7 @@ pub(super) mod fixture {
             finish.checkpoint_id.clone(),
         )?;
         let mut scope = forge_provider_api::InvocationScope::new(
-            crate::session::provider::ThreadIdentity::root(turn_key.session_id),
+            forge_thread_identity::ThreadIdentity::root(turn_key.session_id),
             turn_key.exchange_id,
         );
         scope.turn_id = forge_provider_api::TurnId::new(turn_key.turn_id)?;

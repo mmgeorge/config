@@ -65,7 +65,8 @@ struct DocumentWake {
 #[derive(Deserialize)]
 struct Snapshot {
     timeline_revision: u64,
-    live_publication: forge_harness::protocol::input::PublicationBoundary,
+    #[serde(rename = "live_publication")]
+    event_cursor: forge_harness::protocol::input::EventCursor,
     #[serde(default, deserialize_with = "supplied")]
     owner_publication: Option<serde::de::IgnoredAny>,
 }
@@ -134,7 +135,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         captured >= sent,
         "reconnect captured revision {captured} behind wake {sent}"
     );
-    assert_eq!(snapshot.live_publication.epoch, epoch);
+    assert_eq!(snapshot.event_cursor.epoch, epoch);
     assert!(snapshot.owner_publication.is_none());
 
     let running = store.list_exchange(session)?;

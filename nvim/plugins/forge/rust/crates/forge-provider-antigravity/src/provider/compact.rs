@@ -51,7 +51,7 @@ pub(super) async fn thread_compact(
                     cleanup_binding,
                     ProviderOperation::ThreadCompact,
                     interruption,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                 )
             },
         )

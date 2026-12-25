@@ -1,7 +1,6 @@
 //! Output admission bounds encoded storage before serialization starts.
 
 use std::io::{self, Write};
-use std::num::NonZeroU64;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -48,7 +47,7 @@ struct Budget {
     normal: usize,
 }
 
-type ResponseObserver = Arc<dyn Fn(&Response) -> io::Result<()> + Send + Sync>;
+type ResponseRecorder = Arc<dyn Fn(&Response) -> io::Result<()> + Send + Sync>;
 
 /// Aggregate framing and capacity waits across the frames of one logical message.
 #[derive(Default, Serialize)]
@@ -83,7 +82,7 @@ pub struct MessageSender {
     capacity: watch::Sender<()>,
     transfer: Arc<tokio::sync::Semaphore>,
     event_sequence: Arc<AtomicU64>,
-    response_observer: Option<ResponseObserver>,
+    response_recorder: Option<ResponseRecorder>,
     request_trace: Option<Arc<RequestTrace>>,
 }
 
@@ -166,7 +165,7 @@ pub fn channel() -> (MessageSender, MessageReceiver) {
             capacity,
             transfer: Arc::new(tokio::sync::Semaphore::new(2)),
             event_sequence: Arc::new(AtomicU64::new(0)),
-            response_observer: None,
+            response_recorder: None,
             request_trace: None,
         },
         MessageReceiver {
@@ -188,6 +187,15 @@ pub fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 impl MessageSender {
+    /// Keep the transport for session events without retaining request callbacks or metadata.
+    pub fn for_events(&self) -> Self {
+        Self {
+            response_recorder: None,
+            request_trace: None,
+            ..self.clone()
+        }
+    }
+
     /// Get whether this output can no longer admit frames, without sending or recording a failure.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed() || self.failure.borrow().is_some()
@@ -208,25 +216,6 @@ impl MessageSender {
         )
     }
 
-    /// Offer a retained event with its durable sequence while borrowing the producer payload.
-    /// Saturation or an oversized frame leaves the event available to the outbox drain.
-    pub fn try_send_publication(
-        &self,
-        event: &SessionEvent,
-        sequence: NonZeroU64,
-    ) -> io::Result<()> {
-        event.validate().map_err(io::Error::other)?;
-        self.try_admit(
-            event.publication(sequence),
-            false,
-            false,
-            FrameTrace::Notification {
-                session_id: event.session_id.clone(),
-                event: event.event.clone(),
-            },
-        )
-    }
-
     /// Carry safe request metadata to the writer without serializing it on the wire.
     pub fn for_request(&self, request: Arc<RequestTrace>) -> Self {
         let mut sender = self.clone();
@@ -234,13 +223,13 @@ impl MessageSender {
         sender
     }
 
-    /// Records a response before transport can fail, without changing event publication.
-    pub fn observe_responses(
+    /// Record responses before they enter the transport.
+    pub fn record_responses(
         &self,
-        observer: impl Fn(&Response) -> io::Result<()> + Send + Sync + 'static,
+        record: impl Fn(&Response) -> io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         let mut sender = self.clone();
-        sender.response_observer = Some(Arc::new(observer));
+        sender.response_recorder = Some(Arc::new(record));
         sender
     }
 
@@ -250,8 +239,8 @@ impl MessageSender {
         let mut encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
         encoded.push('\n');
         if encoded.len() <= MAX_FRAME_BYTES {
-            if let Some(observer) = &self.response_observer {
-                observer(&response)?;
+            if let Some(record) = &self.response_recorder {
+                record(&response)?;
             }
             return self.send_encoded_wait(encoded.into_bytes(), true, trace).await;
         }
@@ -271,7 +260,7 @@ impl MessageSender {
             .await
     }
     /// Deliver a session receipt on reserved output capacity while preserving large event support.
-    pub async fn send_control_event(&self, event: SessionEvent) -> io::Result<()> {
+    pub async fn send_reserved_event(&self, event: SessionEvent) -> io::Result<()> {
         event.validate().map_err(io::Error::other)?;
         let trace = FrameTrace::Notification {
             session_id: event.session_id.clone(),
@@ -336,8 +325,8 @@ impl MessageSender {
 
     /// Records a terminal response before attempting synchronous transport admission.
     pub fn send_terminal_response(&self, response: Response) -> io::Result<()> {
-        if let Some(observer) = &self.response_observer {
-            observer(&response)?;
+        if let Some(record) = &self.response_recorder {
+            record(&response)?;
         }
         let trace = self.response_trace(&response, false);
         self.admit_traced(Message::Response(response), false, true, trace)
@@ -348,8 +337,8 @@ impl MessageSender {
         let mut encoded = match serde_json::to_string(&response) {
             Ok(encoded) => encoded,
             Err(error) => {
-                if let Some(observer) = &self.response_observer {
-                    observer(&response)?;
+                if let Some(record) = &self.response_recorder {
+                    record(&response)?;
                 }
                 let request_id = response.id;
                 let failure = Response::failure_with_details(
@@ -387,8 +376,8 @@ impl MessageSender {
     }
 
     async fn send_response_encoded(&self, response: Response, encoded: String) -> io::Result<()> {
-        if let Some(observer) = &self.response_observer {
-            observer(&response)?;
+        if let Some(record) = &self.response_recorder {
+            record(&response)?;
         }
         let request_id = response.id;
         let trace = self.response_trace(&response, false);

@@ -248,7 +248,7 @@ fn apply_compaction_status(
                     ProviderOperation::ThreadCompact,
                     ProviderErrorKind::Unknown,
                 )
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged),
             );
             compaction.result.provider_explanation = status
                 .compact_error

@@ -1,5 +1,6 @@
 //! Start a turn when an approval expires and no other input can carry the feedback.
 
+use super::editor_updates::send_updates;
 use super::*;
 
 impl SessionLoop {
@@ -28,28 +29,21 @@ impl SessionLoop {
             return Ok(());
         }
         let (sink, updates) = crate::session::updates::channel();
-        let (transaction, pending) = session.with_publication_sink(&sink, |session| {
+        let (request, pending) = session.with_update_sink(&sink, |session| {
             session.begin_timeout_turn(sink.clone())
         })?;
         drop(session);
-        publish_updates(
-            &mut self.deferred_publications,
+        send_updates(
             &mut self.queue.commands,
             pending.into_updates(),
             &env.services,
             step,
         )
         .await;
-        if let Some(transaction) = transaction {
-            self.staged_turn = Some(QueuedTurn {
-                id: uuid::Uuid::new_v4(),
-                transaction,
-                reply: TurnReply::Retained {
-                    publications: env.services.publications.clone(),
-                },
-                updates: Some(updates),
-                provider_permit,
-            });
+        if let Some(request) = request {
+            self.queued_input = Some(ScheduledInput::new(
+                uuid::Uuid::new_v4(), request, None, updates, provider_permit,
+            ));
         }
         Ok(())
     }

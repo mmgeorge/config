@@ -26,7 +26,7 @@ pub(crate) struct ToolPolicy {
 }
 
 impl ToolPolicy {
-    /// Use native defaults only on an eligible foreground model.
+    /// Use native defaults only on an eligible interactive model.
     pub(crate) fn new(native_agents: bool) -> Self {
         Self {
             use_memories: false,

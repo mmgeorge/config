@@ -32,7 +32,7 @@
 //!
 //! # Turns and input
 //!
-//! Before `turn/start`, `turn_context.rs` delivers changed Forge context as a
+//! Before `turn/start`, `developer_messages.rs` delivers changed Forge context as a
 //! developer message through `thread/inject_items`. On runtimes without that
 //! method, context travels in user input. A steer carries its own input and
 //! attachments without repeating standing context. `provider/steer.rs` sends
@@ -60,7 +60,7 @@
 //! - Model, reasoning effort and speed controls are available. The adapter
 //!   rejects explicit context-window selection. Temporary sessions reject
 //!   host tools, tool endpoints, skills and MCP resources.
-//! - Manual compaction requires an idle foreground. Codex runs
+//! - Manual compaction requires an idle thread. Codex runs
 //!   `thread/compact/start` as a native turn, but `provider/compact.rs` assigns
 //!   its observations to the compaction operation. The adapter advertises
 //!   lifecycle events without a summary, metrics or background compaction.
@@ -87,7 +87,7 @@ mod runtime;
 mod security;
 mod tools;
 mod transport;
-mod turn_context;
+mod developer_messages;
 
 pub use provider::local_app_server;
 pub use registration::REGISTRATION;

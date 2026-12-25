@@ -60,7 +60,7 @@ impl ClaudeProvider {
                         cleanup_binding,
                         ProviderOperation::ThreadRewind,
                         interruption,
-                        ProviderPhase::Observation,
+                        ProviderPhase::ReadingResult,
                     )
                 },
             )
@@ -253,7 +253,7 @@ async fn rewind_live(
         response.map_err(|error| {
             ProviderError::from(
                 ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol)
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
             )
             .with_source(error)
         })
@@ -264,7 +264,7 @@ async fn rewind_live(
                 return Ok(LiveRewind::Applied);
             }
             ProviderOperationError::new(OPERATION, ProviderErrorKind::Protocol)
-                .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
+                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain)
                 .into()
         }
         Ok(response) if matches!(response.reason, Some(RewindRefusal::TargetNotFound)) => {
@@ -279,7 +279,7 @@ async fn rewind_live(
             };
             let cause = ProviderError::from_failure(
                 ProviderOperationError::new(OPERATION, ProviderErrorKind::Rejected)
-                    .at_phase(ProviderPhase::Observation, disposition),
+                    .at_phase(ProviderPhase::ReadingResult, disposition),
                 response.error,
             );
             if disposition == FailureDisposition::Invalidated {
@@ -296,7 +296,7 @@ async fn rewind_live(
     let cause = operation_failure(
         OPERATION,
         &cause,
-        ProviderPhase::Observation,
+        ProviderPhase::ReadingResult,
         FailureDisposition::Invalidated,
     );
     bound.invalidate(cause.clone()).await;
@@ -349,7 +349,7 @@ async fn rewind_by_resume(
             return Err(match restored {
                 Ok(()) => ProviderError::from_failure(
                     ProviderOperationError::new(OPERATION, ProviderErrorKind::Rejected)
-                        .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+                        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged),
                     error.message().map(str::to_owned),
                 ),
                 Err(restore) => {
@@ -357,7 +357,7 @@ async fn rewind_by_resume(
                         operation_failure(
                             OPERATION,
                             &error,
-                            ProviderPhase::Observation,
+                            ProviderPhase::ReadingResult,
                             FailureDisposition::Invalidated,
                         ),
                         vec![restore],
@@ -404,7 +404,7 @@ pub(super) async fn commit_truncation(
         let cause = operation_failure(
             operation,
             &error,
-            ProviderPhase::Observation,
+            ProviderPhase::ReadingResult,
             FailureDisposition::Invalidated,
         );
         bound.invalidate(cause.clone()).await;
@@ -420,10 +420,10 @@ pub(super) async fn append_note(
     operation: ProviderOperation,
 ) -> Result<String, ProviderError> {
     let note = UserInput::note(uuid::Uuid::new_v4().to_string(), text);
-    let mut observer = bound.events.track_command(&note.uuid, false).await?;
+    let mut command_state = bound.events.track_command(&note.uuid, false).await?;
     bound.thread.write(&note).await?;
     wait_for_command(
-        &mut observer,
+        &mut command_state,
         |state| state == CommandState::Completed,
         operation,
     )

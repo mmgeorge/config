@@ -22,14 +22,14 @@ pub(crate) enum CodexDecodeError {
 #[derive(serde::Deserialize)]
 pub(crate) struct DynamicToolCall {
     #[serde(rename = "callId")]
-    id: forge_provider_api::control::ToolCallId,
+    id: forge_provider_api::host_tools::ToolCallId,
     tool: String,
     arguments: Value,
 }
 
 /// Decode the app-server dynamic-tool request into the normalized host call.
-pub(crate) fn dynamic_tool_call(call: DynamicToolCall) -> forge_provider_api::control::ToolCall {
-    forge_provider_api::control::ToolCall {
+pub(crate) fn dynamic_tool_call(call: DynamicToolCall) -> forge_provider_api::host_tools::ToolCall {
+    forge_provider_api::host_tools::ToolCall {
         item_id: None,
         id: call.id,
         name: call.tool,
@@ -205,7 +205,7 @@ enum CollaborationItem {
         status: CollabAgentToolCallStatus,
         sender_thread_id: String,
         receiver_thread_ids: Vec<String>,
-        prompt: Option<Observation<String>>,
+        prompt: Option<OptionalField<String>>,
         #[serde(default)]
         agents_states: std::collections::HashMap<String, CollabAgentState>,
     },
@@ -213,9 +213,9 @@ enum CollaborationItem {
     SubAgentActivity {
         kind: SubAgentActivityKind,
         agent_thread_id: String,
-        agent_path: Option<Observation<String>>,
-        model: Option<Observation<String>>,
-        reasoning_effort: Option<Observation<String>>,
+        agent_path: Option<OptionalField<String>>,
+        model: Option<OptionalField<String>>,
+        reasoning_effort: Option<OptionalField<String>>,
     },
 }
 
@@ -300,7 +300,7 @@ pub(crate) fn agent_interactions(
             kind: SubAgentActivityKind::Interacted, agent_thread_id, agent_path, ..
         } => vec![NativeAgentInteraction {
             target: agent_thread_id,
-            label: display_observation(agent_path),
+            label: display_field(agent_path),
             detail: None,
         }],
         CollaborationItem::CollabAgentToolCall {
@@ -311,7 +311,7 @@ pub(crate) fn agent_interactions(
             prompt,
             ..
         } if sender_thread_id == sender => {
-            let detail = display_observation(prompt);
+            let detail = display_field(prompt);
             receiver_thread_ids.into_iter().map(|target| NativeAgentInteraction {
                 target,
                 label: None,
@@ -322,9 +322,9 @@ pub(crate) fn agent_interactions(
     }
 }
 
-fn display_observation(observation: Option<Observation<String>>) -> Option<String> {
-    match observation {
-        Some(Observation::Known(text)) if !text.trim().is_empty() => Some(text),
+fn display_field(field: Option<OptionalField<String>>) -> Option<String> {
+    match field {
+        Some(OptionalField::Known(text)) if !text.trim().is_empty() => Some(text),
         _ => None,
     }
 }
@@ -346,9 +346,9 @@ pub(crate) fn agent_lifecycle_list(
     }
     let event = CollaborationParams::deserialize(&message.params)
         .map_err(CodexDecodeError::CollaborationItem)?;
-    let mut optional = |value: Option<Observation<String>>, diagnostic: &'static str| {
+    let mut optional = |value: Option<OptionalField<String>>, diagnostic: &'static str| {
         match value {
-            Some(Observation::Known(text)) if !text.trim().is_empty() => Some(text),
+            Some(OptionalField::Known(text)) if !text.trim().is_empty() => Some(text),
             Some(_) => {
                 warnings.push(diagnostic);
                 None
@@ -439,12 +439,12 @@ pub(crate) fn agent_lifecycle_list(
 /// Ignore unsupported optional fields without dropping the native event that contains them.
 #[derive(Deserialize)]
 #[serde(untagged)]
-pub(crate) enum Observation<T> {
+pub(crate) enum OptionalField<T> {
     Known(T),
     Other(serde::de::IgnoredAny),
 }
 
-impl<T> Observation<T> {
+impl<T> OptionalField<T> {
     pub(crate) fn value(&self) -> Option<&T> {
         match self {
             Self::Known(value) => Some(value),
@@ -498,7 +498,7 @@ pub(crate) struct NativeTurn<'a> {
     pub thread_id: NativeField<'a>,
     pub model: NativeField<'a>,
     pub status: NativeField<'a>,
-    pub error: Option<Observation<crate::events::retry::Failure<'a>>>,
+    pub error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -526,9 +526,9 @@ pub(crate) struct NativeAddress<'a> {
     pub phase: NativeField<'a>,
     pub stdin: NativeField<'a>,
     #[serde(rename = "summaryIndex")]
-    pub summary_index: Option<Observation<u64>>,
+    pub summary_index: Option<OptionalField<u64>>,
     #[serde(rename = "contentIndex")]
-    pub content_index: Option<Observation<u64>>,
+    pub content_index: Option<OptionalField<u64>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -673,19 +673,16 @@ pub(crate) fn context_usage(params: &NativeUsageReport) -> Option<ContextUsage> 
     }
 }
 
-/// Represent a native expenditure observation separately from context correction.
-pub(crate) enum NativeUsageObservation {
-    Expenditure {
-        report_key: String,
-        usage: forge_provider_api::usage::TokenUsage,
-        cumulative: forge_provider_api::usage::TokenUsage,
-        cumulative_total: Option<u64>,
-    },
-    ContextAdjustment,
+/// The per-turn and cumulative counters in a native expenditure report.
+pub(crate) struct TokenExpenditure {
+    pub(crate) report_key: String,
+    pub(crate) usage: forge_provider_api::usage::TokenUsage,
+    pub(crate) cumulative: forge_provider_api::usage::TokenUsage,
+    pub(crate) cumulative_total: Option<u64>,
 }
 
 /// Parse native token counts without turning context corrections into expenditure.
-pub(crate) fn usage_update(params: &NativeUsageReport) -> Option<NativeUsageObservation> {
+pub(crate) fn token_expenditure(params: &NativeUsageReport) -> Option<TokenExpenditure> {
     let token_usage = params.token_usage.as_ref()?;
     let usage = token_usage.last.as_ref()?.usage();
     if usage.input.is_none() && usage.output.is_none() {
@@ -694,15 +691,14 @@ pub(crate) fn usage_update(params: &NativeUsageReport) -> Option<NativeUsageObse
     let total = token_usage.total.as_ref()?;
     let cumulative = total.usage();
     let cumulative_total = total.total_tokens;
-    let id = serde_json::to_string(&(cumulative_total, &cumulative)).ok()?;
     if usage.input == Some(0)
         && usage.output == Some(0)
         && cumulative_total.is_some_and(|total| total > 0)
     {
-        return Some(NativeUsageObservation::ContextAdjustment);
+        return None;
     }
-    Some(NativeUsageObservation::Expenditure {
-        report_key: id,
+    Some(TokenExpenditure {
+        report_key: serde_json::to_string(&(cumulative_total, &cumulative)).ok()?,
         usage,
         cumulative,
         cumulative_total,
@@ -750,18 +746,18 @@ struct ToolFields<'a> {
     #[serde(deserialize_with = "supplied")]
     arguments: Option<Value>,
     #[serde(deserialize_with = "supplied")]
-    command: Option<Observation<NativeCommand<'a>>>,
+    command: Option<OptionalField<NativeCommand<'a>>>,
     #[serde(deserialize_with = "supplied")]
-    changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
+    changes: Option<OptionalField<Vec<OptionalField<NativeChange<'a>>>>>,
     #[serde(rename = "change_list", deserialize_with = "supplied")]
-    alternate_changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
+    alternate_changes: Option<OptionalField<Vec<OptionalField<NativeChange<'a>>>>>,
     #[serde(borrow)]
-    content_items: Option<Observation<Vec<DisplayText<'a>>>>,
+    content_items: Option<OptionalField<Vec<DisplayText<'a>>>>,
     #[serde(borrow)]
     content: Option<DisplayText<'a>>,
-    success: Option<Observation<bool>>,
-    error: Option<Observation<McpFailure>>,
-    result: Option<Observation<McpResult<'a>>>,
+    success: Option<OptionalField<bool>>,
+    error: Option<OptionalField<McpFailure>>,
+    result: Option<OptionalField<McpResult<'a>>>,
 }
 
 /// Distinguish an explicit null from omission when merging updates with retained descriptors.
@@ -888,7 +884,7 @@ pub(crate) fn normalize_tool_activity<'native>(
         .command
         .as_ref()
         .or(outer.command.as_ref())
-        .and_then(Observation::value);
+        .and_then(OptionalField::value);
     let title = callable_tool_title(fields, arguments.as_ref())
         .or_else(|| {
             generic
@@ -937,7 +933,7 @@ pub(crate) fn normalize_tool_activity<'native>(
                 fields
                     .content_items
                     .as_ref()
-                    .and_then(Observation::value)
+                    .and_then(OptionalField::value)
                     .map(|contents| {
                         contents
                             .iter()
@@ -972,7 +968,7 @@ pub(crate) fn normalize_tool_activity<'native>(
     let status = fields
         .success
         .as_ref()
-        .and_then(Observation::value)
+        .and_then(OptionalField::value)
         .copied()
         .map(|success| if success { "completed" } else { "failed" }.to_owned())
         .or_else(|| {
@@ -1011,7 +1007,7 @@ pub(crate) fn normalize_tool_activity<'native>(
         .or(fields.alternate_changes.as_ref())
         .or(outer.changes.as_ref())
         .or(outer.alternate_changes.as_ref())
-        .and_then(Observation::value);
+        .and_then(OptionalField::value);
     Ok(Some(CodexToolSnapshot {
         descriptor: CodexToolDescriptor {
             name: fields
@@ -1046,7 +1042,7 @@ pub(crate) fn normalize_tool_activity<'native>(
             changes
                 .into_iter()
                 .flatten()
-                .filter_map(Observation::value)
+                .filter_map(OptionalField::value)
                 .copied(),
             workspace,
         ),
@@ -1306,7 +1302,7 @@ fn web_tool_title(item: BuiltinTool<'_>) -> Option<String> {
 #[derive(Deserialize, Default)]
 struct McpResult<'a> {
     #[serde(borrow)]
-    content: Option<Observation<Vec<McpContent<'a>>>>,
+    content: Option<OptionalField<Vec<McpContent<'a>>>>,
     #[serde(default, rename = "structuredContent", deserialize_with = "supplied")]
     structured_content: Option<Value>,
 }
@@ -1328,7 +1324,7 @@ fn mcp_tool_output(fields: &ToolFields<'_>) -> Option<String> {
     if fields
         .error
         .as_ref()
-        .and_then(Observation::value)
+        .and_then(OptionalField::value)
         .is_some_and(|error| error.message.is_some())
     {
         return Some("The MCP tool call failed.".into());
@@ -1337,7 +1333,7 @@ fn mcp_tool_output(fields: &ToolFields<'_>) -> Option<String> {
     let text_list = response
         .content
         .as_ref()
-        .and_then(Observation::value)
+        .and_then(OptionalField::value)
         .into_iter()
         .flatten()
         .filter_map(|part| part.text)

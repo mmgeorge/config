@@ -158,7 +158,7 @@ async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
         offers.recv().await,
         Some(opening.request.scope.turn_id.clone())
     );
-    let mut editor = test.client.observer();
+    let mut editor = Client::new(&test.client.service);
     let interrupt = test.client.rpc(Some(session), InterruptTurn {});
     let configure = async {
         interrupts.recv().await.context("interrupt missing")?;

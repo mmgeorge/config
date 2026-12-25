@@ -1,4 +1,4 @@
-//! Produce native turn observations with the invocation that actually owns each item.
+//! Build native turn events with their original invocation.
 
 use super::{Turn, TurnOutcome};
 use crate::Exchange;
@@ -16,14 +16,13 @@ pub struct NativeEvent {
     pub event: ProviderEvent,
 }
 
-/// Apply test evidence without a host binding or broker.
-pub trait ObserveEvent {
-    fn observe_event(&mut self, observation: &NativeEvent, now_ms: i64) -> Result<bool>;
-}
-
-impl ObserveEvent for Exchange {
-    fn observe_event(&mut self, observation: &NativeEvent, now_ms: i64) -> Result<bool> {
-        self.observe_provider_event(&observation.scope, &observation.event, now_ms)
+impl Exchange {
+    /// Apply a fixture event and report whether it changed the exchange.
+    pub fn apply_event(&mut self, event: &NativeEvent, now_ms: i64) -> Result<bool> {
+        Ok(!matches!(
+            self.update(&event.scope, &event.event, now_ms, Vec::new())?,
+            crate::ExchangeChange::Unchanged
+        ))
     }
 }
 
@@ -61,10 +60,10 @@ pub fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
 
 /// Preserve original ownership for a native item fixture.
 pub fn item_event(address: &TurnAddress, id: impl Into<String>, event: ItemEvent) -> NativeEvent {
-    item_observation(address, ItemId::new(id).unwrap(), event)
+    native_item_event(address, ItemId::new(id).unwrap(), event)
 }
 
-fn item_observation(address: &TurnAddress, item_id: ItemId, event: ItemEvent) -> NativeEvent {
+fn native_item_event(address: &TurnAddress, item_id: ItemId, event: ItemEvent) -> NativeEvent {
     NativeEvent {
         scope: address.scope.clone().into(),
         event: ProviderEvent::Item {
@@ -138,7 +137,7 @@ pub fn tool(
 ) -> Result<()> {
     let item_id = ItemId::new(id)?;
     for event in std::iter::once(ItemEvent::Started(start)).chain(events) {
-        exchange.observe_event(&item_observation(turn, item_id.clone(), event), now_ms)?;
+        exchange.apply_event(&native_item_event(turn, item_id.clone(), event), now_ms)?;
     }
     Ok(())
 }
@@ -228,8 +227,8 @@ impl TestTurn {
     /// Apply a native item fixture through the same reducer as production observations.
     pub fn record_tool(&mut self, id: &str, event: &ItemEvent, now_ms: i64) -> Result<()> {
         let address = self.exchange.turn[0].provider().clone();
-        self.exchange.observe_event(
-            &item_observation(&address, ItemId::new(id)?, event.clone()),
+        self.exchange.apply_event(
+            &native_item_event(&address, ItemId::new(id)?, event.clone()),
             now_ms,
         )?;
         Ok(())
@@ -242,7 +241,7 @@ impl TestTurn {
     ) -> Result<()> {
         let address = self.exchange.turn[0].provider().clone();
         self.exchange
-            .observe_event(&turn_event(&address, TurnEvent::Usage(report)), now_ms)?;
+            .apply_event(&turn_event(&address, TurnEvent::Usage(report)), now_ms)?;
         Ok(())
     }
 

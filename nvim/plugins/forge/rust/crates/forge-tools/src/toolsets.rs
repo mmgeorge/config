@@ -5,7 +5,7 @@
 //! description. Tool descriptions and every rejection read their requirement from [`requirement`],
 //! and the permissions section summarizes the invocation's actual catalog.
 
-use super::ControlToolDefinition;
+use super::ToolDefinition;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -25,7 +25,7 @@ fn member(toolset: &str, name: &str) -> bool {
 }
 
 /// List the toolsets for the `Toolsets` line of the permissions section for one turn.
-pub fn list(tools: &[ControlToolDefinition]) -> Vec<forge_provider_api::forge::Toolset> {
+pub fn list(tools: &[ToolDefinition]) -> Vec<forge_provider_api::forge::Toolset> {
     let mut sets = Vec::new();
     for name in [LSP, HARNESS_SESSION, CHECK_DEFINITION_EDIT] {
         let enabled = tools.iter().any(|tool| member(name, tool.name));
@@ -95,7 +95,7 @@ pub fn unavailable_reason(name: &str) -> String {
 ///
 /// Descriptions are `'static`, so each combined text is created once per distinct description
 /// and reused for the life of the process.
-pub fn with_requirement(mut definition: ControlToolDefinition) -> ControlToolDefinition {
+pub fn with_requirement(mut definition: ToolDefinition) -> ToolDefinition {
     static DESCRIPTIONS: LazyLock<Mutex<HashMap<(&'static str, &'static str), &'static str>>> =
         LazyLock::new(Default::default);
     let Some(requirement) = requirement(definition.name) else {

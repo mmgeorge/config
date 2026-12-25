@@ -1,10 +1,10 @@
-//! Persist display observations in the same transaction as their operational evidence.
+//! Save activity state within the exchange transaction.
 
 use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, params};
 
-/// Address the exchange and turn that own a display observation.
+/// Identify the exchange and turn used by activity writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TurnRowIds {
     pub exchange_id: i64,

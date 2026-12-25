@@ -57,8 +57,8 @@ pub(super) fn session(event: &SessionEvent, thread_id: &ThreadId) -> Option<Adap
             fields::<native::SessionManagedSettingsEnforcedData>(data).message,
         ),
         "session.sensitivity_label_observation" => {
-            let observation: Sensitivity = fields(data);
-            let message = match observation.outcome {
+            let sensitivity: Sensitivity = fields(data);
+            let message = match sensitivity.outcome {
                 Some("inherited") => "Copilot inherited a sensitivity label",
                 Some("indeterminate") => "Copilot could not determine the sensitivity label",
                 _ => return None,

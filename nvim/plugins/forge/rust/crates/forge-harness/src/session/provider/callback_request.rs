@@ -1,7 +1,7 @@
 //! Apply a tool update before replying to the provider.
 
 use super::{TurnUpdate, InvocationScope, ProviderError};
-use forge_provider_api::control::ToolCallId;
+use forge_provider_api::host_tools::ToolCallId;
 use tokio::sync::{mpsc, oneshot};
 
 /// Ask the session to apply a tool update.

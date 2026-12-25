@@ -149,7 +149,7 @@ async fn admit_prompt(
     let admitted = tokio::select! {
         biased;
         _ = cancellation.token.cancelled() => Err(ProviderError::Cancelled),
-        result = request.turn_control.before_send(&request.scope) => result,
+        result = request.turn_guard.before_send(&request.scope) => result,
     };
     if let Err(error) = admitted {
         return Err(thread.settlements.reject_unsent(request, error).await);
@@ -163,7 +163,7 @@ async fn admit_prompt(
     Ok(())
 }
 
-/// Start native observation, encode the prompt, and apply its model before anything is sent.
+/// Install native callbacks, encode the prompt, and apply its model before anything is sent.
 ///
 /// The caller holds the binding's operation lock.
 async fn begin_prompt(
@@ -359,7 +359,7 @@ async fn settle_prompt(
         thread.native.callbacks().finish(outcome).await?;
         return Err(ProviderError::Cancelled);
     }
-    thread.native.callbacks().observe_native_start(completed_at_ms).await?;
+    thread.native.callbacks().record_native_start(completed_at_ms).await?;
     let transcript = native_prompt.transcript.filter(|_| steering_end.is_some());
     thread.native.callbacks().finish_with_transcript(outcome, transcript).await?;
     let usage = match turn_usage(request, &native_end, completed_at_ms) {

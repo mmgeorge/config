@@ -6,6 +6,7 @@ use crate::error::Result;
 use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
+use super::question_event::{QuestionEventError, QuestionEvents, QuestionRequest};
 use super::command::{CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::command_records::{CommandRecords, CommandRecordError, CommandRecord};
 use super::command_queue::{CommandQueue, CommandReply, QueueAvailability};
@@ -26,7 +27,7 @@ pub(crate) struct SessionQueue {
 
 /// Report where processing a provider event failed.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ProviderObservationError {
+pub(crate) enum ProviderEventError {
     /// The session closed before accepting the event request.
     #[error("exchange owner closed before provider observation intake")]
     SessionClosed,
@@ -38,13 +39,13 @@ pub(crate) enum ProviderObservationError {
     Apply(#[source] crate::error::HarnessError),
 }
 
-impl From<ProviderObservationError> for crate::error::HarnessError {
-    fn from(error: ProviderObservationError) -> Self {
+impl From<ProviderEventError> for crate::error::HarnessError {
+    fn from(error: ProviderEventError) -> Self {
         Self::External(Box::new(error))
     }
 }
 
-impl ProviderObservationError {
+impl ProviderEventError {
     /// Check whether the session closed before accepting the event request.
     pub(crate) fn session_closed(&self) -> bool {
         matches!(self, Self::SessionClosed)
@@ -55,10 +56,10 @@ impl SessionQueue {
     /// Open a session queue and its sender using the session's command records.
     pub(crate) fn open(
         records: CommandRecords,
-        publications: Arc<super::publication::SessionPublications>,
+        editor: Arc<super::SessionEditor>,
     ) -> (SessionSender, Self) {
-        let session_id = publications.session_id().to_owned();
-        let commands = CommandQueue::new(records.clone(), publications);
+        let session_id = editor.session_id().to_owned();
+        let commands = CommandQueue::new(records.clone(), editor);
         let (sender, receiver) = mpsc::channel(SESSION_QUEUE_CAPACITY);
         let intake = Arc::new(CommandIntake {
             records: std::sync::Mutex::new(Some(records)),
@@ -66,10 +67,23 @@ impl SessionQueue {
             availability: commands.admission_state(),
             session_id,
         });
+        let queue = sender.downgrade();
+        // Keep question callbacks ordered with commands without keeping the queue alive.
+        let question_events = QuestionEvents::new(move |request| {
+            let sender = queue.upgrade().ok_or(QuestionEventError::SessionClosed)?;
+            sender.try_send(SessionEvent::Question(request)).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => QuestionEventError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
+            })?;
+            drop(sender);
+            crate::session::ordering::release_next_request();
+            Ok(())
+        });
         let shutdown_retry = Arc::new(tokio::sync::Notify::new());
         (
             SessionSender {
                 sender,
+                question_events,
                 intake: intake.clone(),
                 shutdown_retry: shutdown_retry.clone(),
             },
@@ -88,6 +102,7 @@ impl SessionQueue {
 /// Admitted work continues if a caller stops waiting for its response.
 pub(crate) struct SessionSender {
     sender: mpsc::Sender<SessionEvent>,
+    question_events: QuestionEvents,
     intake: Arc<CommandIntake>,
     shutdown_retry: Arc<tokio::sync::Notify>,
 }
@@ -104,7 +119,7 @@ impl CommandIntake {
     pub(super) fn submit(
         &self,
         request: Arc<CommandRequest>,
-        messages: Option<MessageSender>,
+        send_receipt: bool,
         reply: CommandReply,
     ) -> Result<Option<forge_protocol::message::SessionEvent>, ExecuteCommandError> {
         let mut records = self
@@ -142,118 +157,28 @@ impl CommandIntake {
             }
         };
         let receipt = match request.command.submission() {
-            Some(input) if messages.is_some() && !admission.finished =>
+            Some(input) if send_receipt && !admission.finished =>
             {
                 Some(
                     forge_protocol::message::SessionEvent::new(
                         self.session_id.clone(),
                         forge_protocol::contract::SessionEventName::InputReceived,
-                        crate::session::notification::Notification::Input {
+                        crate::session::event::EventDetails::Input {
                             operation_id: request.id.as_str(),
                             id: input.id.as_str(),
                             sequence: admission.sequence,
                         },
                     )
-                    .expect("session notification is serializable"),
+                    .expect("session event is serializable"),
                 )
             }
             _ => None,
         };
         permit.send(SessionEvent::Command {
             request,
-            messages,
             reply,
         });
         Ok(receipt)
-    }
-}
-
-/// Queue question requests without keeping the session alive through its tools.
-#[derive(Clone)]
-pub(crate) struct QuestionEvents {
-    sender: mpsc::WeakSender<SessionEvent>,
-}
-
-/// Authorize a question write for the session applying the request.
-pub(crate) struct QuestionUpdatePermit<'step> {
-    session: &'step str,
-}
-
-impl<'step> QuestionUpdatePermit<'step> {
-    /// Create the permit for one driver update step of this session.
-    pub(super) fn for_update_step(session: &'step str) -> Self {
-        Self { session }
-    }
-
-    /// Get the session whose questions may change.
-    pub(crate) fn session(&self) -> &str {
-        self.session
-    }
-
-    /// Exercise storage transactions without creating a second production mutation entry point.
-    #[cfg(test)]
-    pub(crate) fn for_test(session: &'step str) -> Self {
-        Self { session }
-    }
-}
-
-impl QuestionEvents {
-    /// Commit a captured plan/workflow decision without entering a caller-command lane.
-    pub(crate) async fn answer_plan(
-        &self,
-        answer: crate::session::planning::PlanQuestionAnswerRequest,
-    ) -> Result<crate::session::planning::SavedPlanAnswer, super::QuestionEventError> {
-        self.submit(|reply| SessionEvent::PlanQuestionAnswer { answer, reply })
-            .await
-    }
-
-    /// Commit a user decision or model mutation at the owner event boundary.
-    pub(crate) async fn change(
-        &self,
-        change: super::QuestionChange,
-    ) -> Result<crate::session::questions::QuestionSnapshot, super::QuestionEventError> {
-        self.submit(|reply| SessionEvent::QuestionChange { change, reply })
-            .await
-    }
-
-    /// Publish scoped model questions and return their committed identities.
-    pub(crate) async fn ask(
-        &self,
-        creation: super::QuestionCreation,
-    ) -> Result<Vec<crate::session::questions::QuestionId>, super::QuestionEventError> {
-        self.submit(|reply| SessionEvent::QuestionCreate { creation, reply })
-            .await
-    }
-
-    /// Register a waiting tool's destination before publishing its required questions.
-    pub(crate) async fn begin_wait(
-        &self,
-        creation: super::QuestionCreation,
-    ) -> Result<crate::session::questions::QuestionWait, super::QuestionEventError> {
-        self.submit(|reply| SessionEvent::QuestionWait { creation, reply })
-            .await
-    }
-
-    /// Retain an admitted event independently of a dropped waiter, with bounded intake and typed failure.
-    async fn submit<T>(
-        &self,
-        event: impl FnOnce(oneshot::Sender<Result<T, super::QuestionEventError>>) -> SessionEvent,
-    ) -> Result<T, super::QuestionEventError> {
-        let sender = self
-            .sender
-            .upgrade()
-            .ok_or(super::QuestionEventError::SessionClosed)?;
-        let (reply, response) = oneshot::channel();
-        sender.try_send(event(reply)).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => super::QuestionEventError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => super::QuestionEventError::SessionClosed,
-        })?;
-        drop(sender);
-        // Release the request turn only once the session can see this event.
-        crate::session::ordering::complete();
-        response
-            .await
-            .map_err(|_| super::QuestionEventError::ReplyLost)?
     }
 }
 
@@ -293,13 +218,11 @@ impl SessionSender {
             super::provider_lifecycle::ProviderInitialization,
             super::provider_lifecycle::ProviderLifecycleError,
         >,
-        messages: Option<MessageSender>,
     ) -> Result<(), super::provider_lifecycle::ProviderLifecycleError> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(SessionEvent::ProviderInitialized {
                 initialized,
-                messages,
                 reply,
             })
             .await
@@ -311,37 +234,10 @@ impl SessionSender {
     /// Capture a coherent reconnect response while reserving its ordered output boundary.
     pub(crate) async fn reconnect_snapshot(
         &self,
-        cursor: Option<u64>,
     ) -> Result<super::ReconnectSnapshot, super::ReconnectError> {
-        if let Some(cursor) = cursor {
-            super::publication::PublicationSequence::try_from(cursor)
-                .map_err(super::ReconnectError::Publication)?;
-        }
         let (reply, response) = oneshot::channel();
         self.sender
             .try_send(SessionEvent::ReconnectSnapshot { reply })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => super::ReconnectError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => super::ReconnectError::SessionClosed,
-            })?;
-        response
-            .await
-            .map_err(|_| super::ReconnectError::ReplyLost)?
-    }
-
-    /// Resume ordered output on the reconnecting transport only after its complete snapshot was admitted.
-    pub(crate) async fn confirm_reconnect_to(
-        &self,
-        lease: super::publication::ReconnectLease,
-        messages: Option<MessageSender>,
-    ) -> Result<(), super::ReconnectError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(SessionEvent::ReconnectConfirmed {
-                lease,
-                messages,
-                reply,
-            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => super::ReconnectError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => super::ReconnectError::SessionClosed,
@@ -365,9 +261,7 @@ impl SessionSender {
 
     /// Get a non-owning event handle for scoped tool callbacks and user question decisions.
     pub(crate) fn question_events(&self) -> QuestionEvents {
-        QuestionEvents {
-            sender: self.sender.downgrade(),
-        }
+        self.question_events.clone()
     }
     /// Queue a typed command and wait for its committed result.
     /// Dropping the caller's wait does not cancel an admitted command.
@@ -387,13 +281,10 @@ impl SessionSender {
 
     /// Observe automatic question admission in tests without adding a caller command or owning its work.
     #[cfg(test)]
-    pub(crate) async fn reconcile_questions(
-        &self,
-        messages: Option<MessageSender>,
-    ) -> Result<super::QuestionInputProgress, super::QuestionInputError> {
+    pub(crate) async fn reconcile_questions(&self) -> Result<super::QuestionInputProgress, super::QuestionInputError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .try_send(SessionEvent::QuestionsReady { messages, reply })
+            .try_send(SessionEvent::QuestionsReady { reply })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => super::QuestionInputError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => super::QuestionInputError::SessionClosed,
@@ -436,11 +327,11 @@ impl SessionSender {
         messages: Option<MessageSender>,
     ) -> Result<CommandResult, ExecuteCommandError> {
         let (reply, response) = oneshot::channel();
-        let receipt = self.intake.submit(request, messages.clone(), reply)?;
-        crate::session::ordering::complete();
+        let receipt = self.intake.submit(request, messages.is_some(), reply)?;
+        crate::session::ordering::release_next_request();
         if let (Some(output), Some(receipt)) = (messages, receipt) {
-            // Losing a transport observer never withdraws a durable command.
-            let _ = output.send_control_event(receipt).await;
+            // Losing a transport view never withdraws a durable command.
+            let _ = output.send_reserved_event(receipt).await;
         }
         response
             .await
@@ -448,24 +339,21 @@ impl SessionSender {
     }
 
     /// Let the session select and send the next available input.
-    pub(crate) async fn schedule_next_message(
-        &self,
-        messages: MessageSender,
-    ) -> Result<ScheduleResult, ScheduleError> {
+    pub(crate) async fn schedule_next_message(&self) -> Result<ScheduleResult, ScheduleError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(SessionEvent::ScheduleNextMessage { messages, reply })
+            .send(SessionEvent::ScheduleNextMessage { reply })
             .await
             .map_err(|_| ScheduleError::SessionClosed)?;
         response.await.map_err(|_| ScheduleError::ReplyLost)?
     }
 
     /// Recover only the selected observation generation through owner-retained stages.
-    pub(crate) async fn recover_observation(
+    pub(crate) async fn recover_listener(
         &self,
         queue: Arc<crate::session::provider::threads::EventQueue>,
     ) -> Result<(), super::provider_lifecycle::ProviderLifecycleError> {
-        self.request_observation_recovery(queue).await?.await
+        self.recover_provider_events(queue).await?.await
     }
 
     /// Enqueue a recovery of the selected observation generation and return its pending result.
@@ -473,7 +361,7 @@ impl SessionSender {
     /// The session has queued the request when this returns, ahead of any event the caller
     /// sends afterwards, so a caller that must not wait for the recovery can still order its
     /// own command behind it.
-    pub(crate) async fn request_observation_recovery(
+    pub(crate) async fn recover_provider_events(
         &self,
         queue: Arc<crate::session::provider::threads::EventQueue>,
     ) -> Result<
@@ -485,41 +373,26 @@ impl SessionSender {
     > {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(SessionEvent::RecoverObservation { queue, reply })
+            .send(SessionEvent::RecoverListener { queue, reply })
             .await
             .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::SessionClosed)?;
         Ok(async move {
             response.await.map_err(|_| {
-                super::provider_lifecycle::ProviderLifecycleError::ObservationUnavailable
+                super::provider_lifecycle::ProviderLifecycleError::ListenerUnavailable
             })?
         })
     }
 
     /// Apply pending provider events even when no editor transport is attached.
-    pub(crate) async fn apply_provider_events(
-        &self,
-        messages: Option<MessageSender>,
-    ) -> Result<(), ProviderObservationError> {
+    pub(crate) async fn apply_provider_events(&self) -> Result<(), ProviderEventError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(SessionEvent::ApplyProviderEvents { messages, reply })
+            .send(SessionEvent::ApplyProviderEvents { reply })
             .await
-            .map_err(|_| ProviderObservationError::SessionClosed)?;
+            .map_err(|_| ProviderEventError::SessionClosed)?;
         response
             .await
-            .map_err(ProviderObservationError::IntakeReplyDropped)?
-    }
-
-    /// Offer the editor transport to the publisher before a direct request or worker queues changes.
-    pub(crate) async fn attach_publications(&self, messages: MessageSender) -> Result<()> {
-        self.sender
-            .send(SessionEvent::AttachPublications { messages })
-            .await
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected(
-                    "session publication owner is closed".to_owned(),
-                )
-            })
+            .map_err(ProviderEventError::IntakeReplyDropped)?
     }
 
     /// Close intake and let admitted work settle before the driver ends.
@@ -529,9 +402,9 @@ impl SessionSender {
     }
 }
 
-/// Carry one caller request or internal fact into the driver's intake.
+/// Carry one request or internal event into the session loop.
 pub(super) enum SessionEvent {
-    RecoverObservation {
+    RecoverListener {
         queue: Arc<crate::session::provider::threads::EventQueue>,
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleError>>,
     },
@@ -543,62 +416,26 @@ pub(super) enum SessionEvent {
             super::provider_lifecycle::ProviderInitialization,
             super::provider_lifecycle::ProviderLifecycleError,
         >,
-        messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleError>>,
     },
     ReconnectSnapshot {
         reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
     },
-    ReconnectConfirmed {
-        lease: super::publication::ReconnectLease,
-        messages: Option<MessageSender>,
-        reply: oneshot::Sender<Result<(), super::ReconnectError>>,
-    },
-    PlanQuestionAnswer {
-        answer: crate::session::planning::PlanQuestionAnswerRequest,
-        reply: oneshot::Sender<
-            Result<crate::session::planning::SavedPlanAnswer, super::QuestionEventError>,
-        >,
-    },
-    QuestionChange {
-        change: super::QuestionChange,
-        reply: oneshot::Sender<
-            Result<crate::session::questions::QuestionSnapshot, super::QuestionEventError>,
-        >,
-    },
-    QuestionCreate {
-        creation: super::QuestionCreation,
-        reply: oneshot::Sender<
-            Result<Vec<crate::session::questions::QuestionId>, super::QuestionEventError>,
-        >,
-    },
-    QuestionWait {
-        creation: super::QuestionCreation,
-        reply: oneshot::Sender<
-            Result<crate::session::questions::QuestionWait, super::QuestionEventError>,
-        >,
-    },
+    Question(QuestionRequest),
     #[cfg(test)]
     QuestionsReady {
-        messages: Option<MessageSender>,
         reply: oneshot::Sender<Result<super::QuestionInputProgress, super::QuestionInputError>>,
     },
     ScheduleNextMessage {
-        messages: MessageSender,
         reply: oneshot::Sender<Result<ScheduleResult, ScheduleError>>,
     },
     CommandStorageFailed(String),
     Command {
         request: Arc<CommandRequest>,
-        messages: Option<MessageSender>,
         reply: CommandReply,
     },
     ApplyProviderEvents {
-        messages: Option<MessageSender>,
-        reply: oneshot::Sender<Result<(), ProviderObservationError>>,
-    },
-    AttachPublications {
-        messages: MessageSender,
+        reply: oneshot::Sender<Result<(), ProviderEventError>>,
     },
     Status {
         id: CommandId,

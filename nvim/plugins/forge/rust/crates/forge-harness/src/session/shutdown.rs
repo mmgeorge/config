@@ -1,21 +1,21 @@
-//! Retain owner shutdown collection through native timeouts and database failures.
+//! Keep the session alive during provider timeouts and failed history writes.
 
 use futures_util::FutureExt;
 
 use super::{
+    failure::StopError,
     services::{SessionServices, StopResources},
     exchange_stop::{
-        ExchangeStop, StoppedWork, StopEvent, StopError, StopProgress,
+        ExchangeStop, StoppedWork, StopEvent, StopProgress,
         TurnStatus,
     },
 };
 
-/// Keep the session lease alive until all shutdown effects and terminal state settle.
+/// Keep the session lease alive until workers exit and history records the final state.
 pub(super) struct SessionShutdown {
     pub(super) last_failure: Option<String>,
     state: ShutdownState,
     attempt_count: u8,
-    signals: std::collections::VecDeque<crate::session::ForegroundSignal>,
 }
 
 impl SessionShutdown {
@@ -25,27 +25,6 @@ impl SessionShutdown {
             state: ShutdownState::Collecting(ExchangeStop::for_shutdown(services)),
             attempt_count: 1,
             last_failure: None,
-            signals: Default::default(),
-        }
-    }
-
-    /// Drain the collection fact for the exact foreground being retired during shutdown.
-    pub(super) fn take_collection_signal(
-        &mut self,
-    ) -> Option<crate::session::ForegroundSignal> {
-        if let Some(signal) = self.signals.pop_front() {
-            return Some(signal);
-        }
-        match &mut self.state {
-            ShutdownState::Collecting(stop) => stop.take_collection_signal(),
-            ShutdownState::Recovering(_)
-            | ShutdownState::Retiring(_)
-            | ShutdownState::RetirementFailed { .. }
-            | ShutdownState::Settled { .. }
-            | ShutdownState::Blocked { .. }
-            | ShutdownState::Lost
-            | ShutdownState::Complete
-            | ShutdownState::Consumed => None,
         }
     }
 
@@ -91,11 +70,11 @@ impl SessionShutdown {
         )
     }
 
-    /// Await one retained shutdown fact without blocking foreground or provider event intake.
-    pub(super) async fn next(&mut self, foreground: TurnStatus) -> ShutdownEvent {
+    /// Await one retained shutdown fact without blocking request or provider event intake.
+    pub(super) async fn next(&mut self, status: TurnStatus) -> ShutdownEvent {
         match &mut self.state {
             ShutdownState::Collecting(stop) => {
-                ShutdownEvent::Stop(stop.next(foreground.clone()).await)
+                ShutdownEvent::Stop(stop.next(status.clone()).await)
             }
             ShutdownState::Recovering(task) => ShutdownEvent::Recovered(Box::new(task.await)),
             ShutdownState::Retiring(task) => ShutdownEvent::Retired(task.await),
@@ -112,7 +91,7 @@ impl SessionShutdown {
     pub(super) fn update(
         &mut self,
         event: ShutdownEvent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         live: &mut crate::session::Session,
         services: &SessionServices,
     ) -> ShutdownProgress {
@@ -121,28 +100,28 @@ impl SessionShutdown {
                 let ShutdownState::Collecting(stop) = &mut self.state else {
                     unreachable!("shutdown is waiting for Stop")
                 };
-                let result = stop.update(event, foreground, live, services);
-                while let Some(signal) = stop.take_collection_signal() {
-                    self.signals.push_back(signal);
-                }
+                let result = stop.update(event, status, live, services);
+                let stop_events = std::iter::from_fn(|| stop.take_collection_signal()).collect();
                 match result {
                     Ok(StopProgress::Waiting { events, input }) => ShutdownProgress {
+                        stop_events,
                         events,
                         input: input.map(|input| *input),
                         failure: None,
                     },
                     Ok(StopProgress::Finished { events, .. }) => {
                         // Runtime shutdown may only know the initial generation. Rollback
-                        // installs a replacement, whose observer must also be retired here.
+                        // installs a replacement, whose view must also be retired here.
                         let retirement = ShutdownRetirement {
                             registry: live.provider_threads(),
                             session_id: crate::session::provider::SessionId::from(
-                                services.observer.session_id(),
+                                services.view.session_id(),
                             ),
-                            event_queue: services.observer.session_events(),
+                            event_queue: services.provider_events.current(),
                         };
                         self.state = ShutdownState::Retiring(Self::retire(retirement));
                         ShutdownProgress {
+                            stop_events,
                             events,
                             input: None,
                             failure: None,
@@ -159,6 +138,7 @@ impl SessionShutdown {
                             services.stop_resources(),
                         ));
                         ShutdownProgress {
+                            stop_events,
                             events: Vec::new(),
                             input: None,
                             failure: Some(failure),
@@ -204,6 +184,7 @@ impl SessionShutdown {
                     }
                 };
                 ShutdownProgress {
+                    stop_events: Vec::new(),
                     events: Vec::new(),
                     input: None,
                     failure,
@@ -235,6 +216,7 @@ impl SessionShutdown {
                     }
                 };
                 ShutdownProgress {
+                    stop_events: Vec::new(),
                     events: Vec::new(),
                     input: None,
                     failure,
@@ -297,19 +279,20 @@ type ShutdownCollection = (
 );
 
 /// Distinguish collection failure from losing observation of the retained worker.
-type ShutdownCollectionObservation = Result<ShutdownCollection, tokio::task::JoinError>;
+type ShutdownResult = Result<ShutdownCollection, tokio::task::JoinError>;
 
 /// Carry one shutdown fact while the runtime continues draining all other owned resources.
 pub(super) enum ShutdownEvent {
     /// Carry one result from stopping the session.
     Stop(StopEvent),
     /// Carry actual retained collection after its observation deadline expired.
-    Recovered(Box<ShutdownCollectionObservation>),
+    Recovered(Box<ShutdownResult>),
     Retired(Result<(ShutdownRetirement, crate::error::Result<()>), tokio::task::JoinError>),
 }
 
 /// Publish committed shutdown observations while keeping failures out of success responses.
 pub(super) struct ShutdownProgress {
+    pub(super) stop_events: Vec<crate::session::ExchangeEvent>,
     pub(super) events: Vec<forge_protocol::message::SessionEvent>,
     pub(super) input: Option<crate::session::input::InputUpdate>,
     pub(super) failure: Option<StopError>,

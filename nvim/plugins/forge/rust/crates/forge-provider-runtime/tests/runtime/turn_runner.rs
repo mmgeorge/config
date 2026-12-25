@@ -86,7 +86,7 @@ async fn cleanup_failure_retains_native_result_and_fences_without_publishing_it(
 #[tokio::test]
 async fn provider_error_message_survives_collection_and_fencing() {
     let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
-        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let cleanup =
         ProviderOperationError::new(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);

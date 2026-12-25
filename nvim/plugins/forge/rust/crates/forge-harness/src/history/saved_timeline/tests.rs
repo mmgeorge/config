@@ -1681,7 +1681,7 @@ fn fork_notice_adds_no_sql_statements_on_saved_load() -> Result<()> {
 /// Opening a saved session lists plans in creation order without a query per plan.
 #[test]
 fn plan_list_statement_count_does_not_grow_with_saved_plans() -> Result<()> {
-    use crate::session::planning::fixture_plan;
+    use crate::plan::fixture_plan;
 
     let (_history, mut store) = empty_history()?;
     store.save_session(&crate::history::test::session("session", "workspace"))?;

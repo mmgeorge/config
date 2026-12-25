@@ -25,12 +25,12 @@ use forge_buffer::{
 };
 use forge_harness::error::{Context, Result, ensure};
 use forge_harness::history::{HistoryStore, state};
-use forge_harness::session::continuation::ContinuationBudget;
-use forge_harness::session::planning::{
+use forge_harness::task::TurnBudget;
+use forge_harness::plan::{
     PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState,
 };
 use forge_harness::session::timeline::ViewRequest;
-use forge_harness::session::tasks::Task;
+use forge_harness::task::Task;
 use forge_harness::session::{ActivityPhase, ActivitySnapshot};
 use forge_plan::SemanticProgress;
 use forge_protocol::message::Message;
@@ -852,7 +852,7 @@ fn seed_large_comparison_task(
     let task = Task::execute(
         "Synthetic widget_builder implementation plan".into(),
         execution,
-        ContinuationBudget {
+        TurnBudget {
             turn_count: 1,
             max_turn_count: 1,
             consecutive_no_progress: 0,

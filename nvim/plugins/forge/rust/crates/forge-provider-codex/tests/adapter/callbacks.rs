@@ -109,7 +109,7 @@ impl ProviderTools for UnreachableChildCallbacks {
     async fn call(
         &self,
         _: &forge_provider_api::InvocationScope,
-        _: forge_provider_api::control::ToolCall,
+        _: forge_provider_api::host_tools::ToolCall,
     ) -> Result<String, ProviderError> {
         panic!("native child must never reach the root callback");
     }
@@ -292,7 +292,7 @@ async fn shared_server_routes_child_callbacks_once() {
     let mut input = request(&owner);
     input.permissions = Arc::new(DelegationAuthority);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
-    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+    input.tools.push(forge_provider_api::host_tools::ToolDefinition {
         name: "survey",
         description: "Measure depth",
         input_schema: Default::default(),
@@ -448,7 +448,7 @@ async fn observe_role_settings(evidence: RoleEvidence) {
     let mut input = request(&session);
     input.permissions = Arc::new(DelegationAuthority);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
-    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+    input.tools.push(forge_provider_api::host_tools::ToolDefinition {
         name: "survey",
         description: "Measure depth",
         input_schema: Default::default(),
@@ -596,7 +596,7 @@ async fn observe_role_settings(evidence: RoleEvidence) {
     let mut input = request_for(&session, "return-visit");
     input.permissions = Arc::new(DelegationAuthority);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
-    input.tools.push(forge_provider_api::control::ControlToolDefinition {
+    input.tools.push(forge_provider_api::host_tools::ToolDefinition {
         name: "survey",
         description: "Measure depth",
         input_schema: Default::default(),
@@ -1100,7 +1100,7 @@ async fn host_denial_reason_reaches_the_model_and_the_declined_command() {
 
 /// Reject a tool callback whose host authority was revoked during a stop.
 #[tokio::test]
-async fn tool_callback_cancellation_preserves_observation() {
+async fn tool_callback_cancellation_keeps_reading_turn_events() {
     use futures_util::StreamExt;
 
     let (provider, session, mut events, mut socket) = open_durable().await;
@@ -1108,7 +1108,7 @@ async fn tool_callback_cancellation_preserves_observation() {
     request.permissions = Arc::new(CancelledApproval);
     request
         .tools
-        .push(forge_provider_api::control::ControlToolDefinition {
+        .push(forge_provider_api::host_tools::ToolDefinition {
             name: "agent_spawn",
             description: "fixture",
             input_schema: Default::default(),

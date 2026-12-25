@@ -43,8 +43,6 @@ fn provider_fork_request(
     child: &SessionInfo,
     point: &NativeBoundary,
 ) -> Result<ProviderForkRequest> {
-    let mut context = crate::session::tools::ControlTurnContext::inactive(PromptMode::Chat);
-    context.check_shell = child.shell;
     Ok(ProviderForkRequest {
         source: ProviderRequest {
             send_tracker: forge_provider_api::submission::SendTracker::default(),
@@ -61,8 +59,8 @@ fn provider_fork_request(
             provider_session_id: Some(point.provider_session_id.clone().try_into()?),
             submission: None,
             pending_inputs: Default::default(),
-            pending_message_ids: Vec::new(),
-            control_context: Some(context),
+            pending_message_ids: Default::default(),
+            check_shell: child.shell,
         },
         target: crate::session::provider::ThreadIdentity::root(&child.id),
         checkpoint_id: point.checkpoint_id.clone(),
@@ -182,7 +180,7 @@ impl Session {
         child.context_usage = None;
         child.provider_session_id = None;
         child.provider_checkpoint_id = None;
-        child.created_at_ms = crate::session::provider::retry::now_ms();
+        child.created_at_ms = crate::clock::now_ms();
         child.updated_at_ms = child.created_at_ms;
         child.lease_owner = None;
 
@@ -246,7 +244,7 @@ impl Session {
                 })
                 .cloned();
             let mut source = self.info.clone();
-            if let Some(name) = self.observer.session_metadata.published_name() {
+            if let Some(name) = self.name.cached_name() {
                 source.name = name;
             }
             (source, checkpoint)

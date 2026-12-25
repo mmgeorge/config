@@ -1,5 +1,26 @@
 use forge_harness::HarnessError;
+use forge_harness::error::ProviderLifecycleError;
 use forge_provider_api::error::{ProviderError, ProviderErrorKind, ProviderOperation};
+
+#[test]
+fn startup_failure_keeps_private_provider_details_out_of_the_reply() {
+    let cause = ProviderError::failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime)
+        .with_source(std::io::Error::other("private transport detail"));
+    let expected = format!("open workspace: {cause}");
+    let error = HarnessError::from(ProviderLifecycleError::Provider(cause))
+        .context("open workspace");
+
+    assert_eq!(error.display_message(), expected);
+    assert!(!expected.contains("private transport detail"));
+}
+
+#[test]
+fn startup_context_keeps_the_unavailable_session_code() {
+    let cause = ProviderLifecycleError::SessionUnavailable("connection lost".into());
+    let error = HarnessError::from(cause).context("reopen workspace");
+
+    assert_eq!(error.request_failure_code(), "session_unavailable");
+}
 
 #[test]
 fn alternate_format_preserves_context_and_typed_source() {

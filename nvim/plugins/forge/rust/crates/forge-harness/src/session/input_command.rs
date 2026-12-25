@@ -1,6 +1,6 @@
 //! Check attachments off the session loop before applying an input action.
 
-use super::SessionObserver;
+use super::SessionView;
 
 use super::command::{Command, CommandError, InputSubmissionTarget};
 use super::command_queue::QueuedCommand;
@@ -120,10 +120,10 @@ pub(crate) async fn prepare_provisional_input(
             Ok(forge_protocol::message::SessionEvent::new(
                 session.to_owned(),
                 forge_protocol::contract::SessionEventName::ProviderEvent,
-                super::notification::ProviderDiagnostic {
+                super::event::ProviderDiagnostic {
                     code: None,
                     text: warning,
-                    data: Some(super::notification::Severity::Warning),
+                    data: Some(super::event::Severity::Warning),
                 },
             )?)
         })
@@ -165,19 +165,19 @@ fn spawn_attachment_scan(
 pub(super) fn apply_input(
     run: &InputCommandRun,
     prepared: &AttachmentAvailability,
-    observer: &SessionObserver,
+    view: &SessionView,
 ) -> Result<InputUpdate, InputCommandError> {
-    let mut operation = observer.input.command_input(&run.command.request)
+    let mut operation = view.input.command_input(&run.command.request)
         .map_err(InputCommandError::Domain)?;
     prepared.apply_to(&mut operation.action);
     if let InputAction::Submit { message } = &mut operation.action
         && matches!(message.kind, InputKind::Clarification { .. })
     {
-        let snapshot = observer.input.snapshot().map_err(InputCommandError::Domain)?;
-        submit_clarification(observer, &operation.id, message)?;
+        let snapshot = view.input.snapshot().map_err(InputCommandError::Domain)?;
+        submit_clarification(view, &operation.id, message)?;
         return Ok(InputUpdate::question_committed(operation.id, snapshot));
     }
-    observer
+    view
         .input
         .apply(operation)
         .map_err(|error| match error.into_kind() {
@@ -189,7 +189,7 @@ pub(super) fn apply_input(
 }
 
 fn submit_clarification(
-    observer: &SessionObserver,
+    view: &SessionView,
     operation_id: &str,
     message: &mut InputMessage,
 ) -> Result<(), InputCommandError> {
@@ -205,7 +205,7 @@ fn submit_clarification(
             question_id,
             revision,
         } => {
-            observer
+            view
                 .questions
                 .apply(crate::session::questions::QuestionCommand {
                     operation_id: operation_id.to_owned(),
@@ -228,14 +228,14 @@ fn submit_clarification(
         InputSubmissionTarget::Plan { .. }
         | InputSubmissionTarget::Interaction { .. }
         | InputSubmissionTarget::PlanReview { .. } => {
-            let replay = observer
+            let replay = view
                 .questions
                 .has_clarification_operation(operation_id)
                 .map_err(InputCommandError::Domain)?;
             if !replay
                 && !super::input_target::is_current(
-                    &observer.data_root,
-                    observer.session_id(),
+                    &view.data_root,
+                    view.session_id(),
                     target,
                     false,
                 )
@@ -243,7 +243,7 @@ fn submit_clarification(
             {
                 return Err(reject());
             }
-            observer
+            view
                 .questions
                 .submit_targeted_clarification(operation_id, message)
                 .map_err(InputCommandError::Domain)

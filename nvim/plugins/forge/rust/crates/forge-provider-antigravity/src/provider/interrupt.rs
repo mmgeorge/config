@@ -18,19 +18,19 @@ impl AcpProvider {
     ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
     {
         let provider = self.clone();
-        let observation = interruption.failure(operation, phase, FailureDisposition::Invalidated);
-        let cause = observation.clone();
+        let failure = interruption.failure(operation, phase, FailureDisposition::Invalidated);
+        let cause = failure.clone();
         if let Ok(thread) = self.binding(&binding, operation) {
             thread.close_prompt_admission();
         }
-        Interruption::new(observation, async move {
+        Interruption::new(failure, async move {
             let thread = provider.binding(&binding, operation)?;
             thread.invalidate(cause).await;
             provider.close_thread(&binding).await
         })
     }
 
-    /// Retain exact invocation collection after cancellation observation ends without closing its binding.
+    /// Retain exact invocation collection after the caller stops waiting for cancellation without closing its binding.
     fn interrupt_cancel(
         self,
         binding: BindingId,
@@ -38,14 +38,14 @@ impl AcpProvider {
         interruption: forge_provider_api::OperationInterruption,
     ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
     {
-        let observation = interruption.failure(
+        let failure = interruption.failure(
             ProviderOperation::TurnInterrupt,
             ProviderPhase::Collection,
             FailureDisposition::Uncertain,
         );
-        Interruption::new(observation, async move {
+        Interruption::new(failure, async move {
             // The active invocation and its collection lock fence reuse until actual settlement.
-            // An expired observer does not authorize collecting independently owned terminals.
+            // A lost waiter does not authorize collecting independently owned terminals.
             match self
                 .cancel_invocation(
                     &binding,
@@ -73,7 +73,7 @@ impl AcpProvider {
         binding: &BindingId,
         scope: forge_provider_api::InvocationScope,
     ) -> Result<(), ProviderError> {
-        // Collection remains attached to this exact invocation after its observer expires.
+        // Collection remains attached to this exact invocation after its caller stops waiting.
         // A shorter timer must not tear down independently owned terminal resources.
         match self
             .cancel_invocation(

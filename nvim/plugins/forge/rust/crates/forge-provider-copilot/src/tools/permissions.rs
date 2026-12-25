@@ -339,8 +339,8 @@ mod tests {
         async fn call_native(
             &self,
             _: &str,
-            _: forge_provider_api::control::ToolCall,
-        ) -> Result<forge_provider_api::control::ToolReply, forge_provider_api::ProviderError>
+            _: forge_provider_api::host_tools::ToolCall,
+        ) -> Result<forge_provider_api::host_tools::ToolReply, forge_provider_api::ProviderError>
         {
             Err(forge_provider_api::ProviderError::Cancelled)
         }

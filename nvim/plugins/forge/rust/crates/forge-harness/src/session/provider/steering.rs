@@ -4,66 +4,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const MAX_STEERING_REQUESTS: usize = 256;
 
-use super::{HarnessEventSink, ProviderError};
+use super::{HarnessEventSink, ProviderError, submission::{Submission, SubmissionStatus}};
 
-/// Distinguish user steering from task notices.
-#[derive(Clone, Debug)]
-pub enum SteeringInput {
-    /// Records an explicit user addition in the parent timeline.
-    User {
-        text: String,
-        attachments: Vec<crate::attachment::InputAttachment>,
-        /// Durable input ownership retained through queueing and native acknowledgment.
-        submission: Option<Arc<super::submission::Submission>>,
-    },
-    /// Best-effort notification for this invocation only.
-    TaskNotice {
-        text: String,
-        submission: Arc<super::submission::Submission>,
-    },
-}
-
-impl SteeringInput {
-    /// Get the text delivered to the provider.
-    pub fn text(&self) -> &str {
-        match self {
-            Self::User { text, .. } | Self::TaskNotice { text, .. } => text,
-        }
-    }
-
-    /// Return explicit files carried by user steering.
-    pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
-        match self {
-            Self::User { attachments, .. } => attachments,
-            Self::TaskNotice { .. } => &[],
-        }
-    }
-
-    pub(crate) fn submission(&self) -> Option<Arc<super::submission::Submission>> {
-        match self {
-            Self::User { submission, .. } => submission.clone(),
-            Self::TaskNotice { submission, .. } => Some(submission.clone()),
-        }
-    }
-}
-
-impl From<String> for SteeringInput {
-    fn from(text: String) -> Self {
-        Self::User {
-            text,
-            attachments: Vec::new(),
-            submission: None,
-        }
-    }
-}
-
-impl From<&str> for SteeringInput {
-    fn from(text: &str) -> Self {
-        text.to_owned().into()
-    }
-}
-
-/// Routes input into the provider turn that currently owns the provider transport.
+/// Send input to the provider turn that accepted it.
 #[derive(Clone, Default)]
 pub struct SteeringLane {
     state: Arc<Mutex<SteeringState>>,
@@ -72,46 +15,55 @@ pub struct SteeringLane {
 #[derive(Default)]
 struct SteeringState {
     generation: u64,
-    sender: Option<SteeringSender>,
+    target: Option<SteeringTarget>,
 }
 
-#[derive(Clone)]
-struct SteeringSender {
-    exchange: Option<super::ExchangeId>,
-    sender: mpsc::Sender<SteerCommand>,
-    ordinary: Arc<Semaphore>,
-}
-
-/// Retain one admitted receiver so delayed preparation cannot select a later active turn.
+/// Keep steering on the selected turn while attachments load.
 #[derive(Clone)]
 pub(crate) struct SteeringTarget {
-    sender: SteeringSender,
+    exchange: Option<super::ExchangeId>,
+    sender: mpsc::Sender<SteerCommand>,
+    capacity: Arc<Semaphore>,
 }
 
 impl SteeringTarget {
     /// Get the exchange that installed this receiver, including when a later prompt has finished.
     pub(crate) fn exchange(&self) -> Option<&super::ExchangeId> {
-        self.sender.exchange.as_ref()
+        self.exchange.as_ref()
     }
 
     /// Get whether the exact captured turn still accepts queued steering.
     pub(crate) fn is_open(&self) -> bool {
-        !self.sender.sender.is_closed()
+        !self.sender.is_closed()
     }
 
-    /// Deliver only to the captured receiver, preserving normalized admission and receipt errors.
+    /// Steer only the captured turn and wait for the provider's answer.
     pub(crate) async fn steer(
         &self,
-        input: SteeringInput,
+        submission: Arc<Submission>,
+        text: String,
     ) -> std::result::Result<(), ProviderError> {
-        SteeringLane::submit_to(self.sender.clone(), input)
+        let classify = |error| super::lifecycle_error::classify(
+            forge_provider_api::ProviderOperation::TurnSteer, error,
+        );
+        let admission = self.capacity.clone()
+            .acquire_owned()
             .await
-            .map_err(|error| {
-                super::lifecycle_error::classify(
-                    forge_provider_api::ProviderOperation::TurnSteer,
-                    error,
-                )
-            })
+            .context("active turn no longer accepts steering")
+            .map_err(classify)?;
+        let (reply, response) = oneshot::channel();
+        let slot = self.sender.try_reserve().map_err(|_| not_admitted())?;
+        submission.mark_steering_queued();
+        slot.send(SteerCommand {
+            _admission: admission,
+            submission,
+            text,
+            reply: Some(reply),
+            event_sink: None,
+        });
+        response.await
+            .context("active turn completed before steering input was acknowledged")
+            .map_err(classify)?
     }
 }
 
@@ -126,8 +78,9 @@ pub struct ActiveSteering {
 /// Carries one steering input and its provider acknowledgement.
 pub struct SteerCommand {
     _admission: OwnedSemaphorePermit,
-    /// Keep the typed payload through queueing and native settlement.
-    pub(crate) input: SteeringInput,
+    pub(crate) submission: Arc<Submission>,
+    /// Original text for the transcript, before the provider expands skills or question replies.
+    text: String,
     reply: Option<oneshot::Sender<std::result::Result<(), ProviderError>>>,
     event_sink: Option<HarnessEventSink>,
 }
@@ -138,21 +91,20 @@ impl SteeringLane {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sender
+            .target
             .clone()
-            .map(|sender| SteeringTarget { sender })
     }
 
-    /// Maximum number of ordinary controls owned by an active turn.
+    /// Maximum number of queued steering inputs for an active turn.
     pub(crate) const CAPACITY: usize = MAX_STEERING_REQUESTS;
 
-    /// Check whether a provider turn or Harness continuation owns the input receiver.
+    /// Check whether the current call can receive steering.
     #[cfg(test)]
-    pub(crate) fn is_active(&self) -> bool {
+    pub(crate) fn accepts_input(&self) -> bool {
         self.state
             .lock()
             .expect("steering lane lock poisoned")
-            .sender
+            .target
             .is_some()
     }
 
@@ -161,18 +113,18 @@ impl SteeringLane {
         let (sender, receiver) = mpsc::channel(MAX_STEERING_REQUESTS + 1);
         let mut state = self.state.lock().expect("steering lane lock poisoned");
         crate::error::ensure!(
-            state.sender.is_none(),
+            state.target.is_none(),
             "provider already has an active turn"
         );
         state.generation += 1;
         let generation = state.generation;
-        state.sender = Some(SteeringSender {
+        state.target = Some(SteeringTarget {
             exchange: event_sink
                 .as_ref()
                 .and_then(|sink| sink.scope().invocation())
                 .map(|scope| scope.exchange_id.clone()),
             sender,
-            ordinary: Arc::new(Semaphore::new(MAX_STEERING_REQUESTS)),
+            capacity: Arc::new(Semaphore::new(MAX_STEERING_REQUESTS)),
         });
         Ok(ActiveSteering {
             lane: self.clone(),
@@ -180,46 +132,6 @@ impl SteeringLane {
             receiver,
             event_sink,
         })
-    }
-
-    /// Delivers input to the active turn and publishes only acknowledged user additions.
-    #[cfg(test)]
-    pub async fn steer(&self, input: SteeringInput) -> Result<()> {
-        let sender = self
-            .state
-            .lock()
-            .expect("steering lane lock poisoned")
-            .sender
-            .clone();
-        let Some(sender) = sender else {
-            return Err(not_admitted().into());
-        };
-        Self::submit_to(sender, input).await
-    }
-
-    /// Admit a control to one captured receiver without consulting the lane's later generation.
-    async fn submit_to(sender: SteeringSender, input: SteeringInput) -> Result<()> {
-        let admission = sender
-            .ordinary
-            .acquire_owned()
-            .await
-            .context("active turn control admission is closed")?;
-        let (reply, response) = oneshot::channel();
-        let submission = input.submission();
-        let slot = sender.sender.try_reserve().map_err(|_| not_admitted())?;
-        if let Some(submission) = &submission {
-            submission.mark_steering_queued();
-        }
-        slot.send(SteerCommand {
-            _admission: admission,
-            input,
-            reply: Some(reply),
-            event_sink: None,
-        });
-        response
-            .await
-            .context("active turn completed before steering input was acknowledged")?
-            .map_err(crate::error::HarnessError::from)
     }
 }
 
@@ -229,12 +141,13 @@ impl ActiveSteering {
         self.receiver.close();
         let mut state = self.lane.state.lock().expect("steering lane lock poisoned");
         if state.generation == self.generation
-            && let Some(sender) = state.sender.take()
+            && let Some(target) = state.target.take()
         {
-            sender.ordinary.close();
+            target.capacity.close();
         }
     }
-    /// Drains input already admitted before a provider-turn boundary.
+
+    /// Drain steering already queued before the turn ended.
     pub(crate) fn try_receive(&mut self) -> Option<SteerCommand> {
         let mut command = self.receiver.try_recv().ok()?;
         command.event_sink.clone_from(&self.event_sink);
@@ -256,22 +169,14 @@ impl ActiveSteering {
 
 impl Drop for ActiveSteering {
     fn drop(&mut self) {
-        let mut state = self.lane.state.lock().expect("steering lane lock poisoned");
-        if state.generation == self.generation
-            && let Some(sender) = state.sender.take()
-        {
-            sender.ordinary.close();
-        }
+        self.retire();
     }
 }
 
 impl SteerCommand {
-    /// Return follow-ups for new admission. A check result continues its owning exchange.
+    /// Requeue user input after this turn. A check result stays with its exchange.
     pub(crate) fn release_as_follow_up(mut self) -> Result<Option<Self>> {
-        let Some(submission) = self.input.submission() else {
-            return Ok(Some(self));
-        };
-        let record = submission.record()?;
+        let record = self.submission.record()?;
         use forge_provider_api::forge::TurnKind;
         if record.transient() {
             if let Some(reply) = self.reply.take() {
@@ -290,7 +195,7 @@ impl SteerCommand {
         crate::error::ensure!(
             matches!(
                 record.send_state,
-                super::submission::SubmissionStatus::Prepared
+                SubmissionStatus::Prepared
             ),
             "deferred user steer crossed native dispatch"
         );
@@ -300,22 +205,15 @@ impl SteerCommand {
         Ok(None)
     }
 
-    /// Release a terminal owner's unsent input without authorizing automatic replay.
-    pub(crate) async fn cancel_before_send(self) -> Result<()> {
-        if let Some(submission) = self.input.submission() {
-            submission.cancel()?;
-        }
-        self.complete(Err(ProviderError::Cancelled.into())).await;
+    /// Cancel an unsent input without retrying it on the next turn.
+    pub(crate) fn cancel_before_send(self) -> Result<()> {
+        self.submission.cancel()?;
+        self.complete(Err(ProviderError::Cancelled.into()));
         Ok(())
     }
 
-    /// Attribute this input's acceptance to the invocation it is dispatched to.
-    ///
-    /// The parent's input receiver binds its sink to the exchange's first invocation for the
-    /// exchange's whole life, while a retry or a check result continues the
-    /// exchange under a successor invocation. The execution owner admits a steer only into the
-    /// invocation that is active, and both it and the foreground refuse an acceptance published
-    /// under any other invocation, so a steer into a successor must publish under that successor.
+    /// Route acceptance to the invocation that actually received the steer.
+    /// A retry or check response can start a new invocation on the same exchange.
     pub(crate) fn bind_invocation(&mut self, scope: &super::InvocationScope) -> Result<()> {
         let Some(sink) = &self.event_sink else {
             return Ok(());
@@ -326,7 +224,7 @@ impl SteerCommand {
         Ok(())
     }
 
-    /// Retain continuation ownership until provider acceptance or a terminal failure.
+    /// Keep the pending send until provider acceptance or a terminal failure.
     pub(crate) async fn complete_with(
         mut self,
         operation: impl std::future::Future<Output = Result<super::retry::ProviderAttempt>>,
@@ -334,35 +232,21 @@ impl SteerCommand {
     ) -> Result<super::retry::ProviderAttempt> {
         self.event_sink = Some(event_sink);
         let mut operation = Box::pin(operation);
-        let mut result = if let Some(submission) = self.input.submission() {
-            let mut acceptance = submission.acceptance();
-            tokio::select! {
-                biased;
-                accepted = async { acceptance.wait_for(|accepted| *accepted).await.map(drop) } => {
-                    accepted.context("continuation acceptance channel closed")?;
-                    self.complete(Ok(())).await;
-                    return operation.await;
-                }
-                result = &mut operation => result,
+        let mut acceptance = self.submission.acceptance();
+        let mut result = tokio::select! {
+            biased;
+            accepted = async { acceptance.wait_for(|accepted| *accepted).await.map(drop) } => {
+                accepted.context("steering acceptance channel closed")?;
+                self.complete(Ok(()));
+                return operation.await;
             }
-        } else {
-            operation.await
+            result = &mut operation => result,
         };
-        if let Ok(super::retry::ProviderAttempt::Stale(pending)) = &mut result {
-            pending.command = Some(self);
+        if let Ok(super::retry::ProviderAttempt::Stale { command, .. }) = &mut result {
+            *command = Some(self);
             return result;
         }
-        let accepted = self
-            .input
-            .submission()
-            .map(|submission| submission.record())
-            .transpose()?
-            .is_some_and(|record| {
-                matches!(
-                    record.send_state,
-                    super::submission::SubmissionStatus::Accepted { .. }
-                )
-            });
+        let accepted = matches!(self.submission.record()?.send_state, SubmissionStatus::Accepted { .. });
         self.complete(if accepted {
             Ok(())
         } else {
@@ -373,82 +257,47 @@ impl SteerCommand {
                 )
                 .into()
             })
-        })
-        .await;
+        });
         result
     }
 
-    /// Defers only an input that never crossed native dispatch, and settles all other outcomes.
-    pub(crate) async fn settle_send(self, result: Result<()>) -> Result<Option<Self>> {
-        match result {
-            Ok(()) => {
-                self.complete(Ok(())).await;
-                Ok(None)
+    /// Defer only input that the provider never consumed.
+    pub(crate) fn settle_send(self, result: Result<()>) -> Result<Option<Self>> {
+        let Err(error) = result else {
+            self.complete(Ok(()));
+            return Ok(None);
+        };
+        let record = self.submission.record()?;
+        if let crate::error::HarnessError::ProviderError(provider) = error.kind() {
+            let not_consumed = matches!(provider.outcome(), ProviderError::InputNotConsumed(_));
+            let rejected = matches!(provider.as_ref(), ProviderError::Failure { failure, .. }
+                if failure.kind() == forge_provider_api::ProviderErrorKind::Rejected);
+            // Refusing the wrap-up request leaves the new goal queued for its own turn.
+            if record.transient() && (not_consumed || rejected) {
+                self.complete(Err(error));
+                return Ok(None);
             }
-            Err(error) => {
-                let not_consumed =
-                    if let crate::error::HarnessError::ProviderError(error) = error.kind() {
-                        matches!(error.outcome(), ProviderError::InputNotConsumed(_))
-                    } else {
-                        false
-                    };
-                // A refusal ends only the notice. Observation and persistence failures
-                // still reach foreground recovery, even for an optional notification.
-                if matches!(self.input, SteeringInput::TaskNotice { .. })
-                    && (not_consumed
-                        || matches!(
-                            error.kind(),
-                            crate::error::HarnessError::ProviderError(error)
-                                if matches!(error.as_ref(), ProviderError::Failure { failure, .. }
-                                if failure.kind() == forge_provider_api::ProviderErrorKind::Rejected
-                                )
-                        ))
-                {
-                    self.complete(Err(error)).await;
-                    return Ok(None);
-                }
-                let prepared = self
-                    .input
-                    .submission()
-                    .map(|submission| submission.record())
-                    .transpose()?
-                    .is_some_and(|record| {
-                        matches!(
-                            record.send_state,
-                            super::submission::SubmissionStatus::Prepared
-                        )
-                    });
-                if not_consumed && prepared {
-                    return Ok(Some(self));
-                }
-                self.complete(Err(super::lifecycle_error::classify_source(
-                    forge_provider_api::ProviderOperation::TurnSteer,
-                    &error,
-                )
-                .into()))
-                    .await;
-                Err(error)
+            if not_consumed && matches!(record.send_state, SubmissionStatus::Prepared) {
+                return Ok(Some(self));
             }
         }
+        self.complete(Err(super::lifecycle_error::classify_source(
+            forge_provider_api::ProviderOperation::TurnSteer,
+            &error,
+        ).into()));
+        Err(error)
     }
 
-    /// Resolve the originating Harness request with the provider result.
-    pub async fn complete(mut self, mut result: Result<()>) {
-        if let Err(error) = &result
-            && let Some(submission) = self.input.submission()
-        {
-            let failure = format!("{error:#}");
-            if let Err(persist) = submission.failed(failure) {
+    /// Record a failure or show accepted input before replying to the caller.
+    pub(crate) fn complete(mut self, mut result: Result<()>) {
+        if let Err(error) = &result {
+            if let Err(persist) = self.submission.failed(format!("{error:#}")) {
                 result = result.map_err(|original| {
                     original.with_secondary(persist.context("record failed steering"))
                 });
             }
-        }
-        if result.is_ok()
-            && !matches!(self.input, SteeringInput::TaskNotice { .. })
-            && let Some(event_sink) = self.event_sink.take()
-        {
-            result = self.publish_acceptance(event_sink);
+        } else if let Some(sink) = self.event_sink.take() {
+            result = self.show_accepted_input(sink);
         }
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(result.map_err(|error| {
@@ -459,14 +308,14 @@ impl SteerCommand {
             }));
         }
     }
-    /// Show accepted input in the turn that used it, including a continuation after deferral.
-    fn publish_acceptance(&self, event_sink: super::HarnessEventSink) -> Result<()> {
+
+    /// Show accepted input in the turn that used it, including a follow-up after deferral.
+    fn show_accepted_input(&mut self, event_sink: super::HarnessEventSink) -> Result<()> {
         use super::events::AcceptedInput;
-        let receipt = self
-            .input
-            .submission()
-            .context("successful steering requires a submission")?;
-        let record = receipt.record()?;
+        let record = self.submission.record()?;
+        if record.transient() {
+            return Ok(());
+        }
         let (scope, route) = record
             .current_steering_attempt()
             .context("accepted steering has no recorded turn")?;
@@ -477,8 +326,8 @@ impl SteerCommand {
         };
         event_sink.send_acceptance(AcceptedInput {
             scope: scope.clone(),
-            receipt,
-            text: self.input.text().to_owned(),
+            receipt: self.submission.clone(),
+            text: std::mem::take(&mut self.text),
             route,
         })?;
         Ok(())
@@ -489,10 +338,8 @@ impl Drop for SteerCommand {
     /// Report only what the submission proves when a queued steer is dropped.
     /// After sending begins, a missing reply leaves the result unknown.
     fn drop(&mut self) {
-        use super::submission::SubmissionStatus;
-
         if let Some(reply) = self.reply.take() {
-            let record = self.input.submission().and_then(|submission| submission.record().ok());
+            let record = self.submission.record().ok();
             let error = match record.as_ref().map(|record| &record.send_state) {
                 Some(SubmissionStatus::Prepared) => not_admitted(),
                 Some(SubmissionStatus::Cancelled) => ProviderError::Cancelled,
@@ -508,7 +355,7 @@ impl Drop for SteerCommand {
     }
 }
 
-/// Prove local rejection without fabricating a provider continuation capability.
+/// Prove local rejection without fabricating a provider acceptance.
 fn not_admitted() -> ProviderError {
     ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from(
         forge_provider_api::ProviderOperationError::new(

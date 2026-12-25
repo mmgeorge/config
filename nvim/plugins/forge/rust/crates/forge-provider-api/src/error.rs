@@ -192,11 +192,12 @@ pub enum ProviderPhase {
     TransportSetup,
     /// Hand work to the native transport.
     Dispatch,
-    /// Observe native acknowledgement and lifecycle evidence.
-    Observation,
+    /// Read native replies and lifecycle events.
+    #[serde(rename = "observation")]
+    ReadingResult,
     /// Request native interruption.
     Interruption,
-    /// Join foreground workers and callbacks.
+    /// Join turn workers and callbacks.
     Collection,
     /// Persist required delivery evidence.
     Persistence,
@@ -387,26 +388,26 @@ impl std::error::Error for ProviderCleanupError {
     }
 }
 
-/// Record observation loss together with the result of each required cleanup phase.
+/// Preserve the execution error and any failures during cleanup.
 #[derive(Clone, Debug)]
-pub struct ObservationCleanupError {
-    observation: crate::lifecycle::ExecutionError,
+pub struct ExecutionCleanupError {
+    execution_error: crate::lifecycle::ExecutionError,
     origin: Option<Box<ProviderError>>,
     fencing: Vec<ProviderCleanupError>,
     cancellation: Vec<ProviderCleanupError>,
     collection: Vec<ProviderCleanupError>,
 }
 
-impl ObservationCleanupError {
+impl ExecutionCleanupError {
     /// Create a report after fencing, cancellation, and collection complete.
     pub fn new(
-        observation: crate::lifecycle::ExecutionError,
+        execution_error: crate::lifecycle::ExecutionError,
         fencing: Option<ProviderCleanupError>,
         cancellation: Option<ProviderCleanupError>,
         collection: Option<ProviderCleanupError>,
     ) -> Self {
         Self {
-            observation,
+            execution_error,
             origin: None,
             fencing: fencing.into_iter().collect(),
             cancellation: cancellation.into_iter().collect(),
@@ -424,9 +425,9 @@ impl ObservationCleanupError {
     pub fn origin(&self) -> Option<&ProviderError> {
         self.origin.as_deref()
     }
-    /// Get the normalized observation failure.
-    pub fn observation(&self) -> &crate::lifecycle::ExecutionError {
-        &self.observation
+    /// Get the execution error that required cleanup.
+    pub fn execution_error(&self) -> &crate::lifecycle::ExecutionError {
+        &self.execution_error
     }
     /// Get every callback-fencing failure in observation order.
     pub fn fencing(&self) -> &[ProviderCleanupError] {
@@ -450,12 +451,12 @@ impl ObservationCleanupError {
     }
 }
 
-impl std::fmt::Display for ObservationCleanupError {
+impl std::fmt::Display for ExecutionCleanupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "provider observation failed: {}",
-            self.observation
+            "provider execution failed: {}",
+            self.execution_error
         )?;
         if let Some(origin) = &self.origin {
             write!(formatter, "; origin: {origin}")?;
@@ -473,12 +474,12 @@ impl std::fmt::Display for ObservationCleanupError {
     }
 }
 
-impl std::error::Error for ObservationCleanupError {
+impl std::error::Error for ExecutionCleanupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.origin
             .as_deref()
             .map(|error| error as &(dyn std::error::Error + 'static))
-            .or(Some(&self.observation))
+            .or(Some(&self.execution_error))
     }
 }
 
@@ -506,8 +507,8 @@ pub enum ProviderError {
         /// Independent additional causes in observation order; operation tags remain unchanged.
         secondary: Vec<ProviderError>,
     },
-    /// Observation failed and each attempted cleanup phase has a retained typed report.
-    Cleanup(std::sync::Arc<ObservationCleanupError>),
+    /// Reading the provider result failed. Retain typed errors from cleanup.
+    Cleanup(std::sync::Arc<ExecutionCleanupError>),
     /// An optional operation or mode was rejected before native mutation.
     Unsupported(crate::capability::UnsupportedCapabilityError),
     /// Reliable native observation ended without proving terminal completion.
@@ -794,7 +795,7 @@ impl std::fmt::Display for ProviderError {
             }
             Self::Cleanup(error) => std::fmt::Display::fmt(error, formatter),
             Self::Unsupported(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Execution(error) => write!(formatter, "provider observation failed: {error}"),
+            Self::Execution(error) => write!(formatter, "provider execution failed: {error}"),
             Self::RuntimeVersion(error) => std::fmt::Display::fmt(error, formatter),
             Self::RuntimeLaunch {
                 provider,

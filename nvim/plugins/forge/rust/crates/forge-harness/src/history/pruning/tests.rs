@@ -93,7 +93,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
         ("source", "plan", 3, "Current submitted revision"),
         ("sibling", "sibling-plan", 1, "Independent revision"),
     ] {
-        let mut document = crate::session::planning::test_fixture(plan, overview);
+        let mut document = crate::plan::test_fixture(plan, overview);
         document.version = revision.into();
         if revision == 1 {
             files.create_working_document(session_id, plan, &document)?;

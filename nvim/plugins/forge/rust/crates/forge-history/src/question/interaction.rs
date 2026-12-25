@@ -114,26 +114,6 @@ pub fn save(
     )
 }
 
-/// Withdraw a required interaction gate while preserving already recorded decisions.
-pub fn retire(
-    connection: &Connection,
-    session: &str,
-    exchange_id: &str,
-    reason: &str,
-    _now: i64,
-) -> Result<()> {
-    require_transaction(connection)?;
-    let exchange = row_id(exchange_id)?;
-    if clear_gate(connection, session, exchange)? != 0 {
-        display::retire_interaction_for_exchange(
-            connection,
-            exchange,
-            &display::Resolution::Withdrawn(reason.to_owned()),
-        )?;
-    }
-    Ok(())
-}
-
 /// Release interaction gates owned by the retired task.
 pub fn retire_task(
     connection: &Connection,
@@ -159,13 +139,8 @@ pub fn retire_task(
     Ok(gates.into_iter().map(|id| id.to_string()).collect())
 }
 
-/// Consume the answered gate inside the continuation's admission transaction.
-pub fn consume(
-    connection: &Connection,
-    session: &str,
-    exchange_id: &str,
-    _now: i64,
-) -> Result<bool> {
+/// Clear the answered gate in the caller's transaction and report whether one existed.
+pub fn consume(connection: &Connection, session: &str, exchange_id: &str) -> Result<bool> {
     require_transaction(connection)?;
     let Some((_, elicitation)) = active(connection, session, exchange_id)? else {
         return Ok(false);
@@ -174,16 +149,12 @@ pub fn consume(
         !elicitation.has_pending_decisions(),
         "interaction still requires an answer"
     );
-    clear_gate(connection, session, row_id(exchange_id)?)?;
-    Ok(true)
-}
-
-fn clear_gate(connection: &Connection, session: &str, exchange: i64) -> Result<usize> {
-    Ok(connection.execute(
+    connection.execute(
         "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
          WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
-        params![session, exchange],
-    )?)
+        params![session, row_id(exchange_id)?],
+    )?;
+    Ok(true)
 }
 
 fn display_revision(

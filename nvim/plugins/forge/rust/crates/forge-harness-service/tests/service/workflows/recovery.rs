@@ -30,17 +30,17 @@ async fn fail_rewind(
     session: &str,
     request: impl forge_protocol::RpcRequest,
 ) -> Result<()> {
-    let mut observer = client.observer();
-    let hold = observer.provider(session).hold_rewind().await?;
+    let mut status_client = Client::new(&client.service);
+    let hold = status_client.provider(session).hold_rewind().await?;
     let id = hold.as_str();
     let (response, ()) = tokio::try_join!(client.rpc_response(Some(session), request), async {
-        observer.wait(session, id).await?;
-        let status = observer
+        status_client.wait(session, id).await?;
+        let status = status_client
             .rpc(Some(session), RecoveryStatus {})
             .await?
             .context("missing restore journal")?;
         assert!(!status.pending && status.applying, "{status:?}");
-        observer.provider(session).cancel_hold(id).await?;
+        status_client.provider(session).cancel_hold(id).await?;
         Ok::<_, forge_harness::HarnessError>(())
     })?;
     let message = &response
@@ -54,7 +54,7 @@ async fn fail_rewind(
     ] {
         assert!(message.contains(expected), "{response:?}");
     }
-    let status = observer
+    let status = status_client
         .rpc(Some(session), RecoveryStatus {})
         .await?
         .context("missing restore journal")?;
@@ -326,6 +326,69 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
     test.shutdown().await
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_an_acknowledged_stop_before_closing_the_thread() -> Result<()> {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, Semaphore, mpsc};
+
+    let (native, mut turns) = forge_test::provider::held_provider(crate::descriptor());
+    let interrupted = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    native.with_interrupt_settlement({
+        let interrupted = interrupted.clone();
+        let release = release.clone();
+        move |_| {
+            let release = release.clone();
+            interrupted.notify_one();
+            async move { forge_test::provider::wait_gate(&release).await }
+        }
+    });
+    let (closed, mut closes) = mpsc::unbounded_channel();
+    native.with_session_close(move |binding| {
+        let _ = closed.send(binding);
+        async { Ok(()) }
+    });
+    let providers = crate::MockProvider::default();
+    providers.session(crate::with_models(native));
+    let mut test = SessionFixture::builder().provider(providers).open().await?;
+    let prompt = "Sort the seed packets";
+    test.submit(prompt).await?;
+    let turn = turns.recv().await.context("missing seed packet turn")?;
+    let exchange_id = turn.request.scope.exchange_id.as_str();
+    let stopped = test.client.stop(&test.session, "stop-sorting").await?;
+    assert!(stopped.cancel_requested);
+    interrupted.notified().await;
+
+    {
+        let shutdown = test.client.service.sessions.shutdown(Duration::from_secs(5));
+        tokio::pin!(shutdown);
+        // The interrupt stays blocked until the test releases it. Let the paused clock
+        // reach this deadline only after shutdown has run all work it can.
+        let pending = tokio::time::timeout(Duration::from_millis(1), &mut shutdown).await;
+        assert!(pending.is_err(), "shutdown returned during Stop: {pending:?}");
+        assert!(closes.try_recv().is_err(), "shutdown closed the thread during Stop");
+
+        release.add_permits(1);
+        shutdown.await?;
+    }
+    closes.try_recv().context("shutdown did not close the stopped thread")?;
+    assert!(closes.try_recv().is_err(), "shutdown closed the thread twice");
+    let state = test.state.clone();
+    let session = test.session.clone();
+    drop(test);
+
+    let reopened = SessionFixture::builder().state(state).resume(session.clone()).open().await?;
+    let history = reopened.store.list_exchange(&session)?;
+    let [exchange] = history.as_slice() else {
+        forge_harness::bail!("expected one cancelled exchange, got {}", history.len())
+    };
+    assert_eq!(exchange.id, exchange_id);
+    assert_eq!(exchange.state(), ExchangeState::Cancelled);
+    assert_eq!(exchange.turn.len(), 1);
+    assert_eq!(exchange.prompt, prompt);
+    reopened.shutdown().await
+}
+
 #[tokio::test]
 async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
@@ -368,7 +431,7 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
     let state = test.client.state(&test.session).await?;
     assert_eq!(
         state.task_status(),
-        Some(forge_harness::session::tasks::TaskStatus::Paused),
+        Some(forge_harness::task::TaskStatus::Paused),
         "{state:?}"
     );
     crate::history::undo(&mut test.client, &test.session, &exchanges[1].id, current).await?;

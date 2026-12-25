@@ -19,11 +19,12 @@ use forge_transcript::agent::SelectedChild;
 use forge_transcript::heading::HeadingDisplay;
 use forge_transcript::history::entry::DocumentPage;
 use forge_transcript::status::StatusChange;
-use forge_transcript::update::refresh_reported_edits;
+use forge_transcript::update::refresh_edits;
 use forge_transcript::{PendingInputRows, Transcript};
-use serde::{Deserialize, Serialize};
+use crate::protocol::thread::{InlineResponse, InlineThreadStatus};
 
 mod change;
+pub(super) mod exchange_status;
 pub mod diff_view;
 mod document;
 pub(crate) mod events;
@@ -33,6 +34,7 @@ mod pending_inputs;
 pub(super) mod planning;
 mod records;
 pub(crate) mod saved_diff;
+pub(super) mod snapshot;
 mod source_excerpt;
 mod status;
 mod status_agent;
@@ -77,22 +79,6 @@ pub struct SessionTimeline {
 struct SteeringAvailability {
     exchange: forge_provider_api::ExchangeId,
     candidates: Vec<crate::session::command::InputId>,
-}
-
-/// Rendered status rows tagged with their exchange.
-#[derive(Serialize, serde::Deserialize)]
-pub struct InlineThreadStatus {
-    pub exchange_id: String,
-    pub block: forge_buffer::block::BufferBlock,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response: Option<InlineResponse>,
-}
-
-/// Current answer from the same exchange as the progress row.
-#[derive(Serialize, serde::Deserialize)]
-pub struct InlineResponse {
-    pub stream_id: String,
-    pub text: String,
 }
 
 /// Live session status owned separately from ordered transcript entries.
@@ -203,7 +189,7 @@ impl SessionTimeline {
         self.records.revision()
     }
 
-    /// Defer rendering loaded sections to the session's visual publication boundary.
+    /// Defer rendering loaded sections until the next transcript flush.
     pub(crate) fn enable_document_batching(&mut self) {
         self.batch_section_refresh = true;
         if let Some(open) = &mut self.open {
@@ -211,7 +197,7 @@ impl SessionTimeline {
         }
     }
 
-    /// Render pending section changes before publication or explicit document demand.
+    /// Render pending sections before sending a revision or serving a document request.
     pub(crate) fn flush_document(&mut self) -> Result<()> {
         let Some(open) = self.open.as_mut() else {
             return Ok(());
@@ -330,7 +316,7 @@ impl SessionTimeline {
 
     /// Get whether checks can update their owning live exchange directly.
     pub(crate) fn owns_live_exchange(&self, exchange_id: &str) -> bool {
-        self.records.live_exchange(exchange_id).is_some()
+        self.live_exchange(exchange_id).is_some()
     }
 
     /// Borrow the canonical native children for routing and settlement.
@@ -347,19 +333,19 @@ impl SessionTimeline {
         &mut self.records.live_children
     }
 
-    /// Publish the new revision only if the child changed the active view or parent status.
-    pub(super) fn publish_child(
+    /// Report a revision only if the child changed the visible transcript or parent status.
+    pub(super) fn update_child(
         &mut self,
         history_key: &ChildHistoryKey,
         change: Option<&crate::session::ExchangeChange>,
     ) -> Result<Option<TimelineChange>> {
-        let update = self.update_child(history_key, change)?.change;
+        let update = self.child_edits(history_key, change)?.change;
         Ok((!update.is_empty()).then_some(update))
     }
 
     /// Update just the selected child for text or tool appends. Other changes can affect
     /// both the parent's child list and its live status.
-    fn update_child(
+    fn child_edits(
         &mut self,
         history_key: &ChildHistoryKey,
         change: Option<&crate::session::ExchangeChange>,
@@ -383,7 +369,7 @@ impl SessionTimeline {
             return Ok(edits);
         }
         let redraw = viewing_child && !matches!(change, Some(crate::session::ExchangeChange::Unchanged));
-        let edits = self.records.publish_child(history_key, redraw)?;
+        let edits = self.records.update_child_summary(history_key, redraw)?;
         if edits.change.is_empty() {
             return Ok(edits);
         }
@@ -410,7 +396,12 @@ impl SessionTimeline {
 
     /// Borrow an unfinished exchange by ID.
     pub(crate) fn live_exchange(&self, exchange_id: &str) -> Option<&Arc<Exchange>> {
-        self.records.live_exchange(exchange_id)
+        self.records.shared_exchange(exchange_id).filter(|exchange| !exchange.is_finished())
+    }
+
+    /// Share the record while an earlier exchange finishes its checkpoints.
+    pub(in crate::session) fn shared_exchange(&self, id: &str) -> Option<Arc<Exchange>> {
+        self.records.shared_exchange(id).cloned()
     }
 
     /// Borrow a live or recently completed exchange by ID.
@@ -434,7 +425,7 @@ impl SessionTimeline {
     ) -> Result<bool> {
         let Some(exchange) = placement
             .exchange_id()
-            .and_then(|id| self.records.live_exchange(id))
+            .and_then(|id| self.live_exchange(id))
         else {
             return Ok(false);
         };
@@ -519,7 +510,7 @@ impl SessionTimeline {
     }
 
     /// Refresh the current task notices and status in the transcript.
-    pub(crate) fn publish_task_notices(
+    pub(crate) fn refresh_task_notices(
         &mut self,
         session_cache: &crate::history::session_cache::SessionCache,
         status: SessionPhase,
@@ -597,7 +588,7 @@ impl SessionTimeline {
     }
 
     /// Apply a committed standalone compaction and update live status.
-    pub(crate) fn publish_compaction(
+    pub(crate) fn update_compaction(
         &mut self,
         row_id: i64,
         display_at_ms: i64,
@@ -607,7 +598,7 @@ impl SessionTimeline {
     ) -> Result<TimelineChange> {
         self.history_revision += 1;
         let changed = match self.open.as_mut() {
-            Some(open) => open.publish_compaction(row_id, display_at_ms, compaction)?,
+            Some(open) => open.update_compaction(row_id, display_at_ms, compaction)?,
             None => false,
         };
         let mut edits =
@@ -698,14 +689,14 @@ impl SessionTimeline {
     }
 
     /// A new or removed heading needs a splice. A further edit can refresh just that heading.
-    pub(crate) fn update_reported_edits(
+    pub(crate) fn refresh_edits(
         &mut self,
         exchange_id: &str,
         revision: usize,
-        reported: &Arc<forge_exchange::change::replay::ReportedEdits>,
+        edits: &Arc<forge_exchange::change::replay::Edits>,
     ) -> Result<Option<TimelineChange>> {
-        let Some((edits, plan_changed)) =
-            self.records.reported_edits_patch(exchange_id, revision, reported)?
+        let Some((patch, plan_changed)) =
+            self.records.edit_patch(exchange_id, revision, edits)?
         else {
             return Ok(None);
         };
@@ -713,17 +704,17 @@ impl SessionTimeline {
             && let Some(open) = self.open.as_mut()
             && open.selected_child.is_none()
             && open.failure().is_none()
-            && refresh_reported_edits(
+            && refresh_edits(
                 open,
                 &self.records.view(self.heading_display, self.clock.now_ms()),
-                edits.base_revision,
+                patch.base_revision,
                 exchange_id,
-                reported,
+                edits,
             )?
         {
-            return Ok(Some(edits.change));
+            return Ok(Some(patch.change));
         }
-        Ok(Some(self.render(edits)))
+        Ok(Some(self.render(patch)))
     }
 
     pub fn update_live(

@@ -20,7 +20,7 @@ use std::{
 
 #[test]
 fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
-    use forge_harness::session::tasks::Task;
+    use forge_harness::task::Task;
 
     let root = tempfile::tempdir()?;
     let mut store = HistoryStore::open(root.path())?;
@@ -59,7 +59,7 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
         ..baseline
     })?;
     let mut snapshot = (*Task::goal("Finish".into(), Default::default(), 1)).clone();
-    let forge_harness::session::tasks::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow
+    let forge_harness::task::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow
     else {
         unreachable!()
     };
@@ -285,7 +285,7 @@ fn pruning_keeps_shared_bytes_until_the_last_artifact_reference_is_removed() -> 
     transaction.commit()?;
     let path = path(
         root.path(),
-        &forge_harness::session::planning::digest(bytes),
+        &forge_harness::plan::digest(bytes),
     )?;
     drop(database);
     store.delete_session("first")?;
@@ -445,7 +445,6 @@ fn check_run(id: &str, scope: TimelinePlacement, checkpoint: &str) -> CheckRun {
         cancelled_run_id: None,
         state: CheckState::Pending,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands: Vec::new(),

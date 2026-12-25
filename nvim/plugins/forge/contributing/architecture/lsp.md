@@ -6,6 +6,8 @@ Forge can answer questions about a source file directly or ask a language server
 
 Harness ties each request to the calling turn and its permissions. It authorizes source paths before the editor reads them and checks paths returned by the server before exposing results. Cancelling a request prevents a late reply from reaching a later turn.
 
+Pending editor requests share the calling scope's access policy and cancellation state. The calling scope holds the service connection, and releasing its lease revokes access for both the caller and the pending request. [LSP service](../../rust/crates/forge-harness/src/session/tools/lsp/service.rs)
+
 Source queries use the current editor text when available and otherwise read the file. The shared syntax service extracts declarations, signatures and nesting without requiring a language server. This supports local navigation even when project analysis is unavailable.
 
 ## Editor adapter

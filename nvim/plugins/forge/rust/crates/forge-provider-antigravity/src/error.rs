@@ -65,7 +65,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         }
         return ProviderError::from_failure(
             ProviderOperationError::new(operation, ProviderErrorKind::Unknown).at_phase(
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
             None,
@@ -77,7 +77,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
     let (kind, phase, disposition) = match &error {
         AcpConnectionError::Protocol { .. } => (
             ProviderErrorKind::Protocol,
-            forge_provider_api::ProviderPhase::Observation,
+            forge_provider_api::ProviderPhase::ReadingResult,
             forge_provider_api::FailureDisposition::Uncertain,
         ),
         AcpConnectionError::Remote {
@@ -111,7 +111,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
             };
             (
                 kind,
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             )
         }
@@ -307,7 +307,7 @@ mod startup_diagnostic_tests {
                 error.primary_failure(),
                 Some(
                     &ProviderOperationError::new(ProviderOperation::TurnStart, kind).at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::ProviderPhase::ReadingResult,
                         forge_provider_api::FailureDisposition::Uncertain,
                     )
                 )

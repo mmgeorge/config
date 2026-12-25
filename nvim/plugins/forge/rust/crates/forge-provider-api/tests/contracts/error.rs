@@ -34,7 +34,7 @@ fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
             forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
         ),
     ] {
-        let failure = failure.at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        let failure = failure.at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
         let original = ProviderError::from_failure(failure, Some(text.into()));
         let error = original.clone().for_operation(ProviderOperation::TurnStart);
         let expected = failure.for_operation(ProviderOperation::TurnStart);
@@ -78,7 +78,7 @@ fn provider_failure_source_is_typed_and_redacted_from_debug_and_display() {
 
 /// Preserve protocol classification and typed causes without changing its serialized wire tag.
 #[test]
-fn observation_failure_retains_typed_cause_outside_its_wire_shape() {
+fn invalid_provider_event_retains_typed_cause_outside_its_wire_shape() {
     use std::error::Error;
 
     let failure = forge_provider_api::ExecutionError::InvalidRequiredEvent.with_cause(
@@ -161,7 +161,7 @@ fn provider_error_message_follows_only_the_primary_cause() {
             )
         );
 
-        let report = ObservationCleanupError::new(
+        let report = ExecutionCleanupError::new(
             forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
             None,
             None,
@@ -204,7 +204,7 @@ fn unresumable_history_names_the_remedy() {
 #[test]
 fn cleanup_display_preserves_origin_and_inventory_failure() {
     let origin = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let collection = ProviderOperationError::terminal_inventory(
         ProviderOperation::ThreadClose,
         forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
@@ -212,7 +212,7 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
     .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
     let retained: ProviderOperationError =
         serde_json::from_slice(&serde_json::to_vec(&collection).unwrap()).unwrap();
-    let report = ObservationCleanupError::new(
+    let report = ExecutionCleanupError::new(
         forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
         None,
         None,
@@ -232,17 +232,21 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
     assert_eq!(report.origin().unwrap().to_string(), origin.to_string());
 }
 
-/// Observation notices carry normalized evidence while native sources stay private.
+/// Result-reading notices carry normalized evidence while native sources stay private.
 #[test]
-fn observation_notice_preserves_operation_and_safe_reason() {
+fn result_reading_error_preserves_operation_and_safe_reason() {
+    assert_eq!(
+        serde_json::to_value(ProviderPhase::ReadingResult).unwrap(),
+        serde_json::json!("observation"),
+    );
     let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-        .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain);
+        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let error = ProviderError::from_failure(failure, Some("missing result owner".into()))
         .with_source(std::io::Error::other("private transport bytes"));
     let observation = forge_provider_api::ExecutionError::InvalidRequiredEvent
         .with_cause("result decoding", error);
     let message = observation.to_string();
-    assert!(message.contains("result decoding [TurnStart, Protocol, Observation, Uncertain]"));
+    assert!(message.contains("result decoding [TurnStart, Protocol, ReadingResult, Uncertain]"));
     assert!(message.ends_with("missing result owner"));
     assert!(!message.contains("private transport bytes"));
     assert_eq!(

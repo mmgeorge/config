@@ -113,7 +113,6 @@ fn failed_run(commands: Vec<CommandCheck>) -> CheckRun {
         cancelled_run_id: None,
         state: CheckState::Failed,
         progress: Default::default(),
-        planned_tests: None,
         workspace_identity: None,
         workspace_digest: Default::default(),
         commands,

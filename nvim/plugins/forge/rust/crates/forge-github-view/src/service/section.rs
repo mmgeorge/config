@@ -241,14 +241,14 @@ impl ReviewService {
             }
             .await;
             let analysis_us = analysis_started.elapsed().as_micros() as u64;
-            let publication_started = std::time::Instant::now();
+            let render_lock_started = std::time::Instant::now();
             let _section_render = owner.section_render.lock().await;
             let timing = ReviewSectionTiming {
                 measured: Some(SectionMeasurement {
                     admission_us: remote_started.duration_since(started).as_micros() as u64,
                     remote_us,
                     analysis_us,
-                    publication_wait_us: publication_started.elapsed().as_micros() as u64,
+                    section_render_lock_wait_us: render_lock_started.elapsed().as_micros() as u64,
                     total_us: started.elapsed().as_micros() as u64,
                 }),
             };
@@ -316,7 +316,7 @@ impl ReviewService {
                             if !candidate.complete || candidate.diagnostic.is_some() {
                                 document.invalidate_metadata();
                             }
-                            document.observe_fresh_head();
+                            document.head_refresh_required = false;
                             let comparison = candidate
                                 .item
                                 .first()

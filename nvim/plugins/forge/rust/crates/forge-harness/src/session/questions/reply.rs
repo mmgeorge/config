@@ -1,7 +1,7 @@
 //! Decide where a committed answer may travel without starting work after Stop.
 
 use super::{SessionQuestions, QuestionId, QuestionResolution};
-use crate::session::tasks::{Task, TaskStatus};
+use crate::task::{Task, TaskStatus};
 
 /// Describe the destination whose eligibility the caller is checking.
 #[derive(Clone, Copy)]
@@ -18,13 +18,13 @@ pub(crate) enum ReplyContext<'a> {
     /// Include an answer in the selected task's opening turn.
     Opening {
         task: Option<&'a Task>,
-        permit: Option<&'a crate::session::tasks::TaskPermit>,
+        permit: Option<&'a crate::task::TaskPermit>,
     },
 }
 
 /// Route the entire batch together under its original task identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReplyDisposition {
+pub(crate) enum ReplyAction {
     ReturnToWaitingTool,
     Steer,
     StartTurn,
@@ -39,8 +39,8 @@ pub(super) fn disposition<'a>(
     task_id: Option<&str>,
     replies: impl Iterator<Item = &'a forge_provider_api::QuestionReply>,
     context: ReplyContext<'_>,
-) -> crate::error::Result<ReplyDisposition> {
-    use ReplyDisposition::*;
+) -> crate::error::Result<ReplyAction> {
+    use ReplyAction::*;
 
     if let Some(task_id) = task_id {
         let task = match context {

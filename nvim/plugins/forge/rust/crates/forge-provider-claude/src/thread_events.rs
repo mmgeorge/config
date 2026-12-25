@@ -45,14 +45,14 @@ pub(crate) struct TurnEnd {
     pub unanswered: bool,
 }
 
-/// Capture immutable callback routing for the admitted provider turn.
-struct ActiveTurn {
+/// Track submitted inputs, native replies and callback routing for the prompt.
+struct PromptState {
     generation: Arc<()>,
     revocation: CancellationToken,
     sink: ProviderEventSink,
     address: TurnAddress,
     permissions: Option<Arc<dyn permissions::ProviderPermissions>>,
-    provider_tools: Option<Arc<dyn control::ProviderTools>>,
+    provider_tools: Option<Arc<dyn host_tools::ProviderTools>>,
     execution_started: bool,
     native_start: NativeTurnStart,
     /// Inputs written for this turn: the prompt first, then steering in write order.
@@ -62,7 +62,7 @@ struct ActiveTurn {
     interrupting: bool,
 }
 
-impl ActiveTurn {
+impl PromptState {
     fn revoke_callbacks(&mut self) {
         self.revocation.cancel();
         self.permissions = None;
@@ -221,19 +221,19 @@ struct RecordedSteering {
     text: String,
 }
 
-/// Own native observations and callback authority for one binding.
+/// Own native event intake and callback routing for one binding.
 pub(crate) struct ThreadEvents {
     admission: AtomicBool,
     admission_revocation: CancellationToken,
     collected: AtomicBool,
     provider_admission: Arc<AtomicBool>,
     first_failure: Mutex<Option<ProviderError>>,
-    active: RwLock<Option<ActiveTurn>>,
-    retained: RwLock<Option<ActiveTurn>>,
+    active: RwLock<Option<PromptState>>,
+    retained: RwLock<Option<PromptState>>,
     callback_work: Arc<RwLock<()>>,
     compactions: Compactions,
     capabilities: RwLock<Option<(ProviderEventSink, capability::CapabilityManifest)>>,
-    host_tools: std::sync::Mutex<Vec<control::ControlToolDefinition>>,
+    host_tools: std::sync::Mutex<Vec<host_tools::ToolDefinition>>,
     decoder: Mutex<TurnDecoder>,
     commands: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<CommandState>>>,
     /// Tracked steering by frame `uuid`, held until the CLI starts, cancels, or loses it.
@@ -303,7 +303,7 @@ impl ThreadEvents {
         self.admission_revocation.cancel();
     }
 
-    /// Get the original failure after admission was revoked by native observation.
+    /// Get the original failure after a native event failure closed the binding.
     pub(crate) async fn binding_failure(&self) -> Option<ProviderError> {
         self.first_failure.lock().await.clone()
     }
@@ -400,7 +400,7 @@ impl ThreadEvents {
         }
     }
 
-    /// Report whether a foreground turn or compaction is active.
+    /// Report whether a turn or compaction is active.
     pub(crate) async fn has_active_work(&self) -> bool {
         self.active.read().await.is_some() || self.compactions.is_active().await
     }
@@ -418,7 +418,7 @@ impl ThreadEvents {
         sink: ProviderEventSink,
         address: TurnAddress,
         permissions: Arc<dyn permissions::ProviderPermissions>,
-        provider_tools: Arc<dyn control::ProviderTools>,
+        provider_tools: Arc<dyn host_tools::ProviderTools>,
         start: NativeTurnStart,
         native_agents: bool,
         agent_overrides: std::collections::BTreeMap<String, AgentOverride>,
@@ -439,7 +439,7 @@ impl ThreadEvents {
         };
         let (ended, receiver) = oneshot::channel();
         *self.turn_end.lock_unpoisoned() = Some(ended);
-        *active = Some(ActiveTurn {
+        *active = Some(PromptState {
             generation: Arc::new(()),
             revocation: CancellationToken::new(),
             sink,
@@ -590,7 +590,7 @@ impl ThreadEvents {
             .unwrap_or_default()
     }
 
-    /// Report whether native observations established the active turn.
+    /// Report whether the provider reported that the turn started.
     pub(crate) async fn execution_started(&self) -> bool {
         self.active
             .read()
@@ -839,7 +839,7 @@ impl ThreadEvents {
     }
 
     /// Report whether the CLI still holds an input of this turn that it has not started.
-    fn awaits_native_start(&self, active: &ActiveTurn) -> bool {
+    fn awaits_native_start(&self, active: &PromptState) -> bool {
         let commands = self.commands.lock_unpoisoned();
         active.commands.iter().any(|command| {
             commands.get(command).is_some_and(|record| {
@@ -915,7 +915,7 @@ impl ThreadEvents {
 
     // ----- Catalog and capabilities -------------------------------------------------------
 
-    /// Install the binding publisher independently of any foreground invocation.
+    /// Set the event sink and capabilities for the binding.
     pub(crate) async fn install_capabilities(
         &self,
         sink: ProviderEventSink,
@@ -953,7 +953,7 @@ impl ThreadEvents {
     }
 
     /// Replace the host tools served over the SDK MCP server and report whether they changed.
-    pub(crate) fn replace_host_tools(&self, tools: Vec<control::ControlToolDefinition>) -> bool {
+    pub(crate) fn replace_host_tools(&self, tools: Vec<host_tools::ToolDefinition>) -> bool {
         let mut current = self.host_tools.lock_unpoisoned();
         if *current == tools {
             return false;
@@ -965,7 +965,7 @@ impl ThreadEvents {
     // ----- Publication ---------------------------------------------------------------------
 
     /// Get the active operation's publisher before falling back to a settled invocation.
-    async fn publication_sink(&self) -> Option<ProviderEventSink> {
+    async fn event_sink(&self) -> Option<ProviderEventSink> {
         if let Some(active) = self.active.read().await.as_ref() {
             return Some(active.sink.clone());
         }
@@ -1000,7 +1000,7 @@ impl ThreadEvents {
     /// Publish activity through the current owner without recording start evidence.
     async fn publish(&self, event: AdapterActivity) -> Result<(), ProviderError> {
         let sink = self
-            .publication_sink()
+            .event_sink()
             .await
             .ok_or_else(|| provider_failure(ProviderErrorKind::Rejected))?;
         let workspace = self.instruction_workspace.read().await.clone();
@@ -1024,7 +1024,7 @@ impl ThreadEvents {
 
     /// Get the thread that owns binding-scoped warnings.
     async fn warning_thread(&self) -> Option<ThreadId> {
-        let sink = self.publication_sink().await?;
+        let sink = self.event_sink().await?;
         Some(sink.scope().thread_id().clone())
     }
 
@@ -1090,11 +1090,11 @@ impl ThreadEvents {
 
 /// Wait for a command acknowledgement that satisfies the caller.
 pub(crate) async fn wait_for_command(
-    observer: &mut tokio::sync::watch::Receiver<CommandState>,
+    state: &mut tokio::sync::watch::Receiver<CommandState>,
     reached: impl Fn(CommandState) -> bool,
     operation: ProviderOperation,
 ) -> Result<CommandState, ProviderError> {
-    observer
+    state
         .wait_for(|state| reached(*state))
         .await
         .map(|state| *state)

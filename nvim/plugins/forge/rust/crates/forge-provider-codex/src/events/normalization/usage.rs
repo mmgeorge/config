@@ -1,7 +1,7 @@
 //! Attribute native token accounting to the original turn.
 
-use super::observation_warning;
-use crate::events::decode::{NativeUsageObservation, NativeUsageReport, usage_update};
+use super::invalid_event_warning;
+use crate::events::decode::{NativeUsageReport, TokenExpenditure, token_expenditure};
 use forge_provider_api::{
     AdapterActivity, ThreadId, TurnAddress, TurnId, TurnMetadataEvent, TurnUsageReport,
     UsageReportId,
@@ -31,7 +31,7 @@ impl TurnUsage {
         events: &mut Vec<AdapterActivity>,
     ) {
         if invalid_usage {
-            events.push(observation_warning(
+            events.push(invalid_event_warning(
                 address,
                 "Codex token usage contains invalid counters. Skipped this report.",
             ));
@@ -44,7 +44,7 @@ impl TurnUsage {
                 event: TurnMetadataEvent::Usage(report),
             }),
             Ok(None) => {}
-            Err(warning) => events.push(observation_warning(address, warning)),
+            Err(warning) => events.push(invalid_event_warning(address, warning)),
         }
     }
 
@@ -54,12 +54,12 @@ impl TurnUsage {
         usage_report: &NativeUsageReport,
     ) -> Result<Option<TurnUsageReport>, &'static str> {
         // Context adjustments describe occupancy and do not certify token expenditure.
-        let Some(NativeUsageObservation::Expenditure {
+        let Some(TokenExpenditure {
             report_key,
             usage,
             cumulative,
             cumulative_total,
-        }) = usage_update(usage_report)
+        }) = token_expenditure(usage_report)
         else {
             return Ok(None);
         };

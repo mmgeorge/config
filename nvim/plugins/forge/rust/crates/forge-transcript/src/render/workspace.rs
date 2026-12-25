@@ -9,7 +9,7 @@ use forge_buffer::{
 };
 use forge_diff::patch::PatchStats;
 use forge_exchange::{Exchange, ExchangeChangeResult};
-use forge_exchange::change::replay::{EditComparison, ReportedEdits};
+use forge_exchange::change::replay::{EditComparison, Edits};
 
 use super::{RenderedEntry, EntryRenderer, TranscriptAction};
 use crate::rows::changes::{self, ChangeTree};
@@ -21,7 +21,7 @@ use crate::blocks;
 /// Identify the top-level fold for reported plan operations.
 pub const PLAN_EDITS_SUFFIX: &str = ":results:plan-edits";
 
-/// Full workspace facts are independent of the reported operations.
+/// Workspace changes from checkpoint capture.
 pub enum Checkpoint<'a> {
     Absent,
     Unavailable(&'a str),
@@ -34,15 +34,15 @@ pub enum Checkpoint<'a> {
 }
 
 /// A patch can be loaded from a saved object or supplied by the exchange.
-pub struct Edits {
+pub struct EditHeading {
     pub stats: PatchStats,
     pub comparison: EditComparison,
     pub action: Option<TranscriptAction>,
 }
 
-impl Edits {
-    /// Share the reported edit facts and retain their patch as an expandable result.
-    pub fn live(edits: &ReportedEdits) -> Self {
+impl EditHeading {
+    /// Build a heading that opens the exchange’s current edit patch.
+    pub fn live(edits: &Edits) -> Self {
         Self {
             stats: edits.stats,
             comparison: edits.comparison,
@@ -77,18 +77,18 @@ pub fn plan_edits(
 pub fn rows(
     row_width: forge_buffer::width::LayoutWidth<'_>,
     exchange: &str,
-    edits: Option<Edits>,
+    edits: Option<EditHeading>,
     checkpoint: Checkpoint<'_>,
 ) -> Result<Vec<ChangeTree>> {
     let mut rows = Vec::with_capacity(2);
     let comparison = edits.as_ref().map(|edits| edits.comparison);
     let incomplete = comparison == Some(EditComparison::Incomplete);
-    let reported = edits
+    let has_edits = edits
         .as_ref()
         .is_some_and(|edits| edits.stats.file_count != 0);
     if let Some(edits) = edits {
         let id = BlockId(format!("{exchange}:results:edits"));
-        if reported && edits.action.is_some() {
+        if has_edits && edits.action.is_some() {
             let suffix = if incomplete { " · incomplete" } else { "" };
             let heading =
                 changes::summary_heading(row_width, id, "Edits ·", "file", suffix, edits.stats)?;
@@ -122,7 +122,7 @@ pub fn rows(
             };
             if stats.file_count > 0 {
                 let heading = if suffix.is_empty()
-                    && reported
+                    && has_edits
                     && comparison == Some(EditComparison::Matches)
                 {
                     let mut heading =
@@ -133,7 +133,7 @@ pub fn rows(
                     changes::summary_heading(row_width, id, "Checkpoint ·", "file", suffix, stats)?
                 };
                 rows.push(fold(heading, action)?);
-            } else if reported || incomplete {
+            } else if has_edits || incomplete {
                 rows.push(plain(
                     row_width,
                     id,
@@ -236,7 +236,7 @@ pub(super) fn workspace_changes(
     for row in rows(
         LayoutWidth::from(renderer.blocks.content_width()),
         id,
-        edits.as_deref().map(Edits::live),
+        edits.as_deref().map(EditHeading::live),
         checkpoint,
     )? {
         renderer.push_change_tree(row);

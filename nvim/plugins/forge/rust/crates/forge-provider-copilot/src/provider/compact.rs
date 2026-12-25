@@ -68,7 +68,7 @@ impl CopilotProvider {
                     ProviderErrorKind::Transport,
                 )
                 .at_phase(
-                    forge_provider_api::ProviderPhase::Observation,
+                    forge_provider_api::ProviderPhase::ReadingResult,
                     forge_provider_api::FailureDisposition::Uncertain,
                 ),
             )),

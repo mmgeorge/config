@@ -12,13 +12,11 @@ pub use forge_checks::{
     ConfigSnapshot, RunRequest, SelectedChecks,
 };
 use forge_checks::{config, invocation};
-mod effective;
-pub(crate) use effective::{in_memory, load_effective};
+pub(crate) use crate::settings::checks::{in_memory, load_effective};
 use forge_exchange::checks::model;
 pub(crate) mod explicit;
 mod output;
-mod preview;
-mod progress_publication;
+mod check_progress;
 mod reservation;
 mod response;
 mod review;
@@ -33,13 +31,11 @@ pub(crate) mod tools;
 pub use activity::{CheckActivity, CheckCommandActivity, CheckStatus};
 pub(crate) use config::CHECK_CONFIG_PATH;
 #[cfg(test)]
-pub(crate) use effective::configure_fixture;
+pub(crate) use crate::settings::checks::configure_fixture;
 pub use explicit::execute::{CheckCommandExecutor, LocalCheckCommands};
 pub(crate) use forge_checks::request::{ConfigureChecks, DetailRequest};
 pub use model::{CheckEvent, CheckEventKind, CheckRun, CheckSetupState, CommandCheck};
 pub(crate) use model::{LiveCheckRun, LiveCheckRuns};
-pub use forge_exchange::checks::planned::PlannedTestExecution;
-pub(crate) use preview::plan as preview_plan;
 pub(crate) use reservation::CheckReservation;
 pub(crate) use reservation::MutationReservation;
 #[cfg(test)]

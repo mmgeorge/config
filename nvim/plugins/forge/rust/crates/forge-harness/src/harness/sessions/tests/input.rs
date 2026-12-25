@@ -24,7 +24,7 @@ impl InputSession {
         let root = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(root.path());
         let handle = start_fixture_session(root.path(), client_id, None)?;
-        let session = handle.services.observer.session_id().to_owned();
+        let session = handle.services.view.session_id().to_owned();
         let (sink, output) = forge_protocol::outbound::channel();
         let reader = drain_output(output);
         handle.attach_input(&sink).await?;
@@ -107,13 +107,13 @@ impl InputSession {
 
     /// Read the saved exchanges for this session.
     pub(super) fn exchanges(&self) -> Result<Vec<crate::session::Exchange>> {
-        HistoryStore::read_only(&self.handle.services.observer.data_root)?.list_exchange(&self.session)
+        HistoryStore::read_only(&self.handle.services.view.data_root)?.list_exchange(&self.session)
     }
 
     /// Read the live exchange without requiring a SQLite commit.
     pub(super) fn live_exchange(&self, id: &str) -> Option<crate::session::Exchange> {
         self.handle
-            .services.observer.timeline
+            .services.view.timeline
             .lock()
             .expect("timeline lock")
             .live_exchange(id)
@@ -146,7 +146,7 @@ impl InputSession {
     pub(super) fn submit(&self, id: &str, text: &str) -> Result<()> {
         self.handle
             .services
-            .observer
+            .view
             .input
             .apply(Self::submission(id, text, InputIntent::Auto)?)?;
         Ok(())
@@ -168,9 +168,9 @@ impl InputSession {
     pub(super) async fn settled_exchanges(&self, count: usize) -> Result<Vec<crate::session::Exchange>> {
         loop {
             if self.handle.services.provider_slot.available_permits() == 1
-                && self.handle.services.observer.input.snapshot()?.messages.is_empty()
+                && self.handle.services.view.input.snapshot()?.messages.is_empty()
             {
-                let exchanges = crate::history::ReadStore::current(&self.handle.services.observer.data_root)?
+                let exchanges = crate::history::ReadStore::current(&self.handle.services.view.data_root)?
                     .list_exchange(&self.session)?;
                 if exchanges.len() >= count
                     && exchanges.iter().all(|exchange| exchange.is_finished())
@@ -201,7 +201,7 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
     let blocked = handle.services.provider_slot.try_acquire().expect("idle session");
     let thread = ThreadIdentity::root(&fixture.session);
     let (sink, _events) = events::channel(InvocationScope::new(thread.clone(), "weather"));
-    let approvals = &handle.services.observer.approvals;
+    let approvals = &handle.services.view.approvals;
     let request = PermissionRequest {
         id: "wind".into(),
         provider: forge_provider_api::ProviderId::new("mock")?,
@@ -218,10 +218,10 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
     }
 
     handle.session.lock().await.refresh_input_schedule()?;
-    let revision = handle.services.observer.input_schedule.borrow().revision;
+    let revision = handle.services.view.input.schedule.borrow().revision;
     handle.sender.approval_timeout(revision).await?;
     // The next request confirms the session received the timeout while the slot was held.
-    handle.sender.apply_provider_events(None).await?;
+    handle.sender.apply_provider_events().await?;
     assert!(approvals.has_timeout_feedback(&thread)?);
     drop(blocked);
     let exchanges = fixture.settled_exchanges(1).await?;
@@ -278,7 +278,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     assert!(
         !fixture
             .handle
-            .services.observer.input
+            .services.view.input
             .snapshot()?
             .messages
             .iter()
@@ -348,7 +348,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
         1,
         "{lines:?}"
     );
-    let data = &fixture.handle.services.observer.data_root;
+    let data = &fixture.handle.services.view.data_root;
     {
         let reader = crate::history::ReadStore::current(data)?;
         let connection = crate::history::test::fixture_connection(&reader);
@@ -486,11 +486,11 @@ pub(super) fn admit_fixture_turn(
         crate::session::provider::ProviderInput::from_user_text(exchange.prompt.clone()),
         crate::session::provider::PromptMode::Chat,
     )?;
-    store.record_provider_turn(
+    crate::session::fixture::allocate_turn(
+        store,
         &request,
         "mock",
         exchange.id.as_str().into(),
-        None,
         requested_at,
     )
 }
@@ -519,12 +519,6 @@ pub(super) fn apply_fixture_turn_start(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(at)),
     };
-    let start = crate::session::fixture::start(exchange, &address.scope.clone().into(), &event)?
-        .context("fixture native turn start")?;
-    assert!(
-        store
-            .stage_root_native_turn_start(exchange, &start, &[], None, None)?
-            .0
-    );
+    crate::session::fixture::start(store, exchange, &address.scope.clone().into(), &event)?;
     Ok(())
 }

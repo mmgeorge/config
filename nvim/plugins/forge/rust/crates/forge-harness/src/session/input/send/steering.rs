@@ -7,7 +7,7 @@ use tokio::{sync::watch, task::JoinHandle};
 use crate::session::{
     failure::OperationError,
     provider::{
-        ProviderError, SteeringInput, SteeringTarget, SessionId,
+        ProviderError, SessionId, SteeringTarget,
         submission::{SendGuard, Submission, submission_error},
         threads::ProviderRuntime,
     },
@@ -15,10 +15,7 @@ use crate::session::{
     exchange_stop::StoppedWork,
 };
 
-use super::{
-    progress::InputSendEvent,
-    super::{InputKind, InputMessage},
-};
+use super::progress::InputSendEvent;
 
 /// Keep steering addressed to the same turn while settings and attachments load.
 #[derive(Clone)]
@@ -51,7 +48,8 @@ impl SteeringRoute {
     async fn steer(
         &self,
         provider_guard: &ProviderReadGuard,
-        input: SteeringInput,
+        submission: Arc<Submission>,
+        text: String,
     ) -> Result<(), ProviderError> {
         if !Arc::ptr_eq(&self.runtime.provider, &provider_guard.provider) {
             return Err(ProviderError::from(
@@ -62,11 +60,11 @@ impl SteeringRoute {
             ));
         }
         let _thread = self.runtime.open_thread(&self.session_id).await?;
-        self.turn.steer(input).await
+        self.turn.steer(submission, text).await
     }
 }
 
-/// Own the original steering worker even after its queue handoff is observed.
+/// Keep the worker until the provider answers, even after the input reaches the queue.
 pub(super) struct SteeringSend {
     pub(super) submission: Arc<Submission>,
     task: JoinHandle<Result<(), ProviderError>>,
@@ -80,21 +78,20 @@ impl SteeringSend {
         target: &SteeringRoute,
         provider_guard: &ProviderReadGuard,
         submission: Arc<Submission>,
-        message: InputMessage,
-        attachments: Vec<crate::attachment::InputAttachment>,
+        text: String,
     ) -> Result<Self, OperationError> {
         let flight = Arc::new(SteeringFlight {
             target: target.clone(),
             provider_guard: provider_guard.clone(),
             _receipt: submission.begin_steering().map_err(|error| {
-                OperationError::InputObservation(submission_error(error))
+                OperationError::InputSend(submission_error(error))
             })?,
         });
-        let input = steering_input(message, attachments, &submission)?;
+        let request = submission.clone();
         let transport = flight.clone();
         let queued = Some(submission.steering_queued());
         let task = tokio::spawn(async move {
-            transport.target.steer(&transport.provider_guard, input).await
+            transport.target.steer(&transport.provider_guard, request, text).await
         });
         Ok(Self {
             submission,
@@ -138,31 +135,4 @@ struct SteeringFlight {
     target: SteeringRoute,
     provider_guard: ProviderReadGuard,
     _receipt: SendGuard,
-}
-
-fn steering_input(
-    message: InputMessage,
-    attachments: Vec<crate::attachment::InputAttachment>,
-    submission: &Arc<Submission>,
-) -> Result<SteeringInput, OperationError> {
-    match message.kind {
-        InputKind::ChildResults { .. } => Err(OperationError::ProviderUnavailable),
-        InputKind::Compact => unreachable!("compaction cannot steer a turn"),
-        InputKind::TaskEntry { .. } => unreachable!("task entries start a new turn"),
-        InputKind::TaskNotice { .. } => Ok(SteeringInput::TaskNotice {
-            text: message.text,
-            submission: submission.clone(),
-        }),
-        InputKind::Clarification { .. }
-        | InputKind::User
-        | InputKind::CheckResult { .. }
-        | InputKind::Question { .. }
-        | InputKind::QuestionContinuation { .. }
-        | InputKind::ExplicitQuestionContinuation { .. }
-        | InputKind::TaskContinuation { .. } => Ok(SteeringInput::User {
-            text: message.text,
-            attachments,
-            submission: Some(submission.clone()),
-        }),
-    }
 }

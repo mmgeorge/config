@@ -4,8 +4,8 @@ use crate::state_code::{StateCode, StoredState, UnknownStateCodeError};
 pub mod background;
 pub mod configuration;
 pub mod metadata;
-pub mod observation;
 pub mod record;
+pub mod resume;
 pub mod row;
 
 /// Identify how a session was created and retain its immediate source or spawning session.

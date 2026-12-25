@@ -1,11 +1,11 @@
-use crate::session::tools::error::ToolContext;
-use crate::session::tools::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use crate::session::tools::error::ToolErrorContext;
+use crate::session::tools::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
 
 /// Execute lsp_diagnostics within the current turn authority.
 pub(super) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let scope = runtime
         .context
         .lsp
@@ -17,7 +17,7 @@ pub(super) async fn execute(
         .context("invalid_argument")?;
     let diagnostic_paths = match (&arguments.input.path, &runtime.context.repository) {
         (None, Some(repository)) => repository.diagnostic_paths().await?,
-        (Some(path), Some(repository)) if scope.workspace.join(path).is_dir() => {
+        (Some(path), Some(repository)) if scope.access.workspace.join(path).is_dir() => {
             repository.diagnostic_paths().await?
         }
         _ => Vec::new(),
@@ -25,5 +25,5 @@ pub(super) async fn execute(
     let message = scope
         .query_with_diagnostics(arguments, diagnostic_paths)
         .await?;
-    Ok(ControlToolResult::text(message))
+    Ok(ToolOutput::text(message))
 }

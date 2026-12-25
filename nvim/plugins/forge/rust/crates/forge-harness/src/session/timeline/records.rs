@@ -8,7 +8,7 @@ use crate::session::agents::{Agent, ChildHistoryKey};
 use forge_exchange::agent::ChildSummary;
 use forge_transcript::update::{EntryChange, TimelineOperation, TimelineView, TranscriptEntryUpdate};
 
-use super::change::StatusNotification;
+use super::change::StatusChange;
 use super::{TimelineChange, TimelineEntry};
 
 mod live_exchange;
@@ -154,11 +154,11 @@ impl Records {
     }
 
     /// Build the redraw for the newest edit result and report whether the plan diff changed.
-    pub(super) fn reported_edits_patch(
+    pub(super) fn edit_patch(
         &mut self,
         exchange_id: &str,
         revision: usize,
-        edits: &std::sync::Arc<forge_exchange::change::replay::ReportedEdits>,
+        edits: &std::sync::Arc<forge_exchange::change::replay::Edits>,
     ) -> Result<Option<(EntryEdits, bool)>> {
         let Some(index) = self.entry_position(exchange_id) else {
             return Ok(None);
@@ -236,11 +236,11 @@ impl Records {
     fn update_live_status(
         &mut self,
         status: &crate::session::phase::SessionPhase,
-    ) -> Option<StatusNotification> {
+    ) -> Option<StatusChange> {
         let state = self.status.as_mut()?;
         if &state.status != status {
             state.status.clone_from(status);
-            Some(StatusNotification::from(&*state))
+            Some(StatusChange::from(&*state))
         } else {
             None
         }
@@ -296,7 +296,7 @@ impl Records {
     fn refresh_tool_status(
         &mut self,
         source: &crate::session::Exchange,
-    ) -> Option<StatusNotification> {
+    ) -> Option<StatusChange> {
         let state = self.status.as_mut()?;
         let crate::session::phase::SessionPhase::Working { running_tool, .. } =
             &mut state.status
@@ -306,7 +306,7 @@ impl Records {
         let label = source.running_tool_label();
         if *running_tool != label {
             *running_tool = label;
-            Some(StatusNotification::from(&*state))
+            Some(StatusChange::from(&*state))
         } else {
             None
         }
@@ -332,7 +332,7 @@ impl Records {
     pub(super) fn update_message(
         &mut self,
         exchange: &crate::session::Exchange,
-        change: crate::session::MessageChange,
+        change: forge_exchange::MessageChange,
     ) -> Result<Option<EntryEdits>> {
         let Some(message) = change.message(exchange) else {
             return Ok(None);
@@ -364,7 +364,7 @@ impl Records {
         {
             *reasoning_summary = summary;
             if state.status_thoughts {
-                status_update = Some(StatusNotification::from(&*state));
+                status_update = Some(StatusChange::from(&*state));
             }
         }
         Ok(Some(self.patch(operation, status_update)))
@@ -450,17 +450,15 @@ impl Records {
             .map(Arc::as_ref)
     }
 
-    /// Borrow an unfinished exchange by ID.
-    pub(super) fn live_exchange(&self, id: &str) -> Option<&Arc<Exchange>> {
+    pub(super) fn shared_exchange(&self, id: &str) -> Option<&Arc<Exchange>> {
         let TimelineEntry::Exchange { exchange, .. } = self.entry(id)? else {
             return None;
         };
-        (exchange.id == id && !exchange.is_finished()).then_some(exchange)
+        (exchange.id == id).then_some(exchange)
     }
 
-    /// Borrow a record by its session exchange ID.
-    pub(super) fn exchange(&self, id: &str) -> Option<&crate::session::Exchange> {
-        self.entry(id)?.exchange().filter(|exchange| exchange.id == id)
+    pub(super) fn exchange(&self, id: &str) -> Option<&Exchange> {
+        self.shared_exchange(id).map(Arc::as_ref)
     }
 
     pub(super) fn root_exchanges(
@@ -568,8 +566,8 @@ impl Records {
                     TimelineEntry::SessionEvent {
                         event: super::SessionEventRecord {
                             detail: super::SessionEventKind::TaskFinished {
-                                outcome: crate::session::tasks::TaskOutcome {
-                                    state: crate::session::tasks::TaskOutcomeState::Cancelled,
+                                outcome: crate::task::TaskOutcome {
+                                    state: crate::task::TaskOutcomeState::Cancelled,
                                     ..
                                 }
                             },
@@ -672,7 +670,7 @@ impl Records {
     }
 
     /// Emit summary and status changes for an updated child without replacing its parent exchange.
-    pub(super) fn publish_child(
+    pub(super) fn update_child_summary(
         &mut self,
         key: &ChildHistoryKey,
         force_revision: bool,
@@ -740,7 +738,7 @@ impl Records {
                 && state.agents != fresh
             {
                 state.agents = fresh;
-                status_update = Some(StatusNotification::from(&*state));
+                status_update = Some(StatusChange::from(&*state));
             }
         }
         Ok(self.entry_edits(operation, status_update, force_revision))
@@ -798,7 +796,7 @@ impl Records {
         &mut self,
         status: crate::session::phase::SessionPhase,
         status_thoughts: bool,
-    ) -> Option<StatusNotification> {
+    ) -> Option<StatusChange> {
         if self.has_live_status(status_thoughts) {
             return self.update_live_status(&status);
         }
@@ -812,9 +810,9 @@ impl Records {
             status_thoughts,
             status,
         };
-        let notification = StatusNotification::from(&next_status);
+        let status_change = StatusChange::from(&next_status);
         self.status = Some(next_status);
-        Some(notification)
+        Some(status_change)
     }
 
     fn replace_entry(&self, index: usize, change: EntryChange) -> TimelineOperation {
@@ -840,20 +838,18 @@ impl Records {
     ) {
         if let Some(index) = self.entry_index.get(entry.id_ref()).copied() {
             if self.entry_list[index] != entry {
-                let publication = (&entry).into();
                 self.entry_list[index] = entry;
                 operation.push(TimelineOperation::Replace {
                     index,
-                    entry: publication,
+                    entry: (&self.entry_list[index]).into(),
                 });
                 self.refresh_response_membership(index);
             }
         } else {
-            let publication = (&entry).into();
             self.entry_list.insert(insertion, entry);
             operation.push(TimelineOperation::Insert {
                 index: insertion,
-                entry: publication,
+                entry: (&self.entry_list[insertion]).into(),
             });
             let shifted = self.root_exchanges.split_off(&insertion);
             self.root_exchanges
@@ -938,7 +934,7 @@ impl Records {
     fn append_check_status(
         &mut self,
         activity: Option<crate::session::checks::CheckStatus>,
-    ) -> Option<StatusNotification> {
+    ) -> Option<StatusChange> {
         if self.status.is_none() && activity.is_none() {
             return None;
         }
@@ -965,9 +961,9 @@ impl Records {
         next.checks = activity;
         self.retain_check_progress(&mut next);
         if self.status.as_ref() != Some(&next) {
-            let notification = StatusNotification::from(&next);
+            let status_change = StatusChange::from(&next);
             self.status = Some(next);
-            Some(notification)
+            Some(status_change)
         } else {
             None
         }
@@ -976,7 +972,7 @@ impl Records {
     fn patch(
         &mut self,
         operation: Vec<TimelineOperation>,
-        status: Option<StatusNotification>,
+        status: Option<StatusChange>,
     ) -> EntryEdits {
         self.entry_edits(operation, status, false)
     }
@@ -985,7 +981,7 @@ impl Records {
     fn entry_edits(
         &mut self,
         operation: Vec<TimelineOperation>,
-        status: Option<StatusNotification>,
+        status: Option<StatusChange>,
         document_changed: bool,
     ) -> EntryEdits {
         let base_revision = self.revision;
@@ -1082,9 +1078,9 @@ impl Records {
 
         // Install the recovered runtime state even when the visible revision is unchanged.
         let status_update = if next_status.is_some() && next_status != self.status {
-            let notification = next_status.as_ref().map(StatusNotification::from);
+            let status_change = next_status.as_ref().map(StatusChange::from);
             self.status = next_status;
-            notification
+            status_change
         } else {
             None
         };

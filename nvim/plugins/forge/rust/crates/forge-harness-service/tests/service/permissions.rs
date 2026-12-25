@@ -148,7 +148,7 @@ async fn assert_write_policy(
 }
 
 #[tokio::test]
-async fn permission_refresh_updates_writes_without_disabling_unrelated_control_tools() -> Result<()>
+async fn permission_refresh_updates_writes_without_disabling_unrelated_host_tools() -> Result<()>
 {
     let root = tempfile::tempdir()?;
     forge_test::checks::empty_config(&root)?;
@@ -422,7 +422,7 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
     let client = &mut test.client;
     client.hold_turn(session).await?;
     client.provider(session).hold_interrupt().await?;
-    let mut editor = client.observer();
+    let mut editor = Client::new(&client.service);
     let change = client.rpc_response(Some(session), toggle_write());
     let stop = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -483,8 +483,8 @@ async fn stop_during_write_drain_discards_earlier_submit_before_resuming() -> Re
     test.submit("Hold an approved tool").await?;
     let session = &test.session;
     test.client.wait(session, "while-tool-runs").await?;
-    let mut editor = test.client.observer();
-    let mut sender = test.client.observer();
+    let mut editor = Client::new(&test.client.service);
+    let mut sender = Client::new(&test.client.service);
     let change = editor.rpc_response(Some(session), toggle_write());
     let earlier = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -539,7 +539,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
     test.provider().turn(running_tool(&written)?).await?;
     let prompt = test.submit("Write before switching to read-only").await?;
     test.client.wait(&test.session, "while-tool-runs").await?;
-    let mut editor = test.client.observer();
+    let mut editor = Client::new(&test.client.service);
     let mut change = Box::pin(editor.rpc(Some(&test.session), toggle_write()));
     tokio::select! {
         result = &mut change => forge_harness::bail!("policy changed before admitted tool settled: {result:?}"),
@@ -725,7 +725,7 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
             },
         )
         .await?;
-    let mut editor = client.observer();
+    let mut editor = Client::new(&client.service);
     let change = editor.rpc_response(
         Some(first),
         SetPermission::new("index-access", PermissionChange::ToggleYolo),

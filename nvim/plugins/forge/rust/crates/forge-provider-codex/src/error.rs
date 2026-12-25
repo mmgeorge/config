@@ -87,7 +87,7 @@ pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -
         | CodexConnectionError::Released => ProviderErrorKind::Transport,
     };
     ProviderError::from(ProviderOperationError::new(operation, kind).at_phase(
-        forge_provider_api::ProviderPhase::Observation,
+        forge_provider_api::ProviderPhase::ReadingResult,
         forge_provider_api::FailureDisposition::Uncertain,
     ))
     .with_source(error)
@@ -175,14 +175,14 @@ pub(crate) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> 
         (ProviderOperation::ThreadConfigure, _) => {
             (Phase::TransportSetup, Disposition::Invalidated)
         }
-        (ProviderOperation::ThreadCompact, _) => (Phase::Observation, Disposition::Invalidated),
-        (ProviderOperation::UsageRead, _) => (Phase::Observation, Disposition::Unchanged),
+        (ProviderOperation::ThreadCompact, _) => (Phase::ReadingResult, Disposition::Invalidated),
+        (ProviderOperation::UsageRead, _) => (Phase::ReadingResult, Disposition::Unchanged),
         (
             ProviderOperation::InputRetract
             | ProviderOperation::ThreadFork
             | ProviderOperation::ThreadRewind,
             _,
-        ) => (Phase::Observation, Disposition::Uncertain),
+        ) => (Phase::ReadingResult, Disposition::Uncertain),
         (
             ProviderOperation::ThreadOpen
             | ProviderOperation::Inspect
@@ -195,7 +195,7 @@ pub(crate) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> 
             | ProviderOperation::TurnStart
             | ProviderOperation::TurnSteer,
             _,
-        ) => (Phase::Observation, Disposition::Uncertain),
+        ) => (Phase::ReadingResult, Disposition::Uncertain),
     };
     ProviderOperationError::new(operation, kind)
         .at_phase(phase, disposition)

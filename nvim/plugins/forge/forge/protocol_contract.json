@@ -257,7 +257,6 @@
     "publication_confirmed": {
       "route": "handle",
       "required": {
-        "receipt_id": "string",
         "runtime_epoch": "string"
       }
     },

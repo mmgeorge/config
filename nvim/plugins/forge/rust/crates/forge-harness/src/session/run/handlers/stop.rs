@@ -1,5 +1,6 @@
 //! Apply stop wakes for the session loop.
 
+use super::super::editor_updates::{send_command_events, send_updates};
 use super::super::*;
 use crate::session::input::submissions::InputSubmissionError;
 
@@ -10,14 +11,14 @@ impl SessionLoop {
         env: &SessionContext,
         step: u64,
         wake: Option<Result<CollectedCancellation, tokio::task::JoinError>>,
-    ) -> WakeEnd {
+    ) {
         match wake {
             Some(Ok(CollectedCancellation { command_id, mut retained, update })) => {
                 let recovery = match update {
                     StopUpdate::Native(outcome) => {
                         let collection = self.apply_provider_stop(env, step, &mut retained, outcome, true)
                             .await
-                            .map(|events| publish_control(events, None, &env.services, step, &command_id));
+                            .map(|events| send_command_events(events, None, &env.services, step, &command_id));
                         self.tasks.stops.spawn(async move {
                             let host = retained.drain_host().await;
                             CollectedCancellation {
@@ -46,7 +47,6 @@ impl SessionLoop {
             }
             None => {}
         }
-        WakeEnd::Finished
     }
 
     /// Apply one finished rollback recovery job.
@@ -80,22 +80,22 @@ impl SessionLoop {
                 }
                 match result {
                     Ok(events) => {
-                        publish_control(events, None, &env.services, step, &id);
-                        services.publications.expedite_document();
+                        send_command_events(events, None, &env.services, step, &id);
+                        services.editor.expedite_document();
                     }
                     Err(error) => {
                         tracing::error!(session_id, step, %error, "rollback recovery failed");
-                        self.fail_session(services);
+                        self.fail_session(services, SESSION_FAILED);
                         self.retained_rollbacks.push(recovery);
                         return WakeEnd::RestartStep;
                     }
                 }
                 let retained = recovery.into_stopped_work();
-                stop_collect_spawn(&mut self.tasks.stops, id, retained, services);
+                self.tasks.collect_stop(id, retained, services);
             }
             Some(Err(error)) => {
                 tracing::error!(error = %error, "input stop collection worker failed");
-                self.fail_session(services);
+                self.fail_session(services, SESSION_FAILED);
             }
             None => {}
         }
@@ -108,15 +108,17 @@ impl SessionLoop {
         env: &SessionContext,
         step: u64,
         wake: Option<Result<CollectedInput, tokio::task::JoinError>>,
-    ) -> WakeEnd {
+    ) {
         let SessionContext { live, session_id, services } = env;
         match wake {
             Some(Ok(CollectedInput { mut work, update })) => match update {
                 StopUpdate::Native(outcome) => {
                     let collection = self.apply_provider_stop(
-                        env, step, &mut work.retained, outcome, work.collects_foreground,
+                        env, step, &mut work.retained, outcome, work.stops_request,
                     ).await.map(|events| {
-                        publish_input_events(events, services, session_id, &work.input, step);
+                        if let Err(error) = services.editor.send_batch(events) {
+                            tracing::warn!(session_id, step, revision = work.input.revision, %error, "could not send input stop events");
+                        }
                     });
                     self.tasks.input_stops.spawn(async move {
                         let host = work.retained.drain_host().await;
@@ -143,7 +145,6 @@ impl SessionLoop {
             }
             None => {}
         }
-        WakeEnd::Finished
     }
 
     /// Publish late compaction writes and release a turn waiting for its provider stop.
@@ -153,13 +154,12 @@ impl SessionLoop {
         step: u64,
         retained: &mut StoppedWork,
         native: Result<(), crate::session::provider::ProviderError>,
-        collects_foreground: bool,
+        stops_request: bool,
     ) -> Result<Vec<forge_protocol::message::SessionEvent>, StopError> {
         let updates = retained.apply_compaction_facts(&mut *env.live.lock().await);
         let write_error = match updates {
             Ok(updates) => {
-                publish_updates(
-                    &mut self.deferred_publications,
+                send_updates(
                     &mut self.queue.commands,
                     updates,
                     &env.services,
@@ -171,21 +171,21 @@ impl SessionLoop {
             Err(error) => Some(error),
         };
         // The turn must settle before provider recovery can start, including after a failed stop.
-        if collects_foreground && let Some(turn) = self.foreground.as_mut() {
+        if stops_request && let Some(turn) = self.scheduled_input.as_mut() {
             let signal = if native.is_ok() && write_error.is_none() {
                 retained.collection_completed_signal()
             } else {
-                ForegroundSignal::CollectionFailed
+                ExchangeEvent::CollectionFailed
             };
-            turn.collection_signals.push_back(signal);
+            turn.stop_events.push_back(signal);
         }
         collection_result(native, write_error)?;
         retained.apply_collected(&mut *env.live.lock().await)
     }
 
     fn stop_worker_failed(&mut self, env: &SessionContext, step: u64) {
-        if let Some(turn) = self.foreground.as_mut() {
-            turn.collection_signals.push_back(ForegroundSignal::CollectionFailed);
+        if let Some(turn) = self.scheduled_input.as_mut() {
+            turn.stop_events.push_back(ExchangeEvent::CollectionFailed);
         }
         self.recover_after_failure(env, step, FailedWork::Unknown, Recovery::ReplaceSession);
     }
@@ -241,7 +241,7 @@ fn input_cleanup_recovery(
         recovery = Recovery::Block(BlockReason::Storage);
     } else if recovery == Recovery::Keep {
         match &work.failure {
-            OperationError::InputObservation(error)
+            OperationError::InputSend(error)
                 if error.primary_failure().is_some_and(|failure| {
                     failure.kind() == forge_provider_api::ProviderErrorKind::Persistence
                 }) =>
@@ -249,7 +249,7 @@ fn input_cleanup_recovery(
                 recovery = Recovery::Block(BlockReason::Storage);
             }
             OperationError::Reconciliation(error) => {
-                recovery = Recovery::native(error, None);
+                recovery = Recovery::unconfirmed_native_failure(error);
             }
             _ => {}
         }

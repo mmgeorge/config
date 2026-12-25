@@ -982,9 +982,9 @@ mod tests {
             seed_session(&store, id)?;
         }
         drop(store);
-        let observer = FixtureBackend::read_only(root.path())?;
+        let reader = FixtureBackend::read_only(root.path())?;
         let writer = HistoryWriter::for_root(root.path())?;
-        Ok((root, writer, observer))
+        Ok((root, writer, reader))
     }
 
     fn scope(session: &str) -> WriteScope {
@@ -1014,8 +1014,8 @@ mod tests {
         Ok(())
     }
 
-    fn notices(observer: &Connection) -> Result<Vec<String>> {
-        let mut statement = observer.prepare("SELECT heading FROM notice ORDER BY id")?;
+    fn notices(reader: &Connection) -> Result<Vec<String>> {
+        let mut statement = reader.prepare("SELECT heading FROM notice ORDER BY id")?;
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1036,7 +1036,7 @@ mod tests {
             )
         }
 
-        let (_root, writer, _observer) = fixture()?;
+        let (_root, writer, _reader) = fixture()?;
         assert!(
             writer
                 .commit(|transaction| transaction.enqueue_pending(prepare()?))
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn commit_watch_only_wakes_after_the_batch_persists()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (_root, writer, observer) = fixture()?;
+        let (_root, writer, reader) = fixture()?;
         let mut commits = writer.commits();
 
         let error = writer.commit(defer_missing_owner).unwrap_err();
@@ -1083,7 +1083,7 @@ mod tests {
         writer.commit(|transaction| insert_notice(transaction, "session", "committed"))?;
         assert!(commits.has_changed()?);
         assert_eq!(*commits.borrow_and_update(), 1);
-        assert_eq!(notices(&observer)?, ["committed"]);
+        assert_eq!(notices(&reader)?, ["committed"]);
         Ok(())
     }
 
@@ -1105,9 +1105,9 @@ mod tests {
     /// Commands queued while the writer is busy share one commit.
     #[test]
     fn queued_commands_commit_as_one_batch() -> Result<()> {
-        let (_root, writer, observer) = fixture()?;
-        let version = |observer: &Connection| -> i64 {
-            observer
+        let (_root, writer, reader) = fixture()?;
+        let version = |reader: &Connection| -> i64 {
+            reader
                 .pragma_query_value(None, "data_version", |row| row.get(0))
                 .unwrap()
         };
@@ -1121,15 +1121,15 @@ mod tests {
         let last = queue_commit(&writer, "other", 3, |transaction| {
             insert_notice(transaction, "other", "three")
         });
-        let before = version(&observer);
+        let before = version(&reader);
         release.send(()).unwrap();
         holder.join().unwrap()?;
         for command in [first, second, last] {
             command.join().unwrap()?;
         }
-        assert_eq!(notices(&observer)?, ["one", "two", "three"]);
+        assert_eq!(notices(&reader)?, ["one", "two", "three"]);
         assert_eq!(
-            version(&observer),
+            version(&reader),
             before + 1,
             "the batch used several commits"
         );
@@ -1139,7 +1139,7 @@ mod tests {
     /// A failed awaited command reports its own error and leaves its neighbours committed.
     #[test]
     fn failed_command_rolls_back_alone() -> Result<()> {
-        let (_root, writer, observer) = fixture()?;
+        let (_root, writer, reader) = fixture()?;
         let (release, holder) = park(&writer);
         let kept = queue_commit(&writer, "session", 1, |transaction| {
             insert_notice(transaction, "session", "kept")
@@ -1156,7 +1156,7 @@ mod tests {
         assert!(refused.join().unwrap().is_err());
         kept.join().unwrap()?;
         retried.join().unwrap()?;
-        assert_eq!(notices(&observer)?, ["kept", "retried"]);
+        assert_eq!(notices(&reader)?, ["kept", "retried"]);
         assert!(writer.failure(&scope("session")).is_none());
         Ok(())
     }
@@ -1164,7 +1164,7 @@ mod tests {
     /// Block settled writes to a fenced scope while other scopes can still commit.
     #[test]
     fn unresolved_history_write_fences_only_its_scope() -> Result<()> {
-        let (_root, writer, observer) = fixture()?;
+        let (_root, writer, reader) = fixture()?;
         let failures = writer.failed();
         writer.fence_scope(
             scope("session"),
@@ -1179,7 +1179,7 @@ mod tests {
         writer.commit_scoped(scope("other"), |transaction| {
             insert_notice(transaction, "other", "unrelated")
         })?;
-        assert_eq!(notices(&observer)?, ["unrelated"]);
+        assert_eq!(notices(&reader)?, ["unrelated"]);
         assert!(
             writer
                 .failure(&scope("session"))
@@ -1193,7 +1193,7 @@ mod tests {
     /// A rejected batch whose rollback succeeds leaves every command retryable.
     #[test]
     fn rolled_back_batch_does_not_fence_its_scopes() -> Result<()> {
-        let (_root, writer, observer) = fixture()?;
+        let (_root, writer, reader) = fixture()?;
         let (release, holder) = park(&writer);
         let first = queue_commit(&writer, "session", 1, |transaction| {
             insert_notice(transaction, "session", "lost")
@@ -1207,13 +1207,13 @@ mod tests {
             assert!(error.to_string().contains("commit history batch"));
             assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
         }
-        assert!(notices(&observer)?.is_empty());
+        assert!(notices(&reader)?.is_empty());
         assert!(writer.failure(&scope("session")).is_none());
         assert!(writer.failure(&scope("other")).is_none());
         writer.commit_scoped(scope("session"), |transaction| {
             insert_notice(transaction, "session", "retried")
         })?;
-        assert_eq!(notices(&observer)?, ["retried"]);
+        assert_eq!(notices(&reader)?, ["retried"]);
         Ok(())
     }
 
@@ -1221,7 +1221,7 @@ mod tests {
     fn failed_batch_rollback_reports_both_sqlite_failures() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 
-        let (_root, writer, _observer) = fixture()?;
+        let (_root, writer, _reader) = fixture()?;
         let scope = scope("session");
         let (release, holder) = park(&writer);
         let failed = queue_commit(&writer, "session", 1, |transaction| {

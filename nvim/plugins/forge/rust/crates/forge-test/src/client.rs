@@ -28,11 +28,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Open an independent channel with its own request IDs and pending frames.
-    pub fn observer(&self) -> Self {
-        Self::new(&self.service)
-    }
-
+    /// Open a connection with its own request IDs and pending frames.
     pub fn new(service: &Arc<HarnessService>) -> Self {
         let (sink, output) = outbound::channel();
         Self {
@@ -221,7 +217,7 @@ impl Client {
     pub async fn submit(&mut self, session: &str, id: &str, text: &str) -> Result<()> {
         let queue = self.rpc(Some(session), GetInput {}).await?;
         let mut request = ApplyInput::submit(id, text, InputIntent::Auto)?;
-        request.operation.control_revision = queue.control_revision;
+        request.operation.pause_revision = queue.pause_revision;
         let receipt = self.rpc(Some(session), request).await?;
         if let Some(error) = receipt.error {
             forge_harness::bail!("submission failed: {error}")

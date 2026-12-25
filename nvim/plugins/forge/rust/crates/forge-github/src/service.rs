@@ -427,7 +427,7 @@ impl GithubService {
             let operation =
                 self.mutation
                     .enqueue_scoped(resource, scope, intent, retained_bytes)?;
-            mutation_started = Some(operation.mutation_observer());
+            mutation_started = Some(operation.mutation_started_flag());
             let (sender, receiver) = oneshot::channel();
             {
                 let mut state = self

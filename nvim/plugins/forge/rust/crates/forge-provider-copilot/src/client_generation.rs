@@ -48,7 +48,7 @@ impl ClientGeneration {
         self.0.stopped.load(Ordering::Acquire)
     }
 
-    /// Publish successful SDK collection without inventing observation loss.
+    /// Report successful SDK shutdown without a stream error.
     pub(crate) fn mark_stopped(&self) {
         self.0.stopped.store(true, Ordering::Release);
     }

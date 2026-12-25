@@ -124,7 +124,7 @@ impl MetadataStore {
     /// Replaces the file after validation and flush. The caller retains metadata refresh ownership.
     pub(crate) fn publish(&self, metadata: &RepositoryMetadata) -> Result<()> {
         self.validate(metadata)?;
-        crate::publication::publish_json(&self.directory.join("metadata.json"), metadata)
+        crate::json_file::write_json(&self.directory.join("metadata.json"), metadata)
     }
 
     fn validate(&self, metadata: &RepositoryMetadata) -> Result<()> {

@@ -5,40 +5,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use super::input::{InputAction, InputUpdate};
-use super::tasks::{TaskInputId, TaskKind};
+use super::input::{InputAction, InputKind, InputMessage, InputUpdate};
+pub use crate::error::CommandRecordError;
+use crate::task::{TaskInputId, TaskKind};
 use super::command::{
     AdmittedPrompt, Command, CommandError, CommandId, CommandOutcome, CommandRequest,
     CommandResult, InputChange, InputId, InputRevision,
     PlanSelection, PlanSourceGuard, TaskCommand, TaskCommandCheckpoint,
     TaskCommandOutcome, TaskSelection,
 };
-
-/// Distinguish invalid command transitions from failed domain commits.
-#[derive(Debug, thiserror::Error)]
-pub enum CommandRecordError {
-    /// Exchange state could not commit the active command's postcondition.
-    #[error("command effects could not be committed")]
-    ResultUnrecorded,
-    /// The domain operation reported the underlying commit error.
-    #[error("command effects could not be committed: {0}")]
-    UpdateFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The same identity was reused for a different immutable request.
-    #[error("command identity was reused for a different intent")]
-    IdentityConflict,
-    /// A command sequence or revision is exhausted.
-    #[error("command sequence or revision is exhausted")]
-    RevisionExhausted,
-    /// The selected command was unavailable for a state transition.
-    #[error("command is no longer active")]
-    NotActive,
-    /// The input transaction failed before recording a result.
-    #[error("input state and command result could not be committed: {0}")]
-    InputFailure(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The command intake could not access its records.
-    #[error("command records are unavailable")]
-    IntakeUnavailable,
-}
 
 /// Retain one live command's progress without resolver handles.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -89,33 +64,27 @@ pub(crate) struct CommandRecord {
 }
 
 impl CommandRecord {
-    /// Get the recorded result once the command has finished.
-    pub(crate) fn result(&self) -> Option<Result<CommandResult, CommandError>> {
-        let CommandState::Finished { revision, outcome } = &self.state else {
+    /// Check whether the session has retained a result for this command.
+    pub(crate) fn is_finished(&self) -> bool {
+        matches!(self.state, CommandState::Finished { .. })
+    }
+
+    /// Take the result from an owned command record.
+    pub(crate) fn into_result(self) -> Option<Result<CommandResult, CommandError>> {
+        let CommandState::Finished { revision, outcome } = self.state else {
             return None;
         };
-        Some(outcome.clone().map(|outcome| CommandResult {
+        Some(outcome.map(|outcome| CommandResult {
             id: self.request.id.clone(),
             sequence: self.sequence,
-            revision: *revision,
+            revision,
             outcome,
         }))
     }
 }
 
-/// Keep the input reserved by an explicit question continuation.
-#[derive(Clone)]
-pub(crate) struct QuestionContinuationInput {
-    /// Queued input identity.
-    pub(crate) id: InputId,
-    /// Exchange selected by the question reply.
-    pub(crate) exchange: super::command::ExchangeContinuationSelection,
-    /// Provider request for the continuation.
-    pub(crate) instruction: forge_provider_api::forge::TurnInput,
-}
-
 /// Identify an admitted command without copying its intent or outcome.
-pub(super) struct CommandAdmissionReceipt {
+pub(super) struct CommandPosition {
     /// FIFO sequence shared by duplicate admissions.
     pub(super) sequence: u64,
     /// Whether a terminal result was already committed when admission ran.
@@ -135,20 +104,28 @@ impl CommandRecords {
     }
 
     /// Get the active workflow command's reserved question input.
-    pub(crate) fn question_continuation(&self) -> Option<QuestionContinuationInput> {
+    pub(crate) fn reserved_question_input(&self) -> Option<InputMessage> {
         self.lock()
-            .question_continuation
+            .reserved_question_input
             .as_ref()
             .map(|(_, input)| input.clone())
     }
 
+    /// Check a reserved input identity without cloning its prompt.
+    pub(crate) fn is_reserved_question_input(&self, id: &InputId) -> bool {
+        self.lock()
+            .reserved_question_input
+            .as_ref()
+            .is_some_and(|(_, input)| &input.id == id)
+    }
+
     /// Release a question input once accepted or cancelled.
-    pub(crate) fn retire_question_continuation(&self, input_id: Option<&str>) {
+    pub(crate) fn release_question_input(&self, input_id: Option<&str>) {
         let mut records = self.lock();
-        if records.question_continuation.as_ref().is_some_and(|(_, input)| {
+        if records.reserved_question_input.as_ref().is_some_and(|(_, input)| {
             input_id.is_none_or(|id| input.id.as_str() == id)
         }) {
-            records.question_continuation = None;
+            records.reserved_question_input = None;
         }
     }
 
@@ -179,7 +156,7 @@ impl CommandRecords {
     pub(super) fn admit(
         &self,
         request: &Arc<CommandRequest>,
-    ) -> Result<CommandAdmissionReceipt, CommandRecordError> {
+    ) -> Result<CommandPosition, CommandRecordError> {
         let mut records = self.lock();
         if let Some(previous) = records.by_id.get(&request.id) {
             // Live retries include the agent's authored text and model selection even though
@@ -187,7 +164,7 @@ impl CommandRecords {
             if &previous.request != request {
                 return Err(CommandRecordError::IdentityConflict);
             }
-            return Ok(CommandAdmissionReceipt {
+            return Ok(CommandPosition {
                 sequence: previous.sequence,
                 finished: matches!(previous.state, CommandState::Finished { .. }),
             });
@@ -196,7 +173,7 @@ impl CommandRecords {
             .sequence
             .checked_add(1)
             .ok_or(CommandRecordError::RevisionExhausted)?;
-        let receipt = CommandAdmissionReceipt {
+        let receipt = CommandPosition {
             sequence,
             finished: false,
         };
@@ -283,7 +260,6 @@ impl CommandRecords {
                     .execution()
                     .is_some_and(|selection| selection.source().id() == source.id()),
                 TaskCommandOutcome::Continued { .. }
-                | TaskCommandOutcome::ContinuationReserved { .. }
                 | TaskCommandOutcome::WorkflowAwaitingInput { .. } => true,
                 _ => false,
             },
@@ -347,13 +323,15 @@ impl CommandRecords {
         id: &CommandId,
         task: Option<TaskSelection>,
         input: InputId,
-        question: Option<QuestionContinuationInput>,
+        question: Option<InputMessage>,
     ) -> Result<PendingCommandState, CommandRecordError> {
         let records = self.lock();
         let record = records.uncommitted_command(id)?;
         if !matches!(record.request.command, Command::ContinueWorkflow(_))
             || match &question {
-                Some(question) => task.is_some() || question.id != input,
+                Some(question) => task.is_some()
+                    || question.id != input
+                    || !matches!(question.kind, InputKind::ResumeQuestions { .. }),
                 None => task.is_none(),
             }
         {
@@ -409,27 +387,17 @@ pub(crate) struct PendingCommandState {
     records: CommandRecords,
     id: CommandId,
     state: CommandState,
-    question: Option<QuestionContinuationInput>,
+    question: Option<InputMessage>,
 }
 
 impl PendingCommandState {
-    /// Check whether the transaction reserves input for a workflow continuation.
-    pub(crate) fn reserves_workflow_input(&self) -> bool {
-        matches!(
-            self.state,
-            CommandState::Active {
-                task_checkpoint: Some(TaskCommandCheckpoint::WorkflowInputPending { .. }),
-                ..
-            }
-        )
-    }
 
     /// Publish progress to the session that staged it after the transaction commits.
     pub(crate) fn publish(self) {
         let mut records = self.records.lock();
         records.set_state(&self.id, self.state);
         if let Some(question) = self.question {
-            records.question_continuation = Some((self.id, question));
+            records.reserved_question_input = Some((self.id, question));
         }
     }
 }
@@ -440,7 +408,7 @@ struct CommandEntries {
     by_id: HashMap<CommandId, CommandRecord>,
     pending_prompts: BTreeMap<u64, CommandId>,
     /// The active workflow command's taskless question input.
-    question_continuation: Option<(CommandId, QuestionContinuationInput)>,
+    reserved_question_input: Option<(CommandId, InputMessage)>,
 }
 
 impl CommandEntries {
@@ -448,8 +416,8 @@ impl CommandEntries {
         let record = self.by_id.get_mut(id).expect("admitted commands keep their request");
         if matches!(state, CommandState::Finished { .. }) {
             self.pending_prompts.remove(&record.sequence);
-            if self.question_continuation.as_ref().is_some_and(|(command, _)| command == id) {
-                self.question_continuation = None;
+            if self.reserved_question_input.as_ref().is_some_and(|(command, _)| command == id) {
+                self.reserved_question_input = None;
             }
         }
         record.state = state;
@@ -547,8 +515,8 @@ mod tests {
     fn operation() -> crate::error::Result<InputOperation> {
         Ok(InputOperation {
             id: "submit-command".into(),
-            control_revision: 0,
-            after_control: None,
+            pause_revision: 0,
+            after_pause: None,
             action: InputAction::Submit {
                 message: Box::new(InputMessage::queued(crate::session::input::InputDraft {
                     id: InputId::new("input")?,
@@ -606,7 +574,7 @@ mod tests {
         let update = input.apply(operation.clone())?;
         let submitted = update.upsert.first().unwrap();
         let record = commands.lookup(&request.id).unwrap();
-        let result = record.result().unwrap().unwrap();
+        let result = record.into_result().unwrap().unwrap();
         assert!(matches!(
             result.outcome,
             CommandOutcome::Input {
@@ -650,8 +618,8 @@ mod tests {
         replacement.start(&request.id)?;
         result.publish();
 
-        assert!(previous.lookup(&request.id).unwrap().result().unwrap().is_err());
-        assert!(replacement.lookup(&request.id).unwrap().result().is_none());
+        assert!(previous.lookup(&request.id).unwrap().into_result().unwrap().is_err());
+        assert!(replacement.lookup(&request.id).unwrap().into_result().is_none());
         Ok(())
     }
 }

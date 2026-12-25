@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use crate::schema::input_schema;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ pub struct Withdraw {
 }
 
 /// List the questions tools in presentation order.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![ask(), reply(), revise(), withdraw()]
 }
 
@@ -80,8 +80,8 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 /// Describe the question_ask tool and its accepted inputs.
-fn ask() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn ask() -> ToolDefinition {
+    ToolDefinition {
         name: ASK,
         description: "Ask the user one or more concise, self-contained questions for missing information, preferences, \
                 constraints, clarification, or approval. Respect requests not to ask questions. By default, \
@@ -103,8 +103,8 @@ pub fn plan_question_input_schema() -> schemars::Schema {
 }
 
 /// Describe the question_reply tool and its accepted inputs.
-fn reply() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn reply() -> ToolDefinition {
+    ToolDefinition {
         name: REPLY,
         description: "Reply to an explicit clarification message on a Harness question using its existing question_id, \
                 revision, and message_id. This explains the question without resolving it. Only the user can \
@@ -114,8 +114,8 @@ fn reply() -> ControlToolDefinition {
 }
 
 /// Describe the question_revise tool and its accepted inputs.
-fn revise() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn revise() -> ToolDefinition {
+    ToolDefinition {
         name: REVISE,
         description: "Revise a pending question's wording or choices using its existing question_id and revision. \
                 Preserve its waiting behavior and discussion. Do not revise an answered question or invent a new \
@@ -125,8 +125,8 @@ fn revise() -> ControlToolDefinition {
 }
 
 /// Describe the question_withdraw tool and its accepted inputs.
-fn withdraw() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn withdraw() -> ToolDefinition {
+    ToolDefinition {
         name: WITHDRAW,
         description: "Withdraw currently pending Harness questions only when no material user decision remains. Never \
                 call this while continuing a planning-feedback turn because Harness already resolved that \

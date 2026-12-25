@@ -2,9 +2,9 @@
 
 use super::{
     CodexNormalization, ItemPart, NativeItem, NativeItemKind, Result, item_event,
-    observation_warning, protocol_error,
+    invalid_event_warning, protocol_error,
 };
-use crate::events::decode::{NativeAddress, NativeField, NativeItemData, Observation, first_identity};
+use crate::events::decode::{NativeAddress, NativeField, NativeItemData, OptionalField, first_identity};
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::{
     AdapterActivity, AgentMessageRole, AgentMessageStart, FinishedItem, ItemEvent, ItemStart,
@@ -18,9 +18,9 @@ use std::collections::hash_map::Entry;
 #[derive(Deserialize, Default)]
 struct MessageParts<'a> {
     #[serde(borrow)]
-    content: Option<Observation<Vec<MessagePart<'a>>>>,
+    content: Option<OptionalField<Vec<MessagePart<'a>>>>,
     #[serde(borrow)]
-    summary: Option<Observation<Vec<MessagePart<'a>>>>,
+    summary: Option<OptionalField<Vec<MessagePart<'a>>>>,
 }
 
 #[derive(Deserialize)]
@@ -53,9 +53,19 @@ fn message_parts(message: &NativeMessage) -> MessageParts<'_> {
 }
 
 /// Distinguish a native text delta from an authoritative final snapshot.
-enum NativeTextObservation<'a> {
+enum TextUpdate<'a> {
     Progress(Option<&'a str>),
-    Completed(Option<&'a str>),
+    Final(Option<&'a str>),
+}
+
+impl<'a> TextUpdate<'a> {
+    fn from_item(method: &str, text: Option<&'a str>) -> Self {
+        if method == "item/completed" {
+            Self::Final(text)
+        } else {
+            Self::Progress(text)
+        }
+    }
 }
 
 /// Apply one native user message and retire an agent draft ended by a steer.
@@ -83,7 +93,7 @@ pub(super) fn user_message(
     let parts = message_parts(message);
     let text = parts
         .content
-        .and_then(Observation::known)
+        .and_then(OptionalField::known)
         .map(|content| {
             content
                 .iter()
@@ -107,11 +117,7 @@ pub(super) fn user_message(
                 .text()
                 .and_then(crate::provider::input::submission_from_client_id),
         }),
-        if method == "item/completed" {
-            NativeTextObservation::Completed(text.as_deref())
-        } else {
-            NativeTextObservation::Progress(text.as_deref())
-        },
+        TextUpdate::from_item(method, text.as_deref()),
         events,
     )?;
     Ok(())
@@ -128,7 +134,7 @@ pub(super) fn agent_message(
     events: &mut Vec<AdapterActivity>,
 ) -> Result<()> {
     let Some(native) = params.item_identity() else {
-        events.push(observation_warning(
+        events.push(invalid_event_warning(
             address,
             "Codex message has no item ID. Skipped the unaddressed message.",
         ));
@@ -136,7 +142,7 @@ pub(super) fn agent_message(
     };
     let text = if agent_delta { params.delta } else { item_data.text };
     if matches!(text, NativeField::Invalid(_)) || (agent_delta && text.text().is_none()) {
-        events.push(observation_warning(
+        events.push(invalid_event_warning(
             address,
             "Codex message has missing or invalid text. Kept the previous text.",
         ));
@@ -168,14 +174,13 @@ pub(super) fn agent_message(
             MessageClassification::Unclassified
         }
         NativeField::Invalid(_) => {
-            events.push(observation_warning(
+            events.push(invalid_event_warning(
                 address,
                 "Codex message phase is malformed. Preserved the text without assigning a phase.",
             ));
             MessageClassification::Unclassified
         }
     };
-    let completed = method == "item/completed";
     record_text(
         state,
         address,
@@ -185,11 +190,7 @@ pub(super) fn agent_message(
             text: Default::default(),
             classification,
         }),
-        if completed {
-            NativeTextObservation::Completed(text.text())
-        } else {
-            NativeTextObservation::Progress(text.text())
-        },
+        TextUpdate::from_item(method, text.text()),
         events,
     )?;
     Ok(())
@@ -205,7 +206,7 @@ pub(super) fn reasoning(
 ) -> Result<()> {
     let method = message.method.as_str();
     let Some(native) = params.item_identity() else {
-        events.push(observation_warning(
+        events.push(invalid_event_warning(
             address,
             "Codex reasoning has no item ID. Skipped this reasoning update.",
         ));
@@ -218,15 +219,15 @@ pub(super) fn reasoning(
         let summary =
             method.ends_with("summaryTextDelta") || method.ends_with("summaryPartAdded");
         let part = if summary { &params.summary_index } else { &params.content_index };
-        let Some(&index) = part.as_ref().and_then(Observation::value) else {
-            events.push(observation_warning(
+        let Some(&index) = part.as_ref().and_then(OptionalField::value) else {
+            events.push(invalid_event_warning(
                 address,
                 "Codex reasoning has a missing or invalid part index. Skipped this reasoning update.",
             ));
             return Ok(());
         };
         if !method.ends_with("summaryPartAdded") && params.delta.text().is_none() {
-            events.push(observation_warning(
+            events.push(invalid_event_warning(
                 address,
                 "Codex reasoning has missing or invalid text. Skipped this reasoning update.",
             ));
@@ -249,13 +250,13 @@ pub(super) fn reasoning(
                     ReasoningKind::Full
                 },
             }),
-            NativeTextObservation::Progress(params.delta.text()),
+            TextUpdate::Progress(params.delta.text()),
             events,
         )?;
     } else if matches!(method, "item/started" | "item/completed") {
         let parts = message_parts(message);
         for (field, summary) in [(parts.summary, true), (parts.content, false)] {
-            let field = field.and_then(Observation::known);
+            let field = field.and_then(OptionalField::known);
             for (index, text) in field.into_iter().flatten().enumerate() {
                 let index = u64::try_from(index).map_err(|source| {
                     protocol_error(
@@ -280,11 +281,7 @@ pub(super) fn reasoning(
                             ReasoningKind::Full
                         },
                     }),
-                    if method == "item/completed" {
-                        NativeTextObservation::Completed(text.text())
-                    } else {
-                        NativeTextObservation::Progress(text.text())
-                    },
+                    TextUpdate::from_item(method, text.text()),
                     events,
                 )?;
             }
@@ -346,7 +343,7 @@ impl CodexNormalization {
                 text: Default::default(),
                 classification,
             }),
-            NativeTextObservation::Completed(Some(text)),
+            TextUpdate::Final(Some(text)),
             &mut events,
         )
         .is_err()
@@ -386,12 +383,12 @@ fn record_text(
     native: String,
     part: ItemPart,
     start: ItemStart,
-    observation: NativeTextObservation<'_>,
+    update: TextUpdate<'_>,
     events: &mut Vec<AdapterActivity>,
 ) -> Result<()> {
-    let (text, completed) = match observation {
-        NativeTextObservation::Progress(text) => (text, false),
-        NativeTextObservation::Completed(text) => (text, true),
+    let (text, completed) = match update {
+        TextUpdate::Progress(text) => (text, false),
+        TextUpdate::Final(text) => (text, true),
     };
     let key = (address.turn_id.clone(), native, part);
     if state.abandoned_drafts.contains(&key) {

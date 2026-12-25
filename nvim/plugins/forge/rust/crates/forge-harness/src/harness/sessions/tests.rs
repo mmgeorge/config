@@ -32,16 +32,13 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     let session = opened.session.id.as_str();
     let handle = service.registry().await?.resolve(session).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
-    handle
-        .sender
-        .attach_publications(sink.clone())
-        .await?;
+    handle.attach_editor(&sink)?;
 
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     for revision in [4, 5] {
         handle
-            .publish_request_event(
+            .send_request_event(
                 SessionEvent::new(
                     session.to_owned(),
                     forge_protocol::contract::SessionEventName::DocumentChanged,
@@ -167,7 +164,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
         }
     });
     let provider =
-        host_fixture_provider(&handle.services.observer.data_root, handle.services.observer.approvals.clone(), native);
+        host_fixture_provider(&handle.services.view.data_root, handle.services.view.approvals.clone(), native);
     handle.services.provider.replace(provider.clone());
     handle
         .session

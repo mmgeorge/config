@@ -31,7 +31,7 @@ struct InvocationState {
     scope: InvocationScope,
     submissions: HashMap<SubmissionId, InputState>,
     turn: NativeTurnState,
-    observation_failure: Option<ExecutionError>,
+    provider_failure: Option<ExecutionError>,
 }
 
 impl InvocationState {
@@ -102,7 +102,7 @@ impl InvocationLedger {
                 scope,
                 submissions: HashMap::new(),
                 turn: NativeTurnState::AwaitingStart,
-                observation_failure: None,
+                provider_failure: None,
             });
         state.submissions.insert(
             submission,
@@ -129,7 +129,7 @@ impl InvocationLedger {
             .is_some_and(|state| &state.scope == scope && state.active())
     }
 
-    /// Recognize a tracked invocation after the foreground turn ends.
+    /// Recognize a tracked invocation after the turn ends.
     pub fn contains(&self, scope: &InvocationScope) -> bool {
         self.invocations
             .get(&scope.turn_id)
@@ -281,7 +281,7 @@ impl InvocationLedger {
     pub fn unavailable(&mut self, failure: ExecutionError) {
         for state in self.invocations.values_mut() {
             state
-                .observation_failure
+                .provider_failure
                 .get_or_insert_with(|| failure.clone());
         }
     }
@@ -295,7 +295,7 @@ impl InvocationLedger {
             .get(&scope.turn_id)
             .filter(|state| &state.scope == scope)
             .ok_or(LifecycleError::OwnershipMismatch)?;
-        if let Some(failure) = &state.observation_failure {
+        if let Some(failure) = &state.provider_failure {
             return Ok(SettlementStatus::ProviderFailed(failure.clone()));
         }
         if state

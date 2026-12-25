@@ -2,17 +2,17 @@
 
 The active provider manages delegation. It chooses the role, context, model, capacity and scheduling policy, and returns the result to the parent turn. Harness records the child activity the provider reports and checks access to Forge tools. An unavailable role, disabled delegation or exhausted native capacity never causes Forge to select another provider or launch a replacement child. [Exchange lifecycle](harness.md#exchanges-and-cancellation)
 
-## Execution and observation
+## Child events
 
 Main can start [project checks](project-checks.md#explicit-selection-and-execution) while a child works. The provider can launch children while checks run. These operations share a workspace, so edits during a run can affect the inputs a check reads.
 
-The provider runtime registers a child against the original parent turn before publishing its items. The registration can also identify the tool that delegated the work. The session matches each child event to its registered binding, thread and turn before updating the child exchange. The binding identity prevents delayed events from reaching a replacement thread. A child result updates that child's record and summary. The parent turn settles on its own provider result. [Provider registration](../../rust/crates/forge-provider-runtime/src/agent.rs) · [Session event handling](../../rust/crates/forge-harness/src/session/agent_events.rs)
+The provider runtime registers a child against the original parent turn before forwarding its items. The registration can also identify the tool that delegated the work. The session matches each child event to its registered binding, thread and turn before updating the child exchange. The binding identity prevents delayed events from reaching a replacement thread. A child result updates that child's record and summary. The parent turn settles on its own provider result. [Provider registration](../../rust/crates/forge-provider-runtime/src/agent.rs) · [Session event handling](../../rust/crates/forge-harness/src/session/agent_events.rs)
 
 The session keeps one record per child reported by a binding. Each record identifies the parent exchange and turn. The timeline uses those records for spawn rows, `Agents` summaries and running child status. The picker uses the same records for live destinations. When the parent exchange settles, the writer saves it and its children in one SQLite transaction. [Agent records](../../rust/crates/forge-harness/src/session/agents/agent.rs) · [Timeline](timeline.md#exchange-content)
 
-A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. Losing observation can leave the outcome unconfirmed. It does not establish that a writer stopped.
+A launch acknowledgement, a returned handle, a final message and confirmed collection describe different stages of work. When the event stream closes unexpectedly, the child outcome and the state of its writes can remain unknown.
 
-Harness counts distinct workspace paths and cumulative line additions and deletions from successful edits it can attribute to each child. Repeated edits contribute their own line counts. The parent exchange's [checkpoint comparison](checkpoints.md) measures the net workspace change and may include activity outside those observations.
+Harness counts distinct workspace paths and cumulative line additions and deletions from successful edits it can attribute to each child. Repeated edits contribute their own line counts. The parent exchange's [checkpoint comparison](checkpoints.md) measures the net workspace change and may include activity that no child reported.
 
 Harness writes the child's line counts with its summary at parent settlement. Expanding a saved Agents fold loads those counts from the summary row. Older summary rows leave the counts unset, and the fold displays the file count alone when line counts are unavailable.
 
@@ -29,25 +29,27 @@ Interactive delegation and main-only tool isolation are separate capabilities. *
 | Adapter | Interactive delegation | Main-only tool isolation |
 | --- | --- | --- |
 | Codex | App-server V2 with an eligible model | Forge emulates isolation by checking thread and turn IDs on dynamic tool calls. |
-| Claude Code | Foreground Agent calls | Forge emulates isolation by correlating SDK tool-use IDs with parent and child events. Native role limits also apply. |
+| Claude Code | Blocking Agent calls | Forge emulates isolation by correlating SDK tool-use IDs with parent and child events. Native role limits also apply. |
 | Copilot | Native task tools | Best effort. Forge restricts attributed child tool calls. Calls without child attribution may use Main's tool context. |
 | Antigravity | Native tools in the interactive ACP profile | Disabled. Shared MCP requests do not reliably distinguish Main from a child. |
 
-A provider can route [approval requests](permissions.md#native-child-callbacks) without identifying the child. Permission prompts and tool isolation use separate evidence. The editor exposes parent Stop and read-only child inspection. A parent interruption does not guarantee that every detached descendant stopped. Forge offers no manual spawn, child messaging, follow-up queue or individual cancellation action. The mock provider emits native child events through the same observation path as interactive providers.
+A provider can route [approval requests](permissions.md#native-child-callbacks) without identifying the child. Permission prompts and tool isolation use separate evidence. The editor exposes parent Stop and read-only child inspection. A parent interruption does not guarantee that every detached descendant stopped. Forge offers no manual spawn, child messaging, follow-up queue or individual cancellation action. The mock provider emits native child events through the same event stream as interactive providers.
 
 ## Agent definitions
 
 Provider configuration determines which roles Forge can inspect or customize. The provider can reject a role, apply its own tool restrictions or resolve a different model. Forge displays the settings the provider reports for that run. [Agent preferences](provider-configuration.md#agent-preferences)
 
-Claude Code and Copilot supply a profile through their native agent metadata when available. Antigravity has no linked profile in its child metadata. Codex uses the profile on the child thread notification when present. If the notification omits it, the adapter reads the thread metadata once in the background, without loading turns, and publishes the result as a child update.
+Claude Code and Copilot supply a profile through their native agent metadata when available. Antigravity has no linked profile in its child metadata. Codex uses the profile on the child thread event when present. If the event omits it, the adapter reads the thread metadata once in the background, without loading turns, and sends the result as a child update.
 
 Harness counts a reported child immediately and holds its individual status and timeline rows while profile lookup is pending. A resolved profile determines the initial grouping. If lookup ends without a profile, Forge shows the reported task and available settings. Profile lookup runs alongside child activity and does not delay Stop or exchange settlement.
 
 ## Session inspection
 
-Forge can recover some missing replies during active observation. Codex reads a persistent child turn when the parent, thread and turn match. Live traffic takes priority over that read. Claude uses a completed Agent result only when it identifies one foreground child. Copilot can complete a partial message from SDK history for the same task and message. Antigravity requires a fresh log linked by ACP and an unambiguous answer. These paths preserve live answers and leave unverified details incomplete.
+Forge can recover some missing replies while reading the provider's events. Codex reads a persistent child turn when the parent, thread and turn match. Live traffic takes priority over that read. Claude uses a completed Agent result only when it identifies one child from a blocking Agent call. Copilot can complete a partial message from SDK history for the same task and message. Antigravity requires a fresh log linked by ACP and an unambiguous answer. These paths preserve live answers and leave unverified details incomplete.
 
 Saved inspection reads Forge's recorded evidence from history. It keeps provider processes and native transcript directories outside the inspection path.
+
+At settlement, Session supplies child metadata and borrows the child's exchange records for the History writer. When a reader selects a saved child, History returns the addressed rows and Session rebuilds the child record used by the view. [Settlement writer](../../rust/crates/forge-harness/src/history/settlement.rs) · [Saved child reader](../../rust/crates/forge-harness/src/history/agents.rs) · [Child restoration](../../rust/crates/forge-harness/src/session/agents/agent.rs)
 
 Each parent exchange renders a collapsed `Agents` fold from child summaries, counting each identity once across names and turns. Selecting a child from the expanded fold or the agent picker opens that child's transcript. The view uses the session's live child record when available and loads addressed history otherwise. An open live child view receives incremental updates. The model and thinking level reported by the child take precedence over role preferences. Missing measurements stay unknown.
 

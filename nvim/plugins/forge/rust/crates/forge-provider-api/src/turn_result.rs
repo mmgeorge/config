@@ -63,7 +63,7 @@ impl PartialEq for TurnResult {
 
 impl Eq for TurnResult {}
 
-/// Carry the retained native result after provider-owned foreground collection succeeds.
+/// Carry the retained native result after provider-owned turn cleanup succeeds.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompletedTurn {
     result: TurnResult,

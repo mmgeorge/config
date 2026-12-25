@@ -1,6 +1,7 @@
 //! Collect and unload a single saved session at the editor's request.
 
 use super::*;
+use super::session_handle::retain_shutdown_failure;
 
 /// Stop a live session without loading an inactive session from disk.
 pub(super) async fn respond(
@@ -36,7 +37,7 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     let Ok(_stop) = handle.stop_request.try_lock() else {
         crate::error::bail!("Harness session is already closing");
     };
-    let runtime_epoch = handle.services.observer.runtime_epoch().to_owned();
+    let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
     sessions
         .stopped_epochs
         .insert(session_id.to_owned(), runtime_epoch.clone());
@@ -51,7 +52,7 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
 
     handle.session.lock().await.release_lease()?;
     handle.services.provider_slot.close();
-    handle.services.control.close();
+    handle.services.command_lock.close();
     registry.sessions.write().await.handles.remove(session_id);
     Ok(runtime_epoch)
 }
@@ -78,7 +79,7 @@ async fn collect(handle: &SessionHandle, session_id: &str) -> Result<()> {
     {
         let mut startup = handle.provider_startup.lock().await;
         if let Some(task) = startup.as_mut() {
-            let outcome = (&mut *task).await;
+            let outcome = (&mut task.task).await;
             let startup_failure = task.failure();
             startup.take();
             if let Err(error) = outcome {

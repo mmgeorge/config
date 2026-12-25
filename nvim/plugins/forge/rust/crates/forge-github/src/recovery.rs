@@ -8,7 +8,7 @@ use crate::error::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;
-use crate::publication::publish_json;
+use crate::json_file::write_json;
 use crate::remote::ReviewReceipt;
 
 pub const MAX_RECOVERY_RECORDS: usize = 64;
@@ -181,7 +181,7 @@ impl RecoveryStore {
             "recovery admission has 64 unsettled resources"
         );
         self.create_parent(&path)?;
-        publish_json(&path, &record)?;
+        write_json(&path, &record)?;
         Ok(RecoveryLease {
             store: self.clone(),
             path,
@@ -328,7 +328,7 @@ impl RecoveryLease {
         let mut record = self.record.clone();
         record.confirmed_steps.push(result);
         record.reserved_bytes = serde_json::to_vec(&record)?.len();
-        publish_json(&self.path, &record)?;
+        write_json(&self.path, &record)?;
         self.record = record;
         Ok(())
     }
@@ -431,7 +431,7 @@ impl RecoveryLease {
         let mut record = self.record.clone();
         record.state = phase;
         record.reserved_bytes = serde_json::to_vec(&record)?.len();
-        publish_json(&self.path, &record)?;
+        write_json(&self.path, &record)?;
         self.record = record;
         Ok(())
     }

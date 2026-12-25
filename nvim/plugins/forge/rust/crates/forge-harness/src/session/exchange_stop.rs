@@ -1,20 +1,21 @@
-//! Stop a foreground turn, collect provider work and finish pending checkpoints.
+//! Stop a provider turn, collect provider work and finish pending checkpoints.
 use crate::session::provider::ThreadScope;
 
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::command::{CancelledInputPolicy, CommandError, CommandId, InputRevision};
+use super::failure::StopError;
 use super::provider::ProviderReadGuard;
 use super::services::{SessionServices, StopResources};
 use crate::session::provider::{ExchangeId, ProviderError};
-use crate::session::{ExchangeActivity, PriorFinalization, PriorFinalizationAction, Session};
+use crate::session::{Exchange, ExchangeActivity, Session, exchange::pending_close::PendingClose};
 
 /// Bound retained stop collection after its command already answered at the stop deadline.
 ///
 /// Twenty seconds is the longest interrupt settlement grace any adapter allows (Claude's).
 pub(super) const STOP_COLLECTION_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Report whether Stop still needs to wait for a foreground turn.
+/// Report whether Stop still needs to wait for a provider turn.
 #[derive(Clone)]
 pub(super) enum TurnStatus {
     /// A provider turn is running.
@@ -78,11 +79,11 @@ impl StopIntent {
         )
     }
 
-    fn foreground_action(self) -> crate::session::ForegroundCollection {
+    fn stop_reason(self) -> crate::session::StopReason {
         match self {
-            Self::Cancel(input) => crate::session::ForegroundCollection::Cancel(input),
+            Self::Cancel(input) => crate::session::StopReason::Cancel(input),
             Self::Reconfigure { .. } | Self::SteeringInterrupt | Self::WriteScope => {
-                crate::session::ForegroundCollection::Restart
+                crate::session::StopReason::Pause
             }
         }
     }
@@ -133,16 +134,16 @@ struct InterruptAttempt {
     progress: tokio::sync::watch::Sender<crate::session::provider::NativeInterrupt>,
 }
 
-/// Keep the control permit through interruption, checkpoint writes and any required cleanup.
+/// Keep the command permit through interruption, checkpoint writes and any required cleanup.
 pub(super) struct ExchangeStop {
     id: StopId,
     intent: StopIntent,
     stage: StopStage,
-    control: Option<OwnedSemaphorePermit>,
+    command_permit: Option<OwnedSemaphorePermit>,
     provider_guard: Option<ProviderReadGuard>,
     invocation: Option<InvocationCollection>,
     uncommitted: Option<StopEvent>,
-    foreground_signals: std::collections::VecDeque<crate::session::ForegroundSignal>,
+    stop_events: std::collections::VecDeque<crate::session::ExchangeEvent>,
     timing: StopTiming,
 }
 
@@ -184,11 +185,16 @@ impl ExchangeStop {
         })))
     }
 
-    /// Queue the stop decision before the session reads the next provider event.
+    /// Transfer the lock when the same input needs to stop the exchange again.
+    pub(super) fn take_command_permit(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.command_permit.take()
+    }
+
+    /// Read the next Stop event before polling the provider again.
     pub(super) fn take_collection_signal(
         &mut self,
-    ) -> Option<crate::session::ForegroundSignal> {
-        self.foreground_signals.pop_front()
+    ) -> Option<crate::session::ExchangeEvent> {
+        self.stop_events.pop_front()
     }
 
     /// Preserve cleanup uncertainty when either the command or its collection deadline expires.
@@ -200,19 +206,10 @@ impl ExchangeStop {
             live
                 .record_collection_timeout(&invocation.scope.exchange_id)
                 .map_err(stop_error)?;
-            self.foreground_signals
-                .push_back(crate::session::ForegroundSignal::CollectionTimedOut);
+            self.stop_events
+                .push_back(crate::session::ExchangeEvent::CollectionTimedOut);
         }
         Ok(())
-    }
-
-    /// Transfer the permit only after the interrupted turn has settled.
-    pub(super) fn take_control(&mut self) -> Option<OwnedSemaphorePermit> {
-        if matches!(self.stage, StopStage::Ready) {
-            self.control.take()
-        } else {
-            None
-        }
     }
 
     /// Start stopping the exchange after recording the command.
@@ -221,14 +218,14 @@ impl ExchangeStop {
         intent: StopIntent,
         services: &SessionServices,
         provider_guard: Option<ProviderReadGuard>,
-        admitted_control: Option<OwnedSemaphorePermit>,
+        command_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self::start_at(
             id,
             intent,
             services,
             provider_guard,
-            admitted_control,
+            command_permit,
             tokio::time::Instant::now(),
         )
     }
@@ -239,7 +236,7 @@ impl ExchangeStop {
         intent: StopIntent,
         services: &SessionServices,
         provider_guard: Option<ProviderReadGuard>,
-        admitted_control: Option<OwnedSemaphorePermit>,
+        command_permit: Option<OwnedSemaphorePermit>,
         admitted_at: tokio::time::Instant,
     ) -> Self {
         Self::begin(
@@ -247,7 +244,7 @@ impl ExchangeStop {
             intent,
             services,
             provider_guard,
-            admitted_control,
+            command_permit,
             admitted_at,
         )
     }
@@ -281,14 +278,14 @@ impl ExchangeStop {
         checks: CheckCollectionPolicy,
         services: &SessionServices,
         provider_guard: Option<ProviderReadGuard>,
-        admitted_control: Option<OwnedSemaphorePermit>,
+        command_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self::begin(
             StopId::Input(input),
             StopIntent::Reconfigure { checks },
             services,
             provider_guard,
-            admitted_control,
+            command_permit,
             tokio::time::Instant::now(),
         )
     }
@@ -299,31 +296,30 @@ impl ExchangeStop {
         intent: StopIntent,
         services: &SessionServices,
         provider_guard: Option<ProviderReadGuard>,
-        admitted_control: Option<OwnedSemaphorePermit>,
+        command_permit: Option<OwnedSemaphorePermit>,
         admitted_at: tokio::time::Instant,
     ) -> Self {
         let timing = StopTiming::new(&id, intent, admitted_at);
-        let control = services.control.clone();
-        let task = tokio::spawn(async move {
-            let control = match admitted_control {
-                Some(control) => Some(control),
-                None if matches!(intent, StopIntent::SteeringInterrupt) => None,
-                None => match control.acquire_owned().await {
-                    Ok(control) => Some(control),
-                    Err(_) => return Acquisition::Unavailable,
-                },
-            };
-            Acquisition::Ready(control)
-        });
+        let stage = if command_permit.is_some() || matches!(intent, StopIntent::SteeringInterrupt) {
+            StopStage::PermitReady
+        } else {
+            let command_lock = services.command_lock.clone();
+            StopStage::Acquiring(tokio::spawn(async move {
+                match command_lock.acquire_owned().await {
+                    Ok(permit) => Acquisition::Ready(Some(permit)),
+                    Err(_) => Acquisition::Unavailable,
+                }
+            }))
+        };
         Self {
             id,
             intent,
-            stage: StopStage::Acquiring(task),
-            control: None,
+            stage,
+            command_permit,
             provider_guard,
             invocation: None,
             uncommitted: None,
-            foreground_signals: std::collections::VecDeque::new(),
+            stop_events: std::collections::VecDeque::new(),
             timing,
         }
     }
@@ -334,18 +330,19 @@ impl ExchangeStop {
     }
 
     /// Wait for the next result while the session continues processing input and provider events.
-    pub(super) async fn next(&mut self, foreground: TurnStatus) -> StopEvent {
+    pub(super) async fn next(&mut self, status: TurnStatus) -> StopEvent {
         let report_at = self.timing.next_at();
         tokio::select! {
             biased;
-            event = self.next_stage(foreground) => event,
+            event = self.next_stage(status) => event,
             () = tokio::time::sleep_until(report_at) => self.timing.event(),
         }
     }
 
     /// Process available results before reporting a timeout.
-    async fn next_stage(&mut self, foreground: TurnStatus) -> StopEvent {
+    async fn next_stage(&mut self, status: TurnStatus) -> StopEvent {
         match &mut self.stage {
+            StopStage::PermitReady => StopEvent::Acquired(Acquisition::Ready(self.command_permit.take())),
             StopStage::Acquiring(task) => {
                 StopEvent::Acquired(task.await.unwrap_or_else(Acquisition::ReplyLost))
             }
@@ -353,16 +350,13 @@ impl ExchangeStop {
                 task.await
                     .unwrap_or_else(|error| Err(collection_worker_failure(error))),
             ),
-            StopStage::Draining { .. } => match foreground {
+            StopStage::Draining { .. } => match status {
                 TurnStatus::Running(_) | TurnStatus::Local => std::future::pending().await,
-                TurnStatus::Idle => StopEvent::ForegroundSettled,
-                TurnStatus::Blocked => StopEvent::ForegroundUnavailable,
+                TurnStatus::Idle => StopEvent::InputSettled,
+                TurnStatus::Blocked => StopEvent::InputUnavailable,
             },
             StopStage::Settling { job, .. } => match job {
-                SettlementJob::Advance => StopEvent::ResumeClose(Ok(())),
-                SettlementJob::Wait(task) => StopEvent::ResumeClose(
-                    task.await.unwrap_or_else(|error| Err(error.into())),
-                ),
+                SettlementJob::Advance => StopEvent::ResumeClose,
                 SettlementJob::Initial(task) => StopEvent::Initial(
                     task.await
                         .unwrap_or_else(|error| Err(error.into()))
@@ -378,17 +372,17 @@ impl ExchangeStop {
         }
     }
 
-    /// Advance Stop under the session lock after a worker or the foreground reports progress.
+    /// Advance Stop under the session lock after a worker or the request reports progress.
     pub(super) fn update(
         &mut self,
         event: StopEvent,
-        foreground: TurnStatus,
+        status: TurnStatus,
         live: &mut Session,
         services: &SessionServices,
     ) -> Result<StopProgress, StopError> {
         match event {
             StopEvent::Acquired(acquired) => {
-                self.start_collection(acquired, foreground, live, services)
+                self.start_collection(acquired, status, live, services)
             }
             StopEvent::Collected(result) => self.finish_collection(result, live),
             StopEvent::CollectionPending => self.report_pending(services),
@@ -396,9 +390,13 @@ impl ExchangeStop {
                 self.report_collection_timeout(live)?;
                 Err(StopError::Overdue)
             }
-            StopEvent::ForegroundUnavailable => Err(StopError::Uncertain),
-            StopEvent::ForegroundSettled => self.finish_turn(live, services),
-            event @ (StopEvent::ResumeClose(_)
+            StopEvent::InputUnavailable => Err(StopError::Uncertain),
+            StopEvent::InputSettled if matches!(self.id, StopId::Shutdown(_)) && !matches!(status, TurnStatus::Idle) => {
+                // The loop can process a request between polling and applying this event.
+                Ok(StopProgress::Waiting { events: Vec::new(), input: None })
+            }
+            StopEvent::InputSettled => self.finish_turn(live, services),
+            event @ (StopEvent::ResumeClose
             | StopEvent::Initial(_)
             | StopEvent::Final(_)) => self.finish_checkpoint(event, live),
         }
@@ -407,13 +405,13 @@ impl ExchangeStop {
     fn start_collection(
         &mut self,
         acquired: Acquisition,
-        foreground: TurnStatus,
+        status: TurnStatus,
         live: &mut Session,
         services: &SessionServices,
     ) -> Result<StopProgress, StopError> {
         self.stage = StopStage::Uncertain;
-        self.control = match acquired {
-            Acquisition::Ready(control) => control,
+        self.command_permit = match acquired {
+            Acquisition::Ready(command_permit) => command_permit,
             Acquisition::Unavailable => {
                 return Err(StopError::Rejected(CommandError::ProviderBusy));
             }
@@ -430,36 +428,40 @@ impl ExchangeStop {
                 ));
             }
         };
-        let (events, turn) = live.drain_events_and_read_turn().map_err(stop_error)?;
-        let running = matches!(foreground, TurnStatus::Running(_) | TurnStatus::Local);
-        let scope = match foreground {
+        let events = live.drain_session_events().map_err(stop_error)?;
+        let exchange = live.current_exchange().map_err(stop_error)?;
+        let waiting_for_checks = live.waiting_for_checks(exchange.as_deref()).map_err(stop_error)?;
+        let running = matches!(status, TurnStatus::Running(_) | TurnStatus::Local);
+        let scope = match status {
             TurnStatus::Running(scope) => Some(scope),
             TurnStatus::Local | TurnStatus::Idle | TurnStatus::Blocked => {
-                turn.steering_scope().cloned()
+                exchange.as_ref().filter(|_| !waiting_for_checks)
+                    .and_then(|exchange| exchange.turn.last())
+                    .map(|turn| turn.provider().scope.clone())
             }
         };
-        let target = if turn.waiting_for_checks && matches!(self.id, StopId::Shutdown(_)) {
+        let target = if waiting_for_checks && matches!(self.id, StopId::Shutdown(_)) {
             None
         } else {
-            turn.exchange.as_deref().map(InterruptedExchange::new)
+            exchange.as_deref().map(InterruptedExchange::new)
         };
-        drop(turn);
+        drop(exchange);
         let input = self.cancel_input(live, services)?;
         let checks = Self::collect_checks(
-            &services.observer.check_runner,
+            &services.view.check_runner,
             !matches!(self.id, StopId::Input(_))
                 && self.intent.collects_checks(),
         )
         .map_err(stop_error)?;
         // A failed thread lookup must release the permit before recovery can reopen it.
-        let control = self.control.take();
+        let command_permit = self.command_permit.take();
         self.invocation = scope
             .map(|scope| InvocationCollection::new(live, scope))
             .transpose()?;
-        self.control = control;
+        self.command_permit = command_permit;
         if running || self.invocation.is_some() || !checks.is_empty() {
-            self.foreground_signals.push_back(
-                crate::session::ForegroundSignal::CollectionStarted(self.intent.foreground_action()),
+            self.stop_events.push_back(
+                crate::session::ExchangeEvent::CollectionStarted(self.intent.stop_reason()),
             );
             services.cancellation.block_submissions();
             let resources = services.stop_resources();
@@ -499,9 +501,10 @@ impl ExchangeStop {
             StopId::Shutdown(_) => None,
             StopId::Input(_) => unreachable!("input never explicitly cancels a turn"),
         };
-        let notices = live.cancel_and_report_questions().map_err(stop_error)?;
-        services.publish_settled_task_notices(notices);
-        let update = services.observer.input.suspend(true, command).map_err(stop_error)?;
+        let lost = live.cancel_open_questions().map_err(stop_error)?;
+        let notices = live.report_lost_questions(&lost).map_err(stop_error)?;
+        services.refresh_task_notices(notices);
+        let update = services.view.input.suspend(true, command).map_err(stop_error)?;
         Ok(Some(Box::new(update)))
     }
 
@@ -523,7 +526,7 @@ impl ExchangeStop {
         );
         self.stage = StopStage::Draining { target: target.take() };
         let events = events.map_err(stop_error)?;
-        self.foreground_signals
+        self.stop_events
             .push_back(collection_completed_signal(
                 self.intent,
                 self.invocation.as_ref(),
@@ -548,11 +551,8 @@ impl ExchangeStop {
             policy,
             progress: forge_provider_api::CleanupProgress::Pending,
         };
-        let event = crate::session::updates::encode_session_event(
-            services.observer.session_id(),
-            &update,
-        )
-        .map_err(|error| StopError::Domain(error.into()))?;
+        let event = update.editor_event(services.view.session_id())
+            .map_err(|error| StopError::Domain(error.into()))?;
         Ok(StopProgress::Waiting {
             events: vec![event],
             input: None,
@@ -597,7 +597,7 @@ impl ExchangeStop {
         };
         self.stage = StopStage::Settling {
             target: target.take(),
-            prior: Box::new(prior),
+            exchange: prior,
             job: SettlementJob::Advance,
         };
         Ok(StopProgress::Waiting { events, input: None })
@@ -609,7 +609,7 @@ impl ExchangeStop {
         live: &mut Session,
     ) -> Result<StopProgress, StopError> {
         let StopStage::Settling {
-            target, prior, job,
+            target, exchange, job,
         } = &mut self.stage
         else {
             return Err(StopError::Uncertain);
@@ -618,24 +618,22 @@ impl ExchangeStop {
         let mut events = Vec::new();
         let action = match event {
             StopEvent::Initial(result) => live
-                .apply_prior_initial(prior, result.map(|checkpoint| *checkpoint))
+                .save_pending_baseline(exchange, result.map(|checkpoint| *checkpoint))
                 .and_then(|()| {
-                    live.advance_prior_finalization(prior, &mut events)
+                    live.advance_pending_close(exchange, &mut events)
                 }),
-            StopEvent::Final(result) => live.apply_prior_final(
-                prior,
+            StopEvent::Final(result) => live.save_closing_checkpoint(
+                exchange,
                 result.map(|result| *result),
                 &mut events,
             ),
-            StopEvent::ResumeClose(result) => result.and_then(|()| {
-                live.advance_prior_finalization(prior, &mut events)
-            }),
+            StopEvent::ResumeClose => live.advance_pending_close(exchange, &mut events),
             StopEvent::Acquired(_)
             | StopEvent::Collected(_)
             | StopEvent::CollectionPending
             | StopEvent::CollectionDeadline
-            | StopEvent::ForegroundSettled
-            | StopEvent::ForegroundUnavailable => {
+            | StopEvent::InputSettled
+            | StopEvent::InputUnavailable => {
                 unreachable!("settlement event was selected exhaustively")
             }
         };
@@ -644,7 +642,7 @@ impl ExchangeStop {
             Err(error) => return Err(self.abandon_settlement(live, error)),
         };
         *job = match action {
-            PriorFinalizationAction::Ready => {
+            PendingClose::Closed => {
                 live.cancellation_outcome(target.as_ref().map(|exchange| &exchange.id))
                     .map_err(stop_error)?;
                 self.stage = StopStage::Ready;
@@ -653,16 +651,13 @@ impl ExchangeStop {
                     events,
                 });
             }
-            PriorFinalizationAction::Wait(next) => SettlementJob::Wait(tokio::spawn(next.run())),
-            PriorFinalizationAction::Initial(next) => SettlementJob::Initial(tokio::spawn(next.run())),
-            PriorFinalizationAction::Final(next) => SettlementJob::Final(tokio::spawn(next.run())),
+            PendingClose::Baseline(next) => SettlementJob::Initial(tokio::spawn(next.finish())),
+            PendingClose::Capture(next) => SettlementJob::Final(tokio::spawn(next.run())),
         };
         Ok(StopProgress::Waiting { events, input: None })
     }
 
-    /// End a failed cancellation settlement and classify its failure for the command.
-    ///
-    /// Release the checkpoint lock so the next request can retry finalization.
+    /// Record the failure before returning the Stop error to the caller.
     fn abandon_settlement(
         &mut self,
         live: &mut Session,
@@ -678,7 +673,7 @@ impl ExchangeStop {
     pub(super) fn into_retained(self) -> StoppedWork {
         StoppedWork {
             stage: self.stage,
-            control: self.control,
+            command_permit: self.command_permit,
             intent: self.intent,
             collect_checks: !matches!(self.id, StopId::Input(_))
                 && self.intent.collects_checks(),
@@ -717,7 +712,7 @@ impl StopId {
 /// Preserve cleanup resources after a failed or timed-out command observation.
 pub(super) struct StoppedWork {
     stage: StopStage,
-    control: Option<OwnedSemaphorePermit>,
+    command_permit: Option<OwnedSemaphorePermit>,
     intent: StopIntent,
     collect_checks: bool,
     jobs: Vec<tokio::task::JoinHandle<Result<(), ProviderError>>>,
@@ -735,10 +730,10 @@ pub(super) struct StoppedWork {
 
 impl StoppedWork {
     /// Keep the permit while recovering a settings change that failed before the turn stopped.
-    pub(super) fn configuration(control: Option<OwnedSemaphorePermit>) -> Self {
+    pub(super) fn configuration(command_permit: Option<OwnedSemaphorePermit>) -> Self {
         Self {
             stage: StopStage::Uncertain,
-            control,
+            command_permit,
             intent: StopIntent::Reconfigure {
                 checks: CheckCollectionPolicy::Preserve,
             },
@@ -913,16 +908,16 @@ impl StoppedWork {
             crate::session::provider::NativeInterrupt::Answered {
                 result: Err(error), ..
             } => {
-                publish_retained_interrupt_failure(services, &error);
+                report_interrupt_failure(services, &error);
                 return Ok(false);
             }
             _ => return Ok(false),
         };
-        services.publications.stop_interrupt(
+        services.editor.stop_interrupt(
             &services.session_id,
             cause,
             &message,
-            Some(crate::session::notification::Severity::Error),
+            Some(crate::session::event::Severity::Error),
         );
         // Shutdown may start without the command's provider read lock.
         let _provider_guard = if self.provider_guard.is_some() {
@@ -970,7 +965,7 @@ impl StoppedWork {
                         self.stage = StopStage::Draining { target: target.take() };
                     }
                 }
-                event @ (StopEvent::ResumeClose(_)
+                event @ (StopEvent::ResumeClose
                 | StopEvent::Initial(_)
                 | StopEvent::Final(_)) => {
                     if let StopStage::Settling { job, .. } = &mut self.stage {
@@ -980,8 +975,8 @@ impl StoppedWork {
                 }
                 StopEvent::CollectionPending
                 | StopEvent::CollectionDeadline
-                | StopEvent::ForegroundSettled
-                | StopEvent::ForegroundUnavailable => {}
+                | StopEvent::InputSettled
+                | StopEvent::InputUnavailable => {}
             }
         }
         while let Some(job) = self.jobs.last_mut() {
@@ -1016,6 +1011,7 @@ impl StoppedWork {
                 result
             }
             StopStage::Uncertain
+            | StopStage::PermitReady
             | StopStage::Draining { .. }
             | StopStage::Ready
             | StopStage::Settling { .. } => {
@@ -1059,22 +1055,22 @@ impl StoppedWork {
     fn retain_permit(&mut self, acquired: Acquisition, errors: &mut Vec<ProviderError>) {
         self.stage = StopStage::Uncertain;
         match acquired {
-            Acquisition::Ready(control) => self.control = control,
+            Acquisition::Ready(command_permit) => self.command_permit = command_permit,
             Acquisition::Unavailable => {}
             Acquisition::ReplyLost(error) => errors.push(collection_worker_failure(error)),
         }
     }
 
-    /// Report the result of late cleanup to the foreground turn.
-    pub(super) fn collection_completed_signal(&self) -> crate::session::ForegroundSignal {
+    /// Report the result of late cleanup to the provider turn.
+    pub(super) fn collection_completed_signal(&self) -> crate::session::ExchangeEvent {
         collection_completed_signal(self.intent, self.invocation.as_ref())
     }
 
-    /// Join already-started checkpoint/observation work after host interruption is requested.
+    /// Join the checkpoint worker after Stop interrupts the exchange.
     pub(super) async fn drain_host(&mut self) -> crate::error::Result<()> {
         // A yielded settlement result has already consumed its join handle.
         match self.uncommitted.take() {
-            Some(StopEvent::ResumeClose(result)) => return result,
+            Some(StopEvent::ResumeClose) => return Ok(()),
             Some(StopEvent::Initial(result)) => return result.map(drop),
             Some(StopEvent::Final(result)) => return result.map(drop),
             other => self.uncommitted = other,
@@ -1084,7 +1080,6 @@ impl StoppedWork {
         };
         let result = match job {
             SettlementJob::Advance => return Ok(()),
-            SettlementJob::Wait(task) => task.await,
             SettlementJob::Initial(task) => task.await.map(|result| result.map(drop)),
             SettlementJob::Final(task) => task.await.map(|result| result.map(drop)),
         };
@@ -1092,7 +1087,7 @@ impl StoppedWork {
         result?
     }
 
-    /// Release the prior finalization of a settlement that its failed or overdue command left.
+    /// Record the close error after a command failed or timed out.
     ///
     /// Call this after `drain_host` has joined the checkpoint job. The next request can
     /// then retry finalization with the recorded error.
@@ -1108,10 +1103,10 @@ impl StoppedWork {
         )
     }
 
-    /// Release the provider and control permits after the host jobs finish.
+    /// Release the provider and command permits after the host jobs finish.
     pub(super) fn release_guards(&mut self) {
         self.provider_guard.take();
-        self.control.take();
+        self.command_permit.take();
     }
 
     /// Apply late collection evidence without rewriting the historical failed command result.
@@ -1123,7 +1118,7 @@ impl StoppedWork {
             StopStage::Collecting { target, .. }
             | StopStage::Draining { target }
             | StopStage::Settling { target, .. } => target.as_ref(),
-            StopStage::Acquiring(_) | StopStage::Uncertain | StopStage::Ready => None,
+            StopStage::PermitReady | StopStage::Acquiring(_) | StopStage::Uncertain | StopStage::Ready => None,
         };
         live.finish_turn_collection(
             target.map(|exchange| &exchange.id),
@@ -1145,24 +1140,9 @@ pub(super) enum StopProgress {
     },
 }
 
-/// Preserve collection uncertainty separately from a failure that is safe to record normally.
-#[derive(Debug, thiserror::Error)]
-pub(super) enum StopError {
-    #[error(transparent)]
-    Rejected(CommandError),
-    #[error("native collection exceeded its deadline and remains owned")]
-    Overdue,
-    #[error("execution collection remains uncertain")]
-    Uncertain,
-    #[error("execution collection remains uncertain: {0}")]
-    UncertainProvider(#[source] ProviderError),
-    #[error("cancellation state could not be committed: {0}")]
-    Domain(#[source] crate::error::HarnessError),
-}
-
 /// Report the next change in the interrupted turn or its cleanup.
 pub(super) enum StopEvent {
-    /// Outcome of waiting for the session's control permit.
+    /// Outcome of obtaining the session's command permit.
     Acquired(Acquisition),
     /// Completed native, approval, check collection attempt.
     Collected(Result<(), ProviderError>),
@@ -1171,11 +1151,11 @@ pub(super) enum StopEvent {
     /// The command deadline has passed and cleanup is still running.
     CollectionDeadline,
     /// The active turn and its pending work have finished.
-    ForegroundSettled,
-    /// Another failed collection already fenced foreground execution.
-    ForegroundUnavailable,
-    /// Continue closing the previous exchange, propagating any wait error.
-    ResumeClose(crate::error::Result<()>),
+    InputSettled,
+    /// Another failed collection already fenced request execution.
+    InputUnavailable,
+    /// Start the next checkpoint on the interrupted exchange.
+    ResumeClose,
     /// Initial checkpoint work ended without mutating session state in its worker.
     Initial(crate::error::Result<Box<crate::session::checkpoints::CheckpointRecord>>),
     /// Final checkpoint work ended without mutating session state in its worker.
@@ -1186,7 +1166,7 @@ pub(super) enum StopEvent {
 pub(super) enum Acquisition {
     /// Steering interrupts can proceed without a permit.
     Ready(Option<OwnedSemaphorePermit>),
-    /// Control admission ended before collection began.
+    /// The command lock closed before collection began.
     Unavailable,
     /// The acquisition worker's result was lost.
     ReplyLost(tokio::task::JoinError),
@@ -1269,6 +1249,8 @@ impl InterruptedExchange {
 }
 
 enum StopStage {
+    /// An admitted permit or a steering interrupt that needs no permit.
+    PermitReady,
     Acquiring(tokio::task::JoinHandle<Acquisition>),
     Collecting {
         target: Option<InterruptedExchange>,
@@ -1279,7 +1261,7 @@ enum StopStage {
     },
     Settling {
         target: Option<InterruptedExchange>,
-        prior: Box<PriorFinalization>,
+        exchange: std::sync::Arc<Exchange>,
         job: SettlementJob,
     },
     Ready,
@@ -1287,7 +1269,7 @@ enum StopStage {
 }
 
 impl StopStage {
-    /// Release the finalization fence if Stop failed while closing an exchange.
+    /// Record a failed exchange close so a later request can retry it.
     fn abandon_settlement(
         &mut self,
         live: &mut Session,
@@ -1296,16 +1278,15 @@ impl StopStage {
         if !matches!(self, Self::Settling { .. }) {
             return Ok(());
         }
-        let Self::Settling { mut prior, .. } = std::mem::replace(self, Self::Uncertain) else {
+        let Self::Settling { mut exchange, .. } = std::mem::replace(self, Self::Uncertain) else {
             unreachable!("the stop was settling an exchange")
         };
-        live.abort_prior_finalization(&mut prior, error)
+        live.record_close_error(&mut exchange, error)
     }
 }
 
 enum SettlementJob {
     Advance,
-    Wait(tokio::task::JoinHandle<crate::error::Result<()>>),
     Initial(
         tokio::task::JoinHandle<
             crate::error::Result<crate::session::checkpoints::CheckpointRecord>,
@@ -1324,25 +1305,25 @@ impl StopEvent {
             Self::Collected(_) => "native_collected",
             Self::CollectionPending => "collection_pending",
             Self::CollectionDeadline => "collection_deadline",
-            Self::ForegroundSettled => "foreground_settled",
-            Self::ForegroundUnavailable => "foreground_unavailable",
-            Self::ResumeClose(_) => "resume_close",
+            Self::InputSettled => "input_settled",
+            Self::InputUnavailable => "input_unavailable",
+            Self::ResumeClose => "resume_close",
             Self::Initial(_) => "initial_checkpoint_collected",
             Self::Final(_) => "final_checkpoint_collected",
         }
     }
 }
 
-/// Carry exact native withdrawal evidence with the foreground collection outcome.
+/// Carry exact native withdrawal evidence with the request collection outcome.
 fn collection_completed_signal(
     intent: StopIntent,
     invocation: Option<&InvocationCollection>,
-) -> crate::session::ForegroundSignal {
+) -> crate::session::ExchangeEvent {
     let withdrawn = invocation.and_then(|invocation| {
         let proof = invocation.collection.lock().ok()?;
         proof.as_ref()?.withdrawn.clone()
     });
-    crate::session::ForegroundSignal::CollectionCompleted(intent.foreground_action(), withdrawn)
+    crate::session::ExchangeEvent::CollectionCompleted(intent.stop_reason(), withdrawn)
 }
 
 fn native_interrupt_progress(
@@ -1352,7 +1333,7 @@ fn native_interrupt_progress(
     Some(attempt.progress.borrow().clone())
 }
 
-fn publish_retained_interrupt_failure(services: &StopResources, error: &ProviderError) {
+fn report_interrupt_failure(services: &StopResources, error: &ProviderError) {
     let (code, message) = if crate::session::provider::interrupt_ownership_failure(error) {
         (
             "stop_scope_unavailable",
@@ -1364,11 +1345,11 @@ fn publish_retained_interrupt_failure(services: &StopResources, error: &Provider
             format!("The provider failed the native interrupt. {error:#}"),
         )
     };
-    services.publications.stop_interrupt(
+    services.editor.stop_interrupt(
         &services.session_id,
         code,
         &message,
-        Some(crate::session::notification::Severity::Error),
+        Some(crate::session::event::Severity::Error),
     );
 }
 
@@ -1425,7 +1406,7 @@ async fn collect_resources(
                 result: Err(error), ..
             } = &*attempt.progress.borrow()
         {
-            publish_retained_interrupt_failure(services, error);
+            report_interrupt_failure(services, error);
         }
         let collection = collected?;
         *invocation

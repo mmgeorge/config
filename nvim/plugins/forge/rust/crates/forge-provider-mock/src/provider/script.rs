@@ -187,7 +187,7 @@ async fn run_prompt_inner(
                         ProviderOperation::TurnStart,
                         ProviderErrorKind::WrongInvocation,
                     )
-                    .at_phase(ProviderPhase::Observation, FailureDisposition::Invalidated),
+                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
                 )
             })?;
         match std::mem::replace(&mut invocation.phase, MockInputPhase::Responding) {
@@ -489,7 +489,7 @@ async fn run_prompt_inner(
                 .await?;
             }
             TestPromptStep::ToolCall { name, arguments } => {
-                let call = control::ToolCall {
+                let call = host_tools::ToolCall {
                     id: mock_call_id(),
                     item_id: None,
                     name,

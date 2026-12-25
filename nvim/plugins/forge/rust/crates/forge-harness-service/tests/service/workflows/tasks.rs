@@ -4,8 +4,8 @@ use forge_harness::protocol::session::SessionSnapshot;
 use forge_harness::protocol::settings::GetTask;
 use forge_harness::protocol::{TaskCommandStatus, input::SessionStatus};
 use forge_harness::session::ExchangeOpening;
-use forge_harness::session::continuation::ContinuationBudget;
-use forge_harness::session::tasks::{Task, TaskInputStatus, TaskKind, TaskStatus};
+use forge_harness::task::TurnBudget;
+use forge_harness::task::{Task, TaskInputStatus, TaskKind, TaskStatus};
 use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::CompactionState;
 use forge_provider_api::testing::TestPromptStep;
@@ -84,7 +84,7 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
         .load_session(&template.session)?
         .context("missing session")?;
     template.shutdown().await?;
-    let goal = Task::goal("Survey the orchard".into(), ContinuationBudget::default(), 1);
+    let goal = Task::goal("Survey the orchard".into(), TurnBudget::default(), 1);
     saved.id = "orchard".into();
     saved.primary_agent_id = forge_thread_identity::primary_agent_id(&saved.id);
     saved.provider_session_id = Some("orchard-conversation".into());
@@ -355,7 +355,7 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
     assert_eq!(failed.state(), ExchangeState::Failed);
     loop {
         let state = test.client.state(&test.session).await?;
-        if state.task_status() == Some(forge_harness::session::tasks::TaskStatus::Paused) {
+        if state.task_status() == Some(forge_harness::task::TaskStatus::Paused) {
             break;
         }
         tokio::task::yield_now().await;

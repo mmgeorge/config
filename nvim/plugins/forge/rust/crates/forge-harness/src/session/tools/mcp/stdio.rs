@@ -58,7 +58,7 @@ enum Payload<'a> {
     Empty(Empty),
 }
 
-/// Run the Harness control-tool MCP server over JSONL stdio.
+/// Run the Harness tool MCP server over JSONL stdio.
 pub async fn run_stdio() -> Result<()> {
     serve(
         BufReader::new(forge_protocol::input::ThreadInput::new(std::io::stdin())?),
@@ -77,7 +77,7 @@ async fn serve(
     let mut encoded = Vec::new();
     while let Some(line) = input.next_frame().await? {
         let request: Request =
-            crate::codec::from_slice(&line).context("decode Harness control MCP request")?;
+            crate::codec::from_slice(&line).context("decode Harness MCP request")?;
         let result = match request.method.into_value().as_str() {
             "initialize" => Payload::Initialization(Initialization::new(env!("CARGO_PKG_VERSION"))),
             "tools/list" => Payload::Tools(Tools {

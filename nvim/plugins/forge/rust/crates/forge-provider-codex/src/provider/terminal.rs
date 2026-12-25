@@ -133,8 +133,8 @@ async fn read_binding_terminals(
             ProviderErrorKind::BindingClosed,
         ));
     }
-    let observation = session.observations.clone().read_owned().await;
-    if *observation {
+    let queries_closed = session.queries_closed.clone().read_owned().await;
+    if *queries_closed {
         return Err(failure(
             ProviderOperation::TerminalList,
             ProviderErrorKind::SessionMissing,
@@ -146,7 +146,7 @@ async fn read_binding_terminals(
         .await
         .thread_foreground_command_items(session.history_id().as_str());
     async {
-        let _observation = observation;
+        let _queries_closed = queries_closed;
         let thread_id = session.history_id();
         let mut cursor = None::<String>;
         let mut seen = std::collections::HashSet::new();
@@ -227,8 +227,8 @@ async fn read_binding_terminals(
     .await
 }
 
-/// Retain event-driven terminal observation independently of foreground consumption.
-pub(super) fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::task::JoinHandle<()> {
+/// Retain the terminal monitor independently of the turn reader.
+pub(super) fn start_terminal_monitor(session: &Arc<CodexBinding>) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(session);
     let rpc = session.rpc.clone();
     tokio::spawn(async move {
@@ -275,7 +275,7 @@ pub(super) fn start_terminal_observer(session: &Arc<CodexBinding>) -> tokio::tas
                             ProviderErrorKind::Runtime,
                         )
                         .at_phase(
-                            forge_provider_api::ProviderPhase::Observation,
+                            forge_provider_api::ProviderPhase::ReadingResult,
                             forge_provider_api::FailureDisposition::Unchanged,
                         ),
                     };
@@ -378,7 +378,7 @@ pub(super) async fn stop_background_commands_using(
             ));
         }
     }
-    // Losing the binding socket has already closed its observation stream.
+    // Losing the binding socket has already closed its event stream.
     if session.rpc.lock().await.transport_lost() {
         return Ok(());
     }

@@ -4,7 +4,7 @@ use crate::protocol::settings::{
     FeatureReport, ProviderPreference, SettingsReceipt, SettingsState,
 };
 use crate::protocol::thread::{ArchiveThread, GetThreadStatus, OpenThread, OpenedThread};
-use crate::session::observation::saved;
+mod saved;
 use forge_provider_api::capability::CapabilityId;
 
 use crate::protocol::session::{
@@ -92,7 +92,7 @@ pub(super) async fn handle_host_request(
         let id = session_id.context("discussion status requires a fork ID")?;
         let handle = registry.get(&id).await;
         let status = match handle {
-            Some(handle) => handle.services.observer.inline_thread_status(&params.width)?,
+            Some(handle) => handle.services.view.inline_thread_status(&params.width)?,
             None => None,
         };
         message_sink
@@ -105,7 +105,7 @@ pub(super) async fn handle_host_request(
             && let Some(id) = session_id.as_deref()
             && let Some(handle) = registry.get(id).await
         {
-            handle.services.observer.live_thread_exchange()?
+            handle.services.view.live_thread_exchange()?
         } else {
             None
         };
@@ -122,7 +122,7 @@ pub(super) async fn handle_host_request(
                 &root,
                 Some(&workspace),
                 session_id.as_deref(),
-                crate::session::observation::saved_request(method, &request)?,
+                saved::saved_request(method, &request)?,
                 active.as_ref().map(|(id, state)| (id.as_str(), *state)),
             )
         })
@@ -302,8 +302,8 @@ async fn archive_thread(
         ArchiveThread::ChangeRequest { input_id } => Some(input_id),
     };
     let handle = registry.get(&id).await;
-    let foreground = match &handle {
-        Some(handle) => cancellation::thread_foreground(handle, input.as_deref())?,
+    let request = match &handle {
+        Some(handle) => cancellation::thread_request(handle, input.as_deref())?,
         None => None,
     };
     let (root, id) = tokio::task::spawn_blocking(move || {
@@ -312,8 +312,8 @@ async fn archive_thread(
         Ok::<_, crate::HarnessError>((root, id))
     })
     .await??;
-    if let (Some(handle), Some(foreground)) = (handle, foreground) {
-        cancellation::stop_thread(&handle, foreground, messages).await?;
+    if let (Some(handle), Some(request)) = (handle, request) {
+        cancellation::stop_thread(&handle, request, messages).await?;
     }
     tokio::task::spawn_blocking(move || SessionListPreference::Archived.set(&root, &id, true))
         .await??;
@@ -447,7 +447,7 @@ async fn open_thread(
             .send_event(SessionEvent::new(
                 fork_session_id.clone(),
                 forge_protocol::contract::SessionEventName::SessionCreated,
-                child.services.observer.snapshot()?.session,
+                child.services.view.snapshot()?.session,
             )?)
             .await?;
         child.start_provider(message_sink).await;
@@ -911,7 +911,13 @@ async fn settings(
                 },
             },
         )?;
-        native_settings::apply(&handle, &request, message_sink).await?;
+        configuration::apply_native(
+            &handle,
+            &request,
+            crate::protocol::configuration::ConfigurationAction::Configure,
+            message_sink,
+        )
+        .await?;
         return Ok(());
     }
     message_sink
@@ -1042,7 +1048,7 @@ async fn profiles(
         }
     }
     let parent_model = if needs_models && let Some(handle) = &handle {
-        let session = handle.services.observer.client_snapshot()?.session;
+        let session = handle.services.view.client_snapshot()?.session;
         Some(session.resolved_model.unwrap_or(session.model))
     } else {
         None
@@ -1223,7 +1229,7 @@ async fn list_sessions(
         .handles
         .iter()
         .map(|(session_id, handle)| {
-            let queue = handle.services.observer.input.snapshot()?;
+            let queue = handle.services.view.input.snapshot()?;
             Ok((session_id.clone(), !queue.messages.is_empty()))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
@@ -1259,11 +1265,11 @@ async fn require_idle_source(
         crate::error::HarnessError::Rejected("cannot fork to another provider while the chat is working; wait for it to finish or stop it".to_string())
     })?;
     ensure!(
-        !handle.services.observer.input.has_pending()?.1,
+        !handle.services.view.input.has_pending()?.1,
         "cannot fork to another provider while the chat has queued input; send or clear it first"
     );
     ensure!(
-        handle.services.observer.check_runner.active()?.is_none(),
+        handle.services.view.check_runner.active()?.is_none(),
         "cannot fork to another provider while checks are running; wait for them to finish or cancel them"
     );
     Ok(Some(permit))
@@ -1364,19 +1370,19 @@ pub(super) async fn create_session(
     .context("new session initialization worker failed")??;
     drop(idle);
     let handle = SessionHandle::start(live)?;
-    let session_id = handle.services.observer.session_id().to_owned();
+    let session_id = handle.services.view.session_id().to_owned();
     registry
         .sessions
         .write()
         .await
         .handles
         .insert(session_id, handle.clone());
-    let publication = handle.services.publications.live_boundary();
+    let event_cursor = handle.services.editor.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
     let session = snapshot.session.clone();
     let attachment = request.params.get("attachment");
     handle
-        .send_attached(request.id, publication, snapshot, attachment, message_sink)
+        .send_attached(request.id, event_cursor, snapshot, attachment, message_sink)
         .await?;
     if attachment.is_none() {
         handle.start_provider(message_sink).await;

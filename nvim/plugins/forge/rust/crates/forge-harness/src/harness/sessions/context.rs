@@ -3,7 +3,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result, ensure};
 use crate::history::ReadStore;
 use crate::session::provider::{Provider, ProviderSessionSettings, mcp};
-use crate::session::{ContextRead, ContextUsage};
+use crate::session_info::ContextUsage;
+use forge_history::exchange::read::ContextRead;
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::BindingId;
@@ -129,9 +130,9 @@ pub(super) async fn respond(
 pub(super) async fn inspect(handle: &SessionHandle) -> crate::error::Result<ContextSnapshot> {
     let provider = handle.provider_handle();
     let request = handle.services.provider.catalog.read().await.clone();
-    let last_usage = handle.services.observer.context_usage()?;
+    let last_usage = handle.services.view.context_usage()?;
     let session_id = request.harness_session_id.clone();
-    let root = handle.services.observer.data_root.clone();
+    let root = handle.services.view.data_root.clone();
     let reads = tokio::task::spawn_blocking(move || {
         let store = ReadStore::current(&root)?;
         store.read_snapshot(|| store.context_reads(&session_id))

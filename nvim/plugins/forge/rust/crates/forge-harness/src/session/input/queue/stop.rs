@@ -39,7 +39,7 @@ pub(super) fn retire_task_inputs(
     for (index, message) in mutation.messages().iter().enumerate() {
         if !matches!(
             message.kind,
-            InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+            InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
         ) || message.status() != InputStatus::Sending
         {
             continue;

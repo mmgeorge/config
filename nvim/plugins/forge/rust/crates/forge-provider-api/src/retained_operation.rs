@@ -16,11 +16,11 @@ use crate::{
     ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
 
-/// Keep a provisional operation observation separate from the native owner's concurrently polled cleanup.
-/// The observation must describe the owner's actual dispatch phase and known effects.
+/// Keep a provisional interruption separate from the native owner's concurrently polled cleanup.
+/// The interruption must describe the owner's actual dispatch phase and known effects.
 /// Successful cleanup does not manufacture native settlement or undo mutation.
 pub struct Interruption<Cleanup> {
-    observation: ProviderError,
+    interruption: ProviderError,
     cleanup: Cleanup,
 }
 
@@ -28,9 +28,9 @@ impl<Cleanup> Interruption<Cleanup> {
     /// Create an interruption plan whose cleanup remains owned after every waiter disappears.
     /// The caller supplies actual interruption/revocation/collection work for the exact target.
     /// A successful cleanup future alone is not native terminal evidence or replay permission.
-    pub fn new(observation: ProviderError, cleanup: Cleanup) -> Self {
+    pub fn new(interruption: ProviderError, cleanup: Cleanup) -> Self {
         Self {
-            observation,
+            interruption,
             cleanup,
         }
     }
@@ -48,11 +48,11 @@ pub fn without_cleanup(
 
 /// Retain one typed domain's immutable requests, native workers, and authoritative outcomes.
 ///
-/// Reusing an ID compares its complete context, requested operation, payload, and observation
-/// mode before any admission check. Completed outcomes therefore remain observable after
-/// expiry. Dropping an observer or cancellation source never cancels work. The native owner
+/// Reusing an ID compares its complete context, requested operation, payload, and result
+/// access before any admission check. Completed outcomes therefore remain observable after
+/// expiry. Dropping a waiter or cancellation source never cancels work. The native owner
 /// supplies real interruption cleanup and must check admission again immediately before its
-/// first mutation. The interruption callback is not a finalizer: completed work wins observation,
+/// first mutation. The interruption callback is not a finalizer: completed work takes precedence,
 /// including a native future which itself returns a cancellation error. Every worker error path
 /// must therefore revoke unsafe authority and collect or retain its exact resources independently.
 /// Work and interruption cleanup run concurrently, so neither blocks the other's progress.
@@ -92,9 +92,9 @@ where
     }
 
     /// Observe a repeatable result while the store retains its independent worker and cleanup.
-    /// An interruption is provisional: a later exact observation obtains the authoritative
+    /// An interruption is provisional: a later wait obtains the authoritative
     /// native result once known, without dispatching a second mutation. Changed context, operation,
-    /// payload, or observation mode rejects as OperationConflict before work is polled. Exact
+    /// payload, or result access rejects as OperationConflict before work is polled. Exact
     /// retained outcomes remain observable after expiry or admission closure.
     pub async fn observe<Work, Handler, Cleanup>(
         &self,
@@ -114,7 +114,7 @@ where
             context,
             operation,
             payload,
-            ObservationMode::Repeatable,
+            ResultAccess::Repeatable,
             work,
             on_interrupt,
         )?;
@@ -130,7 +130,7 @@ where
         }
     }
 
-    /// Transfer a successful owned result exactly once, retaining errors for repeat observation.
+    /// Transfer a successful owned result exactly once, retaining errors for later waits.
     /// An exact second transfer reports OperationResultTaken, including after expiry; it never
     /// opens a replacement session or creates another reader. Dropping a pending waiter retains
     /// the untransferred result and work; another exact waiter may perform the sole transfer.
@@ -151,7 +151,7 @@ where
             context,
             operation,
             payload,
-            ObservationMode::TakeOnce,
+            ResultAccess::TakeOnce,
             work,
             on_interrupt,
         )?;
@@ -236,7 +236,7 @@ where
         context: OperationContext,
         operation: ProviderOperation,
         payload: Payload,
-        mode: ObservationMode,
+        mode: ResultAccess,
         work: Work,
         on_interrupt: Handler,
     ) -> Result<Arc<Record<Payload, Output>>, ProviderError>
@@ -283,7 +283,7 @@ where
             payload,
             mode,
             outcome: Mutex::new(match admission.as_ref() {
-                Ok(()) => Outcome::Pending { observation: None },
+                Ok(()) => Outcome::Pending { interruption: None },
                 Err(error) => Outcome::Ready(Err(error.clone())),
             }),
             changed: watch::channel(()).0,
@@ -365,7 +365,7 @@ impl IdentityRegistry {
         &self,
         context: &OperationContext,
         operation: ProviderOperation,
-        mode: ObservationMode,
+        mode: ResultAccess,
         domain: &Arc<()>,
     ) -> Result<(), ProviderError> {
         let mut state = self
@@ -434,13 +434,13 @@ where
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum ObservationMode {
+enum ResultAccess {
     Repeatable,
     TakeOnce,
 }
 
 enum Outcome<Output> {
-    Pending { observation: Option<ProviderError> },
+    Pending { interruption: Option<ProviderError> },
     Ready(Result<Output, ProviderError>),
     Taken,
 }
@@ -464,7 +464,7 @@ struct IdentityState {
 struct IdentityRecord {
     context: OperationContext,
     operation: ProviderOperation,
-    mode: ObservationMode,
+    mode: ResultAccess,
     domain: Arc<()>,
 }
 
@@ -472,14 +472,14 @@ struct Record<Payload, Output> {
     context: OperationContext,
     operation: ProviderOperation,
     payload: Payload,
-    mode: ObservationMode,
+    mode: ResultAccess,
     outcome: Mutex<Outcome<Output>>,
     changed: watch::Sender<()>,
     worker: AsyncMutex<WorkerState>,
 }
 
 impl<Payload, Output> Record<Payload, Output> {
-    /// Read authoritative completion before any provisional interruption observation.
+    /// Read authoritative completion before any provisional interruption.
     fn observe(&self) -> Option<Result<Output, ProviderError>>
     where
         Output: Clone,
@@ -489,12 +489,12 @@ impl<Payload, Output> Record<Payload, Output> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            Outcome::Pending { observation } => observation.clone().map(Err),
+            Outcome::Pending { interruption } => interruption.clone().map(Err),
             Outcome::Ready(result) => Some(result.clone()),
             Outcome::Taken => Some(Err(failure(
                 self.operation,
                 ProviderErrorKind::OperationResultTaken,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ))),
         }
@@ -507,13 +507,13 @@ impl<Payload, Output> Record<Payload, Output> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*outcome {
-            Outcome::Pending { observation } => return observation.clone().map(Err),
+            Outcome::Pending { interruption } => return interruption.clone().map(Err),
             Outcome::Ready(Err(error)) => return Some(Err(error.clone())),
             Outcome::Taken => {
                 return Some(Err(failure(
                     self.operation,
                     ProviderErrorKind::OperationResultTaken,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 )));
             }
@@ -527,17 +527,17 @@ impl<Payload, Output> Record<Payload, Output> {
         }
     }
 
-    /// Publish bounded observer interruption without replacing an authoritative result.
-    fn interrupt(&self, observation: ProviderError) {
+    /// Record the waiter's interruption while preserving any authoritative result.
+    fn interrupt(&self, interruption: ProviderError) {
         let mut outcome = self
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Outcome::Pending {
-            observation: pending,
+            interruption: pending,
         } = &mut *outcome
         {
-            *pending = Some(observation.for_operation(self.operation));
+            *pending = Some(interruption.for_operation(self.operation));
         }
         drop(outcome);
         self.changed.send_replace(());
@@ -594,8 +594,8 @@ where
         result = &mut worker => (result, Ok(()), false),
         reason = record.context.interrupted() => {
             match std::panic::catch_unwind(AssertUnwindSafe(|| on_interrupt(reason))) {
-                Ok(Interruption { observation, cleanup }) => {
-                    record.interrupt(observation);
+                Ok(Interruption { interruption, cleanup }) => {
+                    record.interrupt(interruption);
                     let cleanup = tokio::spawn(cleanup);
                     let (native, cleanup) = tokio::join!(&mut worker, cleanup);
                     let unexpected = cleanup.is_err();

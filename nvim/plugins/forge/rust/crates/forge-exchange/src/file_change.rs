@@ -15,7 +15,7 @@ pub struct HostFileChange {
     /// Preserve the invocation that authorized and performed the mutation.
     pub scope: forge_provider_api::InvocationScope,
     /// Preserve host callback identity independently of any native item ID.
-    pub call_id: forge_provider_api::control::ToolCallId,
+    pub call_id: forge_provider_api::host_tools::ToolCallId,
     /// Attach a native item only after a positive adapter correlation exists.
     pub native_item_id: Option<forge_provider_api::ItemId>,
     /// Share the immutable file operations with the native result and transcript.

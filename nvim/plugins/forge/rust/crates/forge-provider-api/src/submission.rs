@@ -42,9 +42,9 @@ pub struct SendTracker {
 }
 
 impl SendTracker {
-    /// Get an observer that can attach before binding preparation or after confirmation.
-    pub fn observer(&self) -> SendObserver {
-        SendObserver {
+    /// Subscribe to the send result before binding preparation or after confirmation.
+    pub fn subscribe(&self) -> SendConfirmationReceiver {
+        SendConfirmationReceiver {
             progress: self.progress.subscribe(),
         }
     }
@@ -143,13 +143,13 @@ impl SendReporter {
         scope: crate::InvocationScope,
         submission: crate::SubmissionId,
         attempt: crate::SendAttemptId,
-    ) -> (Self, SendObserver) {
+    ) -> (Self, SendConfirmationReceiver) {
         let tracker = SendTracker::default();
-        let observer = tracker.observer();
+        let receiver = tracker.subscribe();
         let reporter = tracker
             .track_input(binding, scope, submission, attempt)
             .expect("a fresh send tracker has no prior binding");
-        (reporter, observer)
+        (reporter, receiver)
     }
 
     /// Confirm a bound send once. Late replies cannot revive a lost attempt.
@@ -178,13 +178,13 @@ impl SendReporter {
     }
 }
 
-/// Observe handoff without owning or cancelling the underlying native work.
+/// Read send confirmation independently of the lifetime of the provider call.
 #[derive(Clone, Debug)]
-pub struct SendObserver {
+pub struct SendConfirmationReceiver {
     progress: tokio::sync::watch::Receiver<SendProgress>,
 }
 
-impl SendObserver {
+impl SendConfirmationReceiver {
     /// Read the outcome without waiting. A missing confirmation cannot authorize a retry.
     pub fn current(&self) -> Result<Option<Arc<SendConfirmation>>, SendUnconfirmedError> {
         match &*self.progress.borrow() {

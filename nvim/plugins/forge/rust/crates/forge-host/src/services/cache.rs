@@ -5,7 +5,7 @@ pub(crate) struct CacheUsage {
     syntax: SyntaxEntries,
     diff: DiffEntries,
     git: GitEntries,
-    plan: forge_harness::session::planning::PlanCacheCounts,
+    plan: forge_harness::plan::PlanCacheCounts,
 }
 
 #[derive(serde::Serialize)]

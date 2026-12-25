@@ -57,7 +57,8 @@ pub enum OpeningInput {
     TaskStarted {
         start: forge_exchange::TaskStart,
     },
-    TaskContinuation {
+    #[serde(rename = "task_continuation")]
+    TaskFollowUp {
         reason: String,
     },
 }
@@ -146,7 +147,7 @@ pub fn read_opening(connection: &Connection, id: &str) -> Result<Option<Retained
         OpeningKind::TaskStarted => OpeningInput::TaskStarted {
             start: serde_json::from_str(task.as_deref().context("exchange opening has no task")?)?,
         },
-        OpeningKind::TaskContinuation => OpeningInput::TaskContinuation {
+        OpeningKind::TaskFollowUp => OpeningInput::TaskFollowUp {
             reason: title.context("exchange opening has no continuation reason")?,
         },
     };

@@ -3,7 +3,7 @@
 //! Everything Harness adds to a thread after its open-time instructions is a typed value
 //! from this module, rendered into `<forge>` blocks by one writer:
 //!
-//! - [`TurnContext`] carries the standing sections, [`Permissions`], [`Aside`],
+//! - [`PromptSections`] carries the standing sections, [`Permissions`], [`Aside`],
 //!   and [`Task`], that changed since the thread last accepted them.
 //! - [`TurnInput`] carries one input's [`TurnKind`], which decides the `<instructions>` and the
 //!   data elements beside them, plus any [`Notice`]s and child [`AgentResult`]s.
@@ -71,7 +71,7 @@ pub enum ContextChannel {
 ///
 /// A section that is `None` is unchanged since the thread last accepted it.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TurnContext {
+pub struct PromptSections {
     /// Identity of the Harness delivery record that selected these sections. It lets the record
     /// ignore context prepared for an earlier binding and is never shown to the model.
     pub record: String,
@@ -90,7 +90,7 @@ pub struct TurnContext {
     pub handoff: Option<Handoff>,
 }
 
-impl TurnContext {
+impl PromptSections {
     /// Report whether this turn delivers no standing section.
     pub fn is_empty(&self) -> bool {
         self.permissions.is_none()
@@ -118,7 +118,7 @@ pub struct Blocks {
 /// `<instructions>`, `<task>`) form the developer message and the data elements form a block in
 /// the user message, so text the user or another model wrote never gains developer authority.
 /// Background requests render nothing.
-pub fn render(context: &TurnContext, input: &TurnInput, channel: ContextChannel) -> Blocks {
+pub fn render(context: &PromptSections, input: &TurnInput, channel: ContextChannel) -> Blocks {
     if input.is_background() {
         return Blocks::default();
     }
@@ -156,7 +156,7 @@ pub fn render(context: &TurnContext, input: &TurnInput, channel: ContextChannel)
 /// Render one input's elements as a block for a message that carries no standing context, such
 /// as a steering message.
 pub fn input_block(input: &TurnInput) -> String {
-    render(&TurnContext::default(), input, ContextChannel::UserMessage).lead
+    render(&PromptSections::default(), input, ContextChannel::UserMessage).lead
 }
 
 /// Render the block that precedes one earlier, undelivered input, numbered from 1.

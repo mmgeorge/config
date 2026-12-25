@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::planning::WorkspaceDesign;
+use crate::plan::WorkspaceDesign;
 
 impl Session {
     /// Preserves unfinished setup decisions across ordinary follow-ups without extending them to another task.
@@ -10,7 +10,7 @@ impl Session {
             return Ok(None);
         }
         let active = self.current_exchange()?;
-        let timeline = SessionTimeline::lock(&self.observer.timeline)?;
+        let timeline = SessionTimeline::lock(&self.view.timeline)?;
         let previous = active
             .as_deref()
             .or_else(|| timeline.latest_exchange());
@@ -32,14 +32,14 @@ impl Session {
         };
         drop(timeline);
         let published = self
-            .observer.check_runner
+            .view.check_runner
             .has_configuration_evidence(created_at_ms, None)?;
         Ok((!published).then_some(setup))
     }
 
     pub(super) fn plan_is_configuring_checks(&self) -> Result<bool> {
         Ok(self.tasks.current()?.is_some_and(|task| {
-            matches!(&task.workflow, crate::session::tasks::WorkflowSnapshot::Plan { plan }
+            matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
                 if plan.artifact.state == PlanState::ConfiguringChecks)
         }))
     }
@@ -47,21 +47,21 @@ impl Session {
     /// Start the retained plan once this session publishes the matching configuration.
     pub(super) fn advance_configured_plan_now(
         &mut self,
-        owning_turn: Option<crate::session::tasks::TaskTurnId>,
+        owning_turn: Option<crate::task::TaskTurnId>,
     ) -> Result<bool> {
         let Some(task) = self.tasks.current()? else {
             return Ok(false);
         };
-        let crate::session::tasks::WorkflowSnapshot::Plan { plan } = &task.workflow else {
+        let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
             return Ok(false);
         };
         if plan.artifact.state != PlanState::ConfiguringChecks
             || !matches!(
                 task.status(),
-                crate::session::tasks::TaskStatus::Running
-                    | crate::session::tasks::TaskStatus::Waiting
+                crate::task::TaskStatus::Running
+                    | crate::task::TaskStatus::Waiting
             )
-            || self.observer.questions.snapshot().required_pending()
+            || self.view.questions.snapshot().required_pending()
         {
             return Ok(false);
         }
@@ -71,7 +71,7 @@ impl Session {
             return Ok(false);
         };
         let published = self
-            .observer.check_runner
+            .view.check_runner
             .has_configuration_evidence(plan.artifact.created_at_ms, Some(&snapshot.digest))?;
         if !published {
             return Ok(false);
@@ -80,11 +80,11 @@ impl Session {
             Some(turn_id) => turn_id,
             None => {
                 let active = self.current_exchange()?;
-                let timeline = SessionTimeline::lock(&self.observer.timeline)?;
+                let timeline = SessionTimeline::lock(&self.view.timeline)?;
                 active
                     .as_deref()
                     .or_else(|| timeline.latest_exchange())
-                    .map(|exchange| crate::session::tasks::TaskTurnId {
+                    .map(|exchange| crate::task::TaskTurnId {
                         exchange_ordinal: exchange.ordinal,
                         turn_ordinal: exchange.turn.len(),
                     })
@@ -96,14 +96,14 @@ impl Session {
         let mut plan = plan.artifact.clone();
         let plan_id = plan.id.clone();
         let mut document = self
-            .observer.plan_file
+            .view.plan_file
             .read_working_document(&self.info.id, &plan_id)?;
         if document.design.is_none() {
             let original = document.clone();
-            document.design = Some(crate::session::planning::DeclarationDesign::open_draft(
+            document.design = Some(crate::plan::DeclarationDesign::open_draft(
                 Path::new(&self.info.workspace),
             )?);
-            self.observer.plan_file.write_working_document_if_unchanged(
+            self.view.plan_file.write_working_document_if_unchanged(
                 &self.info.id,
                 &plan_id,
                 &original,
@@ -111,11 +111,11 @@ impl Session {
             )?;
         }
         if !self
-            .observer.plan_file
+            .view.plan_file
             .authoring_directory(&self.info.id, &plan_id)
             .exists()
         {
-            self.observer.plan_file
+            self.view.plan_file
                 .authoring_create(&self.info.id, &document)?;
         }
         PlanStateMachine::apply(&mut plan, PlanEvent::ChecksConfigured, self.clock.now_ms())?;
@@ -125,7 +125,7 @@ impl Session {
         self.tasks.apply(
             &mut self.store,
             &task.permit(),
-            crate::session::tasks::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
+            crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
             now_ms,
         )?;
         self.check_setup = false;
@@ -133,7 +133,7 @@ impl Session {
             .tasks
             .current()?
             .context("pending plan task is missing")?;
-        self.tasks.reserve_continuation(
+        self.tasks.reserve_follow_up(
             &mut self.store,
             &task.permit(),
             turn_id,

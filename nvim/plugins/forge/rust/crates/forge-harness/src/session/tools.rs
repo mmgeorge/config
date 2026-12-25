@@ -1,5 +1,5 @@
-pub(crate) mod control_endpoint;
-pub(crate) mod control_server;
+pub(crate) mod mcp_endpoint;
+pub(crate) mod mcp_server;
 mod error;
 mod executor;
 mod failure;
@@ -18,19 +18,19 @@ pub mod repository;
 pub(crate) mod session;
 
 pub use error::{ToolError, ToolResult};
-pub(crate) use executor::ControlToolExecutor;
-pub(crate) use failure::control_tool_failure_text;
-pub use forge_tools::ControlToolDefinition;
+pub(crate) use executor::ToolExecutor;
+pub(crate) use failure::tool_failure_text;
+pub use forge_tools::ToolDefinition;
 pub use forge_tools::questions::{
     plan_question_input_schema, question_answer_input_schema, question_withdraw_input_schema,
 };
-pub(crate) use invocation::ChildPublication;
-pub use invocation::ControlToolInvocation;
-pub(crate) use invocation::{validate_arguments, waits_for_answer};
+pub(crate) use invocation::ChildToolTarget;
+pub use invocation::ToolInvocation;
+pub(crate) use invocation::validate_arguments;
 pub use mcp::run_stdio;
 pub(crate) use origin::AsideToolScope;
 
-use crate::session::planning::{PlanDocument, PlanState};
+use crate::plan::{PlanDocument, PlanState};
 use crate::session::provider::{PromptMode, TurnReport};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,27 +39,27 @@ use std::sync::Arc;
 #[derive(Debug)]
 enum ToolUpdate {
     PlanSubmission(crate::session::provider::PlanSubmitRequest),
-    GoalTermination(crate::session::goals::GoalControl),
+    GoalTermination(crate::session::goals::GoalRequest),
     GoalStatus,
 }
 
 /// Session state and tool authority captured for one provider turn.
 #[derive(Clone)]
-pub struct ControlTurnContext {
+pub struct ToolContext {
     pub(crate) turn_updates: Arc<crate::session::provider::TurnUpdates>,
-    /// Session-owned questions visible through this invocation's control tools.
+    /// Session-owned questions visible through this invocation's Forge tools.
     pub(crate) questions: Option<Arc<crate::session::questions::SessionQuestions>>,
     /// Submit scoped question mutations without retaining the session owner through callbacks.
     pub(crate) question_events: Option<crate::session::QuestionEvents>,
     /// Record a tool's changes before acknowledging its native callback.
     pub(crate) tool_callbacks: Option<tokio::sync::mpsc::Sender<crate::session::provider::CallbackRequest>>,
-    /// Retain registered native-child physical facts on its binding-owned observation channel.
-    pub(crate) question_exchange_id: Option<String>,
-    /// Authenticated provider invocation bound by the host control endpoint.
-    pub(crate) question_invocation: Option<crate::session::provider::InvocationScope>,
+    /// Exchange that receives question tool changes.
+    pub(crate) question_exchange_id: Option<forge_provider_api::ExchangeId>,
+    /// Authenticated provider invocation bound by the MCP endpoint.
+    pub(crate) invocation: Option<crate::session::provider::InvocationScope>,
     pub(crate) question_discussion: bool,
     pub(crate) tasks: Option<Arc<crate::session::tasks::SessionTasks>>,
-    pub(crate) task_permit: Option<crate::session::tasks::TaskPermit>,
+    pub(crate) task_permit: Option<crate::task::TaskPermit>,
     pub(crate) callback_state: Option<Arc<crate::session::tasks::TaskCallbackState>>,
     pub(crate) task_generation: Option<u64>,
     /// Saved rules read when this turn's context was built, used only by host-tool scopes that
@@ -75,36 +75,27 @@ pub struct ControlTurnContext {
     /// Authorize capture's source read and proposal write through the original invocation.
     pub(crate) file_permissions:
         Option<Arc<dyn forge_provider_api::permissions::ProviderPermissions>>,
-    pub(crate) task_start: Option<crate::session::TaskStart>,
     pub(crate) submission_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub checkpoint: Option<crate::session::checkpoints::ToolGate>,
     pub(crate) checks: Option<Arc<crate::session::checks::CheckToolScope>>,
     pub mode: PromptMode,
-    pub check_shell: crate::session::CheckShell,
     pub plan_state: Option<PlanState>,
     pub plan_document: Option<PlanDocument>,
-    /// Limit filesystem authoring controls to the active planning directory.
-    pub(crate) plan_authoring: Option<crate::session::planning::PlanAuthoringScope>,
-    /// Plan, Execute, or Goal workflow material the provider prompt delivers as the task section.
-    pub(crate) task_instructions: Option<crate::session::provider::TaskInstructions>,
+    /// Limit filesystem authoring to the active planning directory.
+    pub(crate) plan_authoring: Option<crate::plan::PlanAuthoringScope>,
+    /// Share the prompt's task, including any accepted design, across tool callbacks.
+    pub(crate) prompt_task: Option<Arc<forge_provider_api::forge::Task>>,
     pub workspace_root: Option<PathBuf>,
-    /// Borrow the authenticated owner's source access without serializing a capability to the model.
-    pub(crate) repository_access: Option<crate::workspace_lock::RepositoryScope>,
-    /// Retain the provider's registered process container through native collection.
-    pub(crate) repository_process: Option<Arc<dyn forge_process::process::ProcessOwner>>,
     pub repository: Option<Arc<repository::RepositoryToolScope>>,
     pub(crate) harness: Option<Arc<session::HarnessInspectionScope>>,
     pub(crate) report: Option<Arc<report::Scope>>,
     pub(crate) lsp: Option<Arc<lsp::LspScope>>,
     /// Present only in an aside session: names its origin and carries messages there.
     pub(crate) aside: Option<Arc<origin::AsideToolScope>>,
-    pub execution: Option<crate::session::plan_execution::ExecutionControlSender>,
-    /// Present only for a continued chat whose conversation has not yet received its source
-    /// chat's record; the prompt builder renders it as `<handoff>`.
-    pub(crate) handoff: Option<Arc<forge_provider_api::forge::Handoff>>,
+    pub plan_tools: Option<crate::session::plan_execution::PlanToolSender>,
 }
 
-impl ControlTurnContext {
+impl ToolContext {
     /// Build an inert context for provider calls without session state.
     pub fn inactive(mode: PromptMode) -> Self {
         Self {
@@ -113,7 +104,7 @@ impl ControlTurnContext {
             question_events: None,
             tool_callbacks: None,
             question_exchange_id: None,
-            question_invocation: None,
+            invocation: None,
             question_discussion: false,
             tasks: None,
             task_permit: None,
@@ -124,40 +115,35 @@ impl ControlTurnContext {
             session_permissions: None,
             tool_admission: None,
             file_permissions: None,
-            task_start: None,
             submission_cancelled: None,
             checkpoint: None,
             checks: None,
             mode,
-            check_shell: Default::default(),
             plan_state: None,
             plan_document: None,
             plan_authoring: None,
-            task_instructions: None,
+            prompt_task: None,
             workspace_root: None,
             repository: None,
-            repository_access: None,
-            repository_process: None,
             harness: None,
             report: None,
             lsp: None,
             aside: None,
-            execution: None,
-            handoff: None,
+            plan_tools: None,
         }
     }
 
     /// Get the authoring scope for an execution turn that can submit amendments.
-    pub(crate) fn amendment(&self) -> Option<&crate::session::planning::PlanAuthoringScope> {
+    pub(crate) fn amendment(&self) -> Option<&crate::plan::PlanAuthoringScope> {
         if self.mode != PromptMode::ExecutePlan || self.question_discussion {
             return None;
         }
-        self.execution.as_ref()?;
+        self.plan_tools.as_ref()?;
         self.plan_authoring.as_ref()
     }
 
     /// List tools available to an authenticated invocation.
-    pub(crate) fn tool_definitions(&self, root: bool) -> Vec<forge_tools::ControlToolDefinition> {
+    pub(crate) fn tool_definitions(&self, root: bool) -> Vec<forge_tools::ToolDefinition> {
         if self.mode == PromptMode::Background {
             return Vec::new();
         }
@@ -195,16 +181,6 @@ impl ControlTurnContext {
         }
     }
 
-    pub(crate) fn current_task_permit(
-        &self,
-    ) -> crate::error::Result<Option<crate::session::tasks::TaskPermit>> {
-        self.callback_state
-            .as_ref()
-            .map(|progress| progress.permit())
-            .transpose()
-            .map(|permit| permit.or_else(|| self.task_permit.clone()))
-    }
-
     #[cfg(test)]
     pub(crate) fn bind_test_tasks(
         &mut self,
@@ -218,10 +194,10 @@ impl ControlTurnContext {
     }
 
     fn allows_task_tool(&self, name: &str) -> bool {
-        let goal = self.mode == PromptMode::GoalContinuation
+        let goal = self.mode == PromptMode::Goal
             && matches!(
-                self.task_instructions,
-                Some(crate::session::provider::TaskInstructions::Goal(_))
+                self.prompt_task.as_deref(),
+                Some(forge_provider_api::forge::Task::Goal(_))
             );
         match name {
             forge_tools::plan::STATUS => self.plan_authoring.is_some(),
@@ -230,18 +206,18 @@ impl ControlTurnContext {
                     || (matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
                         && self.plan_authoring.is_some())
             }
-            forge_tools::plan::COMPLETE => self.execution.is_some(),
-            "goal_status" | "goal_blocked" => goal || self.execution.is_some(),
+            forge_tools::plan::COMPLETE => self.plan_tools.is_some(),
+            "goal_status" | "goal_blocked" => goal || self.plan_tools.is_some(),
             "goal_complete" => goal,
             _ => false,
         }
     }
 }
 
-impl std::fmt::Debug for ControlTurnContext {
+impl std::fmt::Debug for ToolContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ControlTurnContext")
+            .debug_struct("ToolContext")
             .field("mode", &self.mode)
             .field("plan_state", &self.plan_state)
             .field("plan_document", &self.plan_document)
@@ -253,19 +229,19 @@ impl std::fmt::Debug for ControlTurnContext {
 
 /// Provider reply text with any accepted request for the session.
 #[derive(Debug)]
-pub struct ControlToolResult {
+pub struct ToolOutput {
     update: Option<ToolUpdate>,
     pub message: String,
 }
 
-impl ControlToolResult {
+impl ToolOutput {
     /// Move the accepted request into the turn report and return the provider reply text.
     pub(crate) fn into_message(self, output: &mut TurnReport) -> String {
         match self.update {
             Some(ToolUpdate::PlanSubmission(submission)) => {
                 output.plan_submit = Some(submission);
             }
-            Some(ToolUpdate::GoalTermination(control)) => output.goal_control = Some(control),
+            Some(ToolUpdate::GoalTermination(goal_request)) => output.goal_request = Some(goal_request),
             Some(ToolUpdate::GoalStatus) => output.evidence.tool_called = true,
             None => {}
         }
@@ -297,9 +273,9 @@ impl ControlToolResult {
     }
 
     /// Pass the goal's terminal request to the session.
-    fn goal_termination(message: &str, control: crate::session::goals::GoalControl) -> Self {
+    fn goal_termination(message: &str, goal_request: crate::session::goals::GoalRequest) -> Self {
         Self {
-            update: Some(ToolUpdate::GoalTermination(control)),
+            update: Some(ToolUpdate::GoalTermination(goal_request)),
             message: message.into(),
         }
     }
@@ -308,22 +284,22 @@ impl ControlToolResult {
     fn goal_status() -> Self {
         Self {
             update: Some(ToolUpdate::GoalStatus),
-            message: "Goal control accepted".into(),
+            message: "Goal update accepted".into(),
         }
     }
 }
 
-/// Validate and run control tools for one provider turn.
-struct ControlToolRuntime {
+/// Validate and run Forge tools for one provider turn.
+struct ToolRuntime {
     lsp_mutations: Arc<lsp::MutationWork>,
-    context: ControlTurnContext,
+    context: ToolContext,
     terminal: bool,
     finished_plan: Option<(forge_tools::ToolRequest, String)>,
 }
 
-impl ControlToolRuntime {
+impl ToolRuntime {
     /// Build a runtime from the session state snapshot captured at turn start.
-    fn new(context: ControlTurnContext) -> Self {
+    fn new(context: ToolContext) -> Self {
         Self {
             lsp_mutations: Arc::default(),
             context,
@@ -332,49 +308,19 @@ impl ControlToolRuntime {
         }
     }
 
-    /// Validate a control invocation and await session state persistence for execution controls.
-    async fn invoke(&mut self, mut invocation: ControlToolInvocation) -> ToolResult<ControlToolResult> {
-        self.ensure_submission_active()?;
-        if waits_for_answer(
-            invocation.request.name(),
-            invocation.request.deserializer(),
-            self.context.mode,
-        ) {
-            error::ensure!(
-                self.context.questions.is_some(),
-                "waiting questions require a session"
-            );
-        }
-        if self.context.question_discussion {
-            error::ensure!(
-                forge_tools::allows_discussion_tool(invocation.request.name()),
-                "question discussion cannot change task state or workspace content"
-            );
-        }
-        if let Some(questions) = self.context.questions.as_ref()
-            && questions.snapshot().required_pending()
-            && !self.context.question_discussion
-        {
-            error::ensure!(
-                matches!(
-                    invocation.request.name(),
-                    forge_tools::questions::REPLY
-                        | forge_tools::questions::REVISE
-                        | forge_tools::questions::WITHDRAW
-                ),
-                "required questions must be resolved before continuing task work"
-            );
-        }
+    /// Validate a tool call and await any required session updates.
+    async fn invoke(&mut self, mut invocation: ToolInvocation) -> ToolResult<ToolOutput> {
+        self.validate_tool_available(invocation.request.name())?;
         let question_tool = forge_tools::questions::is_tool(invocation.request.name());
         if question_tool && self.context.questions.is_some() {
             if let Some(callback_permit) = self.context.callback_permit() {
                 callback_permit.admit_mutation()?;
             }
             validate_arguments(&invocation)?;
-            return questions::execute(&self.context, invocation).await;
+            return questions::change(&self.context, &invocation).await;
         }
         validate_arguments(&invocation)?;
-        invocation.admit_turn_control(
+        invocation.validate_task_access(
             self.context.tasks.as_deref(),
             self.context.task_permit.as_ref(),
             self.context.mode,
@@ -386,7 +332,7 @@ impl ControlToolRuntime {
             callback_permit.validate_scope()?;
         }
         self.ensure_submission_active()?;
-        invocation.admit_turn_control(
+        invocation.validate_task_access(
             self.context.tasks.as_deref(),
             self.context.task_permit.as_ref(),
             self.context.mode,
@@ -395,7 +341,7 @@ impl ControlToolRuntime {
         if let Some((completed, message)) = &self.finished_plan
             && completed == &invocation.request
         {
-            return Ok(ControlToolResult::text(message.clone()));
+            return Ok(ToolOutput::text(message.clone()));
         }
         let read_only = forge_tools::is_read_only(invocation.request.name());
         error::ensure!(
@@ -419,7 +365,7 @@ impl ControlToolRuntime {
                     None => work.await,
                 }
             }
-            _ if question_tool => questions::execute(&self.context, invocation).await,
+            _ if question_tool => questions::change(&self.context, &invocation).await,
             name if goals::is_tool(name) => goals::execute(self, invocation),
             name if checks::is_tool(name) => checks::execute(self, invocation).await,
             name if lsp::is_tool(name) => lsp::execute(self, invocation).await,
@@ -427,8 +373,33 @@ impl ControlToolRuntime {
             name if origin::is_tool(name) => origin::execute(self, invocation).await,
             config::NAME => config::execute(self, invocation).await,
             forge_tools::report::CREATE => report::execute(self, invocation).await,
-            name => error::bail!("unknown Harness control tool: {name}"),
+            name => error::bail!("unknown Forge tool: {name}"),
         }
+    }
+
+    fn validate_tool_available(&self, name: &str) -> ToolResult<()> {
+        self.ensure_submission_active()?;
+        if self.context.question_discussion {
+            error::ensure!(
+                forge_tools::allows_discussion_tool(name),
+                "question discussion cannot change task state or workspace content"
+            );
+        }
+        if let Some(questions) = self.context.questions.as_ref()
+            && questions.snapshot().required_pending()
+            && !self.context.question_discussion
+        {
+            error::ensure!(
+                matches!(
+                    name,
+                    forge_tools::questions::REPLY
+                        | forge_tools::questions::REVISE
+                        | forge_tools::questions::WITHDRAW
+                ),
+                "required questions must be resolved before continuing task work"
+            );
+        }
+        Ok(())
     }
 
     fn ensure_submission_active(&self) -> ToolResult<()> {

@@ -11,7 +11,7 @@ use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputId, InputStatus};
-use forge_harness::session::tasks::TaskStatus;
+use forge_harness::task::TaskStatus;
 use forge_harness::session::{ExchangeOpening, ExchangeState};
 use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::{
@@ -967,7 +967,7 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     assert!(matches!(
         exchanges[1].opening,
-        ExchangeOpening::TaskContinuation { .. }
+        ExchangeOpening::TaskFollowUp { .. }
     ));
     let queue = client.rpc(Some(session), GetInput {}).await?;
     let messages = queue.messages;

@@ -87,7 +87,7 @@ enum Transport<'a> {
 
 /// Own native MCP aliases and Codex resource configuration for one binding.
 pub(super) struct CodexResources {
-    /// Retain private copies through publication and the entire native binding.
+    /// Retain private copies through native resource setup and for the life of the binding.
     role_files: BTreeMap<String, tempfile::NamedTempFile>,
     confirmed_roles: std::collections::BTreeSet<String>,
     selection: ResourceOverrides,
@@ -279,7 +279,7 @@ impl CodexResources {
 
     /// Require the same named child to confirm every requested field. A parent model and a
     /// successful thread/start reply do not establish which configuration a role actually used.
-    pub(super) fn observe_role(&mut self, name: &str, model: Option<&str>, effort: Option<&str>) {
+    pub(super) fn record_role(&mut self, name: &str, model: Option<&str>, effort: Option<&str>) {
         if !self.role_files.contains_key(name) {
             return;
         }

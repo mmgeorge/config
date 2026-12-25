@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::error::Result;
-use crate::session::updates::{PendingUpdates, SessionUpdate};
+use crate::session::{PendingUpdates, updates::SessionUpdate};
 use crate::session::Session;
 
 /// Retain the exact permission authority selected before a short host commit.
@@ -11,7 +11,7 @@ pub(crate) struct PermissionConfiguration {
     provider_session_id: Option<String>,
     expected_access: crate::session::AccessPolicy,
     expected_approval: crate::session::ApprovalMode,
-    expected_task: Option<crate::session::tasks::Task>,
+    expected_task: Option<crate::task::Task>,
     selected_access: Option<crate::session::AccessPolicy>,
     selected_approval: crate::session::ApprovalMode,
 }
@@ -95,7 +95,7 @@ impl Session {
 
     /// Persist check editing before the next invocation captures its tools.
     pub(crate) fn set_check_editing(&self, enabled: bool) -> Result<()> {
-        let mut settings = crate::settings::SettingsStore::open(&self.observer.data_root)?;
+        let mut settings = crate::settings::SettingsStore::open(&self.view.data_root)?;
         settings.patch(
             crate::settings::SettingTarget {
                 scope: crate::settings::SettingScope::Session,
@@ -107,7 +107,7 @@ impl Session {
                 ..Default::default()
             },
         )?;
-        self.observer
+        self.view
             .check_editing
             .store(enabled, Ordering::Release);
         Ok(())
@@ -135,7 +135,7 @@ impl Session {
         let tasks = self.tasks.clone();
         tasks.with_task_snapshot(|current| {
             crate::error::ensure!(
-                crate::session::tasks::Task::matches_snapshot(
+                crate::task::Task::matches_snapshot(
                     current.as_ref(),
                     captured.expected_task.as_ref()
                 ) && self.info.id == captured.session_id
@@ -149,22 +149,22 @@ impl Session {
             let mut configured = previous.clone();
             configured.approval_mode = captured.selected_approval;
             configured.approval_timeout = self
-                .observer.approvals
+                .view.approvals
                 .approval_timeout(&configured.id)?;
             if let Some(access) = &captured.selected_access {
                 configured.access = access.clone();
             }
             self.info = configured;
-            self.observer.approvals
+            self.view.approvals
                 .configure_timeout(&self.info.id, self.info.approval_timeout)?;
             if let Err(error) = self.save_session() {
-                self.observer.approvals
+                self.view.approvals
                     .configure_timeout(&previous.id, previous.approval_timeout)?;
                 self.info = previous;
                 return Err(error);
             }
             if self.info.approval_mode != previous.approval_mode {
-                self.observer.approvals.apply_approval_mode(
+                self.view.approvals.apply_approval_mode(
                     &crate::session::provider::ThreadIdentity::root(&self.info.id),
                     self.info.approval_mode,
                 )?;
@@ -172,7 +172,7 @@ impl Session {
             if let Some(access) = &captured.selected_access
                 && access.sandbox != previous.access.sandbox
             {
-                let mut settings = crate::settings::SettingsStore::open(&self.observer.data_root)?;
+                let mut settings = crate::settings::SettingsStore::open(&self.view.data_root)?;
                 let portable = crate::settings::PortableSettings {
                     sandbox_override: Some(access.sandbox),
                     ..Default::default()
@@ -187,7 +187,7 @@ impl Session {
                 )?;
             }
             if captured.selected_access.is_some() {
-                self.observer.approvals
+                self.view.approvals
                     .apply_write_scope(&self.info.id, self.info.access.write_access);
             }
             let update = SessionUpdate::Configuration {

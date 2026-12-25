@@ -51,13 +51,6 @@ impl TokenUsage {
         })
     }
 
-    /// Return generated output excluding reasoning, without inventing missing breakdowns.
-    pub fn non_reasoning_output(&self) -> Option<u64> {
-        self.output
-            .zip(self.reasoning)
-            .and_then(|(output, reasoning)| output.checked_sub(reasoning))
-    }
-
     /// Return the weighted cache-hit percentage when input accounting is complete and valid.
     pub fn cached_percent(&self) -> Option<u64> {
         let (input, cached) = self.input.zip(self.cached_input)?;
@@ -178,7 +171,7 @@ pub struct UsageWindow {
     pub resets_at: Option<i64>,
     /// Whether the provider explicitly marks the reset as estimated.
     pub reset_estimated: bool,
-    /// Observation time of this bucket in Unix seconds when known.
+    /// Time the provider reported this bucket in Unix seconds when known.
     #[serde(rename = "observed_at")]
     pub reported_at: Option<i64>,
     /// Overage state and amount where applicable.

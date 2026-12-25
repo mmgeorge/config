@@ -38,10 +38,10 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     else {
         forge_harness::bail!("could not read first page");
     };
-    let next = expansions.pop().context("missing continuation")?;
-    assert_eq!(next.continuation(), Some((edge, prefix.as_str())));
+    let expansion = expansions.pop().context("missing next page")?;
+    assert_eq!(expansion.next_page(), Some((edge, prefix.as_str())));
     let SavedTranscriptDetail::Ok { expansions, block, .. } =
-        test.client.rpc(owner, detail(next)).await?
+        test.client.rpc(owner, detail(expansion)).await?
     else {
         forge_harness::bail!("could not read last page");
     };

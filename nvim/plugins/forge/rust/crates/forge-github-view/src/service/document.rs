@@ -41,7 +41,9 @@ pub struct ReviewMaterializationTiming {
     pub capture_us: u64,
     pub syntax_us: u64,
     pub analysis_us: u64,
-    pub publication_us: u64,
+    /// Time acquiring the draft lock, updating the review buffer and assembling the reply.
+    #[serde(rename = "publication_us")]
+    pub document_update_us: u64,
     pub total_us: u64,
 }
 
@@ -308,8 +310,8 @@ impl ReviewService {
             mut detached_commit,
         } = completed??;
         let analysis_us = analysis_started.elapsed().as_micros() as u64;
-        let publication_started = std::time::Instant::now();
-        let _publication = owner.publication.lock().await;
+        let document_update_started = std::time::Instant::now();
+        let _draft_write = owner.draft_write.lock().await;
         let mut document = owner.document.lock().expect("review document poisoned");
         ensure!(
             document.stored_review()? == captured
@@ -356,7 +358,7 @@ impl ReviewService {
                 capture_us: syntax_started.duration_since(started).as_micros() as u64,
                 syntax_us,
                 analysis_us,
-                publication_us: publication_started.elapsed().as_micros() as u64,
+                document_update_us: document_update_started.elapsed().as_micros() as u64,
                 total_us: started.elapsed().as_micros() as u64,
             },
             snapshot: document

@@ -254,7 +254,7 @@ impl CodexProvider {
             return Err(invalidate_configuration(
                 session,
                 error.into(),
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
             ));
         }
         match start_background_reader(session).await {
@@ -387,10 +387,10 @@ fn live_configuration_error(session: &CodexBinding, error: ProviderError) -> Pro
     }) {
         return error;
     }
-    invalidate_configuration(session, error, ProviderPhase::Observation)
+    invalidate_configuration(session, error, ProviderPhase::ReadingResult)
 }
 
-/// Preserve the live observer and unchanged binding disposition after read-only configuration preflight fails.
+/// Preserve the live event reader and unchanged binding disposition after read-only configuration preflight fails.
 fn configuration_preflight_error(error: ProviderError) -> ProviderError {
     match error {
         ProviderError::Failure {
@@ -423,7 +423,7 @@ fn configuration_preflight_error(error: ProviderError) -> ProviderError {
     }
 }
 
-/// Revoke authority after replacement or collection fails beyond the observer handoff boundary.
+/// Revoke authority after replacement or collection fails after handing off the event reader.
 fn invalidate_configuration(
     session: &CodexBinding,
     error: ProviderError,
@@ -431,7 +431,7 @@ fn invalidate_configuration(
 ) -> ProviderError {
     session.invalidated.store(true, Ordering::Release);
     session.fenced.store(true, Ordering::Release);
-    // Replacement failure revokes lifecycle observation, even when the native transport
+    // Replacement failure closes the event stream, even when the native transport
     // remains connected and the cause is rejection, authentication, or version validation.
     session.sink.fail(events::EventSendError::Execution(
         forge_provider_api::ExecutionError::ResultUnconfirmed.with_cause(
@@ -524,13 +524,13 @@ fn configuration_failure(
         ProviderError::RuntimeLaunch { .. } => {
             (ProviderErrorKind::Initialization, Phase::TransportSetup)
         }
-        ProviderError::Execution(observation) => (observation.provider_kind(), Phase::Observation),
+        ProviderError::Execution(failure) => (failure.provider_kind(), Phase::ReadingResult),
         ProviderError::EventSend(send_error) => (
             match send_error {
-                events::EventSendError::Execution(observation) => {
+                events::EventSendError::Execution(failure) => {
                     return configuration_failure(
-                        &ProviderError::Execution(observation.clone()),
-                        Phase::Observation,
+                        &ProviderError::Execution(failure.clone()),
+                        Phase::ReadingResult,
                     );
                 }
                 events::EventSendError::Closed => ProviderErrorKind::Transport,
@@ -544,7 +544,7 @@ fn configuration_failure(
                 }
                 events::EventSendError::Empty => ProviderErrorKind::Runtime,
             },
-            Phase::Observation,
+            Phase::ReadingResult,
         ),
         ProviderError::Contract(_) => (ProviderErrorKind::Protocol, fallback_phase),
         ProviderError::Unsupported(_) => (ProviderErrorKind::Policy, fallback_phase),

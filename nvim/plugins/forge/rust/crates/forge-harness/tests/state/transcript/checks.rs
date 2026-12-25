@@ -16,9 +16,8 @@ use forge_checks::{
     },
 };
 use forge_checks::{CheckState, results::CaseStatus};
-use forge_exchange::{checks::CheckRun, turn::test_support::ObserveEvent};
 use forge_exchange::{
-    checks::{CommandCheck, model::CheckCommand},
+    checks::{CheckRun, CommandCheck, model::CheckCommand},
     test_support::{check_run, command_check},
     timeline::TimelinePlacement,
 };
@@ -223,7 +222,7 @@ fn plan_result_appears_once_after_the_response() -> Result<()> {
     let address = test_support::address(&exchange, "implement");
     exchange.start_turn(address.clone(), 0)?;
     let response = "Implemented the allocation.";
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "response",
@@ -232,7 +231,7 @@ fn plan_result_appears_once_after_the_response() -> Result<()> {
         ),
         1,
     )?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message_completed(&address, "response", response),
         1,
     )?;
@@ -248,7 +247,7 @@ fn plan_result_appears_once_after_the_response() -> Result<()> {
     )?;
     let completed =
         forge_provider_runtime::test_fixtures::completed_turn(address.scope.clone(), result)?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::turn_event(
             &address,
             forge_provider_api::TurnEvent::Completed(completed),
@@ -1151,7 +1150,7 @@ fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
     let address = test_support::address(&exchange, "goal");
     exchange.start_turn(address.clone(), 1)?;
     let message = "Checking the TypeScript types before running Vitest.";
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message(
             &address,
             "commentary",
@@ -1160,7 +1159,7 @@ fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
         ),
         1,
     )?;
-    exchange.observe_event(
+    exchange.apply_event(
         &test_support::message_completed(&address, "commentary", message),
         1,
     )?;

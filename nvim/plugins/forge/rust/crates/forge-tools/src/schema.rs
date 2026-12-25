@@ -1,4 +1,4 @@
-//! JSON Schema vocabulary shared by the control tool families.
+//! JSON Schema vocabulary shared by the Forge tool families.
 use serde::Serialize;
 use std::collections::BTreeMap;
 

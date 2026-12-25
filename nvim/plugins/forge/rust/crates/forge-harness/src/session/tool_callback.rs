@@ -1,4 +1,5 @@
 //! Apply provider tool updates and acknowledge them after the editor receives the changes.
+use super::exchange::jobs::ExchangeJob;
 use super::*;
 use crate::session::provider::CallbackReply;
 
@@ -51,7 +52,7 @@ pub(crate) struct PendingCallback {
     batch: crate::session::provider::TurnUpdate,
     reply: Option<tokio::sync::oneshot::Sender<Result<CallbackReply, ProviderError>>>,
     applied: Option<CallbackReply>,
-    permit: Option<crate::session::tasks::TaskPermit>,
+    permit: Option<crate::task::TaskPermit>,
     id: crate::session::provider::threads::TurnMutationId,
 }
 
@@ -60,7 +61,7 @@ impl PendingCallback {
     fn submission_failed(
         pending: &mut Option<Self>,
         error: crate::HarnessError,
-    ) -> Result<ForegroundAction> {
+    ) -> Result<ExchangeAction> {
         let reason = match error.kind() {
             crate::HarnessError::ResolutionTimeoutError(timeout) => timeout.to_string(),
             crate::HarnessError::PlanChecksChanged => error.to_string(),
@@ -75,7 +76,7 @@ impl PendingCallback {
                 reason,
             )));
         }
-        Ok(ForegroundAction::Wait)
+        Ok(ExchangeAction::Wait)
     }
 
     /// An applied change stays valid if the editor disconnects before acknowledgement.
@@ -89,20 +90,17 @@ impl PendingCallback {
 impl Session {
     pub(super) fn apply_callback(
         &mut self,
-        foreground: &mut ForegroundTurn,
+        active: &mut ActiveExchange,
+        stream: &mut ProviderStream,
         request: crate::session::provider::CallbackRequest,
-    ) -> Result<ForegroundAction> {
-        let ForegroundTurn::Active { phase: TurnPhase::Running, transaction, .. } = foreground else {
+    ) -> Result<ExchangeAction> {
+        if stream.finishing() || stream.scope != request.scope || stream.collection.is_some() {
             request.reject(ProviderError::Cancelled);
-            return Ok(ForegroundAction::Wait);
-        };
-        if transaction.context.scope != request.scope || transaction.collection.is_some() {
-            request.reject(ProviderError::Cancelled);
-            return Ok(ForegroundAction::Wait);
+            return Ok(ExchangeAction::Wait);
         }
         if !request.batch.report().host_file_changes.is_empty() {
             let applied = (|| -> Result<_> {
-                crate::error::ensure!(transaction.callback.is_none(), ToolRejectedError::Busy);
+                crate::error::ensure!(stream.callback.is_none(), ToolRejectedError::Busy);
                 crate::error::ensure!(
                     request.batch.report().host_file_changes.len() == 1,
                     ToolRejectedError::MultipleMutations
@@ -117,12 +115,11 @@ impl Session {
                     kind: crate::session::provider::threads::TurnMutationKind::FileChange,
                     ordinal: 0,
                 };
-                let active = &mut transaction.context.exchange;
                 let guard = Self::reserve_host_file_change(
-                    active.record(), change, id, &transaction.settlement,
+                    active.record(), change, id, &stream.settlement,
                 )?;
                 let changed = {
-                    let mut timeline = SessionTimeline::lock(&self.observer.timeline)?;
+                    let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
                     active.update(&mut timeline, |exchange| {
                         Ok(exchange.record_host_file_change(change)?)
                     })?
@@ -138,7 +135,7 @@ impl Session {
                     return Err(error);
                 }
             };
-            transaction.callback = Some(PendingCallback {
+            stream.callback = Some(PendingCallback {
                 batch: request.batch,
                 reply: Some(request.reply),
                 applied: Some(CallbackReply::Applied),
@@ -147,30 +144,31 @@ impl Session {
             });
             let pending_updates =
                 self.pending_updates(vec![SessionUpdate::DocumentChanged(patch)])?;
-            return Ok(ForegroundAction::Run(
-                ForegroundJob::Publish(
-                    TurnPublication::Mutation { cell: transaction.settlement.clone(), id },
-                    pending_updates,
-                ),
+            return Ok(ExchangeAction::Run(
+                ExchangeJob::SendMutation {
+                    cell: stream.settlement.clone(),
+                    id,
+                    updates: pending_updates,
+                },
             ));
         }
-        if request.batch.report().goal_control.is_some() {
-            if let Err(error) = self.record_goal_request(transaction, &request) {
+        if request.batch.report().goal_request.is_some() {
+            if let Err(error) = self.record_goal_request(stream, &request) {
                 request.reject(callback_error(&error));
-                return Ok(ForegroundAction::Wait);
+                return Ok(ExchangeAction::Wait);
             }
             let _ = request
                 .reply
                 .send(Ok(CallbackReply::Applied));
-            return Ok(ForegroundAction::Wait);
+            return Ok(ExchangeAction::Wait);
         }
         let prepared = (|| -> Result<_> {
-            crate::error::ensure!(transaction.callback.is_none(), ToolRejectedError::Busy);
+            crate::error::ensure!(stream.callback.is_none(), ToolRejectedError::Busy);
             let task = self
                 .tasks
                 .current()?
                 .ok_or(ToolRejectedError::TaskMissing)?;
-            transaction.context.task.as_ref()
+            stream.task.as_ref()
                 .ok_or(ToolRejectedError::PermitMissing)?
                 .permit.validate_turn(Some(&task))?;
             let report = request.batch.report();
@@ -189,15 +187,15 @@ impl Session {
                 ordinal: 0,
             };
             let permit = task.permit();
-            let job = ForegroundJob::LivePlanSubmission(Box::new(
-                turn::plan_submission::PlanSubmissionJob {
-                    store: self.observer.plan_file.clone(),
+            let job = ExchangeJob::LivePlanSubmission(Box::new(
+                exchange::plan_submission::PlanSubmissionJob {
+                    store: self.view.plan_file.clone(),
                     session_id: self.info.id.clone(),
                     workspace: PathBuf::from(&self.info.workspace),
                     plan,
                     request: submit,
                     id,
-                    cell: transaction.settlement.clone(),
+                    cell: stream.settlement.clone(),
                     tasks: self.tasks.clone(),
                     permit: permit.clone(),
                 },
@@ -206,14 +204,14 @@ impl Session {
         })();
         match prepared {
             Ok((job, permit, id)) => {
-                transaction.callback = Some(PendingCallback {
+                stream.callback = Some(PendingCallback {
                     batch: request.batch,
                     reply: Some(request.reply),
                     applied: None,
                     permit: Some(permit),
                     id,
                 });
-                Ok(ForegroundAction::Run(job))
+                Ok(ExchangeAction::Run(job))
             }
             Err(error) => {
                 request.reject(callback_error(&error));
@@ -224,42 +222,42 @@ impl Session {
     /// Validate a retained goal request before acknowledging its callback.
     fn record_goal_request(
         &mut self,
-        transaction: &mut RunningTurn,
+        stream: &mut ProviderStream,
         request: &crate::session::provider::CallbackRequest,
     ) -> Result<()> {
-        let control = request
+        let goal_request = request
             .batch
             .report()
-            .goal_control
+            .goal_request
             .as_ref()
-            .context("live goal control is missing")?;
+            .context("the goal request is missing")?;
         let task = self
             .tasks
             .current()?
             .context("live goal task disappeared")?;
-        transaction.context.task.as_ref()
+        stream.task.as_ref()
             .context("goal request has no task")?
             .permit.validate_turn(Some(&task))?;
-        let completing = control.termination == crate::session::goals::GoalTermination::Complete;
-        control.permit.validate_goal_callback(&task, completing)?;
+        let completing = goal_request.termination == crate::session::goals::GoalTermination::Complete;
+        goal_request.permit.validate_goal_callback(&task, completing)?;
         crate::error::ensure!(
-            !self.observer.questions.snapshot().required_pending(),
-            "required questions must be resolved before goal control"
+            !self.view.questions.snapshot().required_pending(),
+            "answer all required questions before closing the goal"
         );
         crate::error::ensure!(
-            !control.message.trim().is_empty(),
+            !goal_request.message.trim().is_empty(),
             "closing a goal requires a summary or blocking reason"
         );
-        let callback_permit = transaction
+        let callback_permit = stream
             .callback_permit
             .as_ref()
-            .context("goal authority is missing")?;
+            .context("the goal callback permit is missing")?;
         callback_permit.seal_mutations(|| {
             self.store.record_task_terminal_request(
                 &self.info.id,
-                &control.request_id,
-                Some(control.permit.task_id()),
-                &(request.scope.clone(), control),
+                &goal_request.request_id,
+                Some(goal_request.permit.task_id()),
+                &(request.scope.clone(), goal_request),
                 None,
             )
         })?;
@@ -270,20 +268,17 @@ impl Session {
 
     pub(super) fn complete_live_plan_submission(
         &mut self,
-        foreground: &mut ForegroundTurn,
-        result: Result<turn::plan_submission::PlanSubmissionResult>,
-    ) -> Result<ForegroundAction> {
-        let ForegroundTurn::Active { transaction, .. } = foreground
-        else {
-            crate::error::bail!("plan submission lost its active turn");
-        };
+        active: &mut ActiveExchange,
+        stream: &mut ProviderStream,
+        result: Result<exchange::plan_submission::PlanSubmissionResult>,
+    ) -> Result<ExchangeAction> {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                return PendingCallback::submission_failed(&mut transaction.callback, error);
+                return PendingCallback::submission_failed(&mut stream.callback, error);
             }
         };
-        let live = transaction
+        let live = stream
             .callback
             .as_mut()
             .context("plan submission has no pending callback")?;
@@ -291,12 +286,12 @@ impl Session {
             .permit
             .as_ref()
             .context("live plan submission has no task permit")?;
-        let selected = transaction.context.task.as_mut().context("plan submission has no task")?;
-        let replay = matches!(result, turn::plan_submission::PlanSubmissionResult::Applied(_));
-        let previous = Arc::clone(transaction.context.exchange.shared_mut());
+        let selected = stream.task.as_mut().context("plan submission has no task")?;
+        let replay = matches!(result, exchange::plan_submission::PlanSubmissionResult::Applied(_));
+        let previous = Arc::clone(active.shared_mut());
         let events = self.commit_plan_submission(
-            transaction.context.exchange.record_mut(),
-            &transaction.context.scope,
+            active.record_mut(),
+            &stream.scope,
             permit,
             selected.entry_id.as_ref(),
             result,
@@ -308,9 +303,9 @@ impl Session {
             .context("live plan task disappeared")?;
         permit.validate_turn(Some(&task))?;
         live.permit = None;
-        if let crate::session::tasks::WorkflowSnapshot::Plan { plan } = &task.workflow
+        if let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
             && task.submitted_approval.as_ref().is_some_and(|approval| {
-                approval.scope == transaction.context.scope
+                approval.scope == stream.scope
                     && plan.artifact.review_digest.as_deref() == Some(approval.digest.as_str())
             })
         {
@@ -319,48 +314,45 @@ impl Session {
         selected.permit = task.permit();
         // The next tool request must validate against the submitted revision. If a user
         // already changed the task, the old permit will reject the next request.
-        if let Some(callback_permit) = &transaction.callback_permit {
+        if let Some(callback_permit) = &stream.callback_permit {
             let _ = callback_permit.advance(task.permit());
         }
         let patch = if replay {
             self.reconcile_timeline()?
         } else {
-            self.update_plan_rows(&previous, &mut transaction.context.exchange)?
+            self.update_plan_rows(&previous, active)?
         };
         let pending_updates = self.pending_updates_with_events(
             vec![SessionUpdate::DocumentChanged(patch)],
             events,
         )?;
-        Ok(ForegroundAction::Run(
-            ForegroundJob::Publish(
-                TurnPublication::Mutation { cell: transaction.settlement.clone(), id: live.id },
-                pending_updates,
-            ),
+        Ok(ExchangeAction::Run(
+            ExchangeJob::SendMutation {
+                cell: stream.settlement.clone(),
+                id: live.id,
+                updates: pending_updates,
+            },
         ))
     }
 
     pub(super) fn finish_callback(
         &mut self,
-        foreground: &mut ForegroundTurn,
+        stream: &mut ProviderStream,
         result: Result<()>,
-    ) -> Result<ForegroundAction> {
-        let ForegroundTurn::Active { transaction, .. } = foreground
-        else {
-            crate::error::bail!("tool update lost its active turn");
-        };
-        let mut live = transaction
+    ) -> Result<ExchangeAction> {
+        let mut live = stream
             .callback
             .take()
             .context("tool update has no pending callback")?;
         live.reply();
-        result.map(|()| ForegroundAction::Wait)
+        result.map(|()| ExchangeAction::Wait)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::planning::{PlanFileStore, PlanSubmissionSource, WorkspaceDesign};
+    use crate::plan::{PlanFileStore, PlanSubmissionSource, WorkspaceDesign};
     use crate::session::provider::threads::{TurnMutationId, TurnMutationKind};
     use crate::session::provider::TurnUpdate;
 
@@ -427,7 +419,7 @@ mod tests {
         });
         assert!(matches!(
             PendingCallback::submission_failed(&mut pending, error)?,
-            ForegroundAction::Wait
+            ExchangeAction::Wait
         ));
         assert!(
             matches!(response.await??, CallbackReply::PlanRejected(reason) if reason.contains("checks changed"))

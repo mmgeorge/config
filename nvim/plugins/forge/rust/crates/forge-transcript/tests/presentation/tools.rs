@@ -16,7 +16,7 @@ use forge_exchange::{
     turn::{
         ToolAddress, TurnOutcome,
         test_support::{
-            NativeEvent, ObserveEvent as _, address, item_event, message, message_completed, tool,
+            NativeEvent, address, item_event, message, message_completed, tool,
             tool_updates, turn_event,
         },
     },
@@ -318,7 +318,7 @@ fn first_tool_in_a_second_turn_adds_activity_after_the_existing_prompt() -> Resu
     assert!(first_node(&before, NodeKind::ToolGroup).is_err());
 
     let admitted = item_event(&follow_up, "count", ItemEvent::Started(command("Count basil")));
-    case.entries[0].exchange_mut().context("fixture exchange")?.observe_event(&admitted, 260)?;
+    case.entries[0].exchange_mut().context("fixture exchange")?.apply_event(&admitted, 260)?;
     case.apply(item_event(&follow_up, "count", started_tool()), 270)?;
     let after = case.snapshot()?;
     let heading = required_block(&after, &summary)?;
@@ -346,8 +346,8 @@ fn first_tool_in_a_second_turn_adds_activity_after_the_existing_prompt() -> Resu
 #[test]
 fn a_prepared_diff_can_refit_to_the_current_view_without_reading_the_source() -> Result<()> {
     let (mut exchange, turn) = file_edits(false)?;
-    exchange.observe_event(&item_event(&turn, "mist", tool_changes(CURRENT_EDIT)), 50)?;
-    exchange.observe_event(&item_event(&turn, "mist", finished_edit()), 55)?;
+    exchange.apply_event(&item_event(&turn, "mist", tool_changes(CURRENT_EDIT)), 50)?;
+    exchange.apply_event(&item_event(&turn, "mist", finished_edit()), 55)?;
     let call = ToolAddress { turn, item_id: ItemId::new("mist").unwrap() };
     let target = TargetId(edit_block(&exchange, &call)?.0);
     let mut case = TranscriptCase::open(exchange.clone(), WidthProfile::default(), 55)?;
@@ -432,8 +432,8 @@ fn follow_up_exchange() -> Result<(Exchange, TurnAddress)> {
         [started_tool(), finished_command(None)], 10,
     )?;
     let reply = "The trays are dry";
-    exchange.observe_event(&message(&initial, "reply", Some(AgentMessageRole::Response), reply), 100)?;
-    exchange.observe_event(&message_completed(&initial, "reply", reply), 100)?;
+    exchange.apply_event(&message(&initial, "reply", Some(AgentMessageRole::Response), reply), 100)?;
+    exchange.apply_event(&message_completed(&initial, "reply", reply), 100)?;
     finish_turn(&mut exchange, &initial, 200)?;
     let follow_up = address(&exchange, "water");
     exchange.start_turn(follow_up.clone(), 500)?;

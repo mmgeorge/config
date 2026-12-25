@@ -1,24 +1,22 @@
 //! Keep each session command and its result independent of the transport.
 
+crate::error::external_sources!(CommandError);
+
 mod compaction;
-mod continuation;
-pub(crate) use continuation::{
-    validate_question_exchange, ExchangeContinuationSelection, QuestionContinuationSelection,
-    QuestionWorkflow, WorkflowContinuationRequest, WorkflowContinuationTarget,
-};
-mod plan_approval;
-pub(crate) use plan_approval::{PlanExecutionSelection, PlanQuestionSetSelection};
 mod configuration;
 pub(crate) use compaction::{
     ContextCompactionError, ContextCompactionOutcome, ContextCompactionRequest,
 };
-mod plan;
 mod plan_edit;
 pub(crate) use plan_edit::{PlanEdit, PlanEditChange, PlanEditRequest, PlanEntitySelection};
 mod settings;
-pub(crate) use plan::{PlanRevisionSelection, PlanSelection, PlanSourceGuard};
+pub(crate) use crate::task_selection::{
+    ExchangeSelection, PlanExecutionSelection, PlanQuestionSetSelection,
+    PlanRevisionSelection, PlanSelection, PlanSourceGuard, QuestionSelection,
+    QuestionWorkflow, TaskCommandError, TaskSelection, ResumeWorkflowRequest,
+    WorkflowSelection, validate_question_exchange,
+};
 mod task;
-mod task_requests;
 pub(crate) use configuration::{
     CheckPreferencesUpdate, ConfigurationChange, ConfigurationOutcome, ConfigurationError,
     InvocationDisposition, PermissionChange,
@@ -27,12 +25,11 @@ pub use configuration::ExecutionPolicyChange;
 pub use settings::ConfigureSession;
 pub(crate) use settings::{SessionConfigurationPatch, SettingsFields, SettingsPatchError};
 #[cfg(test)]
-pub(crate) use task::NewGoal;
+pub(crate) use task::NewTask;
 pub(crate) use task::{
-    TaskCommand, TaskCommandCheckpoint, TaskCommandError, TaskCommandOutcome, TaskSelection,
-    TaskSynchronizationError,
+    TaskCommand, TaskCommandCheckpoint, TaskCommandOutcome, TaskSynchronizationError,
 };
-pub(crate) use task_requests::{PlanCancellation, PlanChangeRequest, TaskResumeRequest};
+pub(crate) use task::TaskResumeRequest;
 
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +42,7 @@ use crate::session::input::{
 use forge_exchange::input::{InputChoice, InputConfig};
 
 pub(crate) use forge_exchange::input::{
-    ApprovalQuestionSetId, CommandId, ContextCompactionId, InputEditId, InputId,
+    CommandId, ContextCompactionId, InputEditId, InputId,
     InputRevision, InputSubmissionTarget, PlanId,
 };
 
@@ -59,7 +56,7 @@ impl From<forge_exchange::input::EmptyIdentityError> for CommandDecodeError {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
     /// Revalidate the captured workflow and dispatch its finite continuation.
-    ContinueWorkflow(WorkflowContinuationRequest),
+    ContinueWorkflow(ResumeWorkflowRequest),
     /// Apply a captured restore or reverse operation through the owner.
     Rollback(RollbackCommand),
     /// Collect current exchange work and settle cancellation before completion.
@@ -71,9 +68,9 @@ pub(crate) enum Command {
     /// Apply an editor action against the specified queue revision or the latest one.
     Input {
         action: InputAction,
-        control: InputControl,
+        expected_revision: ExpectedPauseRevision,
     },
-    /// Control the captured task after collecting affected work where required.
+    /// Change the selected task after stopping any work the command replaces.
     Task(TaskCommand),
 }
 
@@ -124,8 +121,7 @@ impl Command {
 }
 
 /// Select whether an unconsumed cancelled prompt returns to the editor draft.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum CancelledInputPolicy {
     /// Keep accepted input and its delivery evidence in their existing journals.
     #[default]
@@ -135,74 +131,32 @@ pub(crate) enum CancelledInputPolicy {
 }
 
 /// Cancel the current exchange selected by the owner when this command starts.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CancelExchangeRequest {
     /// Draft restoration policy, independent of native cancellation evidence.
     pub(crate) input: CancelledInputPolicy,
-    /// The foreground visible to the editor when it requested Stop.
-    #[serde(default)]
-    pub(crate) foreground: StopForeground,
-    /// Pending steering to send after interrupting the active foreground, or empty for Cancel.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The work selected by the editor when it requested Stop.
+    pub(crate) target: StopTarget,
+    /// Pending steering inputs for an interrupt. Empty for Stop.
     pub(crate) steering: Vec<InputId>,
 }
 
-/// Preserve the editor's observed scope even when it was between foreground turns.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum StopForeground {
+/// Select the work a Stop request may cancel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum StopTarget {
     #[default]
     Unspecified,
     Absent,
     Exact(uuid::Uuid),
-    #[serde(rename = "observed_idle")]
     Idle {
         runtime_epoch: String,
-        last_foreground_id: Option<uuid::Uuid>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        foreground_with_terminals: Option<uuid::Uuid>,
+        previous_operation: Option<uuid::Uuid>,
+        operation_with_terminals: Option<uuid::Uuid>,
     },
     Checks {
-        foreground: Option<uuid::Uuid>,
+        operation: Option<uuid::Uuid>,
         run: String,
     },
-}
-
-impl StopForeground {
-    pub(crate) fn admits(
-        &self,
-        active: Option<uuid::Uuid>,
-        observer: &crate::session::SessionObserver,
-    ) -> bool {
-        match self {
-            Self::Unspecified => true,
-            Self::Absent => active.is_none(),
-            Self::Exact(id) => active == Some(*id),
-            Self::Idle {
-                runtime_epoch,
-                last_foreground_id,
-                foreground_with_terminals,
-            } => {
-                observer.runtime_epoch() == runtime_epoch
-                    && (active.is_some() && active == *foreground_with_terminals
-                        || active.is_none()
-                            && observer
-                                .activity
-                                .read()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .last_foreground_id
-                                == *last_foreground_id
-                            && matches!(observer.check_runner.active(), Ok(None)))
-            }
-            Self::Checks { foreground, run } => {
-                (active.is_none() || active == *foreground)
-                    && observer
-                        .check_runner
-                        .active()
-                        .is_ok_and(|current| current.as_deref() == Some(run))
-            }
-        }
-    }
 }
 
 /// Preserve a model choice's explicit clearing separately from an omitted patch.
@@ -233,16 +187,16 @@ pub(crate) struct AdmittedPrompt {
     pub(crate) can_steer: bool,
 }
 
-/// Choose which queue controls a submission can resume.
+/// Decide which pause a new submission can resume.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum InputControl {
+pub(crate) enum ExpectedPauseRevision {
     /// Preserve the revision and preceding Stop selected by the editor.
-    Revision {
+    Exact {
         revision: u64,
         after: Option<CommandId>,
     },
-    /// Use the latest controls after earlier commands have run.
-    Current,
+    /// Use the pause state left by earlier commands.
+    Latest,
 }
 
 /// Retain the immutable normalized request independently of each RPC attempt.
@@ -319,7 +273,7 @@ impl CommandRequest {
             id,
             command: Command::Input {
                 action: InputAction::Submit { message: Box::new(InputMessage::queued(draft)) },
-                control: InputControl::Current,
+                expected_revision: ExpectedPauseRevision::Latest,
             },
         })
     }
@@ -329,7 +283,7 @@ impl CommandRequest {
         operation: InputOperation,
         target: Option<InputSubmissionTarget>,
     ) -> Result<Self, CommandDecodeError> {
-        let InputOperation { id, control_revision, after_control, mut action } = operation;
+        let InputOperation { id, pause_revision, after_pause, mut action } = operation;
         match &mut action {
             InputAction::Submit { message } => {
                 validate_submission(message, target.unwrap_or_default())?;
@@ -348,9 +302,9 @@ impl CommandRequest {
             id: CommandId::new(id)?,
             command: Command::Input {
                 action,
-                control: InputControl::Revision {
-                    revision: control_revision,
-                    after: after_control.map(CommandId::new).transpose()?,
+                expected_revision: ExpectedPauseRevision::Exact {
+                    revision: pause_revision,
+                    after: after_pause.map(CommandId::new).transpose()?,
                 },
             },
         })

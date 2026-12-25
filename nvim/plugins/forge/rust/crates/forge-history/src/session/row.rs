@@ -8,7 +8,7 @@ use std::path::Path;
 use super::SessionParent;
 const WRITE_COLUMNS: &str = "id, workspace_path, name, session_type, parent_id,
     task, provider, provider_thread_id, settings, deleted, created_at_ms, updated_at_ms, repository_id, source_turn_id";
-const OBSERVATION_COLUMNS: &str = "provider_resume_json";
+const RESUME_COLUMNS: &str = "provider_resume_json";
 
 /// Session metadata for resume, selectors, and lineage reads.
 #[derive(Clone, Debug)]
@@ -29,13 +29,6 @@ pub struct SessionRow<Task, Settings> {
     pub deleted: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-/// Supply owner-local state and observations obtained outside the session row.
-#[derive(Default)]
-pub struct SessionObservations {
-    pub lease_owner: Option<String>,
-    pub provider_checkpoint_id: Option<String>,
 }
 
 /// The owner supplies the typed settings used for native session configuration.
@@ -134,7 +127,7 @@ pub fn get<Task: DeserializeOwned, Settings: DeserializeOwned>(
     id: &str,
 ) -> Result<Option<SessionRow<Task, Settings>>> {
     let sql = format!(
-        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS} FROM session WHERE id = ?1 AND deleted = 0"
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS} FROM session WHERE id = ?1 AND deleted = 0"
     );
     Ok(connection
         .prepare_cached(&sql)?
@@ -150,7 +143,7 @@ pub fn for_open<Task: DeserializeOwned, Settings: DeserializeOwned>(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<OpeningRow<Task, Settings>>> {
-    let sql = format!("SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS},
+    let sql = format!("SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS},
         configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = ?1 AND deleted = 0");
     Ok(connection
         .prepare_cached(&sql)?
@@ -165,7 +158,7 @@ pub fn latest_session<Task: DeserializeOwned, Settings: DeserializeOwned>(
     provider: &str,
 ) -> Result<Option<OpeningRow<Task, Settings>>> {
     let sql = format!(
-        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS},
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS},
         configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = (
          SELECT id FROM session AS candidate
          WHERE workspace_path = ?1 AND deleted = 0 AND session_type IN (0, 1, 5)
@@ -200,7 +193,7 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
         ""
     };
     let sql = format!(
-        "SELECT {WRITE_COLUMNS}, {OBSERVATION_COLUMNS} FROM session WHERE deleted = 0{scope} ORDER BY updated_at_ms DESC, id"
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS} FROM session WHERE deleted = 0{scope} ORDER BY updated_at_ms DESC, id"
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(workspace), read_row)?;

@@ -1,38 +1,38 @@
-use crate::session::planning::{PlanDocument, PlanValidationError, PlanViolation};
+use crate::plan::{PlanDocument, PlanValidationError, PlanViolation};
 use crate::session::tools::ToolError;
-use forge_tools::{ControlToolArgumentError, ControlToolViolation};
+use forge_tools::{ToolArgumentError, ToolViolation};
 use std::error::Error;
 use std::fmt::Write as _;
 
-/// Names the stage that rejected a control call, which selects the failure's opening line.
+/// Name the stage that rejected a tool call, which selects the failure's opening line.
 #[derive(Clone, Copy, Debug)]
-enum ControlToolFailurePhase {
+enum ToolFailurePhase {
     ArgumentValidation,
     SemanticExecution,
     SubmissionValidation,
 }
 
-/// Render a failed control call as compiler-style text: one `location: error[code]: message`
+/// Render a failed tool call as compiler-style text: one `location: error[code]: message`
 /// line per problem, each shared correction once, and the retry instruction.
 ///
 /// Only the model reads this text, so it carries no envelope fields the model already knows,
 /// such as the tool name it called or the plan ID it supplied.
-pub(crate) fn control_tool_failure_text(
+pub(crate) fn tool_failure_text(
     tool: &str,
     error: &(dyn Error + 'static),
     document: Option<&PlanDocument>,
     filesystem_authoring: bool,
 ) -> String {
     if let Some(timeout) =
-        find_error::<crate::session::planning::resolution_deadline::ResolutionTimeoutError>(error)
+        find_error::<crate::plan::resolution_deadline::ResolutionTimeoutError>(error)
     {
         return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
     }
     let (phase, mut violation) = if let Some(argument_error) =
-        find_error::<ControlToolArgumentError>(error)
+        find_error::<ToolArgumentError>(error)
     {
         (
-            ControlToolFailurePhase::ArgumentValidation,
+            ToolFailurePhase::ArgumentValidation,
             argument_error.violation.clone(),
         )
     } else if let Some(validation_error) = find_error::<PlanValidationError>(error) {
@@ -52,7 +52,7 @@ pub(crate) fn control_tool_failure_text(
             validation_error
                 .diagnostic
                 .iter()
-                .map(|diagnostic| ControlToolViolation {
+                .map(|diagnostic| ToolViolation {
                     path: format!(
                         "{}:{}:{}",
                         diagnostic.path,
@@ -73,7 +73,7 @@ pub(crate) fn control_tool_failure_text(
     } else if let Some(question_error) = find_error::<crate::session::QuestionEventError>(error) {
         (
             failure_phase(tool),
-            vec![ControlToolViolation {
+            vec![ToolViolation {
                 path: "<question>".into(),
                 code: question_error.code().into(),
                 message: question_error.to_string(),
@@ -86,7 +86,7 @@ pub(crate) fn control_tool_failure_text(
     {
         (
             failure_phase(tool),
-            vec![ControlToolViolation {
+            vec![ToolViolation {
                 path: "<question_wait>".into(),
                 code: wait_error.code().into(),
                 message: wait_error.to_string(),
@@ -97,7 +97,7 @@ pub(crate) fn control_tool_failure_text(
     } else if let Some((requested, active)) = plan_id_mismatch(error) {
         (
             failure_phase(tool),
-            vec![ControlToolViolation {
+            vec![ToolViolation {
                 path: "plan_id".into(),
                 code: "plan_id_mismatch".into(),
                 message: format!("requested plan {requested} does not match active plan {active}"),
@@ -109,7 +109,7 @@ pub(crate) fn control_tool_failure_text(
         let message = error_message(error);
         (
             failure_phase(tool),
-            vec![ControlToolViolation {
+            vec![ToolViolation {
                 path: "request".to_owned(),
                 code: semantic_violation_code(&message).to_owned(),
                 message,
@@ -144,10 +144,10 @@ pub(crate) fn control_tool_failure_text(
         count => format!("{count} errors"),
     };
     let mut text = match (phase, active_version) {
-        (ControlToolFailurePhase::ArgumentValidation, _) => {
+        (ToolFailurePhase::ArgumentValidation, _) => {
             format!("{tool} rejected its arguments with {errors}:\n")
         }
-        (ControlToolFailurePhase::SubmissionValidation, Some(version)) => {
+        (ToolFailurePhase::SubmissionValidation, Some(version)) => {
             format!("{tool} rejected version {version} with {errors}:\n")
         }
         _ => format!("{tool} failed with {errors}:\n"),
@@ -187,7 +187,7 @@ pub(crate) fn control_tool_failure_text(
 /// Move hints shared by every violation of a code to one entry per code, so a rejection with many
 /// violations of one kind does not repeat the same correction text for each of them.
 fn hoist_code_hints(
-    violation: &mut [ControlToolViolation],
+    violation: &mut [ToolViolation],
 ) -> std::collections::BTreeMap<String, String> {
     let mut code_hint = std::collections::BTreeMap::<String, Option<String>>::new();
     for item in violation.iter() {
@@ -251,16 +251,16 @@ fn error_message(mut error: &(dyn Error + 'static)) -> String {
     messages.join(": ")
 }
 
-fn failure_phase(tool: &str) -> ControlToolFailurePhase {
+fn failure_phase(tool: &str) -> ToolFailurePhase {
     if tool == "plan_submit" {
-        ControlToolFailurePhase::SubmissionValidation
+        ToolFailurePhase::SubmissionValidation
     } else {
-        ControlToolFailurePhase::SemanticExecution
+        ToolFailurePhase::SemanticExecution
     }
 }
 
-fn plan_violation(violation: &PlanViolation) -> ControlToolViolation {
-    ControlToolViolation {
+fn plan_violation(violation: &PlanViolation) -> ToolViolation {
+    ToolViolation {
         path: violation.path.clone(),
         code: plan_violation_code(&violation.message).to_owned(),
         message: violation.message.clone(),

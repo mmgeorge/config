@@ -166,8 +166,8 @@ impl NativeCallbackRouter for Callbacks {
     async fn call_native(
         &self,
         _: &str,
-        _: forge_provider_api::control::ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+        _: forge_provider_api::host_tools::ToolCall,
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         panic!("shell fixture must not invoke a host tool")
     }
 
@@ -406,7 +406,7 @@ impl Fixture {
     /// Read the next combined inventory the shell owner published on its binding stream.
     async fn next_inventory(&mut self) -> TerminalInventory {
         loop {
-            let observation = self
+            let event = self
                 .events
                 .recv()
                 .await
@@ -415,7 +415,7 @@ impl Fixture {
             if let forge_provider_api::ProviderEvent::Thread {
                 event: forge_provider_api::ThreadEvent::TerminalsUpdated(Ok(inventory)),
                 ..
-            } = observation.event
+            } = event.event
             {
                 return inventory;
             }

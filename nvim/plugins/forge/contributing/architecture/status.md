@@ -17,7 +17,7 @@ The [diff presenter](diff-presentation.md) can group raw hunks under one heading
 
 ## Refresh
 
-Status reconciles a new repository observation with the existing document. Unchanged entries keep their generation and prepared content. A changed source invalidates the old targets, counts and pending body work. If repository invalidation interrupts a read, an open file can request its body again. A terminal read error stays visible.
+Status compares each repository snapshot with the existing document. Unchanged entries keep their generation and prepared content. A changed source invalidates the old targets, counts and pending body work. If repository invalidation interrupts a read, an open file can request its body again. A terminal read error stays visible.
 
 Lua maps surviving content to preserve the cursor, selection and viewport. Text similarity can help recover a reading position. Only the host's captured target identities can authorize a write.
 
@@ -41,7 +41,7 @@ Cancellation requests that a running operation stop. Its scopes remain held unti
 
 ## Status during concurrent edits
 
-A status listing describes one observation. Later files and edits appear on refresh. A change that preserves all sampled metadata can escape detection, so metadata alone cannot establish byte equality. Mutations apply their own checks at execution. External Git processes and editors can still change the checkout after a check.
+A status listing describes one repository scan. Later files and edits appear on refresh. A change that preserves all sampled metadata can escape detection, so metadata alone cannot establish byte equality. Mutations apply their own checks at execution. External Git processes and editors can still change the checkout after a check.
 
 ## Stashes
 

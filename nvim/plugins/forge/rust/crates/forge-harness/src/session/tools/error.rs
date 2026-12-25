@@ -1,4 +1,4 @@
-use forge_tools::{ArgumentError, ControlToolArgumentError};
+use forge_tools::{ArgumentError, ToolArgumentError};
 use std::error::Error;
 use std::fmt;
 
@@ -86,8 +86,8 @@ impl From<ArgumentError> for ToolError {
     }
 }
 
-impl From<ControlToolArgumentError> for ToolError {
-    fn from(error: ControlToolArgumentError) -> Self {
+impl From<ToolArgumentError> for ToolError {
+    fn from(error: ToolArgumentError) -> Self {
         Self::InvalidArguments(Box::new(error))
     }
 }
@@ -174,12 +174,12 @@ impl From<super::invocation::TaskReplacedError> for crate::error::HarnessError {
 }
 
 /// Add operation context while preserving typed tool errors and domain causes.
-pub(in crate::session::tools) trait ToolContext<T> {
+pub(in crate::session::tools) trait ToolErrorContext<T> {
     fn context(self, message: impl Into<String>) -> ToolResult<T>;
     fn with_context(self, message: impl FnOnce() -> String) -> ToolResult<T>;
 }
 
-impl<T> ToolContext<T> for Option<T> {
+impl<T> ToolErrorContext<T> for Option<T> {
     fn context(self, message: impl Into<String>) -> ToolResult<T> {
         self.ok_or_else(|| ToolError::MissingState(message.into()))
     }
@@ -188,7 +188,7 @@ impl<T> ToolContext<T> for Option<T> {
     }
 }
 
-impl<T, E: Into<ToolError>> ToolContext<T> for Result<T, E> {
+impl<T, E: Into<ToolError>> ToolErrorContext<T> for Result<T, E> {
     fn context(self, message: impl Into<String>) -> ToolResult<T> {
         self.map_err(|error| ToolError::Context {
             message: message.into(),

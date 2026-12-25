@@ -2,7 +2,7 @@ local rpc = require("forge.rpc")
 local M = {}
 local client = require("forge.client")
 
----@class ForgeTerminalObserverOptions
+---@class ForgeTerminalWatchOptions
 ---@field session_id string
 ---@field alive fun(): boolean
 ---@field capability fun(): table? Current normalized provider capability snapshot.
@@ -15,14 +15,14 @@ local client = require("forge.client")
 ---Pushes report edges, and a provider reports an edge only when one of its own notifications
 ---prompts it to look. A terminal that ends without such a notification would otherwise stay
 ---counted until the next push, so a settled turn reads the level instead.
----@param options ForgeTerminalObserverOptions
+---@param options ForgeTerminalWatchOptions
 ---@return {refresh: fun(), adopt: fun(inventory: table), close: fun()}
 function M.watch(options)
   local closed, pending, last_error = false, false, nil
   local revision = 0
   local unsubscribe
-  local observer = {}
-  function observer.refresh()
+  local watch = {}
+  function watch.refresh()
     if closed or pending or not options.alive() then return end
     local capability = options.capability and options.capability()
     if type(capability) == "table" and capability.background_terminals == false then
@@ -56,32 +56,32 @@ function M.watch(options)
   ---Adopt an inventory that another reader just fetched from the live list, so the status
   ---count never contradicts what that reader shows. An older read still in flight is dropped.
   ---@param inventory table
-  function observer.adopt(inventory)
+  function watch.adopt(inventory)
     if closed or not options.alive() then return end
     revision = revision + 1
     last_error = nil
     options.update(inventory)
   end
-  function observer.close()
+  function watch.close()
     if closed then return end
     closed = true
     unsubscribe()
   end
   unsubscribe = client.session_events_subscribe(function(event, payload, session_id)
     if closed or session_id ~= options.session_id then return end
-    if not options.alive() then observer.close() return end
+    if not options.alive() then watch.close() return end
     if event == "provider_event" and payload.kind == "terminals_changed" then
       revision = revision + 1
       last_error = nil
       options.update(payload.data)
     elseif event == "session_configured" or event == "state_invalidated" then
-      observer.refresh()
+      watch.refresh()
     elseif event == "activity_changed" and type(payload.activity) == "table" and payload.activity.phase == "idle" then
-      observer.refresh()
+      watch.refresh()
     end
   end)
-  observer.refresh()
-  return observer
+  watch.refresh()
+  return watch
 end
 
 return M

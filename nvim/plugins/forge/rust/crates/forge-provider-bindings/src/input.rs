@@ -2,7 +2,7 @@
 use crate::binding::BindingCollection;
 use forge_provider_api::{
     BindingId, OperationContext, PromptRequest, ProviderError, ProviderOperation, SteeringRequest,
-    submission::SendObserver,
+    submission::SendConfirmationReceiver,
 };
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -54,47 +54,47 @@ impl BindingCollection {
     }
 }
 
-/// Retain the publication signal for a steered input whose native dispatch can precede acceptance.
+/// Retain the send signal for a steered input whose native dispatch can precede acceptance.
 pub struct SteeringHandoff {
-    send: Option<(Arc<Notify>, SendObserver)>,
+    send: Option<(Arc<Notify>, SendConfirmationReceiver)>,
 }
 
 impl SteeringHandoff {
-    /// Associate the dispatch observer with the original binding, invocation and attempt.
+    /// Associate the send confirmation receiver with the original binding, invocation and attempt.
     pub fn attach(
         binding: &BindingId,
         request: &mut SteeringRequest,
-        publication: Option<Arc<Notify>>,
+        send_ready: Option<Arc<Notify>>,
     ) -> Result<Self, ProviderError> {
-        let send = if let (Some(publication), Some(receipt)) =
-            (publication, request.source.receipt())
+        let send = if let (Some(send_ready), Some(receipt)) =
+            (send_ready, request.source.receipt())
         {
-            let (reporter, observer) = forge_provider_api::submission::SendReporter::channel(
+            let (reporter, confirmation) = forge_provider_api::submission::SendReporter::channel(
                 binding.clone(),
                 request.scope.clone(),
                 receipt.id().clone(),
                 receipt.attempt_id()?,
             );
             request.send = Some(reporter);
-            Some((publication, observer))
+            Some((send_ready, confirmation))
         } else {
             None
         };
         Ok(Self { send })
     }
 
-    /// Wake publication after confirmed dispatch while still waiting for the acceptance result.
+    /// Signal the caller on confirmed send while still waiting for the acceptance result.
     pub async fn observe(
         self,
         work: impl Future<Output = Result<SendReceipt, ProviderError>>,
     ) -> Result<SendReceipt, ProviderError> {
-        if let Some((publication, mut observer)) = self.send {
+        if let Some((send_ready, mut confirmation)) = self.send {
             tokio::pin!(work);
             tokio::select! {
                 biased;
-                handoff = observer.wait() => {
+                handoff = confirmation.wait() => {
                     if handoff.is_ok() {
-                        publication.notify_one();
+                        send_ready.notify_one();
                     }
                     work.await
                 }

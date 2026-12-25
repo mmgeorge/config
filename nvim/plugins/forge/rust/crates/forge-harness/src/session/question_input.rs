@@ -1,11 +1,11 @@
-//! Queue question replies and chat continuations as the session processes updates.
+//! Route committed question replies and queue chat follow-up prompts.
 
 use crate::error::Context;
 use forge_exchange::input::InputId;
 use forge_protocol::message::SessionEvent;
 use tokio::time::Instant;
 
-use super::{SessionObserver, services::SessionServices};
+use super::{SessionView, services::SessionServices};
 use crate::{
     history::pending_messages::{PendingSource, QuestionSource},
     session::input::{InputIntent, InputKind, InputMessage},
@@ -21,7 +21,7 @@ pub(crate) struct QuestionInputProgress {
 pub(super) struct QuestionInputs {
     requested: bool,
     retry_at: Option<Instant>,
-    published_revision: Option<u64>,
+    sent_question_revision: Option<u64>,
 }
 
 impl Default for QuestionInputs {
@@ -30,7 +30,7 @@ impl Default for QuestionInputs {
         Self {
             requested: true,
             retry_at: None,
-            published_revision: None,
+            sent_question_revision: None,
         }
     }
 }
@@ -85,54 +85,54 @@ impl QuestionInputs {
         }
     }
 
-    /// Reconcile the outbox with the provider receipts and publish the current question revision.
+    /// Reconcile the outbox with the provider receipts and send the current question revision.
     fn reconcile(
         &mut self,
         services: &SessionServices,
     ) -> Result<QuestionInputProgress, QuestionInputError> {
-        retire_sent_continuation(services)?;
-        let snapshot = services.observer.questions.snapshot();
+        release_settled_question_input(services)?;
+        let snapshot = services.view.questions.snapshot();
         let revision = snapshot.revision;
-        if self.published_revision != Some(revision) {
-            services.observer.input.changed.notify_one();
-            services.publications.publish_once(
-                super::publication::PublicationOrigin::Questions(revision),
+        if self.sent_question_revision != Some(revision) {
+            services.view.input.changed.notify_one();
+            services.editor.send_question(
+                super::editor::QuestionEventKey::Questions(revision),
                 SessionEvent::new(
-                    services.observer.session_id().into(),
+                    services.view.session_id().into(),
                     forge_protocol::contract::SessionEventName::QuestionsChanged,
                     snapshot,
                 )?,
             )?;
-            self.published_revision = Some(revision);
+            self.sent_question_revision = Some(revision);
         }
         Ok(QuestionInputProgress { revision })
     }
 }
 
-fn retire_sent_continuation(services: &SessionServices) -> Result<(), QuestionInputError> {
-    let questions = &services.observer.questions;
-    let Some(input) = questions.commands.question_continuation() else {
+fn release_settled_question_input(services: &SessionServices) -> Result<(), QuestionInputError> {
+    let questions = &services.view.questions;
+    let Some(input) = questions.commands.reserved_question_input() else {
         return Ok(());
     };
-    let settled = continuation_sent(services, input.id.as_str())
+    let settled = question_input_settled(services, input.id.as_str())
         .map_err(QuestionInputError::InputState)?;
     if settled
         || !questions
-            .workflow_continuation_is_current(&input.exchange)
+            .question_input_is_current(reserved_exchange(&input))
             .map_err(QuestionInputError::QuestionState)?
     {
         questions
             .commands
-            .retire_question_continuation(Some(input.id.as_str()));
+            .release_question_input(Some(input.id.as_str()));
     }
     Ok(())
 }
 
-fn continuation_sent(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
+fn question_input_settled(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
     use crate::session::provider::submission::SubmissionStatus;
     Ok(services
         .submissions
-        .latest_input_record(services.observer.session_id(), id)?
+        .latest_input_record(services.view.session_id(), id)?
         .is_some_and(|record| match &record.send_state {
             SubmissionStatus::Accepted { .. } | SubmissionStatus::Discarded => true,
             SubmissionStatus::Cancelled => !record.returns_to_queue(),
@@ -146,8 +146,8 @@ pub(super) fn pending_reply(
     active: Option<&crate::session::provider::InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
 ) -> crate::error::Result<Option<InputMessage>> {
-    let observer = &services.observer;
-    let pending = &observer.input.pending;
+    let view = &services.view;
+    let pending = &view.input.pending;
     for message in pending.snapshot() {
         let PendingSource::Question(QuestionSource {
             exchange_ids: _,
@@ -165,12 +165,12 @@ pub(super) fn pending_reply(
             continue;
         }
         let input = &message.input;
-        use crate::session::questions::{ReplyContext, ReplyDisposition};
+        use crate::session::questions::{ReplyContext, ReplyAction};
         let (reply, additional_replies) = input.replies()
             .and_then(|replies| replies.split_first())
             .context("pending question batch has no replies")?;
         let task = services.tasks.current()?;
-        let disposition = observer.questions.reply_disposition(
+        let disposition = view.questions.reply_disposition(
             task_id.as_deref(),
             std::iter::once(reply).chain(additional_replies),
             ReplyContext::Direct {
@@ -180,7 +180,7 @@ pub(super) fn pending_reply(
         )?;
         if !matches!(
             disposition,
-            ReplyDisposition::StartTurn | ReplyDisposition::Steer
+            ReplyAction::StartTurn | ReplyAction::Steer
         ) {
             continue;
         }
@@ -209,7 +209,7 @@ pub(super) fn pending_reply(
 pub(super) fn pending_clarification(
     services: &SessionServices,
 ) -> crate::error::Result<Option<InputMessage>> {
-    for pending in services.observer.input.pending.snapshot() {
+    for pending in services.view.input.pending.snapshot() {
         let PendingSource::Clarification { target, text, attachments } = &pending.source else {
             continue;
         };
@@ -239,73 +239,60 @@ pub(super) fn can_send_pending(
 ) -> crate::error::Result<bool> {
     services
         .submissions
-        .can_send_pending(services.observer.session_id(), id, active)
+        .can_send_pending(services.view.session_id(), id, active)
 }
 
-/// Build the reserved question continuation only while its original source still owns it.
-pub(super) fn pending_explicit_continuation(
+/// Get the reserved question input if its source and send permit are still current.
+pub(super) fn reserved_question_input(
     services: &SessionServices,
 ) -> crate::error::Result<Option<InputMessage>> {
-    let questions = &services.observer.questions;
-    let Some(input) = questions.commands.question_continuation() else {
+    let questions = &services.view.questions;
+    let Some(input) = questions.commands.reserved_question_input() else {
         return Ok(None);
     };
     if !questions
-        .workflow_continuation_is_current(&input.exchange)?
-        || !can_send_continuation(services, input.id.as_str())?
+        .question_input_is_current(reserved_exchange(&input))?
+        || !can_send_reserved_input(services, input.id.as_str())?
     {
         return Ok(None);
     }
-    Ok(Some(
-        InputMessage::queued(crate::session::input::InputDraft {
-            id: input.id,
-            text: input.instruction.label(),
-            kind: InputKind::ExplicitQuestionContinuation {
-                exchange: input.exchange,
-            },
-            attachments: Vec::new(),
-            config: None,
-            intent: InputIntent::Auto,
-        })
-        .with_turn(input.instruction),
-    ))
+    Ok(Some(input))
 }
 
-fn can_send_continuation(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
+fn reserved_exchange(input: &InputMessage) -> &super::command::ExchangeSelection {
+    let InputKind::ResumeQuestions { exchange } = &input.kind else {
+        unreachable!("command records validate reserved question input");
+    };
+    exchange
+}
+
+fn can_send_reserved_input(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
     use crate::session::provider::submission::SubmissionStatus;
     Ok(services
         .submissions
-        .latest_input_record(services.observer.session_id(), id)?
+        .latest_input_record(services.view.session_id(), id)?
         .is_none_or(|record| {
             matches!(record.send_state, SubmissionStatus::Prepared)
                 || record.send_state == SubmissionStatus::Cancelled && record.returns_to_queue()
         }))
 }
 
-/// Select the next chat continuation after its replies have been queued.
-pub(super) fn pending_continuation(
+/// Select an automatic follow-up after all required answers have been sent.
+pub(super) fn pending_follow_up(
     services: &SessionServices,
     input: &crate::session::input::InputSnapshot,
 ) -> crate::error::Result<Option<InputMessage>> {
-    let observer = &services.observer;
+    let view = &services.view;
     if services.tasks.current()?.is_some()
-        || crate::session::input::questions_block_task_work(input, &observer.questions)?
+        || crate::session::input::questions_block_task_work(input, &view.questions)?
     {
         return Ok(None);
     }
-    if let Some(explicit) = pending_explicit_continuation(services)? {
-        return Ok(Some(explicit));
-    }
-    let Some(exchange) = observer
-        .questions
-        .ready_chat_continuations()?
-        .into_iter()
-        .next()
-    else {
+    let Some(exchange) = view.questions.ready_follow_up()? else {
         return Ok(None);
     };
-    let session_id = observer.session_id();
-    let cached = observer
+    let session_id = view.session_id();
+    let cached = view
         .timeline
         .lock()
         .map_err(|_| {
@@ -316,7 +303,7 @@ pub(super) fn pending_continuation(
         .map(|source| source.prompt.clone());
     let original = match cached {
         Some(prompt) => prompt,
-        None => crate::history::ReadStore::current(&observer.data_root)
+        None => crate::history::ReadStore::current(&view.data_root)
             .and_then(|reader| {
                 reader
                     .exchange_opening_prompt(session_id, &exchange)
@@ -334,7 +321,7 @@ pub(super) fn pending_continuation(
         InputMessage::queued(crate::session::input::InputDraft {
             id: InputId::new(format!("question-continuation:{exchange}"))?,
             text: turn.label(),
-            kind: InputKind::QuestionContinuation {
+            kind: InputKind::QuestionFollowUp {
                 exchange_id: exchange,
             },
             attachments: Vec::new(),
@@ -350,9 +337,9 @@ pub(super) fn pending_continuation(
 /// A waiting `question_ask` hands a committed answer to the provider without any provider event
 /// that would redraw the exchange, so the session redraws it before acknowledging a committed
 /// question change. The caller may still hold the session lock while waiting for that acknowledgement.
-pub(super) fn refresh_question_rows(observer: &SessionObserver) -> crate::error::Result<()> {
+pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<()> {
     let exchange_id = {
-        let timeline = observer.timeline.lock().map_err(|_| {
+        let timeline = view.timeline.lock().map_err(|_| {
             crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
         })?;
         let Some(exchange) = timeline.unfinished_exchange() else {
@@ -360,8 +347,8 @@ pub(super) fn refresh_question_rows(observer: &SessionObserver) -> crate::error:
         };
         exchange.id.clone()
     };
-    let questions = observer.questions.exchange_questions(&exchange_id)?;
-    let mut timeline = observer.timeline.lock().map_err(|_| {
+    let questions = view.questions.exchange_questions(&exchange_id)?;
+    let mut timeline = view.timeline.lock().map_err(|_| {
         crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
     })?;
     let Some(exchange) = timeline
@@ -393,14 +380,14 @@ pub(crate) enum QuestionInputError {
     QuestionState(#[source] crate::error::HarnessError),
     #[error("question input journal is unavailable")]
     InputState(#[source] crate::error::HarnessError),
-    #[error("question continuation source is unavailable")]
+    #[error("question follow-up source is unavailable")]
     SourceState(#[source] crate::error::HarnessError),
-    #[error("question continuation lost its original request")]
+    #[error("question follow-up lost its original request")]
     SourceMissing,
-    #[error("question notification could not be encoded")]
+    #[error("question event could not be encoded")]
     Codec(#[from] serde_json::Error),
     #[error("question notification could not be retained")]
-    Publication(#[from] super::publication::PublicationError),
+    Editor(#[from] super::editor::EditorError),
 }
 
 impl From<QuestionInputError> for crate::error::HarnessError {

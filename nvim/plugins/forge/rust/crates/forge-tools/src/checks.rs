@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use crate::schema::{integer, strict_object_input_schema, string_schema};
 
 pub const CANCEL: &str = "check_cancel";
@@ -11,7 +11,7 @@ pub const RUN: &str = "check_run";
 pub const STATUS: &str = "check_status";
 
 /// List the checks tools in presentation order.
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![
         definition_list(),
         definition_details(),
@@ -40,8 +40,8 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 /// Describe the check_cancel tool and its accepted inputs.
-fn cancel() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn cancel() -> ToolDefinition {
+    ToolDefinition {
         name: CANCEL,
         description: "Cancel a queued or running check identified by check_run or check_list. Supply run_id, for example \
                 {run_id:\"run-123\"}. Get cancellation_requested:true, which acknowledges the request rather than \
@@ -54,8 +54,8 @@ fn cancel() -> ControlToolDefinition {
 }
 
 /// Describe the check_definition_details tool and its accepted inputs.
-fn definition_details() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn definition_details() -> ToolDefinition {
+    ToolDefinition {
         name: DEFINITION_DETAILS,
         description: "Inspect one named check's argv templates or builtin identity, working directory, \
                 supported operations, selector fields, and what its filter string matches without launching it. \
@@ -65,8 +65,8 @@ fn definition_details() -> ControlToolDefinition {
 }
 
 /// Describe the check_definition_edit tool and its accepted inputs.
-fn definition_edit() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn definition_edit() -> ToolDefinition {
+    ToolDefinition {
         name: DEFINITION_EDIT,
         description: "Publish saved check definitions and managed helper changes when check editing is enabled. Read \
                 check_definition_list for expected_revision and check_definition_details for definitions to \
@@ -79,8 +79,8 @@ fn definition_edit() -> ControlToolDefinition {
 }
 
 /// Describe the check_definition_list tool and its accepted inputs.
-fn definition_list() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn definition_list() -> ToolDefinition {
+    ToolDefinition {
         name: DEFINITION_LIST,
         description: "List saved checks, their categories, and the operations and selectors each supports. \
                 Does not run commands or list test cases. Use check_definition_details with a listed check name \
@@ -91,8 +91,8 @@ fn definition_list() -> ControlToolDefinition {
 }
 
 /// Describe the check_detail tool and its accepted inputs.
-fn detail() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn detail() -> ToolDefinition {
+    ToolDefinition {
         name: DETAIL,
         description: "Inspect a check's structured results and captured output. Supply run_id from check_run, \
                 optional stream (combined by default, stdout, or stderr), and optional cursor, for example \
@@ -109,8 +109,8 @@ fn detail() -> ControlToolDefinition {
 }
 
 /// Describe the check_list tool and its accepted inputs.
-fn list() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn list() -> ToolDefinition {
+    ToolDefinition {
         name: LIST,
         description: "Find queued and running check jobs in this session. Call with no arguments. Get runs containing \
                 the same compact summaries as check_status, including each run_id and latest nonempty output \
@@ -123,8 +123,8 @@ fn list() -> ControlToolDefinition {
 }
 
 /// Describe the check_run tool and its accepted inputs.
-fn run() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn run() -> ToolDefinition {
+    ToolDefinition {
         name: RUN,
         description: "Start one saved check with one operation and one selector. Discover supported \
                 combinations with check_definition_list. When advertised, batch names with \
@@ -146,8 +146,8 @@ fn run() -> ControlToolDefinition {
 }
 
 /// Describe the check_status tool and its accepted inputs.
-fn status() -> ControlToolDefinition {
-    ControlToolDefinition {
+fn status() -> ToolDefinition {
+    ToolDefinition {
         name: STATUS,
         description: "Inspect or wait for a run identified by check_run or check_list when status is explicitly needed, \
                 recovering a missing result, or confirming cancellation. Harness sends check_result when the check finishes. \

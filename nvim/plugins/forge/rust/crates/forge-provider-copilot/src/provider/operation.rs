@@ -5,7 +5,7 @@ use forge_provider_api::{CancelRequest, OperationContext, ProviderError, Provide
 use std::sync::Arc;
 
 impl CopilotProvider {
-    /// Retain typed native work independently of observation deadlines and dropped awaiters.
+    /// Retain typed native work if the caller times out or drops its wait.
     pub(super) async fn observe<P, O, F>(
         &self,
         store: &forge_provider_api::retained_operation::Store<P, O>,
@@ -69,11 +69,11 @@ impl CopilotProvider {
                         | ProviderOperation::GetTodos
                         | ProviderOperation::TerminalList
                         | ProviderOperation::TerminalTerminate => {
-                            forge_provider_api::ProviderPhase::Observation
+                            forge_provider_api::ProviderPhase::ReadingResult
                         }
                     }
                 } else if read_only {
-                    forge_provider_api::ProviderPhase::Observation
+                    forge_provider_api::ProviderPhase::ReadingResult
                 } else {
                     forge_provider_api::ProviderPhase::Admission
                 };
@@ -85,8 +85,8 @@ impl CopilotProvider {
                     } else {
                         forge_provider_api::FailureDisposition::Unchanged
                     };
-                let observation = reason.failure(operation, phase, disposition);
-                forge_provider_api::retained_operation::Interruption::new(observation, async move {
+                let failure = reason.failure(operation, phase, disposition);
+                forge_provider_api::retained_operation::Interruption::new(failure, async move {
                     if !mutation_started {
                         return Ok(());
                     }

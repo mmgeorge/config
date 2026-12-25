@@ -276,8 +276,11 @@ impl<CommandContext> CommandCheck<CommandContext> {
     }
 }
 
-/// Retains a Harness-owned gate without creating a provider exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+/// Retain a check run and its command results.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(bound(
+    deserialize = "RunContext: Deserialize<'de> + Default, CommandContext: Deserialize<'de> + Default"
+))]
 pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Option<CheckCommand>> {
     pub id: String,
     /// Destination and source position captured before check execution begins.
@@ -302,114 +305,15 @@ pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Optio
     pub cancelled_run_id: Option<String>,
     pub state: CheckState,
     pub progress: SemanticProgress,
-    /// Exact planned-test requirements and per-case evidence retained with this run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planned_tests: Option<super::PlannedTestExecution>,
     pub workspace_identity: Option<String>,
     pub workspace_digest: BTreeMap<String, String>,
     pub commands: Vec<CommandCheck<CommandContext>>,
-}
-
-/// Decode the complete run before validating references across planned and command evidence.
-#[derive(Deserialize)]
-#[serde(bound(
-    deserialize = "RunContext: Deserialize<'de> + Default, CommandContext: Deserialize<'de> + Default"
-))]
-struct RawCheckRun<RunContext, CommandContext> {
-    id: String,
-    #[serde(rename = "owner")]
-    placement: Box<crate::timeline::TimelinePlacement>,
-    revision: u32,
-    #[serde(default)]
-    context: RunContext,
-    #[serde(default)]
-    lifecycle: Vec<CheckEvent>,
-    shell: forge_checks::CheckShell,
-    executable: Option<PathBuf>,
-    workspace: String,
-    environment_digest: String,
-    started_at_ms: i64,
-    completed_at_ms: Option<i64>,
-    #[serde(default)]
-    cancelled_inputs: Option<forge_checkpoint::CheckpointRecord>,
-    #[serde(default)]
-    cancelled_run_id: Option<String>,
-    state: CheckState,
-    progress: SemanticProgress,
-    #[serde(default)]
-    planned_tests: Option<super::PlannedTestExecution>,
-    workspace_identity: Option<String>,
-    workspace_digest: BTreeMap<String, String>,
-    commands: Vec<CommandCheck<CommandContext>>,
-}
-
-impl<'de, RunContext, CommandContext> Deserialize<'de> for CheckRun<RunContext, CommandContext>
-where
-    RunContext: Deserialize<'de> + Default + Clone + Into<Option<CheckRunContext>>,
-    CommandContext: Deserialize<'de> + Default + Clone + Into<Option<CheckCommand>>,
-{
-    /// Reject planned results detached from the verification command that reported them.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let RawCheckRun {
-            id,
-            placement,
-            revision,
-            context,
-            lifecycle,
-            shell,
-            executable,
-            workspace,
-            environment_digest,
-            started_at_ms,
-            completed_at_ms,
-            cancelled_inputs,
-            cancelled_run_id,
-            state,
-            progress,
-            planned_tests,
-            workspace_identity,
-            workspace_digest,
-            commands,
-        } = RawCheckRun::<RunContext, CommandContext>::deserialize(deserializer)?;
-        if let Some(planned) = &planned_tests {
-            planned
-                .validate_context(context.clone().into().as_ref(), &placement, &workspace)
-                .map_err(serde::de::Error::custom)?;
-            planned
-                .validate_commands(&commands)
-                .map_err(serde::de::Error::custom)?;
-        }
-        Ok(Self {
-            id,
-            placement,
-            revision,
-            context,
-            lifecycle,
-            shell,
-            executable,
-            workspace,
-            environment_digest,
-            started_at_ms,
-            completed_at_ms,
-            cancelled_inputs,
-            cancelled_run_id,
-            state,
-            progress,
-            planned_tests,
-            workspace_identity,
-            workspace_digest,
-            commands,
-        })
-    }
 }
 
 impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     /// Collect declaration and check findings without converting warnings into repair work.
     pub fn findings(&self) -> Vec<String> {
         let mut findings = self.progress.findings();
-        if let Some(planned) = &self.planned_tests {
-            findings.extend(planned.findings());
-        }
         findings.extend(self.commands.iter().flat_map(CommandCheck::findings));
         findings
     }
@@ -438,11 +342,7 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
         }) {
             return VerificationStatus::Blocked;
         }
-        if self
-            .planned_tests
-            .as_ref()
-            .is_some_and(|planned| !planned.satisfied())
-            || !self.progress.missing.is_empty()
+        if !self.progress.missing.is_empty()
             || !self.progress.different.is_empty()
             || self
                 .commands
@@ -808,7 +708,6 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
             cancelled_run_id: self.cancelled_run_id,
             state: self.state,
             progress: self.progress,
-            planned_tests: self.planned_tests,
             workspace_identity: self.workspace_identity,
             workspace_digest: self.workspace_digest,
             commands: self

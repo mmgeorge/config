@@ -16,8 +16,8 @@ pub fn settle_unfinished_for_exchange(
     settle_unfinished(connection, exchange_id, occurred_at_ms, cause, false)
 }
 
-/// Interrupt foreground rows while their owner remains available for background callbacks.
-pub fn settle_unfinished_foreground(
+/// Interrupt tools bound to the turn while keeping background callbacks available.
+pub fn settle_unfinished_turn_tools(
     connection: &Connection,
     exchange_id: i64,
     occurred_at_ms: i64,
@@ -31,7 +31,7 @@ fn settle_unfinished(
     exchange_id: i64,
     occurred_at_ms: i64,
     cause: Option<InterruptionCause>,
-    foreground_only: bool,
+    turn_tools_only: bool,
 ) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -49,7 +49,7 @@ fn settle_unfinished(
             cause.map(interruption_cause),
             occurred_at_ms,
             forge_protocol::codec::to_string(&forge_provider_api::ToolOutcome::Interrupted)?,
-            foreground_only,
+            turn_tools_only,
         ])?;
     Ok(())
 }

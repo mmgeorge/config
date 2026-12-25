@@ -15,8 +15,8 @@ pub(super) struct StatusMap {
 }
 
 impl StatusMap {
-    /// Apply a native update to its server without replacing observations for other servers.
-    pub(super) fn observe(&mut self, event: &copilot_sdk::SessionEvent) {
+    /// Apply a native update to its server without replacing statuses for other servers.
+    pub(super) fn apply(&mut self, event: &copilot_sdk::SessionEvent) {
         let kind = event.event_type.as_str();
         let data = &event.data;
         if kind == "session.mcp_servers_loaded" {
@@ -431,7 +431,7 @@ mod tests {
             status: Option<&'static str>,
         }
         let mut statuses = StatusMap::default();
-        statuses.observe(&crate::test_peer::event(
+        statuses.apply(&crate::test_peer::event(
             "mcp",
             None,
             None,
@@ -444,7 +444,7 @@ mod tests {
                 }),
             },
         ));
-        statuses.observe(&crate::test_peer::event(
+        statuses.apply(&crate::test_peer::event(
             "mcp",
             None,
             None,
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(statuses.get("b"), (McpStatus::Loading, None));
         statuses.start_failed("b", "handshake closed");
         assert_eq!(statuses.get("b").0, McpStatus::Failed);
-        statuses.observe(&crate::test_peer::event(
+        statuses.apply(&crate::test_peer::event(
             "mcp",
             None,
             None,

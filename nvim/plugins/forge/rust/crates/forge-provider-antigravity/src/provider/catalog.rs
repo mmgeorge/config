@@ -261,7 +261,7 @@ pub(super) async fn model_list(
                 Interruption::new(
                     interruption.failure(
                         ProviderOperation::ModelList,
-                        ProviderPhase::Observation,
+                        ProviderPhase::ReadingResult,
                         FailureDisposition::Unchanged,
                     ),
                     async move { interrupt_cleanup.shutdown().await },
@@ -289,7 +289,7 @@ pub(super) async fn mcp_list(
             async move { provider.list_mcp(&worker, query).await },
             without_cleanup(
                 ProviderOperation::McpList,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Unchanged,
             ),
         )

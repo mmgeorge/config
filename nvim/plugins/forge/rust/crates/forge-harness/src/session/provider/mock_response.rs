@@ -118,7 +118,7 @@ impl MockResponseControl {
         let root_thread = ThreadIdentity::root(session_id);
         let command = match command {
             MockResponseCommand::Hold { mode, any_session } => TestControlCommand::Hold {
-                mode: mode.map(super::PromptMode::execution),
+                mode: mode.map(|_| forge_provider_api::ExecutionMode::Default),
                 any_owner: any_session,
             },
             MockResponseCommand::Wait { id } => TestControlCommand::Wait {

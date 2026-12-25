@@ -36,9 +36,9 @@ impl crate::provider::callbacks::NativeCallbackRouter for AcceptingCallbacks {
     async fn call_native(
         &self,
         _: &str,
-        _: forge_provider_api::control::ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
-        Ok(forge_provider_api::control::ToolReply::succeeded(
+        _: forge_provider_api::host_tools::ToolCall,
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
+        Ok(forge_provider_api::host_tools::ToolReply::succeeded(
             String::new(),
         ))
     }
@@ -414,7 +414,7 @@ fn search_subagent() -> Vec<SessionEvent> {
     ]
 }
 
-/// Replay native envelopes through the decoder and collect published observations.
+/// Replay native envelopes through the decoder and collect emitted events.
 async fn replay(
     events: impl IntoIterator<Item = SessionEvent>,
 ) -> crate::failure::Result<Vec<forge_provider_api::ProviderEvent>> {
@@ -445,7 +445,7 @@ async fn replay(
     Ok(published)
 }
 
-/// A public foreground turn cannot observe which retired decoder claims an SDK event.
+/// The public turn API cannot identify the retired decoder that claims an SDK event.
 /// Replaying the launch after collection must not open a second child transcript.
 #[tokio::test]
 async fn retained_child_recovers_task_linked_events_once() -> crate::failure::Result<()> {

@@ -1,7 +1,7 @@
 use crate::error::{Result, ensure};
 use rusqlite::Connection;
 
-use crate::session::planning::{PlanDocument, PlanFileStore, PlanLifecycleRecord, PlanRecord};
+use crate::plan::{PlanDocument, PlanFileStore, PlanLifecycleRecord, PlanRecord};
 use forge_history::plan::{PlanRow, append_lifecycle, record, validate_transition};
 
 mod records;

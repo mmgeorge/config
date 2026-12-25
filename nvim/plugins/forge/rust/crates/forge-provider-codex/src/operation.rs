@@ -10,7 +10,7 @@ use std::{
 /// Propagate the host deadline only through one retained operation's native calls.
 /// Spawned invocation/background readers intentionally own independent lifetimes after admission.
 pub(super) struct NativeContext {
-    /// Retain the immutable host deadline and explicit cancellation observer.
+    /// Retain the immutable host deadline and explicit cancellation receiver.
     pub(super) context: OperationContext,
     /// Attribute native failures to the semantic operation requested by the host.
     pub(super) operation: ProviderOperation,
@@ -26,7 +26,7 @@ impl NativeContext {
             changed: AtomicBool::new(false),
         })
     }
-    /// Get whether native mutation or observer ownership handoff may have happened.
+    /// Get whether native mutation or handoff of the native event reader may have happened.
     pub(super) fn changed(&self) -> bool {
         self.changed.load(Ordering::Acquire)
     }
@@ -43,7 +43,7 @@ pub(super) async fn scope<T>(context: Arc<NativeContext>, work: impl Future<Outp
     NATIVE_CONTEXT.scope(Some(context), work).await
 }
 
-/// Collect interrupted native ownership independently of the operation's expired observation deadline.
+/// Collect interrupted native ownership independently of the caller's expired deadline.
 pub(super) async fn cleanup<T>(work: impl Future<Output = T>) -> T {
     NATIVE_CONTEXT.scope(None, work).await
 }
@@ -61,7 +61,7 @@ pub(super) fn check() -> Result<(), ProviderError> {
     }
 }
 
-/// Mark an adapter-local observer handoff as the point after which interruption requires invalidation.
+/// Mark an handoff of the native event reader as the point after which interruption requires invalidation.
 pub(super) fn mark_changed() {
     if let Some(context) = current() {
         context.mark_changed();

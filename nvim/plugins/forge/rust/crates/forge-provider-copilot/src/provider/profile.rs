@@ -6,7 +6,7 @@ use forge_provider_api::SessionHistory;
 use forge_provider_api::session::SessionRequest;
 use std::sync::Arc;
 
-/// Apply one policy to session creation, observation and capability reporting.
+/// Apply one policy to session setup, event intake and capability reporting.
 pub(super) fn delegation_enabled(request: &SessionRequest) -> bool {
     request.configuration.resources.native_agents
         && matches!(request.mode, forge_provider_api::session::SessionMode::Interactive)

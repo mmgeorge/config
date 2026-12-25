@@ -1,13 +1,13 @@
-use super::error::ToolContext;
-use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ToolResult};
+use super::error::ToolErrorContext;
+use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
 
 pub(crate) use forge_tools::checks::is_tool;
 
 /// Execute an admitted checks operation in its authenticated scope.
 pub(super) async fn execute(
-    runtime: &mut ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &mut ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let scope = runtime
         .context
         .checks
@@ -25,5 +25,5 @@ pub(super) async fn execute(
     } else {
         scope.invoke(name, arguments).await?
     };
-    Ok(ControlToolResult::text(message))
+    Ok(ToolOutput::text(message))
 }

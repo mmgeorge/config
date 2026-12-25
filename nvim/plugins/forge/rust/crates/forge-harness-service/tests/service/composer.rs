@@ -130,7 +130,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
             expanded.clone(),
             Some(authored),
         )?;
-        request.operation.control_revision = queue.control_revision;
+        request.operation.pause_revision = queue.pause_revision;
         Ok(request)
     };
     let receipt = client.rpc(owner, submit(original.clone())?).await?;
@@ -195,7 +195,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
         expanded,
         Some(entry.draft),
     )?;
-    request.operation.control_revision = queue.control_revision;
+    request.operation.pause_revision = queue.pause_revision;
     let receipt = client.rpc(owner, request).await?;
     assert!(receipt.error.is_none(), "{receipt:?}");
     let latest = client

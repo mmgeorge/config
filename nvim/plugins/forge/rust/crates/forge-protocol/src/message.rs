@@ -1,5 +1,4 @@
 use std::fmt;
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use serde::{
@@ -7,8 +6,6 @@ use serde::{
     ser::SerializeStruct,
 };
 use serde_json::{Value, value::RawValue};
-
-const PUBLICATION_FIELD: &str = "_publication";
 
 fn splice_object_field(
     raw: &RawValue,
@@ -84,24 +81,6 @@ impl PartialEq for SessionEvent {
 }
 
 impl Eq for SessionEvent {}
-
-/// Borrow a validated session event with its publication sequence.
-#[derive(Serialize)]
-pub(crate) struct SessionPublication<'event> {
-    session_id: &'event str,
-    event: &'event str,
-    payload: PublishedPayload<'event>,
-}
-
-#[derive(Serialize)]
-struct PublicationStamp {
-    sequence: NonZeroU64,
-}
-
-struct PublishedPayload<'event> {
-    raw: &'event RawValue,
-    stamp: PublicationStamp,
-}
 
 /// Correlates host feature progress with its active request without requiring a Harness session.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -331,8 +310,9 @@ impl SessionEvent {
         })
     }
 
-    pub fn stamp_live_publication(&mut self, stamp: impl Serialize) -> serde_json::Result<()> {
-        let encoded = serde_json::to_string(&stamp)?;
+    /// Attach the session epoch and sequence used by the editor to order events.
+    pub fn stamp_event_cursor(&mut self, cursor: impl Serialize) -> serde_json::Result<()> {
+        let encoded = serde_json::to_string(&cursor)?;
         self.payload = splice_object_field(&self.payload, "_live_publication", &encoded)?;
         Ok(())
     }
@@ -341,36 +321,6 @@ impl SessionEvent {
         let encoded = serde_json::to_string(&epoch)?;
         self.payload = splice_object_field(&self.payload, "_live_owner_epoch", &encoded)?;
         Ok(())
-    }
-
-    /// Stamp a session event with the next publication sequence.
-    /// Retain the original producer content before assigning the sequence.
-    pub fn stamp_publication(&mut self, sequence: NonZeroU64) {
-        let encoded = serde_json::to_string(&PublicationStamp { sequence })
-            .expect("publication stamp is serializable");
-        self.payload = splice_object_field(&self.payload, PUBLICATION_FIELD, &encoded)
-            .expect("validated event payload is an object");
-    }
-
-    /// Borrow a stamp overlay after the event contract has validated the payload.
-    pub(crate) fn publication(&self, sequence: NonZeroU64) -> SessionPublication<'_> {
-        SessionPublication {
-            session_id: &self.session_id,
-            event: &self.event,
-            payload: PublishedPayload {
-                raw: &self.payload,
-                stamp: PublicationStamp { sequence },
-            },
-        }
-    }
-}
-
-impl Serialize for PublishedPayload<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let stamp_json = serde_json::to_string(&self.stamp).map_err(serde::ser::Error::custom)?;
-        let stamped = splice_object_field(self.raw, PUBLICATION_FIELD, &stamp_json)
-            .map_err(serde::ser::Error::custom)?;
-        stamped.serialize(serializer)
     }
 }
 

@@ -1,5 +1,8 @@
+use super::error::RepositoryAccessError;
+#[cfg(test)]
+use super::error::JournalError;
 use super::operations::{
-    BorrowedOperation, JournalError, LockedOperation, RepositoryAccess, RepositoryOperation,
+    BorrowedOperation, LockedOperation, RepositoryAccess, RepositoryOperation,
     check_owner_leases, operation_store, remove_retired_operations,
 };
 use std::{
@@ -7,38 +10,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
-
-/// Preserve admission failures independently of their presentation in a tool response.
-#[derive(Debug, thiserror::Error)]
-pub enum RepositoryAccessError {
-    #[error("{0}")]
-    Journal(#[from] JournalError),
-    #[error("repository_busy: workspace check reservation is unavailable for {}; another operation owns access", .0.display())]
-    Busy(PathBuf),
-    #[error("repository_scope_expired: repository ownership was revoked for {}", .0.display())]
-    Expired(PathBuf),
-    #[error("repository_read_only: read-only access cannot authorize a writer for {}", .0.display())]
-    ReadOnly(PathBuf),
-    #[error("repository_scope_mismatch: access to {} cannot authorize {}", owned.display(), requested.display())]
-    DifferentRepository { owned: PathBuf, requested: PathBuf },
-    #[error("repository_ownership_unavailable: {0}")]
-    Unavailable(&'static str),
-    #[error("repository state ownership failed: {0:#}")]
-    State(#[source] crate::error::HarnessError),
-    #[error("repository access I/O failed for {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-}
-
-impl RepositoryAccessError {
-    /// Report contention with a live owner, which ends when that owner releases its access.
-    pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Busy(_) | Self::Journal(JournalError::Busy(_)))
-    }
-}
 
 /// Source-lock mode, independent of the operations authorized for one reservation.
 enum SourceLock {
@@ -100,15 +71,15 @@ impl RepositoryReservation {
         workspace: &Path,
         access: RepositoryAccess,
     ) -> Result<Self, RepositoryAccessError> {
-        let state = crate::history::state::StateLease::open(root)
-            .map_err(|error| RepositoryAccessError::State(error.into()))?;
+        let state = forge_history::state::StateLease::open(root)
+            .map_err(RepositoryAccessError::State)?;
         let workspace = Arc::new(canonical_workspace(workspace)?);
         let identity = workspace
             .to_str()
             .ok_or(RepositoryAccessError::Unavailable(
                 "repository identity is not valid UTF-8",
             ))?;
-        let key = crate::session::planning::digest(identity.as_bytes());
+        let key = crate::plan::digest(identity.as_bytes());
         std::fs::create_dir_all(directory).map_err(|source| RepositoryAccessError::Io {
             path: directory.to_owned(),
             source,
@@ -245,7 +216,7 @@ impl RepositoryExecution {
 
     /// Commit the durable result independently of the process collection state.
     pub(crate) fn published(&self) -> Result<(), RepositoryAccessError> {
-        Ok(self.slot.lock.operation().published_for(self.slot.id)?)
+        Ok(self.slot.lock.operation().confirm_result_for(self.slot.id)?)
     }
 
     /// Preserve a failed result publication while permitting eventual process collection.
@@ -483,7 +454,7 @@ pub(crate) fn lock_check_config(config_directory: &Path) -> crate::error::Result
     };
     let directory = reservation_directory()?;
     std::fs::create_dir_all(&directory)?;
-    let key = crate::session::planning::digest(identity.as_bytes());
+    let key = crate::plan::digest(identity.as_bytes());
     let file = lock_file(&directory.join(format!("{key}.check-config.lock")))?;
     try_lock(&file, config_directory, SourceLock::Exclusive)?;
     Ok(file)
@@ -661,7 +632,7 @@ mod tests {
         let cleared = crate::history::state::clear(first_root.path())?;
         assert!(cleared.current_cleared, "{cleared:?}");
         let identity = canonical_workspace(workspace.path())?;
-        let key = crate::session::planning::digest(identity.to_str().unwrap().as_bytes());
+        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
         let journal = directory.path().join(format!("{key}.operations"));
         std::fs::create_dir_all(&journal)?;
         std::fs::write(
@@ -688,7 +659,7 @@ mod tests {
         second
             .lock
             .operation()
-            .published_for(second.id)
+            .confirm_result_for(second.id)
             .map_err(RepositoryAccessError::from)?;
         Ok(())
     }
@@ -817,7 +788,7 @@ mod tests {
     }
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
-    fn failed_terminal_record_retains_access_until_publication_recovers() -> crate::error::Result<()>
+    fn failed_terminal_record_retains_access_until_result_is_recorded() -> crate::error::Result<()>
     {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
@@ -827,7 +798,7 @@ mod tests {
             RepositoryAccess::Write,
         )?;
         let canonical = canonical_workspace(workspace.path())?;
-        let key = crate::session::planning::digest(canonical.to_str().unwrap().as_bytes());
+        let key = crate::plan::digest(canonical.to_str().unwrap().as_bytes());
         let record = directory
             .path()
             .join("harness")

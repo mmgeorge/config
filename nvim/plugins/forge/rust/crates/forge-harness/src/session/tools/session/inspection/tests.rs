@@ -155,7 +155,7 @@ impl Fixture {
         name: &str,
         args: impl Serialize,
     ) -> Result<T> {
-        use forge_provider_api::control::{ToolCall, ToolCallId};
+        use forge_provider_api::host_tools::{ToolCall, ToolCallId};
         let call = ToolCall::new(ToolCallId::new("inspection")?, name, args)?;
         let tool = forge_tools::ToolRequest::from(call);
         tool.validate()?;
@@ -207,7 +207,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     source.ordinal = 2;
     source.opening = ExchangeOpening::TaskStarted {
         start: TaskStart {
-            kind: crate::session::tasks::TaskKind::Goal,
+            kind: crate::task::TaskKind::Goal,
             title: "Initial parity".into(),
         },
     };
@@ -349,13 +349,7 @@ fn start_inspection_turn(
         turn_id: address.turn_id.clone(),
         event: TurnEvent::Started(TurnStarted::new(at)),
     };
-    let start = crate::session::fixture::start(source, &address.scope.clone().into(), &event)?
-        .context("missing native inspection turn start")?;
-    assert!(
-        store
-            .stage_root_native_turn_start(source, &start, &[], None, None)?
-            .0
-    );
+    crate::session::fixture::start(store, source, &address.scope.clone().into(), &event)?;
     Ok(())
 }
 
@@ -385,8 +379,8 @@ fn admit_indexed_inspection_steer(
     )?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),
-        control_revision: queue.snapshot()?.control_revision,
-        after_control: None,
+        pause_revision: queue.snapshot()?.pause_revision,
+        after_pause: None,
         action: InputAction::Submit {
             message: Box::new(InputMessage::queued(InputDraft {
                 id: id.clone(),
@@ -421,8 +415,8 @@ fn admit_indexed_inspection_steer(
         provider_session_id: None,
         submission: None,
         pending_inputs: Default::default(),
-        pending_message_ids: Vec::new(),
-        control_context: None,
+        pending_message_ids: Default::default(),
+        check_shell: Default::default(),
     };
     let receipt = submissions.prepare_input_request(
         &request,
@@ -433,11 +427,11 @@ fn admit_indexed_inspection_steer(
     )?;
     let record = receipt.record()?;
     request.submission = Some(receipt.clone());
-    let scope = store.record_provider_turn(
+    let scope = crate::session::fixture::allocate_turn(
+        store,
         &request,
         fixture.scope.session.provider.as_str(),
         source.id.as_str().into(),
-        None,
         9,
     )?;
     let address = crate::session::provider::test_support::address(&scope);
@@ -454,7 +448,7 @@ fn admit_indexed_inspection_steer(
         forge_exchange::input::InputRoute::Turn,
         10,
     )?;
-    store.save_accepted_input(source, &address.scope, &receipt, &input, 10)?;
+    crate::session::fixture::save_steer(store, source, &address.scope, &receipt, &input, 10)?;
     source.apply_prepared_input(input);
     Ok(address)
 }

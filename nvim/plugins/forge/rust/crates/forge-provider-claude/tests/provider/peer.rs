@@ -443,7 +443,7 @@ impl Reply {
         }
     }
 
-    /// Report the foreground reply separately from the annotated output shown to Main.
+    /// Report Main's reply separately from the annotated output shown to Main.
     pub(super) fn agent_reply(forwarded: Option<&str>, parents: &[&'static str]) -> Vec<Self> {
         let [start, _] = Self::agent_start(None);
         let mut replies = vec![start];

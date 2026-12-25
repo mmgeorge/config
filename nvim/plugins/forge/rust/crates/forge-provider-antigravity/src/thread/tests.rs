@@ -222,7 +222,7 @@ async fn configuration_fixture(
         ThreadOptions {
             kind,
             resume_session: None,
-            control_endpoint: None,
+            tool_endpoint: None,
             mcp_servers: Vec::new(),
             native_servers: Vec::new(),
             system_instructions: String::new(),

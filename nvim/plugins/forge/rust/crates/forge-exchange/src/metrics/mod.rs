@@ -14,15 +14,14 @@ use forge_provider_api::{
     ProviderChangeSet, TurnAddress, TurnResult, TurnUsageReport, UsageReportError,
 };
 
-use crate::change::{authoring_change, replay::ReportedEdits};
+use crate::change::{authoring_change, replay::Edits};
 
 mod answer;
 mod usage;
 #[cfg(test)]
 use usage::usage_totals;
 pub use usage::{
-    AccountingFingerprint, ThreadUsageBaseline, UsageBreakdown, TurnUsageUpdate, UsageMeasurements,
-    UsageMutation,
+    AccountingFingerprint, ThreadUsageBaseline, TurnUsageUpdate, UsageBreakdown, UsageMutation,
 };
 use usage::{TurnDuration, UsageSample, cumulative_increment, merge_call_report};
 mod ledger;
@@ -79,7 +78,7 @@ pub struct ExchangeMetrics {
     pub question_counts: Option<crate::question::QuestionCounts>,
     /// Final comparison published atomically with the closing checkpoint.
     #[serde(skip)]
-    pub reported_edits: Option<std::sync::Arc<crate::change::replay::ReportedEdits>>,
+    pub edits: Option<Arc<Edits>>,
     /// Shared edits while child and host writes arrive.
     #[serde(skip)]
     pub live_edits: Option<LiveEdits>,
@@ -125,7 +124,7 @@ impl PartialEq for ExchangeMetrics {
             agent_revision: _,
             agent_has_plan_edits: _,
             question_counts: _,
-            reported_edits: _,
+            edits: _,
             live_edits: _,
             context: _,
             tool,
@@ -301,7 +300,7 @@ impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
 
 /// Name the user waits that suspend the exchange clock, by the blocker identity prefix each uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UserWait {
+pub(crate) enum UserWait {
     /// A permission request awaiting the user's decision.
     Approval,
     /// A question a running tool waits on for the user's answer.
@@ -317,13 +316,6 @@ impl UserWait {
         }
     }
 
-    /// Classify a blocker identity as a user wait, if it is one.
-    pub fn of(blocker: &str) -> Option<Self> {
-        [Self::Approval, Self::Answer]
-            .into_iter()
-            .find(|wait| blocker.starts_with(wait.prefix()))
-    }
-
     /// Build the blocker identity for one wait of this kind.
     pub fn blocker(self, id: &str) -> String {
         format!("{}{id}", self.prefix())
@@ -337,7 +329,7 @@ pub struct LiveEdits(Arc<Mutex<LiveEditResults>>);
 #[derive(Debug, Default)]
 struct LiveEditResults {
     revision: usize,
-    workspace: Option<Arc<ReportedEdits>>,
+    workspace: Option<Arc<Edits>>,
     workspace_changed: bool,
     plan: Vec<ProviderChangeSet>,
     plan_changed: bool,
@@ -356,13 +348,13 @@ impl LiveEdits {
     }
 
     /// Make an ordered worker result available to transcript opens and child updates.
-    pub fn publish(&self, view: Arc<ReportedEdits>) {
+    pub fn publish(&self, view: Arc<Edits>) {
         self.0.lock().expect("live edits").set_workspace(&view);
     }
 
     /// Consume the newest result's redraw, returning whether its plan diff changed.
     /// An older result leaves the pending redraw for the latest revision.
-    pub fn take_change(&self, revision: usize, workspace: &Arc<ReportedEdits>) -> Option<bool> {
+    pub fn take_change(&self, revision: usize, workspace: &Arc<Edits>) -> Option<bool> {
         let mut results = self.0.lock().expect("live edits");
         if results.revision != revision {
             return None;
@@ -384,7 +376,7 @@ impl LiveEdits {
 }
 
 impl LiveEditResults {
-    fn set_workspace(&mut self, view: &Arc<ReportedEdits>) {
+    fn set_workspace(&mut self, view: &Arc<Edits>) {
         if self.workspace.as_ref() != Some(view) {
             self.workspace = Some(view.clone());
             self.workspace_changed = true;
@@ -417,8 +409,8 @@ impl Eq for LivePlanChanges {}
 
 impl ExchangeMetrics {
     /// Use the committed comparison once the exchange has settled.
-    pub fn edit_view(&self) -> Option<Arc<ReportedEdits>> {
-        self.reported_edits.clone().or_else(|| {
+    pub fn edit_view(&self) -> Option<Arc<Edits>> {
+        self.edits.clone().or_else(|| {
             self.live_edits
                 .as_ref()?
                 .0
@@ -560,17 +552,6 @@ impl ExchangeMetrics {
         );
     }
 
-    /// Get host active time outside tool, approval, and delegated wait intervals.
-    pub fn response_ms(&self, elapsed_ms: u64) -> Option<u64> {
-        if !self.timing_complete {
-            return None;
-        }
-        let pending = self
-            .blocked_started_ms
-            .map_or(0, |started| elapsed_ms.saturating_sub(started));
-        Some(elapsed_ms.saturating_sub(self.blocked_duration_ms.saturating_add(pending)))
-    }
-
     fn close(&mut self, elapsed_ms: u64) {
         close_activity_interval(
             &mut self.blocked_started_ms,
@@ -606,7 +587,7 @@ impl Default for ExchangeMetrics {
             agent_revision: 0,
             agent_has_plan_edits: false,
             question_counts: None,
-            reported_edits: None,
+            edits: None,
             live_edits: None,
             context: Default::default(),
             tool: BTreeSet::new(),

@@ -106,7 +106,7 @@ pub(crate) struct ShellSession {
     state: Mutex<State>,
     callbacks: Weak<dyn NativeCallbackRouter>,
     publisher: Arc<crate::terminal::TerminalPublisher>,
-    publication: crate::terminal::TerminalSourceHandle,
+    terminal_source: crate::terminal::TerminalSourceHandle,
     handles: Mutex<HashMap<TerminalId, ShellTarget>>,
     interruption: watch::Sender<u64>,
     cancellation: watch::Sender<()>,
@@ -139,8 +139,8 @@ impl NativeCallbackRouter for HelperCallbacks {
     async fn call_native(
         &self,
         call_id: &str,
-        call: forge_provider_api::control::ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+        call: forge_provider_api::host_tools::ToolCall,
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         self.target
             .upgrade()
             .ok_or_else(|| {
@@ -291,7 +291,7 @@ impl ShellSession {
         let (interruption, _) = watch::channel(0);
         let (cancellation, _) = watch::channel(());
         let publisher = crate::terminal::TerminalPublisher::new(owner, sink);
-        let publication = publisher.source(crate::terminal::TerminalSource::Helper);
+        let terminal_source = publisher.source(crate::terminal::TerminalSource::Helper);
         Self {
             state: Mutex::new(State {
                 admission: Admission::Open,
@@ -303,7 +303,7 @@ impl ShellSession {
             }),
             callbacks,
             publisher,
-            publication,
+            terminal_source,
             handles: Mutex::new(HashMap::new()),
             interruption,
             cancellation,
@@ -1103,7 +1103,7 @@ impl ShellSession {
             shell.inventory.send_replace(snapshot.clone());
             tokio::select! {
                 _ = shutdown.changed() => {},
-                result = self.publication.publish(snapshot) => { result?; }
+                result = self.terminal_source.publish(snapshot) => { result?; }
             }
         }
         Ok(())

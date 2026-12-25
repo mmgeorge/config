@@ -1,119 +1,8 @@
 use crate::error::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::protocol::lsp::{CoverageState, Reply};
 use std::path::Path;
 
 use super::request::{Arguments, Operation};
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SourceLine {
-    pub line: u32,
-    pub text: String,
-    #[serde(default)]
-    pub hit: bool,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Row {
-    pub path: String,
-    pub line: u32,
-    pub column: u32,
-    pub text: String,
-    pub modified: Option<bool>,
-    #[serde(default)]
-    pub indent: usize,
-    #[serde(default)]
-    pub excerpt: Vec<SourceLine>,
-    pub excerpt_path: Option<String>,
-    pub offset: Option<u32>,
-    pub section: Option<String>,
-}
-
-/// Classify the selected server's diagnostic or symbol coverage.
-#[derive(Clone, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CoverageState {
-    /// The native workspace request completed.
-    Complete,
-    /// Existing reports do not establish complete workspace coverage.
-    Partial,
-    /// The selected acquisition failed.
-    Failed,
-    /// The server cannot supply the requested acquisition.
-    Unsupported,
-}
-
-impl CoverageState {
-    /// Get the coverage label for tool output.
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Failed => "failed",
-            Self::Unsupported => "unsupported",
-        }
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Coverage {
-    pub name: String,
-    pub root: String,
-    pub state: CoverageState,
-    pub message: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Reply {
-    pub(super) rows: Vec<Row>,
-    #[serde(rename = "source")]
-    _source: String,
-    pub(super) next_offset: Option<u32>,
-    pub(super) next_line: Option<u32>,
-    pub(super) warnings: Option<Vec<String>>,
-    pub(super) hover: Option<String>,
-    pub(super) freshness: Option<String>,
-    pub(super) message: Option<String>,
-    #[serde(default)]
-    pub(super) coverage: Vec<Coverage>,
-    #[serde(default)]
-    pub(super) omitted_visibility: Vec<Row>,
-    #[serde(default)]
-    pub(super) omitted_visibility_count: usize,
-}
-
-impl Reply {
-    /// Report one unmodified line from an open editor buffer.
-    pub fn buffer_line(path: String, line: u32, column: u32, text: impl Into<String>) -> Self {
-        Self {
-            rows: vec![Row {
-                path,
-                line,
-                column,
-                text: text.into(),
-                modified: Some(false),
-                indent: 0,
-                excerpt: Vec::new(),
-                excerpt_path: None,
-                offset: None,
-                section: None,
-            }],
-            _source: "buffer".into(),
-            next_offset: None,
-            next_line: None,
-            warnings: None,
-            hover: None,
-            freshness: None,
-            message: None,
-            coverage: Vec::new(),
-            omitted_visibility: Vec::new(),
-            omitted_visibility_count: 0,
-        }
-    }
-}
 
 pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> Result<String> {
     let maximum = (arguments.input.token_budget.unwrap_or(2000) as usize * 4).max(128);
@@ -140,7 +29,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             output.push_str(&format!(
                 "{} [{}]: {}{}\n",
                 coverage.name,
-                super::service::display_path(&coverage.root, workspace),
+                display_path(&coverage.root, workspace),
                 coverage.state.label(),
                 coverage
                     .message
@@ -170,7 +59,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
         .rows
         .iter()
         .map(|row| {
-            super::service::display_path(&row.path, workspace)
+            display_path(&row.path, workspace)
                 .chars()
                 .count()
         })
@@ -181,7 +70,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             row.line > 0 && row.column > 0 && row.indent <= 8,
             "invalid LSP result position"
         );
-        let display = super::service::display_path(&row.path, workspace);
+        let display = display_path(&row.path, workspace);
         if arguments.operation == Operation::Status {
             let (status, capabilities) = row.text.split_once('\n').unwrap_or((&row.text, ""));
             output.push_str(&format!(
@@ -225,7 +114,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
                 }
                 if arguments.operation != Operation::Diagnostics {
                     if arguments.operation == Operation::Overview {
-                        let previous = super::service::display_path(&previous_path, workspace);
+                        let previous = display_path(&previous_path, workspace);
                         let previous_parts: Vec<_> = previous.split('/').collect();
                         let parts: Vec<_> = display.split('/').collect();
                         for (part_index, part) in parts.iter().enumerate() {
@@ -268,7 +157,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             if let Some(path) = &row.excerpt_path {
                 block.push_str(&format!(
                     "  call sites: {}\n",
-                    super::service::display_path(path, workspace)
+                    display_path(path, workspace)
                 ));
             }
             for line in &row.excerpt {
@@ -355,7 +244,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
         output.push_str(message);
     }
     if let Some(message) = &reply.message {
-        let message = super::service::single_line(message, 256);
+        let message = single_line(message, 256);
         if output.len() + message.len() < maximum {
             output.push_str(&format!("{message}\n"));
         }
@@ -399,7 +288,7 @@ fn render_paths(reply: Reply, workspace: &Path, maximum: usize) -> Result<String
             let name = format!("{}{}", "  ".repeat(depth), row.text);
             block.push_str(&format!(
                 "{name:width$}  {}:{}:{}{}\n",
-                super::service::display_path(&row.path, workspace),
+                display_path(&row.path, workspace),
                 row.line,
                 row.column,
                 if row.modified == Some(true) {
@@ -420,7 +309,7 @@ fn render_paths(reply: Reply, workspace: &Path, maximum: usize) -> Result<String
         output.push_str(&block);
     }
     if let Some(message) = &reply.message {
-        let message = super::service::single_line(message, 256);
+        let message = single_line(message, 256);
         if output.len() + message.len() < maximum {
             output.push_str(&message);
             output.push('\n');
@@ -446,10 +335,10 @@ fn append_notes(output: &mut String, reply: &Reply, workspace: &Path, maximum: u
                 .unwrap_or(0);
             let mut shown = 0;
             for row in &reply.omitted_visibility {
-                let name = super::service::single_line(&row.text, 256);
+                let name = single_line(&row.text, 256);
                 let line = format!(
                     "  {name:width$}  {}:{}:{}\n",
-                    super::service::display_path(&row.path, workspace),
+                    display_path(&row.path, workspace),
                     row.line,
                     row.column
                 );
@@ -473,7 +362,7 @@ fn append_notes(output: &mut String, reply: &Reply, workspace: &Path, maximum: u
     let warnings = reply.warnings.as_deref().unwrap_or_default();
     let mut rendered = 0;
     for warning in warnings.iter().take(8) {
-        let warning = super::service::single_line(warning, 256);
+        let warning = single_line(warning, 256);
         if output.len() + warning.len() + 12 <= maximum {
             output.push_str(&format!("partial: {warning}\n"));
             rendered += 1;
@@ -495,4 +384,36 @@ fn location(line: u32, column: Option<u32>, hit: bool, text: &str) -> String {
         "{}{line:>5}{column}  {text}\n",
         if hit { "> " } else { "  " }
     )
+}
+
+fn display_path(path: &str, workspace: &Path) -> String {
+    let path = path.trim_start_matches("\\\\?\\").replace('\\', "/");
+    let root = workspace
+        .to_string_lossy()
+        .trim_start_matches("\\\\?\\")
+        .replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let prefix_matches = path.get(..root.len()).is_some_and(|prefix| {
+        if cfg!(windows) {
+            prefix.eq_ignore_ascii_case(root)
+        } else {
+            prefix == root
+        }
+    });
+    if prefix_matches && path.len() == root.len() {
+        ".".into()
+    } else if prefix_matches && path.as_bytes().get(root.len()) == Some(&b'/') {
+        path[root.len() + 1..].into()
+    } else {
+        path
+    }
+}
+
+fn single_line(text: &str, maximum: usize) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(maximum)
+        .collect()
 }

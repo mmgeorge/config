@@ -1,11 +1,6 @@
 //! Session settings and policy changes share one owner and completion contract.
-use crate::session::command::{
-    CommandId, CommandOutcome, CommandResult, ConfigurationOutcome, ExecuteCommandError,
-};
-use forge_protocol::{
-    RpcRequest,
-    message::{Request, Response},
-};
+use crate::session::command::CommandOutcome;
+use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
 pub use crate::session::command::ConfigureSession;
@@ -112,7 +107,7 @@ pub struct ConfigurationReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    outcome: Option<CommandOutcome>,
+    pub(crate) outcome: Option<CommandOutcome>,
     // A settings receipt includes ask_model even when null. A policy receipt omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_model: Option<Option<crate::settings::AskModel>>,
@@ -120,79 +115,4 @@ pub struct ConfigurationReceipt {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
-}
-
-impl ConfigurationReceipt {
-    /// Preserve direct configure errors while command and permission callers receive a receipt.
-    pub(crate) fn response(
-        request: &Request,
-        id: CommandId,
-        action: ConfigurationAction,
-        result: Result<CommandResult, ExecuteCommandError>,
-    ) -> crate::error::Result<Response> {
-        let mut receipt = Self {
-            id: id.as_str().to_owned(),
-            action,
-            state: ConfigurationState::Completed,
-            sequence: None,
-            revision: None,
-            outcome: None,
-            ask_model: None,
-            error: None,
-            error_code: None,
-        };
-        match result {
-            Ok(result) => {
-                receipt.sequence = Some(result.sequence);
-                receipt.revision = Some(result.revision);
-                if action == ConfigurationAction::Configure {
-                    receipt.ask_model = Some(match &result.outcome {
-                        CommandOutcome::Configured(ConfigurationOutcome::Settings {
-                            ask_model,
-                            ..
-                        }) => ask_model.clone(),
-                        _ => None,
-                    });
-                }
-                if result.outcome.configuration_resume_failed() {
-                    receipt.state = ConfigurationState::Failed;
-                    receipt.error = Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into());
-                    receipt.error_code =
-                        Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE.into());
-                }
-                receipt.outcome = Some(result.outcome);
-            }
-            Err(ExecuteCommandError::Failed(error))
-                if request.method == ConfigureSession::METHOD =>
-            {
-                return Ok(Response::failure(
-                    request.id,
-                    error.code(),
-                    error.to_string(),
-                ));
-            }
-            Err(ExecuteCommandError::Failed(error)) => {
-                receipt.state = ConfigurationState::Failed;
-                receipt.error = Some(error.to_string());
-                receipt.error_code = Some(error.code().into());
-            }
-            Err(
-                error @ (ExecuteCommandError::OutcomeUncommitted
-                | ExecuteCommandError::OutcomeUncommittedWithCause(_)
-                | ExecuteCommandError::ReplyLost),
-            ) => {
-                receipt.state = ConfigurationState::OutcomeUnknown;
-                receipt.error = Some(error.to_string());
-                receipt.error_code = Some(error.code().into());
-            }
-            Err(error) => {
-                return Ok(Response::failure(
-                    request.id,
-                    error.code(),
-                    error.to_string(),
-                ));
-            }
-        }
-        Ok(Response::success(request.id, receipt)?)
-    }
 }

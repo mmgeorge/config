@@ -60,12 +60,12 @@ struct IssueRepository {
 }
 
 #[derive(Deserialize)]
-struct ContinuationData<Node> {
-    node: Option<Continuation<Node>>,
+struct ConnectionPageData<Node> {
+    node: Option<NodeWithConnectionPage<Node>>,
 }
 
 #[derive(Deserialize)]
-struct Continuation<Node> {
+struct NodeWithConnectionPage<Node> {
     page: Option<Connection<Node>>,
 }
 
@@ -266,7 +266,7 @@ impl GithubClient {
         .await
     }
 
-    /// The GraphQL alias gives every continuation the same envelope while retaining its node type.
+    /// Read the remaining pages of this connection using the shared GraphQL page alias.
     pub(super) async fn complete_connection<Node: serde::de::DeserializeOwned>(
         &self,
         hostname: &str,
@@ -293,7 +293,7 @@ impl GithubClient {
             let page = remote_result(
                 self.send(ApiRequest::graphql(hostname, &payload), |response| {
                     response
-                        .into_json::<super::GraphResponse<ContinuationData<Node>>>()?
+                        .into_json::<super::GraphResponse<ConnectionPageData<Node>>>()?
                         .data
                         .and_then(|data| data.node)
                         .and_then(|node| node.page)

@@ -85,7 +85,7 @@ impl Provider {
                 let worker = live.clone();
                 let original = request.clone();
                 // The native worker retains the exact context, payload and sole reader even if
-                // every current response waiter disconnects. A later observer joins its outcome.
+                // every current response waiter disconnects. A later caller can await the same result.
                 tokio::spawn(async move {
                     let result = bridge.adopt_native_fork(original, &worker.control).await;
                     complete.send_replace(Some(result));
@@ -109,7 +109,7 @@ impl Provider {
                             ProviderErrorKind::Unknown,
                         )
                         .at_phase(
-                            forge_provider_api::ProviderPhase::Observation,
+                            forge_provider_api::ProviderPhase::ReadingResult,
                             forge_provider_api::FailureDisposition::Uncertain,
                         ),
                     )
@@ -149,8 +149,8 @@ impl Provider {
         let mut target = request.source;
         target.provider_session_id = None;
         target.harness_session_id = identity.session_id().as_str().to_owned();
-        let (opening, resources) = self.prepare_binding_open(&identity, &thread, &target).await?;
-        let outcome = super::super::operation::observe(
+        let (opening, resources) = self.prepare_binding_open(&identity, &thread, &target, &target.access).await?;
+        let outcome = super::super::operation::run(
             &self.operations,
             ProviderOperation::ThreadFork,
             &context,
@@ -245,7 +245,7 @@ impl Provider {
         };
         thread.open_binding.get().is_some()
             && thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .capabilities()

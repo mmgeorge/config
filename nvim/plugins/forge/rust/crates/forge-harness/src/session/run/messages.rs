@@ -1,6 +1,7 @@
 //! Select queued input and claim its current revision before sending.
 
 use super::*;
+use futures_util::StreamExt;
 use crate::session::input::{
     InputIntent, InputMessage, InputKind, InputRoute,
 };
@@ -8,14 +9,14 @@ use crate::session::provider_slot::ProviderPermit;
 use forge_exchange::input::SteeringPriority;
 use tokio::sync::OwnedSemaphorePermit;
 
-/// Keep the control permit until the session claims this input.
+/// Keep the command permit until the session claims this input.
 pub(super) struct SelectedMessage {
     /// Input revision to recheck before sending.
     pub(super) input: InputRevision,
     /// Input taken from a question, task or check outside the composer queue.
     pub(super) direct: Option<InputMessage>,
-    /// Acquire control before requesting a provider slot.
-    pub(super) control: OwnedSemaphorePermit,
+    /// Hold the command permit before requesting a provider slot.
+    pub(super) command_permit: OwnedSemaphorePermit,
 }
 
 impl SessionLoop {
@@ -30,32 +31,34 @@ impl SessionLoop {
             services,
             session_id: session,
         } = env;
-        let observer = &services.observer;
+        let view = &services.view;
         use crate::session::input::{InputQueuePolicy, PendingInput, select_pending_input};
         // Accept queued commands before claiming input.
-        if self.input_blocked(services) || !foreground_accepts_steering(self) {
+        if self.input_blocked(services) || !accepts_steering(self) {
             return Ok(ScheduleResult::Waiting);
         }
-        let Ok(control) = services.control.clone().try_acquire_owned() else {
+        let Ok(command_permit) = services.command_lock.clone().try_acquire_owned() else {
             return Ok(ScheduleResult::Waiting);
         };
 
         // Apply provider events before selecting the next input.
         let mut live = live.lock().await;
-        let (events, turn) = live.drain_events_and_read_turn().map_err(ScheduleError::Queue)?;
+        let events = live.drain_session_events().map_err(ScheduleError::Queue)?;
+        let exchange = live.current_exchange().map_err(ScheduleError::Queue)?;
+        let waiting_for_checks = live.waiting_for_checks(exchange.as_deref()).map_err(ScheduleError::Queue)?;
         for event in events {
-            if let Err(error) = retain_publication(event, services, session, step) {
+            if let Err(error) = services.editor.send(event) {
                 tracing::warn!(session, step, %error, "failed to publish pending session event");
             }
         }
-        let ready = observer
+        let ready = view
             .input_readiness()
             .map_err(ScheduleError::Queue)?;
         let receiver_open = live
             .parent_input
             .capture()
             .is_some_and(|parent| parent.is_open());
-        let checks_running = ready.checks_running || turn.waiting_for_checks;
+        let checks_running = ready.checks_running || waiting_for_checks;
         let policy =
             if checks_running || services.provider_slot.available_permits() == 0 && receiver_open {
                 InputQueuePolicy::AllowSteering
@@ -63,26 +66,28 @@ impl SessionLoop {
                 InputQueuePolicy::Ordered
             };
         let at_task_boundary =
-            matches!(policy, InputQueuePolicy::Ordered) && turn.exchange.is_none();
+            matches!(policy, InputQueuePolicy::Ordered) && exchange.is_none();
         let reply_scope = if receiver_open
             && services.provider_slot.available_permits() == 0
-            && observer
+            && view
                 .native_steer_supported()
                 .map_err(ScheduleError::Queue)?
         {
-            turn.steering_scope()
+            exchange.as_ref().filter(|_| !waiting_for_checks)
+                .and_then(|exchange| exchange.turn.last())
+                .map(|turn| &turn.provider().scope)
         } else {
             None
         };
-        let snapshot = observer.input.snapshot().map_err(ScheduleError::Queue)?;
-        let queued = select_pending_input(&snapshot, &observer.questions, policy)?;
+        let snapshot = view.input.snapshot().map_err(ScheduleError::Queue)?;
+        let queued = select_pending_input(&snapshot, &view.questions, policy)?;
         let queue_empty = matches!(queued, PendingInput::Empty);
         let queued = match queued {
             PendingInput::Ready(message) => Some(message),
             PendingInput::Empty | PendingInput::Waiting => None,
             PendingInput::WaitExecution if reply_scope.is_some() => None,
             PendingInput::WaitExecution
-                if services.provider_slot.available_permits() > 0 && turn.exchange.is_some() =>
+                if services.provider_slot.available_permits() > 0 && exchange.is_some() =>
             {
                 None
             }
@@ -116,11 +121,11 @@ impl SessionLoop {
         let direct = if reply.is_some() {
             reply
         } else if at_task_boundary && after_steers {
-            let continuation =
-                crate::session::question_input::pending_continuation(services, &snapshot)
+            let follow_up =
+                crate::session::question_input::pending_follow_up(services, &snapshot)
                     .map_err(ScheduleError::Queue)?;
-            if continuation.is_some() {
-                continuation
+            if follow_up.is_some() {
+                follow_up
             } else {
                 let current = services.tasks.current().map_err(ScheduleError::Queue)?;
                 crate::session::task_input::pending(services, current.as_ref(), &snapshot)?
@@ -153,7 +158,7 @@ impl SessionLoop {
                     return Ok(ScheduleResult::Waiting);
                 }
                 if message.kind.is_composer_input()
-                    && !(turn.waiting_for_checks
+                    && !(waiting_for_checks
                         && message.steering_priority() == Some(SteeringPriority::User))
                     && live
                         .exchange_awaiting_checks()
@@ -173,12 +178,12 @@ impl SessionLoop {
                 None
             }
         };
-        drop(turn);
+        drop(exchange);
         drop(live);
         let selected = SelectedMessage {
             input,
             direct,
-            control,
+            command_permit,
         };
         let claimed = match provider_permit {
             Some(provider_permit) => {
@@ -205,7 +210,7 @@ impl SessionLoop {
         let SelectedMessage {
             input,
             direct,
-            control,
+            command_permit,
         } = selected;
         if self.input_blocked(services)
             || self.inputs.prompt.is_some()
@@ -234,7 +239,7 @@ impl SessionLoop {
         self.inputs.prompt = Some(InputSend::start(
             message,
             provider_permit,
-            control,
+            command_permit,
             check_scope_id,
             services,
         ));
@@ -254,7 +259,7 @@ impl SessionLoop {
             services,
             session_id: session,
         } = env;
-        let snapshot = services.observer.input.snapshot().map_err(ScheduleError::Queue)?;
+        let snapshot = services.view.input.snapshot().map_err(ScheduleError::Queue)?;
         let Some(message) = snapshot
             .messages
             .iter()
@@ -267,7 +272,7 @@ impl SessionLoop {
             return Ok(None);
         }
         let ready = services
-            .observer
+            .view
             .input_readiness()
             .map_err(ScheduleError::Queue)?;
         if !ready.can_start_turn(message) {
@@ -282,7 +287,7 @@ impl SessionLoop {
             {
                 None => None,
                 Some(selected_exchange)
-                    if self.foreground.is_none()
+                    if self.scheduled_input.is_none()
                         && message.steering_priority() == Some(SteeringPriority::User) =>
                 {
                     Some(selected_exchange)
@@ -298,14 +303,16 @@ impl SessionLoop {
                 .await
                 .drain_session_events()
                 .map_err(ScheduleError::Queue)?;
-            publish_input_events(events, services, session, input, step);
+            if let Err(error) = services.editor.send_batch(events) {
+                tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
+            }
         }
         let claim = if check_scope_id.is_some() {
-            services.observer
+            services.view
                 .input
                 .claim_steering_turn(input.id.as_str(), input.revision)
         } else {
-            services.observer
+            services.view
                 .input
                 .claim(input.id.as_str(), input.revision, InputRoute::Turn)
         }
@@ -314,7 +321,9 @@ impl SessionLoop {
             return Ok(None);
         };
         if let Some(update) = claim.update {
-            publish_input_update(&update, services, session, step);
+            if let Err(error) = services.editor.send_input_update(&update) {
+                tracing::warn!(session, step, %error, "could not send input queue change");
+            }
         }
         Ok(Some((claim.message, check_scope_id)))
     }
@@ -336,7 +345,9 @@ impl SessionLoop {
         let mut live = live.lock().await;
         let events = live.drain_session_events().map_err(ScheduleError::Queue)?;
         let open = live.current_exchange().map_err(ScheduleError::Queue)?.is_some();
-        publish_input_events(events, services, session, input, step);
+        if let Err(error) = services.editor.send_batch(events) {
+            tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
+        }
         if !matches!(selected.kind, InputKind::CheckResult { .. })
             && open
             && !matches!(
@@ -346,7 +357,7 @@ impl SessionLoop {
         {
             return Ok(None);
         }
-        let snapshot = services.observer.input.snapshot().map_err(ScheduleError::Queue)?;
+        let snapshot = services.view.input.snapshot().map_err(ScheduleError::Queue)?;
         let current = match &selected.kind {
             InputKind::CheckResult { exchange_id, .. } => {
                 if live.waiting_exchange_id() != Some(exchange_id.as_str()) {
@@ -362,9 +373,8 @@ impl SessionLoop {
             InputKind::Clarification { .. } => {
                 question_input::pending_clarification(services).map_err(ScheduleError::Queue)?
             }
-            InputKind::QuestionContinuation { .. }
-            | InputKind::ExplicitQuestionContinuation { .. } => {
-                question_input::pending_continuation(services, &snapshot)
+            InputKind::QuestionFollowUp { .. } => {
+                question_input::pending_follow_up(services, &snapshot)
                     .map_err(ScheduleError::Queue)?
             }
             _ => {
@@ -378,6 +388,32 @@ impl SessionLoop {
         let is_current = services.can_send(&current, true)
             .map_err(ScheduleError::Queue)?;
         Ok(is_current.then_some(current))
+    }
+
+    /// Ask the provider to wrap up if it accepts steering. The new goal stays queued either way.
+    pub(super) async fn ask_provider_to_wrap_up(
+        &mut self,
+        env: &SessionContext,
+        message: InputMessage,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let services = &env.services;
+        if !services.editor.is_attached()
+            || !matches!(self.provider_state, ProviderState::Ready)
+            || !services.view.native_steer_supported().unwrap_or(false)
+        {
+            return;
+        }
+        let Some(order) = self.inputs.steering_permit(&message.id) else {
+            return;
+        };
+        let Some(target) = env.live.lock().await.steering_route(&message.kind) else {
+            return;
+        };
+        self.inputs.steering.insert(
+            message.id.clone(),
+            InputSend::start_steering(message, permit, order, target, services),
+        );
     }
 
     /// Claim one message for the captured live turn.
@@ -395,19 +431,15 @@ impl SessionLoop {
         let SelectedMessage {
             input,
             direct,
-            control,
+            command_permit,
         } = selected;
-        if self.input_blocked(services)
-            || !foreground_accepts_steering(self)
-            || self.inputs.steering.len() >= crate::session::provider::SteeringLane::CAPACITY
-            || self.inputs.steering.contains_key(&input.id)
-        {
+        if self.input_blocked(services) || !accepts_steering(self) {
             return Ok(false);
         }
-        let Ok(order) = self.inputs.order.clone().try_acquire_owned() else {
+        let Some(order) = self.inputs.steering_permit(&input.id) else {
             return Ok(false);
         };
-        let store = &services.observer.input;
+        let store = &services.view.input;
         let snapshot = store.snapshot().map_err(ScheduleError::Queue)?;
         let outbox_reply = direct.is_some();
         let Some(message) = direct.or_else(|| {
@@ -434,27 +466,13 @@ impl SessionLoop {
             return Ok(false);
         }
         let mut live = live.lock().await;
-        let Some(parent) = live
-            .parent_input
-            .capture()
-            .filter(crate::session::provider::SteeringTarget::is_open)
-        else {
+        let Some(target) = live.steering_route(&message.kind) else {
             return Ok(false);
         };
-        if let InputKind::CheckResult { exchange_id, .. } = &message.kind
-            && parent
-                .exchange()
-                .is_none_or(|exchange| exchange.as_str() != exchange_id)
-        {
-            return Ok(false);
-        }
         let events = live.drain_session_events().map_err(ScheduleError::Queue)?;
-        publish_input_events(events, services, session, &input, step);
-        let target = SteeringRoute::parent(
-            parent,
-            live.provider_threads(),
-            crate::session::provider::SessionId::from(session.as_str()),
-        );
+        if let Err(error) = services.editor.send_batch(events) {
+            tracing::warn!(session, step, revision = input.revision, %error, "could not send events before scheduling input");
+        }
         let (message, update) = if outbox_reply {
             (message, None)
         } else {
@@ -468,10 +486,12 @@ impl SessionLoop {
         };
         self.inputs.steering.insert(
             input.id,
-            InputSend::start_steering(message, control, order, target, services),
+            InputSend::start_steering(message, command_permit, order, target, services),
         );
         if let Some(update) = update {
-            publish_input_update(&update, services, session, step);
+            if let Err(error) = services.editor.send_input_update(&update) {
+                tracing::warn!(session, step, %error, "could not send input queue change");
+            }
         }
         Ok(true)
     }
@@ -482,11 +502,11 @@ impl SessionLoop {
         services: &SessionServices,
     ) -> bool {
         self.command.is_some()
-            || self.staged_turn.is_some()
+            || self.queued_input.is_some()
             || self.queue.receiver.is_closed()
             || self.queue.commands.has_pending()
             || services.binding_lost()
-            || services.observer.session_cache.configuration_is_uncertain()
+            || services.view.session_cache.configuration_is_uncertain()
             || self.queue.commands.storage_unavailable()
             || self
                 .inputs
@@ -494,6 +514,33 @@ impl SessionLoop {
                 .as_ref()
                 .is_some_and(InputSend::blocks_next_send)
             || !matches!(self.provider_state, ProviderState::Ready)
+    }
+}
+
+impl Inputs {
+    fn steering_permit(&self, input: &InputId) -> Option<OwnedSemaphorePermit> {
+        if self.steering.len() >= crate::session::provider::SteeringLane::CAPACITY
+            || self.steering.contains_key(input)
+        {
+            return None;
+        }
+        self.order.clone().try_acquire_owned().ok()
+    }
+}
+
+impl Session {
+    fn steering_route(&self, input: &InputKind) -> Option<SteeringRoute> {
+        let parent = self.parent_input.capture().filter(crate::session::provider::SteeringTarget::is_open)?;
+        if let InputKind::CheckResult { exchange_id, .. } = input
+            && parent.exchange().is_none_or(|exchange| exchange.as_str() != exchange_id)
+        {
+            return None;
+        }
+        Some(SteeringRoute::parent(
+            parent,
+            self.provider_threads(),
+            crate::session::provider::SessionId::from(self.info.id.as_str()),
+        ))
     }
 }
 
@@ -505,11 +552,11 @@ fn schedule_result(started: bool) -> ScheduleResult {
     }
 }
 
-fn foreground_accepts_steering(session: &SessionLoop) -> bool {
+fn accepts_steering(session: &SessionLoop) -> bool {
     session
-        .foreground
+        .scheduled_input
         .as_ref()
-        .is_none_or(|turn| turn.transaction.accepts_steering())
+        .is_none_or(|turn| turn.request.as_ref().is_some_and(InputRequest::accepts_steering))
 }
 
 /// Verify that the message can join a running turn.
@@ -528,7 +575,7 @@ fn steering_input_eligible(
     Ok(match &message.kind {
         InputKind::User => true,
         InputKind::CheckResult { .. } => services
-            .observer
+            .view
             .native_steer_supported()
             .map_err(ScheduleError::Queue)?,
         InputKind::Question { task_id, .. } => {
@@ -538,4 +585,20 @@ fn steering_input_eligible(
         }
         _ => false,
     })
+}
+
+/// Wait for one steering stage without consuming any ready sibling's join handle.
+pub(super) async fn next_steering(
+    runs: &mut HashMap<InputId, InputSend>,
+    status: TurnStatus,
+) -> (InputId, InputSendEvent) {
+    let mut waiting = futures_util::stream::FuturesUnordered::new();
+    for (id, run) in runs {
+        let status = status.clone();
+        waiting.push(async move { (id, run.next(status).await) });
+    }
+    match waiting.next().await {
+        Some((id, event)) => (id.clone(), event),
+        None => std::future::pending().await,
+    }
 }

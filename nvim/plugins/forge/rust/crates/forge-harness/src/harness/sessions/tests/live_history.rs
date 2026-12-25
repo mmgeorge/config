@@ -109,7 +109,7 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
             let label = "│ 42.1k → 51.2k";
             assert!(!contains(&fixture.snapshot().await?, label));
             drop(crate::session::timeline::SessionTimeline::lock_for_display(
-                &fixture.handle.services.observer.timeline, display, None,
+                &fixture.handle.services.view.timeline, display, None,
             )?);
             assert!(contains(&fixture.snapshot().await?, label));
             fixture.release(&hidden).await?;
@@ -158,7 +158,7 @@ async fn context_growth_reaches_live_and_reopened_exchange() -> Result<()> {
     fixture.finish().await
 }
 
-/// Stream normal model work and an owed check continuation under one exchange.
+/// Stream the original request and the check results under one exchange.
 #[tokio::test]
 async fn streaming_and_closing_an_exchange_issue_no_sql_selects() -> Result<()> {
     Box::pin(stream_and_close_exchange()).await
@@ -248,7 +248,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         let exchange_id = fixture.wait_for_started_exchange(&database).await?;
         loop {
             let presented = {
-                let timeline = fixture.handle.services.observer.timeline.lock().unwrap();
+                let timeline = fixture.handle.services.view.timeline.lock().unwrap();
                 timeline.live_exchange(&exchange_id.to_string()).is_some_and(|exchange| {
                     exchange.turn.last().is_some_and(|turn| {
                         exchange
@@ -286,7 +286,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         )?;
         let live_exchange = loop {
             {
-                let timeline = fixture.handle.services.observer.timeline.lock().unwrap();
+                let timeline = fixture.handle.services.view.timeline.lock().unwrap();
                 if let Some(exchange) = timeline.live_exchange(&exchange_id.to_string())
                 {
                     break exchange.clone();
@@ -311,7 +311,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         assert!(synchronized.into_sync()?.snapshot.is_none());
         assert_eq!(*fixture.writer.commits().borrow(), before_snapshot, "redraw committed a history write");
         let finish_check = crate::session::checks::hold_tool_check(
-            fixture.handle.services.observer.check_runner.clone(), &live_exchange, &live_exchange.turn[0].provider().scope,
+            fixture.handle.services.view.check_runner.clone(), &live_exchange, &live_exchange.turn[0].provider().scope,
             "orchard-continuation-check",
         )?;
         std::fs::write(workspace.path().join("seed.txt"), "workspace change\n")?;
@@ -319,7 +319,7 @@ async fn stream_and_close_exchange() -> Result<()> {
         fixture.release(&hold).await?;
         loop {
             let first_turn_finished = {
-                let timeline = fixture.handle.services.observer.timeline.lock().unwrap();
+                let timeline = fixture.handle.services.view.timeline.lock().unwrap();
                 timeline
                     .live_exchange(&exchange_id.to_string())
                     .and_then(|exchange| exchange.turn.first())
@@ -331,7 +331,7 @@ async fn stream_and_close_exchange() -> Result<()> {
             tokio::task::yield_now().await;
         }
         finish_check()?;
-        fixture.handle.sender.schedule_next_message(fixture.sink.clone()).await?;
+        fixture.handle.sender.schedule_next_message().await?;
         fixture.wait_for_text("The exchange finished.").await?;
         wait_for_close(&database, exchange_id).await?;
         while fixture.handle.services.provider_slot.available_permits() == 0 {
@@ -375,9 +375,9 @@ async fn stop_settles_live_exchange_without_replaying_history() -> Result<()> {
     Box::pin(stop_live_exchange(false)).await
 }
 
-/// Hide a task continuation that never produced output while history reads stay denied.
+/// Hide a resumed task prompt that never produced output while history reads stay denied.
 #[tokio::test(start_paused = true)]
-async fn stop_hides_an_output_free_continuation_without_sql_selects() -> Result<()> {
+async fn stop_hides_a_resumed_task_without_output_or_sql_selects() -> Result<()> {
     Box::pin(stop_live_exchange(true)).await
 }
 
@@ -421,12 +421,12 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
     }
     steps.push(TestPromptStep::Barrier { id: hold.clone() });
     fixture.script(steps).await?;
-    let continuation = if output_free {
-        let mut store = crate::history::HistoryStore::open(&fixture.handle.services.observer.data_root)?;
+    let resumed_exchange_id = if output_free {
+        let mut store = crate::history::HistoryStore::open(&fixture.handle.services.view.data_root)?;
         let tasks = &fixture.handle.services.tasks;
         let task = tasks.start_test_task(
             &mut store,
-            crate::session::tasks::Task::goal(
+            crate::task::Task::goal(
                 "Finish recording the apples".into(),
                 Default::default(),
                 1,
@@ -458,14 +458,14 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
         assert!(
             fixture
                 .handle
-                .services.observer.timeline
+                .services.view.timeline
                 .lock()
                 .unwrap()
                 .live_exchange(&exchange.to_string())
                 .is_some_and(|exchange| {
                     matches!(
                         exchange.opening,
-                        crate::session::ExchangeOpening::TaskContinuation { .. }
+                        crate::session::ExchangeOpening::TaskFollowUp { .. }
                     )
                 })
         );
@@ -476,7 +476,7 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
     let audit = Arc::new(SelectAudit::default());
     fixture.arm(&audit).await?;
     let outcome = audit.observe(&fixture.errors, Box::pin(async {
-        let exchange_id = if let Some(exchange_id) = continuation {
+        let exchange_id = if let Some(exchange_id) = resumed_exchange_id {
             exchange_id
         } else {
             audit.phase("opening the native exchange");
@@ -493,8 +493,8 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
                 "Keep this queued draft",
                 InputIntent::Queue,
             )?;
-            input.operation.control_revision =
-                fixture.handle.services.observer.input.snapshot()?.control_revision;
+            input.operation.pause_revision =
+                fixture.handle.services.view.input.snapshot()?.pause_revision;
             fixture.service.handle_request(
                 Some(fixture.session.clone()),
                 forge_protocol::RpcRequest::into_request(input, 3)?,
@@ -562,7 +562,7 @@ async fn stop_live_exchange(output_free: bool) -> Result<()> {
         )?;
         assert_eq!((state, cause.as_str(), retracted), (5, "stopped", output_free));
         if !output_free {
-            let pending = fixture.handle.services.observer.input.snapshot()?;
+            let pending = fixture.handle.services.view.input.snapshot()?;
             assert!(
                 pending.messages.iter().any(|message| message.id.as_str() == "queued-input")
             );
@@ -598,7 +598,7 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
     crate::session::checks::configure_fixture(root.path());
     let fixture = Box::pin(LiveHistoryFixture::start(initialize(&root, "mock"))).await?;
     let database = fixture.database()?;
-    let history = crate::history::ReadStore::current(&fixture.handle.services.observer.data_root)?;
+    let history = crate::history::ReadStore::current(&fixture.handle.services.view.data_root)?;
     let mut timeline = SessionTimeline::new(fixture.session.clone());
     timeline.initialize(Vec::new())?;
     let document = DocumentId("late-summary".into());
@@ -710,7 +710,7 @@ impl LiveHistoryFixture {
         let (sink, output) = outbound::channel();
         let errors = Arc::new(RequestFailures::default());
         let response_errors = Arc::clone(&errors);
-        let sink = sink.observe_responses(move |response| {
+        let sink = sink.record_responses(move |response| {
             if let Some(error) = response.error() {
                 let mut first = response_errors.first.lock().unwrap();
                 if first.is_none() {
@@ -738,7 +738,7 @@ impl LiveHistoryFixture {
             .provider_handle()
             .mock_response_control()
             .context("mock controls")?;
-        let writer = HistoryWriter::for_root(&handle.services.observer.data_root)?;
+        let writer = HistoryWriter::for_root(&handle.services.view.data_root)?;
         Ok(Self {
             service,
             handle,
@@ -764,7 +764,7 @@ impl LiveHistoryFixture {
         let connection = self.writer.connection()?;
         SelectAudit::install(&connection, "history writer", audit)?;
         drop(connection);
-        let reader = crate::history::ReadStore::current(&self.handle.services.observer.data_root)?;
+        let reader = crate::history::ReadStore::current(&self.handle.services.view.data_root)?;
         SelectAudit::install(
             crate::history::test::fixture_connection(&reader),
             "pooled history reader",
@@ -782,14 +782,14 @@ impl LiveHistoryFixture {
         self.writer
             .connection()?
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-        let reader = crate::history::ReadStore::current(&self.handle.services.observer.data_root)?;
+        let reader = crate::history::ReadStore::current(&self.handle.services.view.data_root)?;
         crate::history::test::fixture_connection(&reader)
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         Ok(())
     }
 
     fn database(&self) -> Result<Connection> {
-        Ok(raw_connection(&self.handle.services.observer.data_root)?)
+        Ok(raw_connection(&self.handle.services.view.data_root)?)
     }
 
     /// Render committed rows from a fresh reader without replaying session events.
@@ -798,7 +798,7 @@ impl LiveHistoryFixture {
         exchange: i64,
         display: forge_transcript::heading::HeadingDisplay,
     ) -> Result<String> {
-        let store = crate::history::HistoryStore::read_only(&self.handle.services.observer.data_root)?;
+        let store = crate::history::HistoryStore::read_only(&self.handle.services.view.data_root)?;
         crate::history::test::fixture_connection(&store).authorizer(Some(
             |context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
@@ -904,7 +904,7 @@ impl LiveHistoryFixture {
     async fn wait_for_usage(&self, used: u64) -> Result<()> {
         while self
             .handle
-            .services.observer
+            .services.view
             .context_usage()?
             .map(|usage| usage.used)
             != Some(used)
@@ -964,7 +964,7 @@ impl LiveHistoryFixture {
     async fn wait_for_started_exchange(&self, _database: &Connection) -> Result<i64> {
         loop {
             let started = {
-                let timeline = self.handle.services.observer.timeline.lock().unwrap();
+                let timeline = self.handle.services.view.timeline.lock().unwrap();
                 timeline
                     .unfinished_exchange()
                     .filter(|exchange| !exchange.turn.is_empty())

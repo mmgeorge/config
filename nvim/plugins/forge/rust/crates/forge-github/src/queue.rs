@@ -308,7 +308,8 @@ impl RemoteQueue {
 }
 
 impl QueuedRemoteOperation {
-    pub(crate) fn mutation_observer(&self) -> Arc<AtomicBool> {
+    /// Share the flag that records whether GitHub may have received the mutation.
+    pub(crate) fn mutation_started_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lease.mutation_started)
     }
 

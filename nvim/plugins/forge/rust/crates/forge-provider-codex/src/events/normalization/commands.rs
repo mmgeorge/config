@@ -2,7 +2,7 @@
 
 use super::{
     CodexNormalization, ItemPart, NativeItemKind, NativeItemLifetime, Result, item_event,
-    observation_warning, protocol_error,
+    invalid_event_warning, protocol_error,
 };
 use crate::events::decode::{NativeAddress, NativeItemData, NativeToolKind, first_identity};
 use forge_provider_api::{
@@ -29,7 +29,7 @@ pub(super) fn raw_response(
         Some("function_call_output" | "custom_tool_call_output")
     ) {
         let Some(call) = raw.call_id.text().filter(|call| !call.is_empty()) else {
-            events.push(observation_warning(
+            events.push(invalid_event_warning(
                 address,
                 "Codex raw command output has no call ID. Skipped the output.",
             ));
@@ -42,7 +42,7 @@ pub(super) fn raw_response(
             && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
         {
             let Some(output) = raw.output.text() else {
-                events.push(observation_warning(
+                events.push(invalid_event_warning(
                     address,
                     "Codex raw command output has no text. Kept the command state.",
                 ));
@@ -179,7 +179,7 @@ fn native_exec_reply<'a>(
             exited = true;
         } else if let Some(count) = line.strip_prefix("Original token count: ") {
             if count.parse::<u64>().is_err() {
-                events.push(observation_warning(
+                events.push(invalid_event_warning(
                     address,
                     "Codex command output has an invalid original token count. Ignored the count.",
                 ));

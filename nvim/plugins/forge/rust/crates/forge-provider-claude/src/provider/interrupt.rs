@@ -70,19 +70,19 @@ impl ClaudeProvider {
     ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
     {
         let provider = self.clone();
-        let observation = interruption.failure(operation, phase, FailureDisposition::Invalidated);
-        let cause = observation.clone();
+        let failure = interruption.failure(operation, phase, FailureDisposition::Invalidated);
+        let cause = failure.clone();
         if let Ok(bound) = self.binding(&binding, operation) {
             bound.events.close_admission();
         }
-        Interruption::new(observation, async move {
+        Interruption::new(failure, async move {
             let bound = provider.binding(&binding, operation)?;
             bound.invalidate(cause).await;
             provider.close_binding(&binding).await
         })
     }
 
-    /// Retain exact invocation collection after cancellation observation ends without closing its binding.
+    /// Retain exact invocation collection after the caller stops waiting for cancellation without closing its binding.
     fn interrupt_cancel(
         self,
         binding: BindingId,
@@ -90,12 +90,12 @@ impl ClaudeProvider {
         interruption: forge_provider_api::OperationInterruption,
     ) -> Interruption<impl std::future::Future<Output = Result<(), ProviderError>> + Send + 'static>
     {
-        let observation = interruption.failure(
+        let failure = interruption.failure(
             ProviderOperation::TurnInterrupt,
             ProviderPhase::Collection,
             FailureDisposition::Uncertain,
         );
-        Interruption::new(observation, async move {
+        Interruption::new(failure, async move {
             self.collect_interrupted_input(&binding, scope).await
         })
     }
@@ -348,7 +348,7 @@ pub(super) async fn withdraw_unanswered_request(
                         operation_failure(
                             operation,
                             &error,
-                            ProviderPhase::Observation,
+                            ProviderPhase::ReadingResult,
                             FailureDisposition::Invalidated,
                         ),
                         vec![restore],

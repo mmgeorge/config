@@ -31,7 +31,7 @@ fn interrupted(
     Interruption::new(
         reason.failure(
             ProviderOperation::ThreadFork,
-            ProviderPhase::Observation,
+            ProviderPhase::ReadingResult,
             FailureDisposition::Uncertain,
         ),
         async { Ok(()) },

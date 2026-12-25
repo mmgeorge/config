@@ -4,7 +4,7 @@ use schemars::Schema;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 #[derive(Clone, Debug, Serialize)]
-pub struct ControlToolViolation {
+pub struct ToolViolation {
     pub path: String,
     pub code: String,
     pub message: String,
@@ -15,26 +15,26 @@ pub struct ControlToolViolation {
 }
 
 #[derive(Clone, Debug)]
-pub struct ControlToolArgumentError {
-    pub violation: Vec<ControlToolViolation>,
+pub struct ToolArgumentError {
+    pub violation: Vec<ToolViolation>,
 }
 
-impl fmt::Display for ControlToolArgumentError {
+impl fmt::Display for ToolArgumentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "control-tool arguments contain {} structural violation(s)",
+            "tool arguments contain {} structural violation(s)",
             self.violation.len()
         )
     }
 }
 
-impl std::error::Error for ControlToolArgumentError {}
+impl std::error::Error for ToolArgumentError {}
 
 pub(crate) fn schema_violation_list(
     error: &ValidationError<'_>,
     schema: &Schema,
-) -> Vec<ControlToolViolation> {
+) -> Vec<ToolViolation> {
     if let ValidationErrorKind::OneOfNotValid { context } | ValidationErrorKind::AnyOf { context } =
         error.kind()
         && let Some((branch_index, branch_schema)) = relevant_union_branch(error, schema)
@@ -161,7 +161,7 @@ pub enum ExpectedType {
     Union(Vec<String>),
 }
 
-fn schema_violation(error: &ValidationError<'_>, schema: &Schema) -> ControlToolViolation {
+fn schema_violation(error: &ValidationError<'_>, schema: &Schema) -> ToolViolation {
     let path = schema_violation_path(error);
     let path = if path.is_empty() {
         "<arguments>".to_owned()
@@ -217,7 +217,7 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Schema) -> ControlTool
             Some(Expectation::Keyword(error.kind().keyword().into())),
         ),
     };
-    ControlToolViolation {
+    ToolViolation {
         path,
         code: code.to_owned(),
         message,

@@ -39,6 +39,12 @@ pub mod protocol;
 
 pub mod session;
 
+pub mod session_info;
+pub mod task;
+pub mod plan;
+pub(crate) mod plan_answer;
+pub(crate) mod task_selection;
+
 pub mod settings;
 
 pub mod skill;

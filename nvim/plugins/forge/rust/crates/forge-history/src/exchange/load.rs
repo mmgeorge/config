@@ -136,7 +136,7 @@ pub fn load(
         OpeningInput::UserText => ExchangeOpening::user_text(opening.prompt.clone()),
         OpeningInput::Generated { content } => ExchangeOpening::User { content },
         OpeningInput::TaskStarted { start } => ExchangeOpening::TaskStarted { start },
-        OpeningInput::TaskContinuation { reason } => ExchangeOpening::TaskContinuation { reason },
+        OpeningInput::TaskFollowUp { reason } => ExchangeOpening::TaskFollowUp { reason },
     };
     let mut exchange = Exchange::retained_root(
         id.to_owned(),
@@ -412,7 +412,7 @@ fn restore_nodes(
                     };
                     compaction.result.summary_content = Some(text);
                 }
-                exchange.observe_compaction(compaction, row.occurred_at_ms);
+                exchange.record_compaction(compaction, row.occurred_at_ms);
             }
             SavedNode::Report(report) => exchange.append_content_node(report),
         }

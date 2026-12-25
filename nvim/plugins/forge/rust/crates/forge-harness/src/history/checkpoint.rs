@@ -89,7 +89,8 @@ mod tests {
     #[test]
     fn task_decision_and_close_commit_once_across_reopen() -> Result<()> {
         use super::super::turn::{TurnFinish, TurnKey};
-        use crate::session::tasks::{SessionTasks, Task, TaskKind, WorkflowSnapshot};
+        use crate::session::tasks::SessionTasks;
+        use crate::task::{Task, TaskKind, WorkflowSnapshot};
 
         let directory = tempfile::tempdir()?;
         let mut store = HistoryStore::open(directory.path())?;
@@ -113,11 +114,11 @@ mod tests {
             let WorkflowSnapshot::Goal { goal } = &task.workflow else {
                 crate::error::bail!("active task is not a goal");
             };
-            let continuation = task
+            let follow_up = task
                 .turn
                 .as_ref()
-                .and_then(|turn| turn.continuation.clone());
-            Ok::<_, crate::HarnessError>((goal.continuation.turn_count, continuation))
+                .and_then(|turn| turn.follow_up.clone());
+            Ok::<_, crate::HarnessError>((goal.budget.turn_count, follow_up))
         };
         let finish_turn = |store: &mut HistoryStore, turn_id, now_ms| -> Result<_> {
             let turn = TurnKey {
@@ -171,9 +172,12 @@ mod tests {
             "CREATE TEMP TRIGGER reject_close_task BEFORE UPDATE OF task ON session
              BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
         )?;
-        let failure = store
-            .exchange_close_commit(&first, None, None, None)
-            .unwrap_err();
+        let close = |store: &mut HistoryStore| {
+            store.exchange_close_commit(&first, None, &[], |active, workspace_changed| {
+                crate::session::tasks::task_outcome_apply(active, &first, workspace_changed, None, None)
+            })
+        };
+        let failure = close(&mut store).unwrap_err();
         assert!(format!("{failure:#}").contains("task close rejected"));
         assert_eq!(charged(&store)?.0, 0);
         assert_eq!(
@@ -185,7 +189,7 @@ mod tests {
             .connection
             .execute_batch("DROP TRIGGER reject_close_task")?;
         assert_eq!(
-            store.exchange_close_commit(&first, None, None, None)?,
+            close(&mut store)?,
             Some(TaskKind::Goal)
         );
         assert_eq!(close_reference(&store, &first)?, Some((5, None)));
@@ -197,9 +201,7 @@ mod tests {
         let mut store = HistoryStore::open(directory.path())?;
         store.lock_session(&session.id, "replacement-owner")?;
         assert!(
-            store
-                .exchange_close_commit(&first, None, None, None)?
-                .is_none()
+            close(&mut store)?.is_none()
         );
         let (count, retained) = charged(&store)?;
         assert_eq!(count, 1);

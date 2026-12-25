@@ -178,7 +178,7 @@ pub(super) async fn apply_exclusions(
 }
 
 impl crate::thread::CopilotThread {
-    /// Apply resolved source exclusions and rebuild the next turn's observation.
+    /// Apply resolved source exclusions and update what the next turn can read.
     pub(crate) async fn change_instruction_exclusions(
         &self,
         workspace: &Path,

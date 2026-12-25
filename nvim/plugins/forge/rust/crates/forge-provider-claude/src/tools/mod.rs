@@ -1,4 +1,4 @@
-//! In-process MCP server that serves Harness control tools over `mcp_message`.
+//! In-process MCP server that serves Harness host tools over `mcp_message`.
 //!
 //! The CLI treats `forge-harness-control` as an SDK server: it sends MCP JSON-RPC messages as
 //! control requests and expects each JSON-RPC response wrapped in `{"mcp_response": ...}`. The
@@ -7,7 +7,7 @@
 
 pub(crate) mod targets;
 
-use forge_provider_api::control::ControlToolDefinition;
+use forge_provider_api::host_tools::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -64,13 +64,13 @@ impl Call {
     pub(crate) fn into_invocation(
         self,
         item_id: Option<forge_provider_api::ItemId>,
-    ) -> Result<forge_provider_api::control::ToolCall, String> {
+    ) -> Result<forge_provider_api::host_tools::ToolCall, String> {
         let id = self
             .metadata
             .and_then(|metadata| metadata.tool_use_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        Ok(forge_provider_api::control::ToolCall {
-            id: forge_provider_api::control::ToolCallId::new(id)
+        Ok(forge_provider_api::host_tools::ToolCall {
+            id: forge_provider_api::host_tools::ToolCallId::new(id)
                 .map_err(|error| error.to_string())?,
             item_id,
             name: self.name.unwrap_or_default(),
@@ -114,7 +114,7 @@ enum Reply {
         server_info: ServerInfo,
     },
     List {
-        tools: Vec<ControlToolDefinition>,
+        tools: Vec<ToolDefinition>,
     },
     Call {
         content: [Text; 1],
@@ -165,7 +165,7 @@ fn response(id: RequestId, outcome: Outcome) -> Envelope {
 }
 
 /// Decode one MCP message against the tools the current invocation authorizes.
-pub(crate) fn handle(message: Request, tools: &[ControlToolDefinition]) -> HostToolMessage {
+pub(crate) fn handle(message: Request, tools: &[ToolDefinition]) -> HostToolMessage {
     let Request { id, method, params } = message;
     let notification = id.is_none();
     let id = id.unwrap_or_else(|| RequestId::Number(0.into()));

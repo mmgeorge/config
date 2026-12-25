@@ -1,7 +1,5 @@
 use forge_git::test_support as support;
 
-use std::sync::Arc;
-
 use forge_git::{
     snapshot::{HeadState, PathState, WorktreeStamp},
     store::RepositoryStore,
@@ -9,13 +7,13 @@ use forge_git::{
 use support::{init_repository, stage, stage_and_commit};
 
 #[tokio::test]
-async fn observation_adopts_unborn_then_born_head_and_distinct_sources() {
+async fn status_scans_read_unborn_then_born_head_and_distinct_sources() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     init_repository(root);
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    let unborn = repository.observe(&store).await.unwrap();
+    let unborn = repository.status_with_counts(&store).await.unwrap();
     assert!(
         matches!(&unborn.head, HeadState::Unborn { reference } if reference == b"refs/heads/main")
     );
@@ -26,8 +24,16 @@ async fn observation_adopts_unborn_then_born_head_and_distinct_sources() {
     std::fs::write(root.join("tracked"), "staged\n").unwrap();
     stage(root, &["tracked"]);
     std::fs::write(root.join("tracked"), "unstaged contents\n").unwrap();
-    let snapshot = repository.observe(&store).await.unwrap();
-    assert!(snapshot.id > unborn.id);
+    let (snapshot, paths) = tokio::join!(
+        repository.status_with_counts(&store),
+        repository.status_paths(&store),
+    );
+    let snapshot = snapshot.unwrap();
+    let paths = paths.unwrap();
+    assert_eq!(snapshot.generation, paths.generation);
+    assert_eq!(snapshot.head, paths.head);
+    assert_eq!(snapshot.path.len(), paths.path.len());
+    assert_eq!(paths.timing.line_stats_detail.source_reads, 0);
     assert!(
         matches!(&snapshot.head, HeadState::Attached { reference, .. } if reference == b"refs/heads/main")
     );
@@ -41,10 +47,4 @@ async fn observation_adopts_unborn_then_born_head_and_distinct_sources() {
         panic!()
     };
     assert_eq!(metadata.length, 18);
-    assert!(Arc::ptr_eq(
-        &snapshot,
-        &repository.current_observation().unwrap()
-    ));
-    repository.invalidate().unwrap();
-    assert!(repository.current_observation().is_none());
 }

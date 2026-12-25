@@ -137,7 +137,7 @@ impl ClaudeProvider {
                 Interruption::new(
                     interruption.failure(
                         operation,
-                        ProviderPhase::Observation,
+                        ProviderPhase::ReadingResult,
                         FailureDisposition::Unchanged,
                     ),
                     async move { interrupt_cleanup.shutdown().await },
@@ -162,7 +162,7 @@ impl ClaudeProvider {
                 async move { provider.list_skills(query).await },
                 without_cleanup(
                     ProviderOperation::SkillList,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )
@@ -185,7 +185,7 @@ impl ClaudeProvider {
                 async move { provider.list_mcp(query).await },
                 without_cleanup(
                     ProviderOperation::McpList,
-                    ProviderPhase::Observation,
+                    ProviderPhase::ReadingResult,
                     FailureDisposition::Unchanged,
                 ),
             )

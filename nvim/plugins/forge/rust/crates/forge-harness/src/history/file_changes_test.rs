@@ -4,7 +4,7 @@ use crate::session::tools::lsp::HostFileChange;
 use crate::session::ExchangeOutcome;
 use forge_provider_api::{
     InspectableArguments, ItemId, ItemStart, ProviderChangeKind, ProviderFileChange,
-    ToolDescriptor, TurnId, control::ToolCallId,
+    ToolDescriptor, TurnId, host_tools::ToolCallId,
 };
 
 #[test]
@@ -45,7 +45,8 @@ fn native_file_correlation_changes_only_its_original_callback() -> Result<()> {
         store.save_exchange_opening(&exchange)?;
         super::test::seed_turn_request(&store, &address.scope, 29)?;
         assert!(exchange.record_host_file_change(&first)?);
-        let start = crate::session::fixture::start(
+        crate::session::fixture::start(
+            &mut store,
             &mut exchange,
             &scope,
             &forge_provider_api::ProviderEvent::Turn {
@@ -55,13 +56,7 @@ fn native_file_correlation_changes_only_its_original_callback() -> Result<()> {
                     forge_provider_api::turn::TurnStarted::new(30),
                 ),
             },
-        )?
-        .context("fixture turn did not start")?;
-        assert!(
-            store
-                .stage_root_native_turn_start(&mut exchange, &start, &[], None, None)?
-                .0
-        );
+        )?;
         exchange.update(
             &scope,
             &forge_provider_api::ProviderEvent::Item {

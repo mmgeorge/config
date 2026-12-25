@@ -10,7 +10,7 @@ pub(crate) fn is_current(
     allow_started: bool,
 ) -> crate::error::Result<bool> {
     let store = crate::history::ReadStore::current(root)?;
-    let valid = |questions: &crate::session::planning::PlanElicitation,
+    let valid = |questions: &crate::plan::PlanElicitation,
                  set: &str,
                  revision: u32,
                  question: &str| {
@@ -62,10 +62,10 @@ pub(crate) fn is_current(
                 return Ok(false);
             };
             plan.session_id == session
-                && plan.state == crate::session::planning::PlanState::AwaitingInput
+                && plan.state == crate::plan::PlanState::AwaitingInput
                 && store.load_active_task(session)?.is_some_and(|task| {
                     matches!(&task.workflow,
-                    crate::session::tasks::WorkflowSnapshot::Plan { plan } if plan.artifact.id == id.as_str())
+                    crate::task::WorkflowSnapshot::Plan { plan } if plan.artifact.id == id.as_str())
                 })
                 && plan.elicitation.as_ref().is_some_and(|questions| {
                     valid(
@@ -86,7 +86,7 @@ pub(crate) fn is_current(
                 return Ok(false);
             };
             plan.session_id == session
-                && plan.state == crate::session::planning::PlanState::AwaitingReview
+                && plan.state == crate::plan::PlanState::AwaitingReview
                 && plan.review.as_ref().is_some_and(|review| {
                     plan.review_digest.as_deref() == Some(review.review_digest.as_str())
                         && valid(

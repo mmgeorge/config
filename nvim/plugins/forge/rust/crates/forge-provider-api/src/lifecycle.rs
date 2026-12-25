@@ -130,7 +130,7 @@ pub enum ExecutionErrorKind {
     InvalidRequiredEvent,
     /// Foreground work conflicts with another admitted exchange on the same owner.
     ExecutionOwnershipConflict,
-    /// New execution arrived after the invocation's foreground receiver was released.
+    /// New execution arrived after the invocation's event receiver was released.
     UnexpectedExecution,
 }
 
@@ -140,11 +140,11 @@ pub enum ExecutionErrorKind {
 pub struct ExecutionError {
     kind: ExecutionErrorKind,
     #[serde(skip)]
-    causes: Vec<ObservationCause>,
+    causes: Vec<ExecutionErrorCause>,
 }
 
 #[derive(Clone)]
-struct ObservationCause {
+struct ExecutionErrorCause {
     diagnostic: &'static str,
     source: Arc<dyn std::error::Error + Send + Sync>,
 }
@@ -182,7 +182,7 @@ impl ExecutionError {
         diagnostic: &'static str,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        self.causes.push(ObservationCause {
+        self.causes.push(ExecutionErrorCause {
             diagnostic,
             source: Arc::new(source),
         });
@@ -216,11 +216,8 @@ impl ExecutionError {
             .map(|cause| cause.source.as_ref() as &(dyn std::error::Error + 'static))
     }
 
-    /// Construct an ownership conflict and retain the rejecting source site.
-    #[track_caller]
+    /// Construct an ownership conflict.
     pub fn ownership_conflict() -> Self {
-        let site = std::panic::Location::caller();
-        RAISED_CONFLICT_SITE.set(Some(site));
         Self::new(ExecutionErrorKind::ExecutionOwnershipConflict)
     }
 }
@@ -266,19 +263,6 @@ impl PartialEq for ExecutionError {
 }
 
 impl Eq for ExecutionError {}
-
-thread_local! {
-    /// Retain the most recent conflict site until its receiving owner observes the failure.
-    static RAISED_CONFLICT_SITE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Take the source location of the conflict most recently raised on this thread.
-/// Ownership checks run synchronously in the receiving owner's update. A conflict raised on
-/// another thread or already taken reads as `None`.
-pub fn take_ownership_conflict_site() -> Option<String> {
-    RAISED_CONFLICT_SITE.take().map(ToString::to_string)
-}
 
 impl fmt::Display for ExecutionError {
     /// Describe the loss without treating it as native terminal evidence.

@@ -11,7 +11,7 @@ use crate::protocol::session::{SessionPreview, SessionPreviewRequest};
 use crate::settings::{SettingsSnapshot, SettingsStore};
 use forge_transcript::heading::HeadingDisplay;
 
-/// Keep shutdown behind the saved-history read and its response publication.
+/// Keep shutdown behind the saved-history read and its response send.
 pub struct SessionHistory<'runtime> {
     runtime: &'runtime HarnessHost,
     _activity: RwLockReadGuard<'runtime, ()>,

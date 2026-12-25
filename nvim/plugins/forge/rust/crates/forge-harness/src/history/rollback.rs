@@ -1,5 +1,6 @@
 use crate::error::{Context, Result, ensure};
-use crate::session::{SessionInfo, HistoryDisposition};
+use crate::session_info::SessionInfo;
+use forge_exchange::HistoryDisposition;
 use forge_history::exchange::rollback::{
     RollbackExchange, checkpoint_exchange_id, indexed_rollback_scope, record_rewind, snapshot,
 };
@@ -8,7 +9,7 @@ use rusqlite::Connection;
 use std::collections::BTreeSet;
 
 use super::{
-    HistoryStore, exchange::ExchangeKey, notice, question, session::observation,
+    HistoryStore, exchange::ExchangeKey, notice, question, session::resume,
 };
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
@@ -27,7 +28,7 @@ pub(in crate::history) struct RemovedRollbackInput {
 }
 
 /// Collect live updates to publish after rollback commits.
-pub(in crate::history) struct RollbackPublication {
+pub(in crate::history) struct RollbackChanges {
     /// Inputs to retire from their original inboxes.
     pub(in crate::history) removed_inputs: Vec<RemovedRollbackInput>,
     /// Sessions whose stored questions may have changed.
@@ -57,7 +58,7 @@ impl PreparedRollback {
         &self,
         connection: &rusqlite::Transaction<'_>,
         writer: Option<&crate::history::writer::HistoryWriter>,
-    ) -> Result<RollbackPublication> {
+    ) -> Result<RollbackChanges> {
         ensure!(
             !connection.is_autocommit(),
             "rollback requires a write transaction"
@@ -84,11 +85,11 @@ impl PreparedRollback {
             };
             exchange_key.record_rollback(connection, disposition, now)?;
         }
-        let mut publication = retire_pending_work(connection, &scope, writer)?;
+        let mut changes = retire_pending_work(connection, &scope, writer)?;
         if let Some(root) = self.roots.first()
             && let Some(first) = scope.iter().find(|entry| entry.id == *root)
         {
-            publication.retired_notices =
+            changes.retired_notices =
                 notice::retire_standalone_tasks(connection, &session.id, first.created_at_ms, now)?;
         }
         record_rewind(
@@ -103,8 +104,8 @@ impl PreparedRollback {
             .as_deref()
             .map(CheckpointId::new)
             .transpose()?;
-        observation::set_checkpoint(connection, &session.id, checkpoint, now)?;
-        Ok(publication)
+        resume::set_checkpoint(connection, &session.id, checkpoint, now)?;
+        Ok(changes)
     }
 }
 
@@ -170,8 +171,8 @@ impl HistoryStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let publication = prepared.apply(&transaction, writer.as_ref())?;
-        let question_refreshes = publication
+        let changes = prepared.apply(&transaction, writer.as_ref())?;
+        let question_refreshes = changes
             .question_sessions
             .iter()
             .map(|session| {
@@ -179,18 +180,11 @@ impl HistoryStore {
             })
             .collect::<Result<Vec<_>>>()?;
         transaction.commit()?;
-        self.publish_rollback_input_removal(publication.removed_inputs);
+        remove_queued_inputs(changes.removed_inputs);
         for refresh in question_refreshes.into_iter().flatten() {
             refresh.publish();
         }
         self.refresh_cached_exchanges(&session.id)
-    }
-
-    /// Remove the committed rollback inputs from any attached recipient inboxes.
-    pub(super) fn publish_rollback_input_removal(&self, removed: Vec<RemovedRollbackInput>) {
-        for input in removed {
-            input.pending_inputs.remove(&input.id);
-        }
     }
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
@@ -201,11 +195,18 @@ impl HistoryStore {
     }
 }
 
+/// Remove inputs from live queues after committing the rollback.
+pub(super) fn remove_queued_inputs(removed: Vec<RemovedRollbackInput>) {
+    for input in removed {
+        input.pending_inputs.remove(&input.id);
+    }
+}
+
 fn retire_pending_work(
     connection: &Connection,
     scope: &[RollbackExchange],
     writer: Option<&crate::history::writer::HistoryWriter>,
-) -> Result<RollbackPublication> {
+) -> Result<RollbackChanges> {
     let mut recipients = BTreeSet::new();
     let mut removed_exchanges = BTreeSet::new();
     for entry in scope {
@@ -236,7 +237,7 @@ fn retire_pending_work(
             }
         }
     }
-    Ok(RollbackPublication {
+    Ok(RollbackChanges {
         removed_inputs: removed,
         question_sessions: recipients.into_iter().map(str::to_owned).collect(),
         retired_notices: Vec::new(),

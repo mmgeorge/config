@@ -67,10 +67,10 @@ impl CopilotProvider {
                 work,
                 move |reason| {
                     let mutation_started = opening.mutation_started();
-                    let observation = reason.failure(
+                    let failure = reason.failure(
                         ProviderOperation::ThreadOpen,
                         if mutation_started {
-                            forge_provider_api::ProviderPhase::Observation
+                            forge_provider_api::ProviderPhase::ReadingResult
                         } else {
                             forge_provider_api::ProviderPhase::Admission
                         },
@@ -81,7 +81,7 @@ impl CopilotProvider {
                         },
                     );
                     forge_provider_api::retained_operation::Interruption::new(
-                        observation,
+                        failure,
                         async move {
                             if !mutation_started {
                                 return Ok(());
@@ -323,13 +323,7 @@ impl CopilotProvider {
             .lock()
             .await
             .insert(state.owner.clone(), binding_id);
-        self.threads
-            .observe_terminals(crate::terminal::TerminalPublication {
-                owner: state.owner.clone(),
-                sink: state.sink.clone(),
-                registry: state.terminals.clone(),
-                publisher: state.callbacks.shell().map(|shell| shell.publisher()),
-            })
+        state.subscribe_terminals(&self.threads)
             .await
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime))?;
         if self.closed.load(Ordering::Acquire) {

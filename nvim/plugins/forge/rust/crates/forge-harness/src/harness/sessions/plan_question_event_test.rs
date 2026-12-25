@@ -1,8 +1,6 @@
 use super::*;
-use crate::session::planning::{
-    PlanQuestionResponse,
-    question_answer::{AnswerPlanQuestion, PlanQuestionSource, PlanQuestionTarget},
-};
+use crate::plan::PlanQuestionResponse;
+use crate::plan_answer::{AnswerPlanQuestion, PlanQuestionSource, PlanQuestionTarget};
 use forge_protocol::outbound::MessageReceiver;
 
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -10,12 +8,12 @@ const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600)
 /// Create plan questions without depending on a provider's question protocol.
 async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQuestion)> {
     let (root, handle) = super::question_event_test::question_session().await?;
-    let session = handle.services.observer.session_id();
-    let questions = crate::session::planning::PlanQuestionSet::freeform(
+    let session = handle.services.view.session_id();
+    let questions = crate::plan::PlanQuestionSet::freeform(
         "Which scope should be implemented?".into(),
     )
     .normalize()?;
-    let elicitation = crate::session::planning::PlanElicitation::new(questions);
+    let elicitation = crate::plan::PlanElicitation::new(questions);
     let request = AnswerPlanQuestion {
         operation_id: "plan-answer".into(),
         target: PlanQuestionTarget {
@@ -31,12 +29,12 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
         answer_order: Some(("view".into(), 1)),
         attachments: Vec::new(),
     };
-    let plan = crate::session::planning::PlanRecord {
+    let plan = crate::plan::PlanRecord {
         id: "sample-plan".into(),
         session_id: session.into(),
         request: "Clarify the scope".into(),
         title: String::new(),
-        state: crate::session::planning::PlanState::AwaitingInput,
+        state: crate::plan::PlanState::AwaitingInput,
         working_path: String::new(),
         model_revision: 1,
         user_revision: 0,
@@ -55,37 +53,32 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
         created_at_ms: 1,
         updated_at_ms: 1,
     };
-    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
-    handle.services.tasks.start_test_task(&mut store, crate::session::tasks::Task::plan(plan, 1)?, 1)?;
+    let mut store = HistoryStore::open(&handle.services.view.data_root)?;
+    handle.services.tasks.start_test_task(&mut store, crate::task::Task::plan(plan, 1)?, 1)?;
     Ok((root, handle, request))
 }
 
-async fn question_output(handle: &SessionHandle) -> Result<(MessageSender, MessageReceiver)> {
+fn question_output(handle: &SessionHandle) -> Result<(MessageSender, MessageReceiver)> {
     let (sink, output) = forge_protocol::outbound::channel();
-    tokio::time::timeout(
-        ANSWER_TIMEOUT,
-        handle.sender.schedule_next_message(sink.clone()),
-    )
-    .await
-    .context("the session did not attach its output stream")??;
+    handle.attach_editor(&sink)?;
     Ok((sink, output))
 }
 
 use crate::session::ActiveElicitation;
 
-async fn published_answers(
+async fn read_answers(
     handle: &SessionHandle,
     mut output: MessageReceiver,
 ) -> Result<Vec<ActiveElicitation>> {
-    let boundary = "plan-answer publication boundary";
-    handle.services.publications.publish(
-        ProviderNotice::error(boundary.into(), None).event(handle.services.observer.session_id().into()),
+    let boundary = "plan-answer event marker";
+    handle.services.editor.send(
+        provider_error(handle.services.view.session_id(), boundary, None),
     )?;
     let mut updates = Vec::new();
     loop {
         let frame = tokio::time::timeout(ANSWER_TIMEOUT, output.recv())
             .await
-            .context("the plan answer publication boundary did not reach the wire")??
+            .context("the plan answer event marker did not reach the wire")??
             .context("the session closed its plan answer output")?;
         let event: forge_protocol::message::SessionEvent = frame.decode()?;
         if super::tests::output::diagnostic(&event).is_some_and(|error| error.text == boundary) {
@@ -100,7 +93,8 @@ async fn published_answers(
 /// The next mutation may enter as soon as the session has the decision, before it records a receipt.
 #[tokio::test]
 async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
-    use crate::session::{ordering, planning::PlanQuestionAnswerRequest};
+    use crate::plan_answer::PlanQuestionAnswerRequest;
+    use crate::session::ordering;
     use std::{future::poll_fn, task::Poll};
 
     for skip in [false, true] {
@@ -111,7 +105,7 @@ async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
         let events = handle.sender.question_events();
         let (signal, mut admitted) = tokio::sync::oneshot::channel();
         let answer = PlanQuestionAnswerRequest::try_from(request.clone())?;
-        let decision = ordering::observe(Some(signal), events.answer_plan(answer));
+        let decision = ordering::with_enqueue_signal(Some(signal), events.answer_plan(answer));
         tokio::pin!(decision);
         assert!(poll_fn(|cx| Poll::Ready(decision.as_mut().poll(cx).is_pending())).await);
         admitted
@@ -126,17 +120,17 @@ async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
     Ok(())
 }
 
-/// Failure at the retained publication or receipt boundary rolls back the answer and task update.
+/// Rejecting the stored receipt must roll back the answer and task update.
 #[tokio::test(start_paused = true)]
-async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Result<()> {
+async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()> {
     let (_root, handle, request) = fixture().await?;
-    let (_sink, output) = question_output(&handle).await?;
-    let session = handle.services.observer.session_id();
+    let (_sink, output) = question_output(&handle)?;
+    let session = handle.services.view.session_id();
 
-    let database = crate::history::test::raw_connection(&handle.services.observer.data_root)?;
+    let database = crate::history::test::raw_connection(&handle.services.view.data_root)?;
     let (reject, receipts) = {
         (
-            "CREATE TRIGGER fail_plan_answer_publication BEFORE INSERT ON command_receipt
+            "CREATE TRIGGER fail_plan_answer_receipt BEFORE INSERT ON command_receipt
              WHEN NEW.command_id='plan-question-answer:plan-answer'
              BEGIN SELECT RAISE(ABORT,'answer receipt rejected'); END;",
             "SELECT COUNT(*) FROM command_receipt WHERE session_id=?1 AND command_id='plan-question-answer:plan-answer'",
@@ -147,26 +141,26 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let error = tokio::time::timeout(
         ANSWER_TIMEOUT,
         events.answer_plan(
-            crate::session::planning::PlanQuestionAnswerRequest::try_from(request.clone())?,
+            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
         ),
     )
     .await
     .context("the session did not report the injected plan answer failure")?
     .err()
     .context("answer committed despite rejecting its final retained fact")?;
-    database.execute_batch("DROP TRIGGER fail_plan_answer_publication")?;
+    database.execute_batch("DROP TRIGGER fail_plan_answer_receipt")?;
     assert_eq!(error.code(), "question_answer_state_unavailable");
     let error = crate::error::HarnessError::from(error);
     assert!(
         format!("{error:#}").contains("answer receipt rejected"),
         "{error:#}"
     );
-    let plan = HistoryStore::read_only(&handle.services.observer.data_root)?
+    let plan = HistoryStore::read_only(&handle.services.view.data_root)?
         .load_plan("sample-plan")?
         .unwrap();
     assert!(plan.elicitation.unwrap().answer.is_empty());
     let current = handle.services.tasks.current()?.unwrap();
-    let crate::session::tasks::WorkflowSnapshot::Plan { plan } = &current.workflow else {
+    let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow else {
         crate::error::bail!("planning task was displaced")
     };
     assert!(
@@ -182,7 +176,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let first = tokio::time::timeout(
         ANSWER_TIMEOUT,
         events.answer_plan(
-            crate::session::planning::PlanQuestionAnswerRequest::try_from(request.clone())?,
+            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
         ),
     )
     .await
@@ -197,7 +191,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let second_update = tokio::time::timeout(
         ANSWER_TIMEOUT,
         events.answer_plan(
-            crate::session::planning::PlanQuestionAnswerRequest::try_from(newer.clone())?,
+            crate::plan_answer::PlanQuestionAnswerRequest::try_from(newer.clone())?,
         ),
     )
     .await
@@ -207,13 +201,13 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let replay = tokio::time::timeout(
         ANSWER_TIMEOUT,
         events.answer_plan(
-            crate::session::planning::PlanQuestionAnswerRequest::try_from(request.clone())?,
+            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
         ),
     )
     .await
     .context("the session did not replay the original plan answer")??;
     assert_eq!(replay.active_elicitation(), &first_update);
-    let plan = HistoryStore::read_only(&handle.services.observer.data_root)?
+    let plan = HistoryStore::read_only(&handle.services.view.data_root)?
         .load_plan("sample-plan")?
         .unwrap();
     let answers = plan.elicitation.unwrap();
@@ -225,14 +219,14 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     };
     assert!(matches!(
         events
-            .answer_plan(crate::session::planning::PlanQuestionAnswerRequest::try_from(conflict)?)
+            .answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(conflict)?)
             .await,
         Err(crate::session::QuestionEventError::PlanAnswer(
-            crate::session::planning::PlanQuestionAnswerError::IdentityConflict
+            crate::plan_answer::PlanQuestionAnswerError::IdentityConflict
         ))
     ));
     assert_eq!(
-        published_answers(&handle, output).await?,
+        read_answers(&handle, output).await?,
         [first_update, second_update]
     );
     tokio::time::timeout(ANSWER_TIMEOUT, handle.finish_session_task())

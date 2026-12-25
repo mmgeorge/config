@@ -3,7 +3,7 @@
 use super::*;
 use crate::protocol::TaskCommandStatus;
 use crate::session::command::{
-    Command, CommandRequest, CommandResult, ExecuteCommandError, InputControl,
+    Command, CommandRequest, CommandResult, ExecuteCommandError, ExpectedPauseRevision,
 };
 
 impl SessionHandle {
@@ -19,9 +19,12 @@ impl SessionHandle {
         }
         if matches!(
             &request.command,
-            Command::Input { control: InputControl::Current, .. }
+            Command::Input { expected_revision: ExpectedPauseRevision::Latest, .. }
         ) {
-            self.services.observer.input.check_provisional_id(&request.id)?;
+            self.services.view.input.check_provisional_id(&request.id)?;
+        }
+        if let Err(error) = self.attach_editor(sink) {
+            tracing::warn!(session_id = self.services.view.session_id(), %error, "could not attach editor output");
         }
         self.sender
             .execute_identified(request, sink.clone())
@@ -69,7 +72,7 @@ enum CommandReplyBody<'a> {
     Input(Box<crate::session::input::InputUpdate>),
     Result(&'a CommandResult),
     Edited {
-        plan: &'a crate::session::planning::PlanRecord,
+        plan: &'a crate::plan::PlanRecord,
         #[serde(flatten)]
         refresh: ReviewRefresh,
     },
@@ -241,7 +244,7 @@ impl SessionHandle {
                 receipt(Some(CommandAction::Permission), None)
             }
             CommandOutcome::Input { .. } => match command {
-                Command::Input { .. } => match self.services.observer.input.operation(result.id.as_str())? {
+                Command::Input { .. } => match self.services.view.input.operation(result.id.as_str())? {
                     Some(receipt) => CommandReplyBody::Input(Box::new(receipt)),
                     None => CommandReplyBody::Result(result),
                 },
@@ -340,11 +343,14 @@ pub(super) async fn respond_status(
         Some(record) => {
             let message;
             let result;
-            let progress = match &record.state {
+            let checkpoint;
+            let revision = record.state.revision();
+            let progress = match record.state {
                 CommandState::Queued { .. } => StatusProgress::Pending(PendingStatus::Queued),
                 CommandState::Active { task_checkpoint, .. } => {
+                    checkpoint = task_checkpoint;
                     StatusProgress::Pending(PendingStatus::Active {
-                        progress: task_checkpoint,
+                        progress: &checkpoint,
                     })
                 }
                 CommandState::Finished {
@@ -354,12 +360,12 @@ pub(super) async fn respond_status(
                     result = CommandResult {
                         id: record.request.id.clone(),
                         sequence: record.sequence,
-                        revision: record.state.revision(),
-                        outcome: outcome.clone(),
+                        revision,
+                        outcome,
                     };
                     StatusProgress::Finished {
-                        state: TaskCommandStatus::for_outcome(outcome),
-                        outcome,
+                        state: TaskCommandStatus::for_outcome(&result.outcome),
+                        outcome: &result.outcome,
                         response: StatusResult {
                             result: handle
                                 .command_response(&record.request.command, &result)?,
@@ -389,7 +395,7 @@ pub(super) async fn respond_status(
                 CommandStatus {
                     id: id.as_str(),
                     sequence: record.sequence,
-                    revision: record.state.revision(),
+                    revision,
                     progress,
                 },
             )?
@@ -462,7 +468,7 @@ pub(super) async fn respond_operation(
 pub(super) enum CommandRoute {
     Cancel,
     Configure,
-    Local(local_configuration::ConfigurationRoute),
+    Local(configuration::ConfigurationRoute),
     Permission,
     Compact,
     Rollback,
@@ -517,9 +523,13 @@ pub(super) fn classify(method: RuntimeMethod, request: &Request) -> Result<Optio
         SessionPlanChangesRequest => Task(TaskRoute::RequestChanges),
         SessionPlanCancel => Task(TaskRoute::CancelPlan),
         SessionConfigure | SessionCheckOverride | SessionCheckEditingSet | SessionTuiTestToggle => {
-            local_configuration::ConfigurationRoute::decode(request).map_or(Configure, Local)
+            configuration::ConfigurationRoute::decode(request).map_or(Configure, Local)
         }
         _ => return Ok(None),
     };
     Ok(Some(route))
+}
+
+pub(super) fn requested_action(request: &Request) -> Option<&str> {
+    request.params.get("action").and_then(Value::as_str)
 }

@@ -56,9 +56,10 @@ Implement and verify the capability across all applicable paths. Check that exis
 
 Optimize for the next reader's ability to understand and change the code. Preserve observable behavior except for changes the user requested.
 
-Use the `refactoring` skill for refactoring tasks, architecture reviews, and substantial restructuring within a fix or feature. Identify the scope first. For broad work, map the code yourself before dividing the investigation among `research` agents.
+Use the `refactoring` skill for refactoring tasks, architecture reviews, and substantial restructuring within a fix or feature. Identify the scope first. For broad work, map the code yourself before delegating research under the Workflow rules below.
 
-- **Reconsider the existing structure.** Within scope, rewrite tangled control flow, move responsibilities, merge or split modules, and rename unclear concepts when doing so makes the code easier to follow.
+- **Design from the required behavior.** Describe what the caller needs in plain language. Sketch the smallest design you would write today. Compare it with the current path and identify the requirement each additional step protects. An existing type or module alone is weak evidence that the design needs it.
+- **Challenge the abstraction before renaming it.** When a name is hard to explain, try removing the object, moving its work to an existing owner, or separating unrelated jobs. Renaming `ReportManager` to `ReportService` leaves the same design question unanswered. Who builds the report, and who saves it?
 - **Remove what the change replaces.** Migrate consumers and delete superseded paths, types, exports, and dependencies unless compatibility requires them.
 
 For substantial refactors, compare the whole affected area before and after, including new and moved files. Measure code size, distinct dependencies between modules, and cycles separately. Explain material tradeoffs and show how a representative operation became easier to follow.
@@ -75,12 +76,15 @@ Report what the experiment established, what remains uncertain, and what a produ
 
 A reader should be able to understand a subsystem using its implementation and the contracts it relies on. Favor clear ownership, few dependencies, and a predictable top-down flow.
 
-- **Give each decision and piece of mutable state one owner.** Keep implementation details private and expose only the operations callers need.
+- **Give each decision and piece of mutable state one owner.** Put a rule beside the data needed to enforce it. Expose operations that preserve the rule. If every caller reads an order's fields to decide whether it can ship, let the order answer that question.
+- **Derive facts when possible.** If outstanding items determine whether a batch is ready, compute readiness from those items. Store an independent fact such as a cancellation request. For a cached answer, identify the cost it avoids and the owner responsible for keeping it current.
+- **Follow lifetimes.** Keep data together when the same object creates, changes, and releases it. Separate work that can end or be replaced independently. A download can survive several connection attempts. Its destination belongs to the download and each socket belongs to one attempt.
 - **Choose boundaries by responsibility.** Group behavior that changes together. Merge components that routinely reach into each other's internals. Split when the parts can be understood or changed independently. A shorter file alone does not justify another module.
-- **Keep dependencies flowing downward.** Let the smallest common owner coordinate siblings. For example, a controller saves a preference and then refreshes the toolbar. The store knows nothing about the toolbar. Share lower-level implementations across callers and avoid cycles, reverse calls, and callbacks that hide dependencies.
+- **Keep dependencies flowing downward.** Let the smallest common owner coordinate siblings. For example, `apply_preferences` saves the preference, then refreshes the toolbar after the save succeeds. The store knows nothing about the toolbar. Avoid cycles, reverse calls, and callbacks that hide dependencies.
+- **Start with direct control flow.** Sketch the calls in execution order. Introduce a queue, event, or background job where a specific ordering, concurrency, capacity, or lifetime requirement demands it. Check whether an existing boundary already provides that guarantee.
 - **Minimize code and connections.** Within scope, remove unused code, repeated decisions, redundant conversions, and unnecessary intermediate types. Prefer direct calls over single-line forwarding wrappers. Keep queues, events, and synchronization where they enforce ordering, concurrency, or lifetime requirements.
 
-Before finishing, trace a representative operation. Can a reader locate its owner, follow the sequence, and predict the effects from the names? Look for another unnecessary layer or dependency to remove.
+Read the result from a caller's perspective. Can a reader locate the behavior from the directory tree, follow the usual path top down, and change one rule without learning unrelated subsystems? If a decision still appears in several places, trace it back to its owner.
 
 ## Design and contracts
 
@@ -121,7 +125,9 @@ Continue verification as far as authorized and practical. Ask when access, cost,
 
 # Workflow
 
-Keep small changes local even when they span several files. For broad research, large designs, or substantial changes, use the `multi-agent` skill to divide independent tasks without duplicating work.
+**Do not spawn subagents when creating or editing skills or instruction files.** Handle the entire task yourself, including research, writing, review, and validation. This rule takes precedence over delegation guidance in skills.
+
+For other tasks, keep small changes local even when they span several files. For broad research, large designs, or substantial changes, use the `multi-agent` skill to divide independent tasks without duplicating work.
 
 1. **Run focused checks.** Finish initial edits first unless reproducing a bug or verifying a milestone. Use the narrowest check that covers each change. Fix batch failures together, rerun only failed tests, then rerun the original batch once they pass.
 2. **Format and lint.** After pre-build checks pass, run configured formatters and linters before the final build or handoff. Use permitted fixes and rerun affected checks.

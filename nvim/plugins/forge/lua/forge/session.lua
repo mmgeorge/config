@@ -15,11 +15,10 @@ local harness_selection = 0
 ---@class ForgeHarnessViewState
 ---@field turn_status? string Provider status text for the current turn.
 ---@field runtime_epoch? string Host session owner that produced the current view.
----@field publication_cursor? integer Last received publication page durably confirmed by the owner.
 ---@field transcript_view? HarnessTranscriptView
 ---@field startup_attachment? table
 ---@field input_baseline? ForgeInputSnapshot
----@field startup_publication? {epoch: string, sequence: integer}
+---@field startup_event_cursor? {epoch: string, sequence: integer}
 ---@field attachment_request_id? string
 ---@field new_session_attempt? ForgeHarnessStartupTrace
 ---@field provider_ready? boolean

@@ -143,7 +143,7 @@ fn operation_timeout(operation: ProviderOperation) -> Option<Duration> {
     }
 }
 
-/// Own an operation's immutable observation context and explicit cancellation source.
+/// Own an operation's immutable deadline and cancellation context and explicit cancellation source.
 /// Dropping this control does not cancel the operation; its adapter retains admitted work.
 pub struct OperationControl {
     operation: ProviderOperation,
@@ -160,13 +160,13 @@ impl OperationControl {
 
     /// Create native collection owned beyond the enclosing operation's response.
     /// The exchange owner or tool watchdog owns reporting and retains this worker through
-    /// settlement. Do not use this for a standalone finite cancellation observer.
+    /// settlement. Do not use this for a standalone cancellation wait.
     pub fn cancellation_collection() -> Result<Self, ProviderError> {
         let id = OperationId::new(uuid::Uuid::new_v4().to_string())?;
-        let (cancellation, observer) = OperationCancellation::channel();
+        let (cancellation, cancelled) = OperationCancellation::channel();
         Ok(Self {
             operation: ProviderOperation::TurnInterrupt,
-            context: OperationContext::unbounded(id, observer),
+            context: OperationContext::unbounded(id, cancelled),
             cancellation,
         })
     }
@@ -174,11 +174,11 @@ impl OperationControl {
     /// Retain a stable host identity for retries of the same original operation.
     pub fn new(operation: ProviderOperation, id: OperationId) -> Result<Self, ProviderError> {
         let timeout = operation_timeout(operation);
-        let (cancellation, observer) = OperationCancellation::channel();
+        let (cancellation, cancelled) = OperationCancellation::channel();
         let context = match timeout {
-            Some(timeout) => OperationContext::new(id, timeout, observer)
+            Some(timeout) => OperationContext::new(id, timeout, cancelled)
                 .map_err(|_| ProviderError::failure(operation, ProviderErrorKind::Rejected))?,
-            None => OperationContext::unbounded(id, observer),
+            None => OperationContext::unbounded(id, cancelled),
         };
         Ok(Self {
             operation,
@@ -192,7 +192,7 @@ impl OperationControl {
         self.operation
     }
 
-    /// Get the same context for the retained worker and every retry observer.
+    /// Get the same context for the retained worker and every caller waiting for a retry.
     pub fn context(&self) -> OperationContext {
         self.context.clone()
     }

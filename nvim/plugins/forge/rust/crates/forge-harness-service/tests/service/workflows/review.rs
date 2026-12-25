@@ -7,13 +7,13 @@ use forge_buffer::{
     patch::{BufferPatch, BufferSnapshot},
 };
 use forge_harness::{
-    session::planning::{PlanFileStore, PlanRecord, PlanState},
+    plan::{PlanFileStore, PlanRecord, PlanState},
     session::timeline::ViewRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use forge_harness::session::planning::{PlanAnnotationInput, ReviewAnnotation};
+use forge_harness::plan::{PlanAnnotationInput, ReviewAnnotation};
 use forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody};
 
 const ROUTE_SIGNATURE: &str = "pub fn choose_route(destination: usize);";

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::error::ConfigurationError;
 use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 
 /// Change session policy through the same FIFO as input and exchange controls.
@@ -113,7 +114,7 @@ pub(crate) struct CheckPreferencesUpdate {
 impl CheckPreferencesUpdate {
     /// Capture check overrides for the selected task or current ad hoc conversation.
     pub(crate) fn capture_overrides(
-        current: Option<&crate::session::tasks::Task>,
+        current: Option<&crate::task::Task>,
         configuration: String,
         values: crate::session::checks::CheckOverrides,
     ) -> Result<Self, super::CommandDecodeError> {
@@ -122,7 +123,7 @@ impl CheckPreferencesUpdate {
             automatic_checks: None,
             overrides: Some(ScopedCheckOverrides::try_from(StoredCheckOverrides {
                 scope: match current.filter(|task| !task.status().terminal()) {
-                    Some(task) => CheckPreferenceScope::Task(super::TaskSelection::capture(task)),
+                    Some(task) => CheckPreferenceScope::Task(task.selection()),
                     None => CheckPreferenceScope::Session,
                 },
                 configuration,
@@ -186,13 +187,13 @@ impl CheckPreferenceScope {
     pub(crate) fn task_id(&self) -> Option<&str> {
         match self {
             Self::Session => None,
-            Self::Task(task) => Some(task.id().as_str()),
+            Self::Task(task) => Some(task.id.as_str()),
         }
     }
     /// Require the same live task or ad hoc scope before applying overrides.
-    pub(crate) fn validate(&self, current: Option<&crate::session::tasks::Task>) -> bool {
+    pub(crate) fn validate(&self, current: Option<&crate::task::Task>) -> bool {
         match self {
-            Self::Task(task) => task.validate(current).is_ok(),
+            Self::Task(task) => crate::task_selection::validate(task, current).is_ok(),
             Self::Session => current.is_none_or(|task| task.status().terminal()),
         }
     }
@@ -329,117 +330,16 @@ impl InvocationDisposition {
     };
 }
 
-/// Describe a rejected configuration while persisting only its classification.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigurationError {
-    /// The requested model is absent from the normalized catalog.
-    #[error("the selected model is unavailable")]
-    ModelUnavailable,
-    /// The selected model does not offer the requested reasoning choice.
-    #[error("the selected reasoning effort is unavailable for this model")]
-    EffortUnavailable,
-    /// The selected model does not offer the requested context window.
-    #[error("the selected context window is unavailable for this model")]
-    ContextWindowUnavailable,
-    /// The normalized capability or selected model does not support the requested tier.
-    #[error("the selected service tier is unavailable")]
-    ServiceTierUnavailable,
-    /// The requested plan executor cannot be resolved from supported execution choices.
-    #[error("the selected plan executor configuration is unavailable")]
-    PlanExecutorUnavailable,
-    /// The settings record changed before its requested revision could be applied.
-    #[error("settings changed before the selected revision could be applied")]
-    SettingsChanged,
-    /// An access selection failed host validation before native execution was changed.
-    #[error("the selected filesystem access policy is invalid")]
-    AccessPolicyInvalid,
-    /// The selected host shell is not executable in this environment.
-    #[error("the selected check shell is unavailable")]
-    ShellUnavailable,
-    /// Check preferences cannot change during an active run.
-    #[error("check preferences cannot change while a run is active")]
-    CheckRunActive,
-    /// A selected check no longer exists in the captured definitions.
-    #[error("the selected check is unknown")]
-    CheckUnknown,
-    /// The selected check cannot provide the requested coverage.
-    #[error("the selected check does not support this coverage")]
-    CheckCoverageUnavailable,
-    /// The captured task was replaced or revised before application.
-    #[error("the selected check preference task changed")]
-    CheckTaskChanged,
-    /// Project check definitions changed after selection.
-    #[error("check definitions changed before preferences could apply")]
-    CheckDefinitionsChanged,
-    /// The provider positively rejected the change without altering its configuration.
-    #[error("{0}")]
-    Provider(ProviderRejection),
-    /// A prerequisite could not be read or validated before any execution effect.
-    #[error("configuration prerequisites are unavailable; execution was not changed")]
-    Unavailable,
-}
-
-/// Keep the provider's explanation only for the live command response.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct ProviderRejection {
-    kind: forge_provider_api::ProviderErrorKind,
-    #[serde(skip)]
-    message: Option<String>,
-}
-
-impl std::fmt::Display for ProviderRejection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.message {
-            Some(message) => write!(
-                formatter,
-                "configuration was rejected: {message}\nExisting settings remain active"
-            ),
-            None => formatter.write_str(&provider_rejection_text(self.kind)),
-        }
-    }
-}
-
-/// Describe a provider rejection by the condition the user can act on.
-fn provider_rejection_text(kind: forge_provider_api::ProviderErrorKind) -> String {
-    match kind {
-        forge_provider_api::ProviderErrorKind::ResourceConflict => "configuration cannot change while provider work such as a background terminal is still running; stop it from the terminal list and retry. Existing settings remain active".into(),
-        kind => format!("configuration was rejected ({kind:?}); existing settings remain active"),
-    }
-}
-
 impl ConfigurationError {
     /// Preserve the reason for a rejected catalog lookup or unchanged settings change.
     pub(in crate::session) fn provider(
         operation: forge_provider_api::ProviderOperation,
-        error: &crate::session::provider::ProviderError,
+        error: &forge_provider_api::ProviderError,
     ) -> Self {
-        Self::Provider(ProviderRejection {
-            kind: crate::session::provider::lifecycle_error::diagnostic(operation, error).kind(),
-            message: error.message().map(str::to_owned),
-        })
-    }
-
-    /// Get a stable failure code without interpreting a provider's message text.
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::ModelUnavailable => "configuration_model_unavailable",
-            Self::EffortUnavailable => "configuration_effort_unavailable",
-            Self::ContextWindowUnavailable => "configuration_context_window_unavailable",
-            Self::ServiceTierUnavailable => "configuration_service_tier_unavailable",
-            Self::PlanExecutorUnavailable => "configuration_plan_executor_unavailable",
-            Self::SettingsChanged => "configuration_settings_changed",
-            Self::AccessPolicyInvalid => "configuration_access_policy_invalid",
-            Self::ShellUnavailable => "configuration_shell_unavailable",
-            Self::CheckRunActive => "check_preferences_run_active",
-            Self::CheckUnknown => "check_preferences_unknown_check",
-            Self::CheckCoverageUnavailable => "check_preferences_coverage_unavailable",
-            Self::CheckTaskChanged => "check_preferences_task_changed",
-            Self::CheckDefinitionsChanged => "check_preferences_definitions_changed",
-            Self::Provider(_) => "configuration_provider_rejected",
-            Self::Unavailable => "configuration_unavailable",
-        }
+        Self::provider_rejected(
+            crate::session::provider::lifecycle_error::diagnostic(operation, error).kind(),
+            error.message().map(str::to_owned),
+        )
     }
 }
 

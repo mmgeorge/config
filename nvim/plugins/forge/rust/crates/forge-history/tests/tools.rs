@@ -2,7 +2,7 @@ use forge_exchange::{
     Exchange, ExchangeOutcome, ExchangeState,
     turn::{
         ToolAddress,
-        test_support::{ObserveEvent as _, item_event},
+        test_support::item_event,
     },
 };
 use forge_history::{
@@ -181,7 +181,7 @@ impl PatchTool {
                 arguments: InspectableArguments::absent(),
             })),
         );
-        exchange.observe_event(&started, 32)?;
+        exchange.apply_event(&started, 32)?;
         Ok(Self {
             tool_key,
             exchange,
@@ -200,7 +200,7 @@ impl PatchTool {
                 output: None,
             })),
         );
-        self.exchange.observe_event(&result, 36)?;
+        self.exchange.apply_event(&result, 36)?;
         Ok(())
     }
 

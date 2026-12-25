@@ -423,7 +423,7 @@ pub mod tests {
         use forge_exchange::agent::AgentState;
         use crate::agent::summary::ChildSummary;
         use forge_exchange::agent::AgentTotals;
-        use forge_exchange::metrics::context::TurnContext;
+        use forge_exchange::metrics::context::TurnTokenCounts;
         use forge_provider_api::agent::AgentOutcome;
 
         let mut parent = forge_exchange::test_support::running_exchange("parent");
@@ -432,7 +432,7 @@ pub mod tests {
         parent.metrics.reported_output_tokens = Some(60);
         parent.metrics.context.apply(
             turn.turn_id.as_str(),
-            TurnContext {
+            TurnTokenCounts {
                 before: Some(0),
                 after: Some(58_700),
                 compacted: None,
@@ -517,7 +517,7 @@ pub mod tests {
         let exchange = &mut parent;
         exchange.metrics.context.apply(
             turn.turn_id.as_str(),
-            TurnContext {
+            TurnTokenCounts {
                 before: None,
                 after: Some(58_700),
                 compacted: None,

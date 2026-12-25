@@ -133,7 +133,7 @@ impl ThreadEvent {
 pub enum TurnEvent {
     /// Replace or clear the live status without changing the turn outcome.
     Status(#[serde(with = "status_message")] Option<SanitizedMessage>),
-    /// Publish the retained result after provider-owned foreground cleanup succeeds.
+    /// Publish the retained result after provider-owned turn cleanup succeeds.
     Completed(crate::CompletedTurn),
     /// Observe native failure explicitly correlated to this turn without completing it.
     Error {

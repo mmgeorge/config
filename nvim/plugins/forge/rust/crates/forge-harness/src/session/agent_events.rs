@@ -1,7 +1,7 @@
 //! Route provider child events to the delegating exchange and transcript.
 use super::{Session, SessionTimeline, SessionUpdate};
 use crate::error::{Context, Result, ensure};
-use crate::history::SettledChild;
+use forge_history::exchange::agent::AgentRecord;
 use crate::session::Exchange;
 use crate::session::agents::{Agent, AgentAvailability, AgentDestination, AgentKey, AgentState, ChildHistoryKey};
 use crate::session::provider::{HarnessEvent, InvocationScope, ThreadScope};
@@ -26,10 +26,10 @@ pub(super) struct ChildRoutes {
 
 impl ChildRoutes {
     /// Select the children to save with the parent exchange.
-    pub(super) fn settled_children(
+    pub(super) fn settled_children<'a>(
         &self,
-        children: Vec<(Arc<Agent>, ChildSummary)>,
-    ) -> Result<Vec<SettledChild>> {
+        children: &'a [(Arc<Agent>, ChildSummary)],
+    ) -> Result<Vec<AgentRecord<'a>>> {
         let mut settled = Vec::new();
         for (agent, summary) in children {
             let key = agent.key();
@@ -40,17 +40,12 @@ impl ChildRoutes {
                 .parent_agent_id()
                 .map(|id| AgentKey::new(key.binding_id().clone(), id.clone()))
                 .filter(|candidate| self.origins.contains_key(candidate))
-                .map(|candidate| candidate.history_key().0);
+                .map(|candidate| candidate.history_key());
             let origin_turn_id = match self.origins.get(key).copied() {
                 Some(origin) => origin,
                 None => forge_history::identity::row_id(agent.parent_scope().turn_id.as_str())?,
             };
-            settled.push(SettledChild {
-                agent,
-                summary,
-                parent_key,
-                origin_turn_id,
-            });
+            settled.push(agent.settlement_record(summary, parent_key, origin_turn_id)?);
         }
         // Persist parent agents before nested children and keep deterministic order.
         settled.sort_by(|left, right| {
@@ -100,7 +95,7 @@ impl Session {
         if origins.is_empty() {
             return Ok(Vec::new());
         }
-        let timeline = SessionTimeline::lock(&self.observer.timeline)?;
+        let timeline = SessionTimeline::lock(&self.view.timeline)?;
         Ok(timeline.agent_records().values()
             .filter(|agent| origins.contains_key(agent.key()))
             .map(|agent| agent.destination())
@@ -108,12 +103,12 @@ impl Session {
     }
 
     /// Update parent totals from the same child records that settlement will save.
-    pub(super) fn prepare_child_settlement(
+    pub(super) fn prepare_child_settlement<'a>(
         &self,
         parent: &mut Exchange,
-    ) -> Result<Vec<SettledChild>> {
-        let children = self.child_summaries(&parent.id)?;
-        self.apply_exchange_totals(parent, &children)?;
+        children: &'a [(Arc<Agent>, ChildSummary)],
+    ) -> Result<Vec<AgentRecord<'a>>> {
+        self.apply_exchange_totals(parent, children)?;
         self.child_routes.settled_children(children)
     }
 
@@ -122,7 +117,7 @@ impl Session {
         &self,
         exchange: &str,
     ) -> Result<Vec<(Arc<Agent>, ChildSummary)>> {
-        let children: Vec<_> = SessionTimeline::lock(&self.observer.timeline)?
+        let children: Vec<_> = SessionTimeline::lock(&self.view.timeline)?
             .agent_records()
             .values()
             .filter(|agent| agent.parent_scope().exchange_id.as_str() == exchange)
@@ -143,9 +138,9 @@ impl Session {
         parent: &mut Exchange,
         children: &[(Arc<Agent>, ChildSummary)],
     ) -> Result<()> {
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         parent.metrics.question_counts =
-            Some(self.observer.questions.decision_counts(parent, runtime.active_plan()));
+            Some(self.view.questions.decision_counts(parent, runtime.active_plan()));
         if children.is_empty() {
             return Ok(());
         }
@@ -161,12 +156,12 @@ impl Session {
         Ok(())
     }
 
-    /// Freeze live child clocks when the foreground exchange ends.
-    pub(super) fn retire_foreground_children(
+    /// Freeze live child clocks when the active exchange ends.
+    pub(super) fn retire_agents(
         &mut self,
         exchange: &str,
     ) -> Result<Vec<super::SessionEvent>> {
-        let keys = SessionTimeline::lock(&self.observer.timeline)?
+        let keys = SessionTimeline::lock(&self.view.timeline)?
             .agent_records()
             .values()
             .filter(|record| {
@@ -183,12 +178,12 @@ impl Session {
         let mut events = Vec::new();
         for key in keys {
             let updates = self.retire_child(&key)?;
-            events.extend(self.observation_events(updates)?);
+            events.extend(self.editor_events(updates)?);
         }
         Ok(events)
     }
 
-    /// Apply one child event without mutating the foreground turn or task.
+    /// Apply one child event without mutating the provider turn or task.
     pub(super) fn apply_child_event(
         &mut self,
         event: &HarnessEvent,
@@ -220,7 +215,7 @@ impl Session {
                     } else {
                         Vec::new()
                     };
-                    if let Some(update) = SessionUpdate::from_observation(event) {
+                    if let Some(update) = SessionUpdate::from_provider_event(event) {
                         updates.push(update);
                     }
                     return Ok(updates);
@@ -228,7 +223,7 @@ impl Session {
                 self.apply_native_child(source, scope, provider_event, now_ms)
             }
             HarnessEvent::Host { scope, event: host_event } => {
-                let Some(update) = SessionUpdate::from_observation(event) else {
+                let Some(update) = SessionUpdate::from_provider_event(event) else {
                     return Ok(Vec::new());
                 };
                 let Some(invocation) = scope.invocation() else {
@@ -246,7 +241,7 @@ impl Session {
                 else {
                     return Ok(vec![update]);
                 };
-                let timeline = self.observer.timeline.clone();
+                let timeline = self.view.timeline.clone();
                 let mut timeline = SessionTimeline::lock(&timeline)?;
                 let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
                     return Ok(vec![update]);
@@ -254,7 +249,7 @@ impl Session {
                 if !Arc::make_mut(record).record_approval(scope, host_event, now_ms)? {
                     return Ok(vec![update]);
                 }
-                let mut updates = self.publish_child_content(timeline, &history, None)?;
+                let mut updates = self.update_child_content(timeline, &history, None)?;
                 updates.insert(0, update);
                 Ok(updates)
             }
@@ -277,15 +272,15 @@ impl Session {
             .child_key(binding, scope.thread_id())
             .cloned()
             .context("native file change has no registered child")?;
-        let timeline = self.observer.timeline.clone();
+        let timeline = self.view.timeline.clone();
         let mut timeline = SessionTimeline::lock(&timeline)?;
         let record = timeline
             .agent_records_mut()
             .get_mut(&history)
             .context("native file change has no registered child")?;
         Arc::make_mut(record).record_file_change(change)?;
-        let updates = self.publish_child_content(timeline, &history, None)?;
-        self.observe_host_edit(change);
+        let updates = self.update_child_content(timeline, &history, None)?;
+        self.record_lsp_edit(change);
         change.recorded()?;
         Ok(updates)
     }
@@ -297,7 +292,7 @@ impl Session {
         event: &ProviderEvent,
         now_ms: i64,
     ) -> Result<Vec<SessionUpdate>> {
-        let timeline = self.observer.timeline.clone();
+        let timeline = self.view.timeline.clone();
         let mut timeline = SessionTimeline::lock(&timeline)?;
         let history = match event {
             ProviderEvent::Agent {
@@ -344,9 +339,9 @@ impl Session {
             Err(_) => return Ok(child_mismatch_diagnostic(scope, record.key().agent_id())),
         };
         if let Some(previous) = previous {
-            self.publish_child_metadata(timeline, &history, Some(previous), Some(change))
+            self.update_child_routes(timeline, &history, Some(previous), Some(change))
         } else {
-            self.publish_child_content(timeline, &history, Some(&change))
+            self.update_child_content(timeline, &history, Some(&change))
         }
     }
 
@@ -382,9 +377,9 @@ impl Session {
         timeline
             .agent_records_mut()
             .insert(history.clone(), Arc::new(agent));
-        let result = self.publish_child_metadata(timeline, &history, None, Some(change));
+        let result = self.update_child_routes(timeline, &history, None, Some(change));
         if result.is_err() {
-            SessionTimeline::lock(&self.observer.timeline)?
+            SessionTimeline::lock(&self.view.timeline)?
                 .agent_records_mut()
                 .remove(&history);
         }
@@ -395,7 +390,7 @@ impl Session {
         &mut self,
         binding: &BindingId,
     ) -> Result<Vec<SessionUpdate>> {
-        let keys = SessionTimeline::lock(&self.observer.timeline)?
+        let keys = SessionTimeline::lock(&self.view.timeline)?
             .agent_records()
             .values()
             .filter(|record| record.key().binding_id() == binding)
@@ -417,7 +412,7 @@ impl Session {
     }
 
     fn retire_child(&mut self, key: &AgentKey) -> Result<Vec<SessionUpdate>> {
-        let timeline = self.observer.timeline.clone();
+        let timeline = self.view.timeline.clone();
         let mut timeline = SessionTimeline::lock(&timeline)?;
         let history = key.history_key();
         let Some(record) = timeline.agent_records_mut().get_mut(&history) else {
@@ -425,7 +420,7 @@ impl Session {
         };
         let previous = AgentDisplay::of(record);
         Arc::make_mut(record).retire();
-        self.publish_child_metadata(timeline, &history, Some(previous), None)
+        self.update_child_routes(timeline, &history, Some(previous), None)
     }
 
     fn require_child_thread(
@@ -448,11 +443,11 @@ impl Session {
         event: &HarnessEvent,
     ) -> Result<Vec<super::SessionEvent>> {
         let updates = self.apply_child_event(event)?;
-        self.observation_events(updates)
+        self.editor_events(updates)
     }
 
-    /// Publish an in-place child change after updating its routing and summary facts.
-    fn publish_child_metadata(
+    /// Update the child’s thread mapping and refresh its summary if the displayed details changed.
+    fn update_child_routes(
         &mut self,
         timeline: MutexGuard<'_, SessionTimeline>,
         history: &ChildHistoryKey,
@@ -494,28 +489,28 @@ impl Session {
                 .insert(thread.clone(), history.clone());
         }
         let change = change.as_ref().filter(|_| !changed && thread_unchanged);
-        let mut updates = self.publish_child_content(timeline, history, change)?;
+        let mut updates = self.update_child_content(timeline, history, change)?;
         if changed {
-            let snapshot = self.observer.agent_snapshot(self)?;
+            let snapshot = self.agent_snapshot()?;
             updates.insert(0, SessionUpdate::Agent { snapshot });
         }
         Ok(updates)
     }
 
-    fn publish_child_content(
+    fn update_child_content(
         &mut self,
         mut timeline: MutexGuard<'_, SessionTimeline>,
         history: &ChildHistoryKey,
         change: Option<&crate::session::ExchangeChange>,
     ) -> Result<Vec<SessionUpdate>> {
-        let update = timeline.publish_child(history, change)?;
+        let update = timeline.update_child(history, change)?;
         if let Some(change @ crate::session::ExchangeChange::Tool(
             crate::session::ToolEdit::Lifecycle(edit),
         )) = change {
             let agent = Arc::clone(&timeline.agent_records()[history]);
             drop(timeline);
             if let Some(exchange) = agent.exchange_for_turn(&edit.call.turn) {
-                self.observe_edit(exchange, change);
+                self.record_edit(exchange, change);
             }
         }
         Ok(update.into_iter().map(SessionUpdate::DocumentChanged).collect())

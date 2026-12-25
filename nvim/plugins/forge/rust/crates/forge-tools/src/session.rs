@@ -1,4 +1,4 @@
-use crate::ControlToolDefinition;
+use crate::ToolDefinition;
 use crate::schema::{
     array, integer, nonempty, selection, strict_object_input_schema, string_schema,
 };
@@ -17,7 +17,7 @@ pub const TOOL: &str = "harness_session_tool";
 /// Toolset name shared by every session-history tool; `toolsets` tests keep it in step.
 pub(crate) const TOOLSET: &str = "harness_session_*";
 
-pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions() -> Vec<ToolDefinition> {
     vec![
         list(),
         search(),
@@ -33,10 +33,10 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 /// Describe the harness_session_exchange tool and its input.
-fn exchange() -> ControlToolDefinition {
+fn exchange() -> ToolDefinition {
     let mut properties = vec![session(), ("exchange_id", string_schema())];
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: EXCHANGE,
         description: "Inspect one exchange conversation and compact tool/decision/check activity. Omit session_id for \
                 current. An exchange still in progress also returns its commentary so far. An exchange \
@@ -48,10 +48,10 @@ fn exchange() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_exchange_list tool and its input.
-fn exchange_list() -> ControlToolDefinition {
+fn exchange_list() -> ToolDefinition {
     let mut properties = vec![session()];
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: EXCHANGE_LIST,
         description: "Read ordered user messages and final answers without commentary, reasoning or tool output. Omit \
                 session_id for the current session. Follow next_cursor with the same arguments. Incomplete \
@@ -62,10 +62,10 @@ fn exchange_list() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_list tool and its input.
-fn list() -> ControlToolDefinition {
+fn list() -> ToolDefinition {
     let mut properties = filters();
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: LIST,
         description: "List accessible session metadata without conversation bodies. Optional repository_id and \
                 workspace narrow results. No filters means all accessible sessions. Follow next_cursor with the \
@@ -75,7 +75,7 @@ fn list() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_log tool and its input.
-fn log() -> ControlToolDefinition {
+fn log() -> ToolDefinition {
     let properties = vec![
         session(),
         cursor(),
@@ -100,7 +100,7 @@ fn log() -> ControlToolDefinition {
             string_schema().describe("Restrict to the exchange's recorded time window across its turns. Includes untagged session events in the window and excludes events tagged to a different exchange. Find IDs by prompt text with harness_session_search."),
         ),
     ];
-    ControlToolDefinition {
+    ToolDefinition {
         name: LOG,
         description: "Read retained diagnostics including messages, errors and causes newest-first across rotated logs. Omit session_id for \
                 current. Combine time, event and exchange filters. Each page contains up to limit matching \
@@ -113,7 +113,7 @@ fn log() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_search tool and its input.
-fn search() -> ControlToolDefinition {
+fn search() -> ToolDefinition {
     let mut properties = {
         let mut fields = filters();
         fields.extend([
@@ -124,7 +124,7 @@ fn search() -> ControlToolDefinition {
         fields
     };
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: SEARCH,
         description: "Search historical user/final-answer text by case-insensitive literal query. No filters means all \
                 accessible sessions. Optional session_id, repository_id and workspace combine with AND. search_in \
@@ -137,10 +137,10 @@ fn search() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_status tool and its input.
-fn status() -> ControlToolDefinition {
+fn status() -> ToolDefinition {
     let mut properties = vec![session()];
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: STATUS,
         description: "Inspect approval mode, filesystem access and active task independently. Omit session_id for \
                 current. Current session access is the authenticated turn-start observation. Another session's \
@@ -150,7 +150,7 @@ fn status() -> ControlToolDefinition {
 }
 
 /// Describe the harness_session_tool tool and its input.
-fn tool() -> ControlToolDefinition {
+fn tool() -> ToolDefinition {
     let mut properties = vec![
         session(),
         ("exchange_id", string_schema()),
@@ -159,7 +159,7 @@ fn tool() -> ControlToolDefinition {
         ("fields", selection(&["input", "normalized_changes"])),
     ];
     properties.push(cursor());
-    ControlToolDefinition {
+    ToolDefinition {
         name: TOOL,
         description: "Read selected details of a tool occurrence without executing it. Omit session_id for current. \
                 turn_id disambiguates reused tool IDs. fields defaults to normalized_changes. input is explicitly unavailable \

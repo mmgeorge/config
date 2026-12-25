@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Context, HarnessError, Result, ensure};
 
-use super::{SessionTasks, TaskId, TaskPermit};
+use super::SessionTasks;
+use crate::task::{TaskId, TaskPermit};
 
 /// Share the latest task revision and terminal request status across one turn's callbacks.
 #[derive(Debug)]
@@ -97,6 +98,16 @@ impl TaskCallbackPermit {
     /// Get the task originally selected for this callback.
     pub(crate) fn task_id(&self) -> Option<&TaskId> {
         self.permit.as_ref().map(TaskPermit::task_id)
+    }
+
+    /// Borrow the session tasks that admitted this callback.
+    pub(crate) fn tasks(&self) -> &SessionTasks {
+        &self.tasks
+    }
+
+    /// Borrow the original permit for identifying a replacement task.
+    pub(crate) fn captured_permit(&self) -> Option<&TaskPermit> {
+        self.permit.as_ref()
     }
 
     /// Read the revision advanced by this turn, or the one captured before the turn.

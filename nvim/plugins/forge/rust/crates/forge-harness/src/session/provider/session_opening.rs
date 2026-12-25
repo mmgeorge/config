@@ -105,7 +105,7 @@ impl SessionOpening {
         let Some((operation, request)) = pending else {
             return Ok(None);
         };
-        let result = super::operation::observe(
+        let result = super::operation::run(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
@@ -128,7 +128,7 @@ impl SessionOpening {
             collected
         };
         let result = self
-            .resolve_observation(core, &operation, result, &collection, None)
+            .accept_open_result(core, &operation, result, &collection, None)
             .await;
         match result {
             Ok(opened) => Ok(Some(opened)),
@@ -155,7 +155,7 @@ impl SessionOpening {
         collection: Arc<BindingCollection>,
     ) -> Result<(OpenedSession, Arc<crate::settings::SessionResources>), ProviderError> {
         let (operation, request, resources) = self.begin(request, resources)?;
-        let result = super::operation::observe(
+        let result = super::operation::run(
             core,
             ProviderOperation::ThreadOpen,
             &operation,
@@ -167,7 +167,7 @@ impl SessionOpening {
         )
         .await;
         let result = self
-            .resolve_observation(core, &operation, result, &collection, None)
+            .accept_open_result(core, &operation, result, &collection, None)
             .await;
         self.complete(&operation, result.as_ref().err());
         result.map(|opened| (opened, resources))
@@ -182,12 +182,12 @@ impl SessionOpening {
         collection: &BindingCollection,
         history: &forge_provider_api::ProviderSessionId,
     ) -> Result<OpenedSession, ProviderError> {
-        self.resolve_observation(core, operation, Ok(opened), collection, Some(history))
+        self.accept_open_result(core, operation, Ok(opened), collection, Some(history))
             .await
     }
 
     /// Retain and collect an opened binding if the operation registry cannot bind its identity.
-    async fn resolve_observation(
+    async fn accept_open_result(
         &self,
         core: &Arc<crate::session::provider::operation::OperationRegistry>,
         operation: &OperationContext,

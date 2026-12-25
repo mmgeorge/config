@@ -63,8 +63,8 @@ impl ToolAdmission {
         }))
     }
 
-    /// Close foreground admission unless a certified continuation already owns the exchange.
-    pub(crate) fn finish_foreground(&self) -> Result<()> {
+    /// Close request admission unless a validated follow-up already owns the exchange.
+    pub(crate) fn finish_call(&self) -> Result<()> {
         let mut state = self.lock()?;
         if !state
             .turns
@@ -73,7 +73,7 @@ impl ToolAdmission {
         {
             state.finished = true;
             for turn in state.turns.values_mut() {
-                turn.collect_foreground();
+                turn.release_call();
             }
         }
         drop(state);
@@ -83,8 +83,8 @@ impl ToolAdmission {
 
     /// Record execution evidence before event delivery. Display announcements alone cannot
     /// establish that an operation has been admitted.
-    pub(super) fn observe(&self, observation: &HarnessEvent) -> Result<()> {
-        let HarnessEvent::Native { scope, event, .. } = observation else {
+    pub(super) fn apply_event(&self, event: &HarnessEvent) -> Result<()> {
+        let HarnessEvent::Native { scope, event, .. } = event else {
             return Ok(());
         };
         let Some(scope) = scope.invocation() else {
@@ -117,7 +117,7 @@ impl ToolAdmission {
                     .turns
                     .entry(address(thread_id, turn_id))
                     .or_default()
-                    .collect_foreground();
+                    .release_call();
                 self.changed.notify_waiters();
             }
             ProviderEvent::Item {
@@ -259,8 +259,8 @@ struct TurnWork {
 }
 
 impl TurnWork {
-    /// Release foreground work at provider collection, retaining detached executions.
-    fn collect_foreground(&mut self) {
+    /// Release provider work at provider collection, retaining detached executions.
+    fn release_call(&mut self) {
         self.state = TurnState::Collected;
         self.unattached = false;
         self.tools

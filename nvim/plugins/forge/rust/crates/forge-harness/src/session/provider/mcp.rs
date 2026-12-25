@@ -3,7 +3,7 @@ use crate::error::Result;
 use forge_provider_api::SanitizedMessage;
 use forge_provider_api::catalog::{McpQuery, QueryContext};
 
-/// Read current binding observations without delaying status behind detail requests.
+/// Read status for the open binding without delaying status behind detail requests.
 pub(crate) async fn snapshot(
     provider: &Provider,
     context: QueryContext,
@@ -30,7 +30,7 @@ pub(crate) async fn snapshot(
     }
     let integration = &provider.descriptor().capability.integration;
     if matches!(context, QueryContext::Workspace(_)) || !integration.mcp_runtime_status {
-        return Ok(without_observation(configured));
+        return Ok(without_native_status(configured));
     }
     let query = match details {
         Some(name) if integration.mcp_tool_catalog => McpQuery::Details { context, name },
@@ -53,7 +53,7 @@ pub(crate) async fn snapshot(
             }
             Ok(rows)
         }
-        Err(ProviderError::Unsupported(_)) => Ok(without_observation(configured)),
+        Err(ProviderError::Unsupported(_)) => Ok(without_native_status(configured)),
         Err(error) => Err(error.into()),
     }
 }
@@ -69,8 +69,8 @@ fn can_query_status(row: &McpDefinition) -> bool {
 }
 
 /// Describe configured servers when the queried provider cannot observe readiness or tools.
-fn without_observation(configured: Vec<McpDefinition>) -> Vec<McpDefinition> {
-    status_without_observation(
+fn without_native_status(configured: Vec<McpDefinition>) -> Vec<McpDefinition> {
+    status_without_native_status(
         configured,
         McpStatus::Unavailable,
         "The provider does not report MCP readiness here",
@@ -78,7 +78,7 @@ fn without_observation(configured: Vec<McpDefinition>) -> Vec<McpDefinition> {
 }
 
 /// Overlay the query result while preserving per-server preparation evidence.
-fn status_without_observation(
+fn status_without_native_status(
     mut configured: Vec<McpDefinition>,
     status: McpStatus,
     detail: &str,
@@ -91,7 +91,7 @@ fn status_without_observation(
     configured
 }
 
-/// Merge runtime observations without replacing shared resource identity, selection, or preparation errors.
+/// Merge reported status without replacing shared resource identity, selection, or preparation errors.
 fn merge_configured(
     configured: Vec<McpDefinition>,
     active: Vec<McpDefinition>,

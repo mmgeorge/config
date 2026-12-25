@@ -5,7 +5,7 @@ use crate::session::input::{
     InputIntent, InputMessage, InputKind, InputSnapshot, InputUpdate, ScheduleError,
     questions_block_task_work,
 };
-use crate::session::tasks::{Task, TaskStatus};
+use crate::task::{Task, TaskStatus};
 
 impl From<ScheduleError> for crate::error::HarnessError {
     fn from(error: ScheduleError) -> Self {
@@ -22,7 +22,7 @@ pub(super) fn pending(
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {
         return Ok(None);
     };
-    if questions_block_task_work(input, &services.observer.questions)? {
+    if questions_block_task_work(input, &services.view.questions)? {
         return Ok(None);
     }
     let (id, instruction, display, kind) = if let Some(entry) = task.pending_entry() {
@@ -39,9 +39,9 @@ pub(super) fn pending(
                 }),
             },
         )
-    } else if let Some((turn, continuation)) = task.pending_continuation() {
+    } else if let Some((turn, pending_input)) = task.pending_follow_up() {
         if !services
-            .observer
+            .view
             .session_cache
             .task_source_complete(turn)
             .map_err(ScheduleError::Queue)?
@@ -49,21 +49,21 @@ pub(super) fn pending(
             return Ok(None);
         }
         (
-            &continuation.id,
-            continuation.instruction(),
-            continuation.display.as_deref(),
-            InputKind::TaskContinuation {
+            &pending_input.id,
+            pending_input.instruction(),
+            pending_input.display.as_deref(),
+            InputKind::TaskFollowUp {
                 revision: task.revision.clone(),
-                id: continuation.id.clone(),
+                id: pending_input.id.clone(),
                 completed_turn_id: turn.clone(),
-                reason: continuation.reason.clone(),
+                reason: pending_input.reason.clone(),
             },
         )
     } else {
         return Ok(None);
     };
     let intent = if matches!(&kind, InputKind::TaskEntry { .. })
-        && crate::session::planning::PlanPrompt::is_review_decision(instruction)
+        && crate::plan::PlanPrompt::is_review_decision(instruction)
     {
         InputIntent::Queue
     } else {
@@ -88,23 +88,23 @@ pub(super) fn pending(
 pub(super) fn restore_pending_entry(
     services: &SessionServices,
 ) -> crate::error::Result<Option<InputUpdate>> {
-    let observer = &services.observer;
+    let view = &services.view;
     let task = services.tasks.current()?;
     let Some(entry) = task.as_ref().and_then(Task::pending_entry) else {
         return Ok(None);
     };
     if services
         .submissions
-        .latest_input(observer.session_id(), entry.id.as_str())?
+        .latest_input(view.session_id(), entry.id.as_str())?
         .is_some()
     {
         return Ok(None);
     }
-    let input = observer.input.snapshot()?;
-    if input.suspended || observer.input.resumed_recovery_hold(entry.id.as_str())? {
+    let input = view.input.snapshot()?;
+    if input.suspended || view.input.resumed_recovery_hold(entry.id.as_str())? {
         return Ok(None);
     }
-    observer.input
+    view.input
         .suspend(true, Some(entry.id.as_str()))
         .map(Some)
 }
@@ -113,14 +113,14 @@ pub(super) fn restore_pending_entry(
 pub(super) fn retire_queue_copies(
     services: &SessionServices,
 ) -> Result<Option<InputUpdate>, ScheduleError> {
-    let input = services.observer.input.snapshot().map_err(ScheduleError::Queue)?;
+    let input = services.view.input.snapshot().map_err(ScheduleError::Queue)?;
     let copies = input
         .messages
         .iter()
         .filter(|message| {
             matches!(
                 message.kind,
-                InputKind::TaskEntry { .. } | InputKind::TaskContinuation { .. }
+                InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
             ) && crate::session::input::task_input_retirable(message)
         })
         .map(|message| (message.id.clone(), message.revision))
@@ -129,7 +129,7 @@ pub(super) fn retire_queue_copies(
         return Ok(None);
     }
     services
-        .observer.input
+        .view.input
         .retire_internal_input(&copies)
         .map_err(ScheduleError::Queue)
 }

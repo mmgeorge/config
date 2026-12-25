@@ -1,5 +1,5 @@
-use super::error::{ToolContext, ToolError, ToolResult, ensure};
-use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime};
+use super::error::{ToolErrorContext, ToolError, ToolResult, ensure};
+use super::{ToolInvocation, ToolOutput, ToolRuntime};
 use crate::session::provider::HarnessEventSink;
 use crate::session::provider::approval::{ApprovalResolution, Approvals};
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
@@ -67,9 +67,9 @@ impl Scope {
 
 /// Send a report for review and create exactly the approved file.
 pub(super) async fn execute(
-    runtime: &ControlToolRuntime,
-    invocation: ControlToolInvocation,
-) -> ToolResult<ControlToolResult> {
+    runtime: &ToolRuntime,
+    invocation: ToolInvocation,
+) -> ToolResult<ToolOutput> {
     let Create {
         kind,
         name,
@@ -123,7 +123,7 @@ pub(super) async fn execute(
             ApprovalResolution::TimedOut => "The review timed out.",
             _ => "The draft was not approved.",
         };
-        return Ok(ControlToolResult::text(format!(
+        return Ok(ToolOutput::text(format!(
             "{reason} Nothing was saved. Wait for the user before proposing another draft."
         )));
     }
@@ -151,7 +151,7 @@ pub(super) async fn execute(
     struct SavedReport<'path> {
         path: &'path Path,
     }
-    ControlToolResult::structured(SavedReport { path: &path })
+    ToolOutput::structured(SavedReport { path: &path })
 }
 
 /// Reject Windows device names consistently across platforms.

@@ -713,7 +713,7 @@ fn reflow_reuses_the_settled_suggestion_target() -> Result<()> {
 
 #[test]
 fn warm_fork_shows_the_saved_reply_without_inheriting_suggestion_pages() -> Result<()> {
-    use forge_exchange::turn::test_support::{ObserveEvent as _, address, message, message_completed};
+    use forge_exchange::turn::test_support::{address, message, message_completed};
     use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
     use forge_transcript::action::TranscriptAction;
     use forge_transcript::render::{EntrySource, render};
@@ -730,11 +730,11 @@ fn warm_fork_shows_the_saved_reply_without_inheriting_suggestion_pages() -> Resu
     exchange.opening = forge_exchange::ExchangeOpening::user_text(prompt.into());
     let turn = address(&exchange, "sprout");
     exchange.start_turn(turn.clone(), 30)?;
-    exchange.observe_event(
+    exchange.apply_event(
         &message(&turn, "reply", Some(forge_provider_api::AgentMessageRole::Response), &reply),
         31,
     )?;
-    exchange.observe_event(&message_completed(&turn, "reply", &reply), 32)?;
+    exchange.apply_event(&message_completed(&turn, "reply", &reply), 32)?;
     exchange.turn_mut(&turn)?.finish(
         TurnOutcome::Completed { stop_reason: TurnEndReason::Normal },
         33,

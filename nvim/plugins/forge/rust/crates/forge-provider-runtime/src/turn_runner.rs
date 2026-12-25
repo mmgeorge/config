@@ -17,11 +17,11 @@ use crate::retained_task::RetainedTask;
 /// Keep protocol-specific work and collection behind one retained native owner.
 #[async_trait]
 pub trait NativeTurnDriver: Send + Sync + 'static {
-    /// Drain admitted native activity and end foreground items before returning the authoritative result.
+    /// Drain admitted native activity and close turn-bound items before returning the authoritative result.
     async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError>;
     /// Request native interruption without assigning a replacement terminal outcome.
     async fn interrupt(&self) -> Result<(), ProviderError>;
-    /// Join original foreground resources; preserve unfinished ownership when collection fails.
+    /// Join the invocation's resources; preserve unfinished ownership when collection fails.
     async fn collect(&self) -> Result<(), ProviderError>;
 }
 
@@ -52,7 +52,7 @@ impl RetainedTurn {
             let result = std::panic::AssertUnwindSafe(owned_driver.run(owned_start))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::Observation)));
+                .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::ReadingResult)));
             tracing::trace!(
                 target: "forge::record",
                 event_name = "adapter.turn.native_result",
@@ -102,7 +102,7 @@ impl RetainedTurn {
                     if started || invalidates_binding(&error) {
                         publisher
                             .unavailable_with_cause(
-                                normalized_failure(&error, ProviderPhase::Observation),
+                                normalized_failure(&error, ProviderPhase::ReadingResult),
                                 &error,
                             )
                             .await;
@@ -114,7 +114,7 @@ impl RetainedTurn {
                 }
             };
 
-            // Publish only the retained native result after foreground ownership is collected.
+            // Publish only the retained native result after invocation cleanup finishes.
             let collected_at_ms = now_ms();
             publisher.completed(result, collected_at_ms).await
         };

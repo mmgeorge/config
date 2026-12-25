@@ -971,17 +971,8 @@ impl PlanDocument {
         validate_plan_submission(self)
     }
 
-    /// Serialize only authored state and the current artifact text.
-    pub fn model_json(&self) -> Result<String> {
-        self.render_for_model(false)
-    }
-
     /// Include effective reviewer choices alongside the submitted artifacts.
     pub fn execution_json(&self) -> Result<String> {
-        self.render_for_model(true)
-    }
-
-    fn render_for_model(&self, execution: bool) -> Result<String> {
         #[derive(Serialize)]
         struct AuthoredPlan<'a> {
             schema_version: u32,
@@ -1037,8 +1028,7 @@ impl PlanDocument {
             request: &'a str,
             declaration_files: crate::design::DesignFiles<'a>,
             artifacts: std::collections::BTreeMap<&'static str, String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            accepted_checks: Option<AcceptedChecks<'a>>,
+            accepted_checks: AcceptedChecks<'a>,
         }
         Ok(super::codec::to_string_pretty(&ModelPlan {
             plan_id: &self.plan_id,
@@ -1046,15 +1036,15 @@ impl PlanDocument {
             title: &self.title,
             request: &self.prompt,
             declaration_files: design.files(),
-            artifacts: super::design_artifact::model_artifacts(&self.title, design, true)?,
-            accepted_checks: execution.then_some(AcceptedChecks {
+            artifacts: super::design_artifact::model_artifacts(&self.title, design)?,
+            accepted_checks: AcceptedChecks {
                 enabled: &design.document.checks,
                 disabled: &design.document.disabled_checks,
                 invocations: &design.document.check_invocations,
                 test_scopes: &design.document.test_scopes,
                 planned_cases: &design.document.tests,
                 manual_actions: &design.document.manual_checks,
-            }),
+            },
         })?)
     }
 }

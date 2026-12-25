@@ -4,11 +4,11 @@ use async_trait::async_trait;
 use forge_provider_api::{
     BindingId, OpenedSession, OperationContext, ProviderError, SessionConfiguration,
     SessionHistory,
-    control::{ProviderTools, ToolCall},
+    host_tools::{ProviderTools, ToolCall},
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     provider::Provider,
     session::{ModelSelection, PromptRequest, SessionRequest},
-    turn_control::TurnControl,
+    turn_guard::TurnGuard,
 };
 use std::sync::{
     Arc,
@@ -46,7 +46,7 @@ impl ProviderTools for Authority {
 }
 
 #[async_trait]
-impl TurnControl for Authority {
+impl TurnGuard for Authority {
     async fn before_send(
         &self,
         _: &forge_provider_api::InvocationScope,
@@ -143,7 +143,7 @@ pub(crate) fn queued_request<R: forge_provider_api::submission::InputReceipt + '
         receipt,
         permissions: authority.clone(),
         provider_tools: authority.clone(),
-        turn_control: authority,
+        turn_guard: authority,
     }
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn session_request(workspace: &std::path::Path) -> SessionRequest {
     }
 }
 
-/// Answer session setup, foreground input and teardown through SDK messages.
+/// Answer session setup, turn input and teardown through SDK messages.
 pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_peer::Outbound> {
     let result = match request.method.as_str() {
         "status.get" => test_peer::response(request, test_peer::status()),

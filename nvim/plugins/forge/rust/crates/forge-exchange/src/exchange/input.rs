@@ -7,6 +7,8 @@ use crate::{
     input::{InputAttachment, InputRoute},
     source_sequence::{SourceHandle, SourcePosition},
 };
+use forge_plan::{PlanElicitation, PlanQuestionResponse};
+use forge_protocol::ResolutionSource;
 use forge_provider_api::{InvocationScope, SubmissionId};
 
 /// What one recorded turn message is, as far as the transcript is concerned.
@@ -450,7 +452,7 @@ impl Exchange {
             }
         };
         // Provider acceptance ends the agent wait before the model consumes the input.
-        self.observe_blocker("agent_wait".into(), false, now_ms);
+        self.metrics.block("agent_wait".into(), false, self.elapsed(now_ms));
         (self.input_at(handle), visible)
     }
 
@@ -492,7 +494,7 @@ impl Exchange {
         let task_prompt = matches!(
             self.opening,
             ExchangeOpening::TaskStarted { .. }
-                | ExchangeOpening::TaskContinuation { .. }
+                | ExchangeOpening::TaskFollowUp { .. }
         )
         .then(|| self.prompt.trim())
         .filter(|prompt| !prompt.is_empty());
@@ -555,7 +557,8 @@ impl Exchange {
         prompt
     }
 
-    pub fn input_nodes(&self) -> impl Iterator<Item = &ExchangeInput> {
+    /// Visit recorded inputs in transcript order.
+    pub fn input_nodes(&self) -> impl DoubleEndedIterator<Item = &ExchangeInput> {
         self.content_index
             .input_positions
             .iter()
@@ -772,6 +775,37 @@ impl Exchange {
             }
         }
         changed
+    }
+
+    /// Build the exchange with resolved answers and keep the current record available until saved.
+    pub fn with_question_answers(&self, questions: PlanElicitation, now_ms: i64) -> Result<Self> {
+        let mut exchange = self.clone();
+        exchange.set_elicitation(None);
+        exchange.set_awaiting_input(false);
+        if exchange.check_setup.is_some()
+            && questions.answer.iter().any(|answer| {
+                answer.source == ResolutionSource::User
+                    && !matches!(answer.response, PlanQuestionResponse::Skipped)
+            })
+        {
+            exchange.check_setup = Some(crate::checks::CheckSetupState::Reviewed);
+        }
+        let feedback = questions.feedback();
+        let set_id = questions.question_set.id;
+        exchange.node_list.visit_mut(|node| {
+            if let ExchangeNode::QuestionPresented { question, answer, .. } = node
+                && question.id == set_id
+            {
+                *answer = Some(feedback.as_str().into());
+            }
+        });
+        let input = QuestionInput {
+            set_id,
+            question_id: None,
+            answer: questions.answer,
+        };
+        exchange.append_question_input(InputIntent::Answer, feedback, input, now_ms)?;
+        Ok(exchange)
     }
 
     /// Admit question feedback with a durable target before the provider can produce a reply.

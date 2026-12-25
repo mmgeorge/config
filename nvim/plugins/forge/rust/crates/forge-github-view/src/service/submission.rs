@@ -68,7 +68,7 @@ impl ReviewService {
             let _job = job;
             let result = async {
                 let (target, resource, captured) = {
-                    let _publication = guard.owner.publication.lock().await;
+                    let _draft_write = guard.owner.draft_write.lock().await;
                     let (target, captured) = {
                         let document = guard
                             .owner
@@ -337,7 +337,7 @@ impl ReviewService {
         resource: RecoveryResource,
         operation_id: String,
     ) -> Result<()> {
-        let _publication = owner.publication.lock().await;
+        let _draft_write = owner.draft_write.lock().await;
         let revision = self
             .github
             .review_draft_update(resource, move |fields: &mut crate::draft::DraftFields| {
@@ -363,7 +363,7 @@ impl ReviewService {
     ) -> Result<ReviewSubmissionResult> {
         let confirmed = matches!(outcome, SubmissionOutcome::Confirmed);
         let failure = {
-            let _publication = owner.publication.lock().await;
+            let _draft_write = owner.draft_write.lock().await;
             let patch = owner
                 .document
                 .lock()
@@ -378,7 +378,7 @@ impl ReviewService {
                     document.settle_batched_submission(confirmed)?;
                     document.authored_revision = Some(revision);
                     if matches!(outcome, SubmissionOutcome::ClosedUnknown) {
-                        document.submission_fresh_required = true;
+                        document.head_refresh_required = true;
                     }
                     None
                 }

@@ -374,12 +374,7 @@ mod tests {
         interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 2)?;
         elicitation.expire()?;
         interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 3)?;
-        assert!(interaction::consume(
-            &transaction,
-            "source",
-            exchange.as_str(),
-            4
-        )?);
+        assert!(interaction::consume(&transaction, "source", exchange.as_str())?);
         transaction.commit()?;
 
         let questions = display::set(

@@ -189,7 +189,7 @@ impl super::ReviewService {
                 result?
             }
             .await;
-            let _publication = owner.publication.lock().await;
+            let _draft_write = owner.draft_write.lock().await;
             let result = (|| {
                 let mut document = owner.document.lock().expect("review document poisoned");
                 document.thread_loading.remove(&thread_node_id);
@@ -252,7 +252,7 @@ impl super::ReviewService {
                 })
             })();
             drop(captured_section);
-            drop(_publication);
+            drop(_draft_write);
             drop(_admission);
             let _ = sender.send(result);
         });

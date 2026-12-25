@@ -36,16 +36,15 @@ pub(crate) mod lifecycle_error;
 pub(crate) mod mcp;
 pub mod mock_response;
 pub(crate) mod operation;
-mod prompt;
-pub(crate) use prompt::TaskInstructions;
 pub(crate) mod retry;
+pub(in crate::session) mod recovery;
 pub(crate) use turn_updates::{TurnUpdate, TurnUpdates};
 pub(crate) use threads::ProviderRuntime;
 pub(crate) mod threads;
 mod steering;
 pub mod submission;
 pub use forge_provider_api::ServiceTier;
-pub use forge_provider_api::submission::{SendObserver, SendTracker};
+pub use forge_provider_api::submission::{SendConfirmationReceiver, SendTracker};
 pub(crate) mod text_generation;
 pub(crate) use catalog::ResourceCatalogScope;
 pub use catalog::{
@@ -58,17 +57,17 @@ pub use forge_provider_api::{
 pub use forge_provider_api::terminal;
 pub mod terminal_status;
 pub use forge_provider_api::usage;
-pub use steering::SteeringInput;
 pub(crate) use steering::{ActiveSteering, SteerCommand, SteeringLane, SteeringTarget};
 pub use text_generation::{BACKGROUND_SYSTEM_MESSAGE, TextGeneration};
 
+mod prompt;
+pub(crate) use prompt::ProviderPrompt;
 mod request;
 mod turn_report;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-pub(crate) use request::HARNESS_SYSTEM_MESSAGE;
-pub use request::{ProviderForkRequest, ProviderRequest, SubmittedInput};
+pub use request::{PromptMode, ProviderForkRequest, ProviderRequest, SubmittedInput};
 pub use turn_report::{PlanSubmitRequest, TurnEvidence, TurnMetadata, TurnReport};
 pub use forge_provider_api::event::ProviderRuntime as ProviderRuntimeInfo;
 pub use forge_provider_api::message;
@@ -89,15 +88,30 @@ pub use forge_provider_api::event::{
     TurnMetadataEvent, WarningScope,
 };
 
-mod prompt_mode;
-pub use prompt_mode::PromptMode;
-
 pub use forge_thread_identity::{ThreadScope, SessionId, ThreadIdentity, ThreadIdentityError};
 
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+/// Keep the current queue available while a replacement thread opens.
+pub(crate) struct SessionEvents(std::sync::RwLock<Arc<threads::EventQueue>>);
+
+impl SessionEvents {
+    pub(super) fn new(events: Arc<threads::EventQueue>) -> Self {
+        Self(std::sync::RwLock::new(events))
+    }
+
+    pub(crate) fn current(&self) -> Arc<threads::EventQueue> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Switch queues after the original listener drains.
+    pub(crate) fn replace(&self, events: Arc<threads::EventQueue>) {
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+    }
+}
 
 /// Share the live provider and catalog with the session loop.
 pub(crate) struct SessionProvider {

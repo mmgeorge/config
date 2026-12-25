@@ -14,7 +14,7 @@ use crate::{
     reader::{StatusEnumeration, StatusReader},
 };
 
-use super::{ObservationTiming, PathRecord};
+use super::{SnapshotTiming, PathRecord};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HeadState {
@@ -98,12 +98,12 @@ impl PartialEq for PathSnapshot {
 
 impl Eq for PathSnapshot {}
 
-pub(crate) struct CollectedObservation {
+pub(crate) struct GitStatus {
     pub head: HeadState,
     pub index: IndexStamp,
     pub provider: crate::reader::StatusProvider,
     pub path: Vec<PathSnapshot>,
-    pub timing: ObservationTiming,
+    pub timing: SnapshotTiming,
 }
 
 pub(crate) struct PathStamp {
@@ -121,14 +121,14 @@ enum CollectionMode<'cache> {
     IndexConfirmation,
 }
 
-pub(crate) fn collect_observation(
+pub(crate) fn collect_status(
     repository: &gix::Repository,
     identity: &RepositoryIdentity,
     analysis: &forge_diff::cache::AnalysisStore,
     counts: &super::LineStatsCache,
     skip_line_stats: bool,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<CollectedObservation> {
+) -> Result<GitStatus> {
     collect_with(
         repository,
         identity,
@@ -144,7 +144,7 @@ fn collect_with(
     mode: CollectionMode<'_>,
     check: &mut dyn FnMut() -> Result<()>,
     mut status: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<StatusEnumeration>,
-) -> Result<CollectedObservation> {
+) -> Result<GitStatus> {
     let collection_started = Instant::now();
     let verify_metadata = matches!(mode, CollectionMode::Verified);
     let sample_metadata = verify_metadata || matches!(mode, CollectionMode::IndexConfirmation);
@@ -157,7 +157,7 @@ fn collect_with(
     let root = identity
         .worktree_root
         .as_ref()
-        .context("observation requires a worktree")?;
+        .context("status scan requires a worktree")?;
     let phase_started = Instant::now();
     let head = read_head(repository)?;
     let index = read_index_stamp(&identity.index, check)?;
@@ -191,11 +191,11 @@ fn collect_with(
     let initial_metadata_ms = phase_started.elapsed().as_millis();
     let phase_started = Instant::now();
     // Display inventory may age while files are edited. Exact worktree validation
-    // belongs to verified observations and mutation preconditions, not opening a view.
+    // belongs to verified snapshots and mutation preconditions.
     let verification_status_ms = if verify_metadata {
         let verified = status(check)?;
         if initial.provider != verified.provider {
-            return Err(crate::GitError::StatusProviderChangedDuringObservation);
+            return Err(crate::GitError::StatusProviderChangedDuringScan);
         }
         if path.len() != verified.path.len()
             || !path
@@ -203,7 +203,7 @@ fn collect_with(
                 .zip(&verified.path)
                 .all(|(initial, verified)| initial.change == *verified)
         {
-            return Err(crate::GitError::StatusChangedDuringObservation);
+            return Err(crate::GitError::StatusChangedDuringScan);
         }
         phase_started.elapsed().as_millis()
     } else {
@@ -240,29 +240,29 @@ fn collect_with(
         for (path_snapshot, stamp) in path.iter().zip(stamp) {
             check()?;
             if path_snapshot.worktree != stamp.worktree {
-                return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
+                return Err(crate::GitError::WorktreeMetadataChangedDuringScan);
             }
             if path_snapshot.origin != stamp.origin {
-                return Err(crate::GitError::RenameOriginChangedDuringObservation);
+                return Err(crate::GitError::RenameOriginChangedDuringScan);
             }
         }
     }
     let verification_metadata_ms = phase_started.elapsed().as_millis();
     let phase_started = Instant::now();
     if index != read_index_stamp(&identity.index, check)? {
-        return Err(crate::GitError::IndexChangedDuringObservation);
+        return Err(crate::GitError::IndexChangedDuringScan);
     }
     if head != read_head(repository)? {
-        return Err(crate::GitError::HeadChangedDuringObservation);
+        return Err(crate::GitError::HeadChangedDuringScan);
     }
     check()?;
     let identity_verification_ms = phase_started.elapsed().as_millis();
-    Ok(CollectedObservation {
+    Ok(GitStatus {
         head,
         index,
         provider: initial.provider,
         path,
-        timing: ObservationTiming {
+        timing: SnapshotTiming {
             head_and_index_ms,
             initial_status_ms,
             initial_metadata_ms,
@@ -272,7 +272,7 @@ fn collect_with(
             verification_metadata_ms,
             identity_verification_ms,
             collection_total_ms: collection_started.elapsed().as_millis(),
-            ..ObservationTiming::default()
+            ..SnapshotTiming::default()
         },
     })
 }
@@ -354,13 +354,13 @@ pub(crate) fn read_path_stamps<'a>(
         }
         let current = directory_at(&root.join(relative))?;
         if current != *expected {
-            return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
+            return Err(crate::GitError::WorktreeMetadataChangedDuringScan);
         }
     }
     Ok(stamps)
 }
 
-/// Select the observation contract after a write. Only successful root index commands
+/// Select the scope of a status scan after a write. Only successful root index commands
 /// may confirm the display without requiring the working tree to stay unchanged.
 #[derive(Clone, Copy)]
 pub(crate) enum SettlementScope<'a> {
@@ -374,7 +374,7 @@ pub(crate) fn collect_affected(
     identity: &RepositoryIdentity,
     scope: SettlementScope<'_>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<CollectedObservation> {
+) -> Result<GitStatus> {
     let (paths, mode) = match scope {
         SettlementScope::Paths(paths) => (Some(paths), CollectionMode::Verified),
         SettlementScope::Worktree => (None, CollectionMode::Verified),
@@ -400,7 +400,7 @@ pub(crate) fn collect_affected(
 }
 
 pub(crate) fn read_head(repository: &gix::Repository) -> Result<HeadState> {
-    let head = repository.head().context("read observation HEAD")?;
+    let head = repository.head().context("read HEAD for status scan")?;
     let reference = head.referent_name().map(|name| name.as_bstr().to_vec());
     match (reference, head.id().map(|object| object.detach())) {
         (Some(reference), None) => Ok(HeadState::Unborn { reference }),
@@ -433,7 +433,7 @@ pub(crate) fn read_index_stamp(
     for path in shared_path {
         shared.push(
             read_index_file(&path, check)?
-                .context("shared index disappeared during observation")?,
+                .context("shared index disappeared during status scan")?,
         );
     }
     Ok(IndexStamp {
@@ -450,10 +450,10 @@ fn read_index_file(
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("open observation index"),
+        Err(error) => return Err(error).context("open index for status scan"),
     };
-    let initial = file.metadata().context("inspect observation index")?;
-    ensure!(initial.is_file(), "observation index is not a regular file");
+    let initial = file.metadata().context("inspect index for status scan")?;
+    ensure!(initial.is_file(), "index is not a regular file");
     let length = initial.len();
     let tail_length = length.min(32) as usize;
     file.seek(SeekFrom::End(-(tail_length as i64)))?;
@@ -520,7 +520,7 @@ pub(crate) fn metadata_stamp(metadata: &Metadata) -> Result<MetadataStamp> {
         length: metadata.len(),
         modified: metadata
             .modified()
-            .context("read observation modification time")?,
+            .context("read path modification time")?,
         created: metadata.created().ok(),
         readonly: metadata.permissions().readonly(),
         #[cfg(unix)]
@@ -551,7 +551,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stamps_reject_retargeted_parent_before_publication() {
+    fn stamps_reject_retargeted_parent_before_return() {
         use std::os::unix::fs::symlink;
         let fixture = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn worktree_change_after_status_rejects_the_observation() {
+    fn worktree_change_after_status_rejects_the_snapshot() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         init_repository(root);

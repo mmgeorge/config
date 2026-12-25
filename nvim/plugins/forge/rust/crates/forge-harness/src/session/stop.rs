@@ -1,9 +1,10 @@
 //! Stop provider work and settle the affected exchange and task.
 
-use super::turn::cancellation;
 use super::*;
 use crate::session::ExchangeOutcome;
 use crate::session::command::CancellationOutcome;
+use crate::session::questions::QuestionRecord;
+use crate::session::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
 
 impl Session {
     /// Apply positive collection evidence without inventing an additional native terminal event.
@@ -18,54 +19,43 @@ impl Session {
             && let Some(selected) = self.live_exchange(target.as_str())?
             && selected.collection.is_some()
         {
-            self.publish_collection_transition(selected, collection)?;
+            self.update_collection_status(selected, collection)?;
         }
         Ok(events)
     }
 
-    /// Cancel local/waiting work after foreground and native collection have settled.
-    /// Preserve terminal history if natural completion won before this transition.
-    ///
-    /// Only a task with a turn to stop pauses; see [`interrupt_pauses`].
+    /// Cancel pending work unless the provider has already finished the exchange.
+    /// Pause a task only if it has a turn to stop. See [`interrupt_pauses`].
     pub(crate) fn cancel_pending_work(
         &mut self,
         target: Option<&crate::session::provider::ExchangeId>,
-    ) -> Result<(Option<PriorFinalization>, Vec<SessionEvent>)> {
+    ) -> Result<(Option<Arc<Exchange>>, Vec<SessionEvent>)> {
         let mut events = self.drain_session_events()?;
         if let Some(task) = self.tasks.current()?
             && interrupt_pauses(task.status())
         {
             self.tasks.pause(&mut self.store, &task.revision, self.clock.now_ms())?;
-            events.push(self.event(
-                forge_protocol::contract::SessionEventName::SessionChanged,
-                SessionChanged {
-                    snapshot: &self.observer.publish_live(self)?,
-                },
-            )?);
-            // With no exchange to settle, nothing else republishes the live status, and the
-            // hand-off it predicted, such as the `Working` that reads until a reserved check run
-            // starts, would outlast the pause. An exchange still open republishes it as it settles.
-            events.extend(self.refresh_idle_status()?);
+            self.add_task_pause_events(&mut events)?;
         }
         let Some(target) = target else {
             return Ok((None, events));
         };
-        let Some(exchange) = self.live_exchange(target.as_str())? else {
+        let Some(mut exchange) = self.live_exchange(target.as_str())? else {
             return Ok((None, events));
         };
-        cancellation::validate_target(self.current_exchange()?.as_deref(), &exchange)?;
-        let mut exchange = Arc::unwrap_or_clone(exchange);
-        self.retire_stopped_questions(Some(&exchange.id))?;
-        exchange.set_awaiting_input(false);
+        crate::error::ensure!(
+            self.current_exchange()?.is_some_and(|current| current.id == exchange.id),
+            "selected cancellation exchange changed"
+        );
+        self.cancel_exchange_questions(&exchange.id)?;
+        Arc::make_mut(&mut exchange).set_awaiting_input(false);
         match exchange.state() {
             ExchangeState::Queued => {
-                exchange.finish(
+                Arc::make_mut(&mut exchange).finish(
                     ExchangeOutcome::Cancelled,
                     self.clock.now_ms(),
                 )?;
-                {
-                    self.store.save_exchange_close(&exchange, &[])?;
-                }
+                self.store.save_exchange_close(&exchange, &[])?;
                 self.save_turn_metadata()?;
                 events.push(self.event(
                     forge_protocol::contract::SessionEventName::ExchangeComplete,
@@ -74,18 +64,16 @@ impl Session {
                         state: exchange.state(),
                     },
                 )?);
-                events.extend(self.update_live_exchange(exchange)?.document_event()?);
+                events.extend(self.update_shared_exchange(&mut exchange)?.document_event()?);
                 Ok((None, events))
             }
             ExchangeState::Running => {
                 let outcome = ExchangeOutcome::Cancelled;
                 let now = self.clock.now_ms();
-                exchange.begin_finalization(outcome, now)?;
-                Ok((Some(self.retain_prior_finalization(exchange)), events))
+                Arc::make_mut(&mut exchange).begin_finalization(outcome, now)?;
+                Ok((Some(exchange), events))
             }
-            ExchangeState::Finalizing => {
-                Ok((Some(self.retain_prior_finalization(exchange)), events))
-            }
+            ExchangeState::Finalizing => Ok((Some(exchange), events)),
             ExchangeState::Complete
             | ExchangeState::Failed
             | ExchangeState::Cancelled
@@ -99,23 +87,29 @@ impl Session {
     /// Record cancellation before interrupting the provider and collecting its work.
     pub(crate) fn stop_exchange(
         &mut self,
-        foreground: Option<&Exchange>,
+        mut request: Option<&mut InputRequest>,
         restored_input: Option<&str>,
-        unrecorded_provider_work: bool,
     ) -> Result<(CancellationOutcome, Vec<SessionEvent>)> {
         let mut events = self.drain_session_events()?;
-        let exchange_to_stop = match foreground {
-            Some(foreground) => Some(foreground.clone()),
+        if let Some(stream) = request.as_mut().and_then(|request| request.stream.as_deref_mut()) {
+            events.extend(self.drain_agent_events_before_stop(stream)?);
+        }
+        let selected = self.exchange.as_ref().and_then(|active| active.shared());
+        let unrecorded_provider_work = request.is_some_and(|request| {
+            request.needs_checkpoint(selected.map(Arc::as_ref))
+        });
+        let exchange_to_stop = match selected {
+            Some(exchange) => Some(exchange.as_ref().clone()),
             None => self.current_exchange()?.map(Arc::unwrap_or_clone),
         };
         let outcome = if let Some(mut exchange) = exchange_to_stop {
             let exchange_id = exchange.id.clone();
-            let pending_message_ids = self.observer.input.pending.steering_ids(&exchange.id);
-            let pending_inputs = self.observer.input.pending.clone();
-            let check_runner = self.observer.check_runner.clone();
+            let pending_message_ids = self.view.input.pending.steering_ids(&exchange.id);
+            let pending_inputs = self.view.input.pending.clone();
+            let check_runner = self.view.check_runner.clone();
             let restore_prompt = restored_input.is_some()
                 && exchange.input_message_id.as_deref() == restored_input;
-            let outcome = if restore_prompt || exchange.is_output_free_continuation() {
+            let outcome = if restore_prompt || exchange.is_empty_task_follow_up() {
                 check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
                     self.store.stop_and_hide_exchange(
                         &mut exchange,
@@ -123,7 +117,7 @@ impl Session {
                         &pending_message_ids,
                     )
                 })?;
-                self.interrupt_chat_questions(&exchange.id)?;
+                self.cancel_exchange_questions(&exchange.id)?;
                 if restore_prompt {
                     self.clear_name_for_removed_prompt(&exchange)?;
                 }
@@ -141,12 +135,13 @@ impl Session {
             } else {
                 exchange.cancellation_requested = true;
                 exchange.stop_unrecorded_provider_work = unrecorded_provider_work;
-                // Stop can commit outside normal foreground finalization.
+                // Stop can commit outside normal request finalization.
                 // Freeze the visible children before writing the single Stop settlement transaction.
-                events.extend(self.retire_foreground_children(&exchange_id)?);
+                events.extend(self.retire_agents(&exchange_id)?);
                 let defer_close =
                     exchange.checkpoint_before.is_some() && exchange.checkpoint_after.is_none();
-                let settled_children = self.prepare_child_settlement(&mut exchange)?;
+                let children = self.child_summaries(&exchange.id)?;
+                let settled_children = self.prepare_child_settlement(&mut exchange, &children)?;
                 let store = &mut self.store;
                 exchange.commit_finish(
                     ExchangeOutcome::Cancelled,
@@ -162,7 +157,7 @@ impl Session {
                         })
                     },
                 )?;
-                self.interrupt_chat_questions(&exchange.id)?;
+                self.cancel_exchange_questions(&exchange.id)?;
                 events.push(self.event(
                     forge_protocol::contract::SessionEventName::ExchangeComplete,
                     ExchangeStatus {
@@ -170,18 +165,21 @@ impl Session {
                         state: exchange.state(),
                     },
                 )?);
-                if defer_close {
-                    self.stopped_exchange = Some(Box::new(exchange.clone()));
+                let change = if defer_close {
+                    self.close_after_checkpoint(exchange)?
                 } else {
                     self.remember_following_usage(&exchange);
-                }
-                events.extend(self.update_live_exchange(exchange)?.document_event()?);
+                    self.update_live_exchange(exchange)?
+                };
+                events.extend(change.document_event()?);
                 CancellationOutcome::Cancelled {
                     exchange: exchange_id.clone().into(),
                 }
             };
             self.review_approval_reject(&exchange_id, "planning exchange was stopped")?;
-            self.release_exchange_runtime(&exchange_id);
+            if !self.stopped_close_pending() {
+                self.release_exchange(&exchange_id);
+            }
             outcome
         } else {
             CancellationOutcome::Stopped
@@ -189,15 +187,84 @@ impl Session {
         Ok((outcome, events))
     }
 
+    /// Apply child events that arrived before Stop freezes their summaries in history.
+    fn drain_agent_events_before_stop(&mut self, stream: &mut ProviderStream) -> Result<Vec<SessionEvent>> {
+        stream.drain_events()?;
+        let mut events = Vec::new();
+        for _ in 0..stream.pending_events.len() {
+            let item = stream.pending_events.pop_front().expect("queued provider event");
+            let child = match &item {
+                QueueItem::HostFileChange { .. } => true,
+                QueueItem::Event(event @ HarnessEvent::Native { .. }) => {
+                    !event.scope().thread().is_root() || agent_events::is_lifecycle(event)
+                }
+                _ => false,
+            };
+            if child {
+                events.extend(self.apply_session_event(item)?);
+            } else {
+                stream.pending_events.push_back(item);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Apply replies and approval cancellations after the provider has stopped writing.
+    /// A closed exchange may still need the provider's rewind checkpoint.
+    pub(crate) fn drain_stopped_events(
+        &mut self,
+        request: Option<&mut InputRequest>,
+    ) -> Result<Vec<SessionEvent>> {
+        let Some(stream) = request.and_then(|input| input.stream.as_deref_mut()) else {
+            return self.drain_session_events();
+        };
+        stream.event_claim = None;
+        let exchange_id = stream.scope.exchange_id.as_str();
+        let mut boundary = None;
+        let mut events = Vec::new();
+        let queued = stream.pending_events.drain(..).map(Ok)
+            .chain(std::iter::from_fn(|| stream.events.try_next().transpose()))
+            .chain(stream.session_events.drain()?.into_iter().map(Ok));
+        for item in queued {
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::warn!(%error, "provider stream failed during Stop");
+                    continue;
+                }
+            };
+            if !self.stopped_close_pending()
+                && let QueueItem::Event(event @ HarnessEvent::Native { event: native, .. }) = &item
+                && let ProviderEvent::Turn {
+                    event: forge_provider_api::TurnEvent::Completed(completed), ..
+                } = native.as_ref()
+                && let Some(checkpoint) = completed.result().checkpoint_id()
+                && let Some(address) = event.turn()
+                && SessionTimeline::lock(&self.view.timeline)?.exchange(exchange_id)
+                    .is_some_and(|exchange| exchange.has_turn(&address))
+            {
+                boundary = Some((address.scope.turn_id, checkpoint.clone()));
+                continue;
+            }
+            events.extend(self.apply_session_event(item)?);
+        }
+        if let Some((turn_id, checkpoint)) = boundary {
+            self.store.save_stopped_turn_boundary(
+                &self.info.id, exchange_id, turn_id.as_str(), &checkpoint,
+            )?;
+        }
+        Ok(events)
+    }
+
     pub(super) fn hide_exchange(&self, exchange: &Exchange) -> Result<TimelineChange> {
         let status = self.exchange_status(None)?;
-        let patch = SessionTimeline::lock(&self.observer.timeline)?
+        let patch = SessionTimeline::lock(&self.view.timeline)?
             .hide_exchange(
                 exchange,
                 status,
-                self.observer.status_thoughts.load(Ordering::Relaxed),
+                self.view.status_thoughts.load(Ordering::Relaxed),
             )?;
-        self.observer
+        self.view
             .session_cache
             .release_task_notices(&exchange.id)?;
         Ok(patch)
@@ -208,10 +275,10 @@ impl Session {
         &mut self,
         id: &crate::session::command::CommandId,
         command: &crate::session::command::TaskCommand,
-        task: &crate::session::tasks::Task,
+        task: &crate::task::Task,
         events: &mut Vec<SessionEvent>,
     ) -> Result<crate::session::command::TaskCommandOutcome> {
-        let outcome = self.tasks.commit_local_control(
+        let outcome = self.tasks.save_local_change(
             &mut self.store,
             id,
             command,
@@ -219,14 +286,20 @@ impl Session {
             self.clock.now_ms(),
             None,
         )?;
+        self.add_task_pause_events(events)?;
+        Ok(outcome)
+    }
+
+    fn add_task_pause_events(&mut self, events: &mut Vec<SessionEvent>) -> Result<()> {
         events.push(self.event(
             forge_protocol::contract::SessionEventName::SessionChanged,
-            SessionChanged {
-                snapshot: &self.observer.publish_live(self)?,
+            crate::session::event::EventDetails::Session {
+                snapshot: &self.live_snapshot()?,
             },
         )?);
+        // A paused task with no open exchange has no later settlement to refresh its status.
         events.extend(self.refresh_idle_status()?);
-        Ok(outcome)
+        Ok(())
     }
 
     /// Read the selected exchange's committed cancellation result without retargeting.
@@ -242,7 +315,7 @@ impl Session {
                 exchange: target.clone(),
             });
         }
-        let timeline = SessionTimeline::lock(&self.observer.timeline)?;
+        let timeline = SessionTimeline::lock(&self.view.timeline)?;
         let exchange = timeline
             .exchange(target.as_str())
             .context("cancelled exchange is missing from the session")?;
@@ -274,11 +347,11 @@ impl Session {
         else {
             return Ok(Vec::new());
         };
-        let patch = self.publish_collection_transition(exchange, None)?;
+        let patch = self.update_collection_status(exchange, None)?;
         Ok(patch.document_event()?.into_iter().collect())
     }
 
-    fn publish_collection_transition(
+    fn update_collection_status(
         &self,
         exchange: Arc<Exchange>,
         collection: Option<crate::session::ExchangeCollection>,
@@ -313,7 +386,7 @@ impl Session {
         }) else {
             return Ok(Vec::new());
         };
-        if target.is_some() && self.observer.check_runner.has_pending_checks(&exchange.id)? {
+        if target.is_some() && self.view.check_runner.has_pending_checks(&exchange.id)? {
             return self.clear_collection_status();
         }
         let mut exchange = Arc::unwrap_or_clone(exchange);
@@ -328,9 +401,9 @@ impl Session {
         mut exchange: Exchange,
         outcome: ExchangeOutcome,
     ) -> Result<Vec<SessionEvent>> {
-        self.retire_stopped_questions(Some(&exchange.id))?;
+        self.cancel_exchange_questions(&exchange.id)?;
         exchange.set_awaiting_input(false);
-        let notices = self.observer.session_cache.exchange_task_notices(&exchange.id)?;
+        let notices = self.view.session_cache.exchange_task_notices(&exchange.id)?;
         crate::session::timeline::events::insert_task_notices(&mut exchange, notices)?;
         let removed = self.finish_or_remove_exchange(&mut exchange, outcome, self.clock.now_ms())?;
         self.save_turn_metadata()?;
@@ -362,10 +435,10 @@ impl Session {
 /// constraint, has no turn to stop, so pausing it would only turn `plan · review` into
 /// `plan · review · paused` and demand an explicit resume before the review could proceed, both
 /// after a stray `Ctrl-C` and across every host restart.
-pub(crate) fn interrupt_pauses(status: crate::session::tasks::TaskStatus) -> bool {
-    use crate::session::tasks::TaskStatus;
+pub(crate) fn interrupt_pauses(status: crate::task::TaskStatus) -> bool {
+    use crate::task::TaskStatus;
     match status {
-        TaskStatus::Ready | TaskStatus::Running | TaskStatus::Stopping | TaskStatus::Paused => true,
+        TaskStatus::Running | TaskStatus::Paused => true,
         TaskStatus::Waiting
         | TaskStatus::Blocked
         | TaskStatus::Completed
@@ -408,10 +481,10 @@ impl Session {
         now_ms: i64,
     ) -> Result<bool> {
         self.review_approval_reject(&exchange.id, "planning exchange was displaced")?;
-        if exchange.is_output_free_continuation() {
+        if exchange.is_empty_task_follow_up() {
             self.store
                 .stop_and_hide_exchange(exchange, now_ms, &[])?;
-            self.release_exchange_runtime(&exchange.id);
+            self.release_exchange(&exchange.id);
             return Ok(true);
         }
         if exchange.checkpoint_before.is_some() {
@@ -422,7 +495,9 @@ impl Session {
             self.apply_exchange_totals(exchange, &children)?;
             exchange.commit_finish(outcome, now_ms, |closed| {
                 if task_close {
-                    self.store.exchange_close_commit(closed, None, None, None)?;
+                    self.store.exchange_close_commit(closed, None, &[], |active, workspace_changed| {
+                        crate::session::tasks::task_outcome_apply(active, closed, workspace_changed, None, None)
+                    })?;
                     Ok(())
                 } else {
                     self.store.save_exchange_close(closed, &[])
@@ -430,7 +505,7 @@ impl Session {
             })?;
             self.remember_following_usage(exchange);
         }
-        self.finish_exchange_runtime(exchange);
+        self.finish_displaced_exchange(exchange);
         Ok(false)
     }
 
@@ -442,17 +517,77 @@ impl Session {
         let waiting = self.exchange_awaiting_checks()?;
         if waiting.as_ref().map(|id| id.as_str()) != Some(exchange.id.as_str())
             || !self
-                .observer.check_runner
+                .view.check_runner
                 .exchange_owes_only_retired_checks(&exchange.id)?
         {
             return Ok(());
         }
-        let pending_inputs = self.observer.input.pending.clone();
-        let runner = self.observer.check_runner.clone();
+        let pending_inputs = self.view.input.pending.clone();
+        let runner = self.view.check_runner.clone();
         runner.commit_exchange_stop(&exchange.id, &pending_inputs, || {
             self.store
                 .remove_collected_check_results(&exchange.session_id, &exchange.id)
         })?;
         Ok(())
     }
+
+    /// Close required questions whose tools can no longer receive answers.
+    pub(super) fn cancel_exchange_questions(&mut self, exchange_id: &str) -> Result<()> {
+        let lost = self.view.questions.cancel_chat(Some(exchange_id))?;
+        self.report_lost_questions(&lost).map(drop)
+    }
+
+    /// Stop live question waits before collecting the provider. A task command must
+    /// wait until its task change succeeds before reporting which questions were lost.
+    pub(super) fn cancel_open_questions(&self) -> Result<Vec<QuestionRecord>> {
+        if self.is_provisional() {
+            return Ok(Vec::new());
+        }
+        let active = self.current_exchange()?;
+        self.view.questions.cancel_chat(active.as_ref().map(|exchange| exchange.id.as_str()))
+    }
+
+    /// Record lost questions only for a task the user can still resume.
+    pub(super) fn report_lost_questions(&mut self, lost: &[QuestionRecord]) -> Result<Vec<String>> {
+        let Some(task) = self.tasks.current()? else {
+            return Ok(Vec::new());
+        };
+        let now_ms = self.clock.now_ms();
+        let mut placements = std::collections::HashMap::<&str, TimelinePlacement>::new();
+        for question in lost.iter().filter(|question| question.task_id.as_deref() == Some(task.id.as_str())) {
+            let placement = if let Some(placement) = placements.get(question.exchange_id.as_str()) {
+                placement.clone()
+            } else {
+                let timeline = SessionTimeline::lock(&self.view.timeline)?;
+                let placement = timeline
+                    .exchange(&question.exchange_id)
+                    .map(TimelinePlacement::exchange)
+                    .unwrap_or_else(|| TimelinePlacement::Exchange {
+                        session_id: self.info.id.clone(),
+                        exchange_id: question.exchange_id.clone(),
+                        node_count: 0,
+                    });
+                placements.insert(question.exchange_id.as_str(), placement.clone());
+                placement
+            };
+            self.store.save_session_event(&SessionEventRecord {
+                id: format!("{}:question-lost:{}", self.info.id, question.id.as_str()),
+                session_id: self.info.id.clone(),
+                placement,
+                created_at_ms: now_ms,
+                detail: SessionEventKind::TaskAdvancement {
+                    message: lost_question_message(&question.content.header),
+                },
+            })?;
+        }
+        Ok(placements.into_keys().map(str::to_owned).collect())
+    }
+}
+
+/// Name a question whose turn stopped before it was answered, and how the task continues.
+fn lost_question_message(header: &str) -> String {
+    format!(
+        "Question lost: {header}. Its turn stopped before you answered; type the answer as a \
+         prompt, then run /task resume to continue"
+    )
 }

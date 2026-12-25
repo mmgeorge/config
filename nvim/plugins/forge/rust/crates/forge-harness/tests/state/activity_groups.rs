@@ -1,5 +1,4 @@
 use forge_buffer::width::WidthProfile;
-use forge_exchange::turn::test_support::ObserveEvent;
 use forge_harness::error::Result;
 use forge_transcript::render::{EntrySource, render};
 use std::collections::HashMap;
@@ -35,7 +34,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
                 file_name: "AGENTS.md".into(),
             }),
         );
-        assert!(exchange.observe_event(&event, at)?);
+        assert!(exchange.apply_event(&event, at)?);
     }
     let skills = ["rust", "testing"].map(|name| forge_exchange::SkillRead {
         resource_id: name.into(),

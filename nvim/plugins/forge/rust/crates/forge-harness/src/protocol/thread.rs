@@ -3,7 +3,6 @@
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
-pub use crate::session::timeline::InlineThreadStatus;
 pub use forge_history::thread::{
     Reservation, SourceAnchor, SourceScope, StatusChangeLink, ThreadExchange, ThreadLink,
 };
@@ -101,4 +100,20 @@ pub struct ListStatusChanges(pub SourceScope);
 impl RpcRequest for ListStatusChanges {
     const METHOD: &'static str = "status.change.list";
     type Response = Vec<StatusChangeLink>;
+}
+
+/// Rendered status rows tagged with their exchange.
+#[derive(Serialize, Deserialize)]
+pub struct InlineThreadStatus {
+    pub exchange_id: String,
+    pub block: forge_buffer::block::BufferBlock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<InlineResponse>,
+}
+
+/// Current answer from the same exchange as the progress row.
+#[derive(Serialize, Deserialize)]
+pub struct InlineResponse {
+    pub stream_id: String,
+    pub text: String,
 }

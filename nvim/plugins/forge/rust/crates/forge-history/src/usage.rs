@@ -5,11 +5,9 @@ use crate::{
     identity::{read_id, row_id},
     turn::TurnKey,
 };
-use forge_exchange::{
-    Exchange, ExchangeMetrics, ThreadUsageBaseline, UsageBreakdown, UsageMutation,
-};
+use forge_exchange::{Exchange, ExchangeMetrics, ThreadUsageBaseline, UsageBreakdown};
 use forge_provider_api::{InvocationScope, ThreadId, TurnAddress, TurnId, TurnUsageReport};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -83,17 +81,6 @@ impl SessionTokenSpend {
     }
 }
 
-pub enum SettledUsage {
-    Unresolved,
-    Duplicate,
-    Committed {
-        exchange_id: String,
-        turn_count: usize,
-        elapsed_ms: u64,
-        mutation: Box<UsageMutation>,
-        following: Vec<ThreadUsageBaseline>,
-    },
-}
 /// One usage-bearing turn and the identity of its owning session.
 pub struct UsageTurn<'turn> {
     pub session_id: &'turn str,
@@ -160,48 +147,6 @@ pub fn following_session_metrics(
     };
     let following = ledger(connection, session_id, &exchange_id)?.following_usage_baseline();
     Ok(Some((exchange_id, following)))
-}
-pub fn save_settled_usage(
-    connection: &mut Connection,
-    turn_key: TurnKey<'_>,
-    address: &TurnAddress,
-    report: &TurnUsageReport,
-) -> Result<SettledUsage> {
-    let session_id = turn_key.session_id;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let finished: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-                           WHERE turn.id = ?1 AND turn.exchange_id = ?2 AND exchange.session_id = ?3
-                             AND turn.started_at_ms IS NOT NULL AND turn.finished_at_ms IS NOT NULL)",
-            params![row_id(turn_key.turn_id)?, row_id(turn_key.exchange_id)?, turn_key.session_id],
-            |row| row.get(0),
-        )?;
-    if !finished {
-        return Ok(SettledUsage::Unresolved);
-    }
-    let mut metrics = ledger(&transaction, session_id, turn_key.exchange_id)?;
-    let Some(mutation) = metrics.prepare_usage_report(address, report)? else {
-        return Ok(SettledUsage::Duplicate);
-    };
-    let turn_count: i64 = transaction.query_row(
-        "SELECT count(*) FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND started_at_ms IS NOT NULL",
-        [row_id(turn_key.exchange_id)?],
-        |row| row.get(0),
-    )?;
-    let elapsed_ms = metrics.elapsed_ms;
-    commit_report(&transaction, turn_key, &mutation, elapsed_ms)?;
-    metrics
-        .apply_usage(mutation.clone())
-        .context("accounting lost its report predecessor")?;
-    refresh_summary_totals(&transaction, row_id(turn_key.exchange_id)?, &metrics)?;
-    transaction.commit()?;
-    Ok(SettledUsage::Committed {
-        exchange_id: turn_key.exchange_id.to_owned(),
-        turn_count: usize::try_from(turn_count)?,
-        elapsed_ms,
-        mutation: Box::new(mutation),
-        following: metrics.following_usage_baseline(),
-    })
 }
 /// Retain native cumulative counters at admission so reopen charges only new usage.
 pub fn retain_baseline(connection: &Connection, exchange: &Exchange) -> Result<()> {
@@ -371,97 +316,6 @@ pub fn commit_child_usage(
     Ok(())
 }
 
-pub fn commit_report(
-    connection: &Connection,
-    turn_key: TurnKey<'_>,
-    mutation: &UsageMutation,
-    elapsed_ms: u64,
-) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "turn usage requires a transaction"
-    );
-    let (slot, previous, report) = mutation.record();
-    let changed = connection.execute(
-        "UPDATE turn SET usage_reports_json = json_set(usage_reports_json, ?3, ?4)
-         WHERE id = ?1 AND exchange_id = ?2
-           AND json_extract(usage_reports_json, ?3) IS ?5",
-        params![
-            row_id(turn_key.turn_id)?,
-            row_id(turn_key.exchange_id)?,
-            format!("$.\"{slot}\""),
-            serde_json::to_string(report)?,
-            previous.map(serde_json::to_string).transpose()?
-        ],
-    )?;
-    ensure!(changed == 1, "usage report changed its durable predecessor");
-    write_elapsed(connection, turn_key, elapsed_ms)?;
-    write_breakdowns(connection, turn_key.exchange_id, mutation.breakdowns())
-}
-
-fn write_elapsed(connection: &Connection, turn_key: TurnKey<'_>, elapsed_ms: u64) -> Result<()> {
-    connection.execute(
-        "UPDATE exchange SET observed_elapsed_ms = ?3 WHERE id = ?1 AND session_id = ?2
-         AND observed_elapsed_ms < ?3",
-        params![
-            row_id(turn_key.exchange_id)?,
-            turn_key.session_id,
-            i64::try_from(elapsed_ms)?
-        ],
-    )?;
-    Ok(())
-}
-
-fn write_breakdowns<'breakdown>(
-    connection: &Connection,
-    exchange_id: &str,
-    breakdowns: impl Iterator<Item = (&'breakdown TurnId, &'breakdown UsageBreakdown)>,
-) -> Result<()> {
-    let exchange_id = row_id(exchange_id)?;
-    let mut statement = connection.prepare_cached(
-        "UPDATE turn SET input_tokens = ?3, output_tokens = ?4,
-             cached_input_tokens = ?5, reasoning_tokens = ?6, usage_breakdown_json = ?7
-         WHERE id = ?1 AND exchange_id = ?2",
-    )?;
-    for (turn, breakdown) in breakdowns {
-        let [input, output, cached, reasoning, _, _] = *breakdown;
-        let changed = statement.execute(params![
-            row_id(turn.as_str())?,
-            exchange_id,
-            complete_total(input)?,
-            complete_total(output)?,
-            complete_total(cached)?,
-            complete_total(reasoning)?,
-            serde_json::to_string(breakdown)?,
-        ])?;
-        ensure!(changed == 1, "usage correction lost its admitted turn");
-    }
-    Ok(())
-}
-
-fn refresh_summary_totals(
-    connection: &Connection,
-    exchange_id: i64,
-    metrics: &ExchangeMetrics,
-) -> Result<()> {
-    let usage = metrics.usage();
-    connection.execute(
-        "UPDATE exchange_summary SET token_input_count = ?2, token_cached_input_count = ?3,
-             token_output_count = ?4, response_duration_ms = ?5
-         WHERE exchange_id = ?1 AND EXISTS (
-             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7)
-         )",
-        params![
-            exchange_id,
-            usage.input,
-            usage.cached_input,
-            usage.output,
-            metrics.reported_response_ms,
-        ],
-    )?;
-    refresh_model_output(connection, exchange_id)
-}
-
 fn complete_total((total, incomplete): (Option<u128>, bool)) -> Result<Option<i64>> {
     Ok(total
         .filter(|_| !incomplete)
@@ -485,7 +339,6 @@ pub fn reports(connection: &Connection, turn_key: TurnKey<'_>) -> Result<Vec<Tur
 }
 
 fn encode_reports(reports: &BTreeMap<usize, &TurnUsageReport>) -> Result<String> {
-    // Keep a report atomic when the completion transaction patches its position.
     let records = reports
         .iter()
         .map(|(&position, report)| Ok((position, serde_json::to_string(report)?)))
@@ -498,20 +351,4 @@ fn decode_reports(stored: &str) -> Result<BTreeMap<usize, TurnUsageReport>> {
         .into_iter()
         .map(|(position, report)| Ok((position, serde_json::from_str(&report)?)))
         .collect()
-}
-
-/// Refresh the measured normal-turn token total after a late usage correction.
-fn refresh_model_output(connection: &Connection, exchange_id: i64) -> Result<()> {
-    let normal = serde_json::to_string(&forge_provider_api::turn::TurnEndReason::Normal)?;
-    connection.execute(
-        "UPDATE exchange_summary SET response_token_output_count = (
-             SELECT CASE WHEN count(*) = count(output_tokens) THEN sum(output_tokens) END
-             FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND estimated_model_active_ms > 0
-                AND completion_reason = ?2
-         ) WHERE exchange_id = ?1 AND estimated_model_active_ms > 0 AND EXISTS (
-             SELECT 1 FROM exchange WHERE id = ?1 AND closed_at_ms IS NOT NULL AND state IN (3, 4, 5, 7)
-         )",
-        params![exchange_id, normal],
-    )?;
-    Ok(())
 }

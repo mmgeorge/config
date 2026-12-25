@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::session::planning::{
+use crate::plan::{
     ExchangePlanEvent, PlanAudit, PlanDeviation, PlanEventContent, PlanExecutionRecord,
     PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanResolutionRecord,
 };

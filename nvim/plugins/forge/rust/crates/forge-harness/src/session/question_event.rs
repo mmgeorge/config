@@ -1,19 +1,148 @@
 //! Validate question decisions and bind tool changes to their provider invocation.
 
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
+use crate::plan_answer::{PlanQuestionAnswerError, PlanQuestionAnswerRequest};
 use crate::session::questions::{
     LocalQuestionWait, QuestionAction, QuestionCommand, SessionQuestions, QuestionDraft,
-    QuestionId, QuestionOrigin, QuestionSnapshot,
+    QuestionId, QuestionOrigin, QuestionSnapshot, append_question_attachments,
 };
-use crate::session::tasks::Task;
+use crate::task::Task;
 use crate::session::tasks::TaskCallbackPermit;
+
+/// Carry a typed question request and its caller's result channel.
+pub(super) enum QuestionRequest {
+    AnswerPlan {
+        answer: crate::plan_answer::PlanQuestionAnswerRequest,
+        reply: oneshot::Sender<
+            Result<crate::plan_answer::SavedPlanAnswer, QuestionEventError>,
+        >,
+    },
+    Change {
+        change: QuestionChange,
+        reply: oneshot::Sender<
+            Result<crate::session::questions::QuestionSnapshot, QuestionEventError>,
+        >,
+    },
+    Tool(QuestionTool),
+}
+
+/// Keep a tool callback queued until the session has handled earlier commands.
+pub(super) enum QuestionTool {
+    /// Apply a model-owned revision, reply, or withdrawal under its original call.
+    Change {
+        change: QuestionChange,
+        reply: oneshot::Sender<Result<QuestionSnapshot, QuestionEventError>>,
+    },
+    /// Publish asynchronous questions under the original call's receipt.
+    Create {
+        creation: QuestionCreation,
+        reply: oneshot::Sender<Result<Vec<QuestionId>, QuestionEventError>>,
+    },
+    /// Wait for required answers independently of the caller future.
+    Wait {
+        creation: QuestionCreation,
+        reply: oneshot::Sender<
+            Result<crate::session::questions::QuestionWait, QuestionEventError>,
+        >,
+    },
+}
+
+/// Queue question requests without keeping the session alive through its tools.
+#[derive(Clone)]
+pub(crate) struct QuestionEvents {
+    send: Arc<dyn Fn(QuestionRequest) -> Result<(), QuestionEventError> + Send + Sync>,
+}
+
+impl QuestionEvents {
+    pub(super) fn new(
+        send: impl Fn(QuestionRequest) -> Result<(), QuestionEventError> + Send + Sync + 'static,
+    ) -> Self {
+        Self { send: Arc::new(send) }
+    }
+
+    /// Commit a captured plan/workflow decision without entering a caller-command lane.
+    pub(crate) async fn answer_plan(
+        &self,
+        answer: crate::plan_answer::PlanQuestionAnswerRequest,
+    ) -> Result<crate::plan_answer::SavedPlanAnswer, QuestionEventError> {
+        self.submit(|reply| QuestionRequest::AnswerPlan { answer, reply })
+            .await
+    }
+
+    /// Commit a user decision or model mutation through the session queue.
+    pub(crate) async fn change(
+        &self,
+        change: QuestionChange,
+    ) -> Result<crate::session::questions::QuestionSnapshot, QuestionEventError> {
+        self.submit(|reply| {
+            if change.tool_call().is_some() {
+                QuestionRequest::Tool(QuestionTool::Change { change, reply })
+            } else {
+                QuestionRequest::Change { change, reply }
+            }
+        })
+        .await
+    }
+
+    /// Add scoped model questions and return their committed identities.
+    pub(crate) async fn ask(
+        &self,
+        creation: QuestionCreation,
+    ) -> Result<Vec<crate::session::questions::QuestionId>, QuestionEventError> {
+        self.submit(|reply| QuestionRequest::Tool(QuestionTool::Create { creation, reply }))
+            .await
+    }
+
+    /// Register a waiting tool's destination before adding its required questions.
+    pub(crate) async fn begin_wait(
+        &self,
+        creation: QuestionCreation,
+    ) -> Result<crate::session::questions::QuestionWait, QuestionEventError> {
+        self.submit(|reply| QuestionRequest::Tool(QuestionTool::Wait {
+            creation: creation.waiting(),
+            reply,
+        }))
+            .await
+    }
+
+    /// Retain an admitted event independently of a dropped waiter, with bounded intake and typed failure.
+    async fn submit<T>(
+        &self,
+        event: impl FnOnce(oneshot::Sender<Result<T, QuestionEventError>>) -> QuestionRequest,
+    ) -> Result<T, QuestionEventError> {
+        let (reply, response) = oneshot::channel();
+        (self.send)(event(reply))?;
+        response
+            .await
+            .map_err(|_| QuestionEventError::ReplyLost)?
+    }
+}
+
+/// Render skills and source selections against the answer's saved workspace.
+pub(super) fn prepare_plan_answer_prompt(
+    answer: &mut PlanQuestionAnswerRequest,
+    providers: forge_provider_api::registry::ProviderCatalog,
+    data_root: &std::path::Path,
+    workspace: &str,
+    session_id: &str,
+    provider: &str,
+) -> Result<(), PlanQuestionAnswerError> {
+    let (text, attachments) = answer.prompt_parts()?;
+    *text = crate::skill::expand_text_prompt(
+        providers, data_root, workspace, session_id, provider, text,
+    )
+    .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+    append_question_attachments(text, std::path::Path::new(workspace), attachments)
+        .map_err(PlanQuestionAnswerError::InvalidAnswer)
+}
 
 /// Bind question tool changes to one authenticated invocation and provider-assigned tool call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct QuestionToolCall {
     scope: crate::session::provider::InvocationScope,
-    call_id: forge_provider_api::control::ToolCallId,
+    call_id: forge_provider_api::host_tools::ToolCallId,
     item_id: Option<forge_provider_api::ItemId>,
     saved_tool_id: Option<i64>,
 }
@@ -22,7 +151,7 @@ impl QuestionToolCall {
     /// Capture host-authenticated identities, never fields from tool arguments.
     pub(crate) fn new(
         scope: crate::session::provider::InvocationScope,
-        call_id: forge_provider_api::control::ToolCallId,
+        call_id: forge_provider_api::host_tools::ToolCallId,
         item_id: Option<forge_provider_api::ItemId>,
     ) -> Self {
         Self {
@@ -196,7 +325,7 @@ impl QuestionChange {
             .find(|question| question.id == command.question_id)
             .ok_or(QuestionEventError::TargetMissing)?;
         if question.task_id.as_deref()
-            != permit.task_id().map(crate::session::tasks::TaskId::as_str)
+            != permit.task_id().map(crate::task::TaskId::as_str)
         {
             return Err(QuestionEventError::ForeignScope);
         }
@@ -215,12 +344,12 @@ impl QuestionChange {
     }
 }
 
-/// Select asynchronous workflow questions or discussion that grants no automatic continuation.
+/// Distinguish workflow questions from discussion without a follow-up.
 #[derive(Clone, Copy)]
 pub(crate) enum QuestionCreationOrigin {
     /// Attribute questions to the captured task, or to the source chat when no task was admitted.
     Workflow,
-    /// Retain discussion without granting automatic workflow continuation.
+    /// Retain discussion without queuing a follow-up prompt.
     Discussion,
 }
 
@@ -358,13 +487,12 @@ impl QuestionCreation {
 
     /// Publish asynchronous questions while the original task callback permit is current.
     pub(super) fn publish(
-        mut self,
-        services: &super::services::SessionServices,
+        self,
+        questions: &SessionQuestions,
     ) -> Result<Vec<QuestionId>, QuestionEventError> {
-        self.prepare_source(services)?;
         self.permit
             .while_current(|| {
-                Ok(services.observer.questions.ask_with_tool(
+                Ok(questions.ask_with_tool(
                     self.operation.as_str(),
                     self.exchange.as_str(),
                     self.origin.question_origin(self.task.as_ref()),
@@ -378,11 +506,9 @@ impl QuestionCreation {
 
     /// Publish blocking questions and keep their registration until the session adopts it.
     pub(super) fn prepare_wait(
-        mut self,
-        services: &super::services::SessionServices,
+        self,
+        store: &Arc<SessionQuestions>,
     ) -> Result<LocalQuestionWait, QuestionEventError> {
-        let store = &services.observer.questions;
-        self.prepare_source(services)?;
         if matches!(self.origin, QuestionCreationOrigin::Workflow) && store.snapshot().required_pending()
         {
             return Err(QuestionEventError::RequiredPending);
@@ -399,27 +525,28 @@ impl QuestionCreation {
             .map_err(QuestionEventError::State)
     }
 
-    /// Check the source exchange and save the originating tool row id when available.
-    fn prepare_source(
-        &mut self,
-        services: &super::services::SessionServices,
+    pub(super) fn exchange_id(&self) -> &crate::session::provider::ExchangeId {
+        &self.exchange
+    }
+
+    /// Check whether the original task can still add questions.
+    pub(super) fn validate_task(
+        &self,
+        tasks: &Arc<crate::session::tasks::SessionTasks>,
     ) -> Result<(), QuestionEventError> {
-        if !self.permit.belongs_to(&services.tasks) {
+        if !self.permit.belongs_to(tasks) {
             return Err(QuestionEventError::ForeignScope);
         }
-        self.permit
-            .validate_scope()
-            .map_err(QuestionEventError::TaskPermit)?;
-        let observer = &services.observer;
-        let timeline = observer.timeline.lock().map_err(|_| {
-            QuestionEventError::State(crate::error::HarnessError::Rejected(
-                "session timeline lock poisoned".to_owned(),
-            ))
-        })?;
-        let source = timeline
-            .exchange(self.exchange.as_str())
-            .ok_or(QuestionEventError::TargetMissing)?;
-        if source.session_id != observer.session_id() {
+        self.permit.validate_scope().map_err(QuestionEventError::TaskPermit)
+    }
+
+    /// Check the source exchange and capture the saved tool row ID when available.
+    pub(super) fn validate_source(
+        &mut self,
+        source: &super::Exchange,
+        session_id: &str,
+    ) -> Result<(), QuestionEventError> {
+        if source.session_id != session_id {
             return Err(QuestionEventError::ForeignScope);
         }
         if source.is_finished() {
@@ -444,7 +571,7 @@ pub(crate) enum QuestionEventError {
     Replay(crate::session::questions::QuestionReplayError),
     /// A revision-scoped plan answer failed before its result could be returned.
     #[error(transparent)]
-    PlanAnswer(crate::session::planning::PlanQuestionAnswerError),
+    PlanAnswer(PlanQuestionAnswerError),
     /// The session has no space for another live wait.
     #[error("question wait capacity is exhausted")]
     WaitCapacity,
@@ -470,18 +597,18 @@ pub(crate) enum QuestionEventError {
     #[error("question tool admission is closed for this invocation")]
     AdmissionClosed,
     /// The session closed before accepting the event.
-    #[error("question mutation owner is closed")]
+    #[error("session is closed")]
     SessionClosed,
     /// The session queue rejected the event before accepting it.
-    #[error("question mutation intake is full")]
+    #[error("session question queue is full")]
     QueueFull,
     /// The event was admitted but its response was lost; this is not proof that no mutation committed.
-    #[error("question mutation result was not observed")]
+    #[error("session closed before answering the question request")]
     ReplyLost,
     /// The original task callback permit was revoked before the change.
-    #[error("question tool authority is no longer available")]
+    #[error("question tool can no longer change this task")]
     TaskPermit(#[source] crate::error::HarnessError),
-    /// The legacy question store rejected or failed the mutation; preserve its cause for local diagnosis.
+    /// The session could not save the question change.
     #[error("question mutation could not be committed")]
     State(#[source] crate::error::HarnessError),
 }
@@ -493,7 +620,7 @@ impl From<QuestionEventError> for crate::error::HarnessError {
 }
 
 impl QuestionEventError {
-    /// Get the stable event failure code independently of legacy storage/callback error text.
+    /// Get the failure code used by question tools.
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Replay(

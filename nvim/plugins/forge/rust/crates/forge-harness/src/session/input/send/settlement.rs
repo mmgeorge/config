@@ -7,7 +7,7 @@ use forge_protocol::{contract::SessionEventName, message::SessionEvent};
 use crate::session::{
     Session,
     failure::OperationError,
-    notification::{Notification, ProviderDiagnostic},
+    event::ProviderDiagnostic,
     provider::{
         ProviderError,
         submission::{Submission, SubmissionStatus},
@@ -68,14 +68,13 @@ impl SendSettlement {
         Ok(InputSendProgress::Finished {
             events: self.events,
             input,
-            reply: None,
         })
     }
 }
 
 fn steering_failed(services: &SessionServices, error: &ProviderError) -> SessionEvent {
     SessionEvent::new(
-        services.observer.session_id().into(),
+        services.view.session_id().into(),
         SessionEventName::ProviderEvent,
         ProviderDiagnostic {
             code: Some("input_steering_failed"),
@@ -87,7 +86,7 @@ fn steering_failed(services: &SessionServices, error: &ProviderError) -> Session
 }
 
 fn task_accepted(session: &Session, services: &SessionServices) -> Option<SessionEvent> {
-    let snapshot = match services.observer.publish_live(session) {
+    let snapshot = match session.live_snapshot() {
         Ok(snapshot) => snapshot,
         Err(error) => {
             tracing::warn!(%error, "failed to publish accepted task input");
@@ -96,10 +95,10 @@ fn task_accepted(session: &Session, services: &SessionServices) -> Option<Sessio
     };
     Some(
         SessionEvent::new(
-            services.observer.session_id().into(),
+            services.view.session_id().into(),
             SessionEventName::SessionChanged,
-            Notification::Session { snapshot: &snapshot },
+            crate::session::event::EventDetails::Session { snapshot: &snapshot },
         )
-        .expect("session notification is serializable"),
+        .expect("session event is serializable"),
     )
 }

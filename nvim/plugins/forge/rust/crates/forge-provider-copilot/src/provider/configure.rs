@@ -94,7 +94,7 @@ impl CopilotProvider {
                         crate::error::trace_failure_kind(&cause),
                     )
                     .at_phase(
-                        forge_provider_api::ProviderPhase::Observation,
+                        forge_provider_api::ProviderPhase::ReadingResult,
                         forge_provider_api::FailureDisposition::Unchanged,
                     ),
                 ),
@@ -239,13 +239,7 @@ impl CopilotProvider {
                 resume: Some(native_id.clone()),
             };
         }
-        self.threads
-            .observe_terminals(crate::terminal::TerminalPublication {
-                owner: state.owner.clone(),
-                sink: state.sink.clone(),
-                registry: state.terminals.clone(),
-                publisher: state.callbacks.shell().map(|shell| shell.publisher()),
-            })
+        state.subscribe_terminals(&self.threads)
             .await
             .map_err(|_| {
                 failure(

@@ -1,4 +1,4 @@
-//! Persist the per-turn context measurements a exchange collected.
+//! Save the context usage measured for each turn in an exchange.
 
 use crate::Result;
 use crate::ensure;
@@ -11,7 +11,7 @@ use forge_exchange::Exchange;
 ///
 /// The writes address turn rows by key and read nothing, so the cached close keeps
 /// issuing no SQL selects. Turns that reported no context keep their empty columns.
-pub fn write_turn_context(connection: &Connection, exchange: &Exchange) -> Result<()> {
+pub fn save_context_usage(connection: &Connection, exchange: &Exchange) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
         "context measurements require the close transaction"

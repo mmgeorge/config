@@ -6,9 +6,12 @@
 //! compacted tokens rather than negative growth. A value that cannot be measured stays absent
 //! instead of falling back to an older reading, so analytics can exclude the turn.
 
+use crate::{Exchange, turn::TurnState};
+use forge_provider_api::{InvocationScope, ThreadId};
+
 /// The context measurements saved with one turn.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TurnContext {
+pub struct TurnTokenCounts {
     /// Last measured context before the turn started.
     pub before: Option<u64>,
     /// Last measured context inside the turn; absent while a compaction awaits a measurement.
@@ -20,12 +23,12 @@ pub struct TurnContext {
 /// The measurements of an exchange's turns, saved with its close transaction.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExchangeContext {
-    /// Each measured turn's identity and measurements, in observation order.
-    turns: Vec<(String, TurnContext)>,
+    /// Each measured turn's identity and measurements, in sample order.
+    turns: Vec<(String, TurnTokenCounts)>,
 }
 
 impl ExchangeContext {
-    pub fn turn(&self, turn_id: &str) -> Option<TurnContext> {
+    pub fn turn(&self, turn_id: &str) -> Option<TurnTokenCounts> {
         self.turns
             .iter()
             .rev()
@@ -34,7 +37,7 @@ impl ExchangeContext {
     }
 
     /// Replace the measurement under its original native turn identity.
-    pub fn apply(&mut self, turn_id: &str, turn: TurnContext) {
+    pub fn apply(&mut self, turn_id: &str, turn: TurnTokenCounts) {
         match self.turns.iter_mut().find(|(id, _)| id == turn_id) {
             Some((_, saved)) => *saved = turn,
             None => self.turns.push((turn_id.to_owned(), turn)),
@@ -42,7 +45,7 @@ impl ExchangeContext {
     }
 
     /// Each measured turn's identity and measurements.
-    pub fn turns(&self) -> impl Iterator<Item = (&str, TurnContext)> {
+    pub fn turns(&self) -> impl Iterator<Item = (&str, TurnTokenCounts)> {
         self.turns.iter().map(|(id, turn)| (id.as_str(), *turn))
     }
 
@@ -62,9 +65,9 @@ pub struct ContextTurn {
     pub turn_id: String,
 }
 
-/// One observation that changes a turn's context measurements.
+/// One sample that changes a turn's context measurements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContextObservation {
+pub enum ContextSample {
     /// A provider measured the context of a model request.
     Measured(u64),
     /// A provider compacted the turn's context; `pre` is its own pre-compaction count.
@@ -85,31 +88,31 @@ pub struct ContextGrowth {
 #[derive(Debug)]
 struct TrackedTurn {
     turn: ContextTurn,
-    context: TurnContext,
+    context: TurnTokenCounts,
     /// The context a compaction started from while it awaits the next measurement, and
     /// whether the provider reported that count itself.
     compacting_from: Option<(Option<u64>, bool)>,
 }
 
 impl ContextGrowth {
-    /// Apply one observation to `turn` and return its measurements.
+    /// Apply one sample to `turn` and return its measurements.
     ///
     /// A newly tracked turn starts from the previous tracked turn's final measurement only
     /// when that turn directly precedes it: `predecessor` names the preceding turn in the same
     /// exchange, or is `None` for an exchange's first turn, which follows the last turn of an
     /// earlier exchange.
-    pub fn observe(
+    pub fn record_sample(
         &mut self,
         turn: ContextTurn,
         predecessor: Option<&str>,
-        observation: ContextObservation,
-    ) -> TurnContext {
+        sample: ContextSample,
+    ) -> TurnTokenCounts {
         self.begin_turn(turn, predecessor);
         let tracked = self
             .tracked
             .as_mut()
             .expect("tracked turn was just ensured");
-        tracked.observe(observation);
+        tracked.record_sample(sample);
         tracked.context
     }
 
@@ -147,7 +150,7 @@ impl ContextGrowth {
             });
             self.tracked = Some(TrackedTurn {
                 turn,
-                context: TurnContext {
+                context: TurnTokenCounts {
                     before,
                     after: None,
                     compacted: Some(0),
@@ -166,10 +169,10 @@ impl ContextGrowth {
 }
 
 impl TrackedTurn {
-    fn observe(&mut self, observation: ContextObservation) {
+    fn record_sample(&mut self, sample: ContextSample) {
         let context = &mut self.context;
-        match observation {
-            ContextObservation::Measured(used) => {
+        match sample {
+            ContextSample::Measured(used) => {
                 let compacting = self.compacting_from.take();
                 let previous = match compacting {
                     Some((from, _)) => from,
@@ -188,7 +191,7 @@ impl TrackedTurn {
                 }
                 context.after = Some(used);
             }
-            ContextObservation::Compacted { pre } => {
+            ContextSample::Compacted { pre } => {
                 match self.compacting_from {
                     // A provider reports one compaction through several updates. Its own
                     // pre-compaction count replaces the fallback taken from the last reading.
@@ -207,37 +210,46 @@ impl TrackedTurn {
     }
 }
 
-use crate::Exchange;
-use crate::RunningTurn;
-
-impl RunningTurn<'_> {
-    pub fn observe_context(
-        self,
+impl Exchange {
+    /// Record a sample for the current running turn and report whether its counts changed.
+    ///
+    /// Ignore a sample from another invocation or thread, or after cancellation or completion.
+    pub fn record_context_sample(
+        &mut self,
+        scope: &InvocationScope,
+        thread: &ThreadId,
         tracker: &mut ContextGrowth,
-        observation: ContextObservation,
+        sample: ContextSample,
     ) -> bool {
-        let address = self.record.turn[self.position].provider();
+        let Some((turn, earlier)) = self.turn.split_last() else {
+            return false;
+        };
+        let address = turn.provider();
+        if self.is_finished()
+            || self.cancellation_requested
+            || turn.state() != TurnState::Running
+            || &address.scope != scope
+            || &address.thread_id != thread
+        {
+            return false;
+        }
         let id = address.turn_id.as_str();
-        let previous = self.record.metrics.context.turn(id);
-        let current = tracker.observe(
+        let previous = self.metrics.context.turn(id);
+        let current = tracker.record_sample(
             ContextTurn {
-                exchange_id: self.record.id.clone(),
+                exchange_id: self.id.clone(),
                 turn_id: id.to_owned(),
             },
-            self.position
-                .checked_sub(1)
-                .map(|index| self.record.turn[index].provider().turn_id.as_str()),
-            observation,
+            earlier.last().map(|turn| turn.provider().turn_id.as_str()),
+            sample,
         );
         if previous == Some(current) {
             return false;
         }
-        self.record.metrics.context.apply(id, current);
+        self.metrics.context.apply(id, current);
         true
     }
-}
 
-impl Exchange {
     /// Read the measurements at the beginning and end of this exchange.
     pub fn context_endpoints(&self) -> (Option<u64>, Option<u64>) {
         let context = &self.metrics.context;

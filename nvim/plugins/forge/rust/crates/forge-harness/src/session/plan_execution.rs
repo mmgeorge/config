@@ -1,57 +1,17 @@
 mod callbacks;
-pub(crate) use callbacks::{ExecutionControl, ExecutionOperation};
-pub use callbacks::ExecutionControlSender;
+pub(crate) use callbacks::{PlanToolRequest, PlanToolOperation};
+pub use callbacks::{PlanToolReply, PlanToolSender};
 
 use super::Session;
 use crate::error::{Context, Result};
 use crate::session::checkpoints::GitCheckpoint;
-use crate::session::planning::comparison::ExecutionComparison;
-use forge_plan::{ExecutionStatus, SemanticProgress};
-use crate::session::planning::implementation_report::{ImplementationReport, ReportStore};
-use crate::session::planning::{
+use crate::plan::comparison::ExecutionComparison;
+use forge_plan::SemanticProgress;
+use crate::plan::implementation_report::{ImplementationReport, ReportStore};
+use crate::plan::{
     PlanExecutionRecord, PlanExecutionState, PlanState, WorkspaceDesign,
 };
 use crate::session::{Exchange, ExchangeNode};
-use serde::Serialize;
-
-#[derive(Serialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum ExecutionControlReply {
-    Requested {
-        revision: u32,
-    },
-    Reviewed {
-        #[serde(flatten)]
-        status: ExecutionStatus,
-        submitted_revision: u32,
-        plan_state: PlanState,
-        manual_changes: Vec<String>,
-        approval_comments: Vec<String>,
-        document: Box<crate::session::planning::PlanDocument>,
-        approved_for_close: bool,
-    },
-}
-
-impl ExecutionControlReply {
-    pub fn submission(&self) -> Option<(u32, bool)> {
-        match self {
-            Self::Reviewed {
-                submitted_revision,
-                approved_for_close,
-                ..
-            } => Some((*submitted_revision, *approved_for_close)),
-            _ => None,
-        }
-    }
-
-    /// Get the revision acknowledged by this operation.
-    pub fn revision(&self) -> u32 {
-        match self {
-            Self::Requested { revision, .. } => *revision,
-            Self::Reviewed { status, .. } => status.revision,
-        }
-    }
-}
 
 use std::{
     collections::BTreeMap,
@@ -63,15 +23,15 @@ use std::{
 pub(super) const CHECKPOINT_WARNING: &str =
     "Workspace-wide deviation detection is unavailable without a repository checkpoint.";
 
-/// Fence control against ownership/finalization changes, not streamed presentation updates.
+/// Validate that the invocation still owns the exchange and can change the plan.
 #[derive(Clone, PartialEq, serde::Deserialize, serde::Serialize)]
-struct ExecutionControlExchange {
+struct PlanToolScope {
     scope: crate::session::provider::InvocationScope,
     phase: crate::session::ExchangePhase,
     finalization_error: Option<String>,
 }
 
-impl ExecutionControlExchange {
+impl PlanToolScope {
     fn capture(exchange: &Exchange, scope: &crate::session::provider::InvocationScope) -> Self {
         Self {
             scope: scope.clone(),
@@ -87,39 +47,39 @@ impl ExecutionControlExchange {
     }
 }
 
-/// Immutable authority and workspace evidence for a single control operation.
-pub(crate) struct ExecutionControlJob {
+/// Immutable authority and workspace evidence for one plan tool request.
+pub(crate) struct PlanToolJob {
     execution_id: String,
     generation: u64,
-    permit: crate::session::tasks::TaskPermit,
-    operation: Box<ExecutionOperation>,
-    exchange: ExecutionControlExchange,
+    permit: crate::task::TaskPermit,
+    operation: Box<PlanToolOperation>,
+    exchange: PlanToolScope,
     execution_digest: String,
     plan_digest: String,
     evidence: Option<ExecutionConformanceJob>,
 }
 
-/// Completed control evidence awaiting revision-checked session state application.
-pub(crate) struct ExecutionControlEvidence {
-    job: ExecutionControlJob,
+/// Carry the tool result and the inputs needed to validate it.
+pub(crate) struct PlanToolEvidence {
+    job: PlanToolJob,
     comparison: Option<ImplementationReview>,
     baseline: Option<Arc<crate::session::checkpoints::CheckpointRecord>>,
 }
 
 /// A proposed amendment or completion bound to the current execution.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
-pub(super) struct ExecutionControlProposal {
+pub(super) struct PlanToolProposal {
     request_id: String,
     execution_id: String,
-    permit: crate::session::tasks::TaskPermit,
-    exchange: ExecutionControlExchange,
+    permit: crate::task::TaskPermit,
+    exchange: PlanToolScope,
     execution_digest: String,
     plan_digest: String,
     execution: PlanExecutionRecord,
     /// The scan-owned progress `execution` carried when it was loaded, which tells a commit
-    /// whether the control replaced it or a later scan's progress should stand.
+    /// whether the tool replaced it or a later scan's progress should stand.
     loaded_progress: SemanticProgress,
-    plan: crate::session::planning::PlanRecord,
+    plan: crate::plan::PlanRecord,
     nodes: Vec<ExchangeNode>,
     title: String,
     #[serde(default)]
@@ -130,15 +90,15 @@ pub(super) struct ExecutionControlProposal {
 }
 
 /// Apply a reviewed amendment now or finish the requested phase at exchange close.
-pub(crate) enum ExecutionControlStage {
-    Amendment(Box<ExecutionControlReply>),
+pub(crate) enum PlanToolStage {
+    Amendment(Box<PlanToolReply>),
     FinishRequested(Box<PendingExecutionPhase>),
 }
 
 /// Retain a validated phase transition until its native invocation has settled.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PendingExecutionPhase {
-    proposal: Box<ExecutionControlProposal>,
+    proposal: Box<PlanToolProposal>,
     report: ImplementationReportResult,
 }
 
@@ -155,11 +115,11 @@ impl From<PlanVerificationError> for crate::error::HarnessError {
 
 impl PendingExecutionPhase {
     /// Get the task revision that requested implementation completion.
-    pub(super) fn permit(&self) -> &crate::session::tasks::TaskPermit {
+    pub(super) fn permit(&self) -> &crate::task::TaskPermit {
         &self.proposal.permit
     }
 
-    pub(super) fn task_id(&self) -> &crate::session::tasks::TaskId {
+    pub(super) fn task_id(&self) -> &crate::task::TaskId {
         self.proposal.permit.task_id()
     }
 
@@ -168,8 +128,8 @@ impl PendingExecutionPhase {
     }
 
     /// Acknowledge intent without exposing the proposed successor phase.
-    pub(super) fn acknowledgement(&self) -> ExecutionControlReply {
-        ExecutionControlReply::Requested {
+    pub(super) fn acknowledgement(&self) -> PlanToolReply {
+        PlanToolReply::Requested {
             revision: self.proposal.execution.revision,
         }
     }
@@ -233,15 +193,15 @@ impl FileVersions {
     }
 }
 
-impl ExecutionControlJob {
+impl PlanToolJob {
     /// Collect phase evidence without holding a session state guard.
-    pub(super) async fn run(mut self) -> Result<ExecutionControlEvidence> {
+    pub(super) async fn run(mut self) -> Result<PlanToolEvidence> {
         let baseline = self.evidence.as_ref().and_then(|job| job.initial.clone());
         let comparison = match self.evidence.take() {
             Some(job) => Some(job.run().await?),
             None => None,
         };
-        Ok(ExecutionControlEvidence {
+        Ok(PlanToolEvidence {
             job: self,
             comparison,
             baseline,
@@ -251,15 +211,15 @@ impl ExecutionControlJob {
 
 /// Own the immutable inputs needed to scan one execution without a session state borrow.
 pub(crate) struct ExecutionScanJob {
-    permit: crate::session::tasks::TaskPermit,
+    permit: crate::task::TaskPermit,
     execution_id: String,
-    design: crate::session::planning::DeclarationDesign,
+    design: crate::plan::DeclarationDesign,
     workspace: PathBuf,
 }
 
 /// Retain the task permit alongside a completed scan until its session state commit.
 pub(crate) struct ExecutionScanResult {
-    permit: crate::session::tasks::TaskPermit,
+    permit: crate::task::TaskPermit,
     execution_id: String,
     progress: Result<SemanticProgress>,
 }
@@ -343,8 +303,8 @@ impl WorkspaceCaptureJob {
 
 /// Own the accepted design and baseline needed for an unlocked conformance scan.
 pub(super) struct ExecutionConformanceJob {
-    analysis: Arc<crate::session::planning::analysis::PlanAnalysisCache>,
-    design: crate::session::planning::DeclarationDesign,
+    analysis: Arc<crate::plan::analysis::PlanAnalysisCache>,
+    design: crate::plan::DeclarationDesign,
     initial: Option<Arc<crate::session::checkpoints::CheckpointRecord>>,
     workspace: PathBuf,
     data_root: PathBuf,
@@ -366,8 +326,8 @@ pub(super) struct ImplementationReportResult {
 /// Recheck every compared source and export dependency once at the commit boundary.
 fn verify_sources(workspace: &Path, expected: &BTreeMap<String, String>) -> Result<()> {
     for (path, digest) in expected {
-        let source = crate::session::planning::workspace_source(workspace, path)?;
-        if crate::session::planning::comparison::digest(source.as_deref()) != *digest {
+        let source = crate::plan::workspace_source(workspace, path)?;
+        if crate::plan::comparison::digest(source.as_deref()) != *digest {
             return Err(PlanVerificationError(format!(
                 "{path} changed while completion was being checked. Another session, an \
                  editor, or a saved approval may have written it. Review the current source \
@@ -398,7 +358,7 @@ impl ExecutionConformanceJob {
                     &objects,
                     &workspace,
                     files.0.keys().cloned().collect(),
-                    |path| crate::session::planning::workspace_source(&workspace, path),
+                    |path| crate::plan::workspace_source(&workspace, path),
                 )?;
                 Ok(ImplementationReview { files, comparison })
             })
@@ -417,7 +377,7 @@ impl ExecutionScanJob {
             workspace,
         } = self;
         let progress = tokio::task::spawn_blocking(move || {
-            crate::session::planning::comparison::scan_progress(&design, &workspace)
+            crate::plan::comparison::scan_progress(&design, &workspace)
         })
         .await
         .context("execution scan worker failed")
@@ -430,19 +390,19 @@ impl ExecutionScanJob {
     }
 }
 
-/// Fingerprint the execution state a control decided on, leaving out scan-owned progress.
+/// Fingerprint the execution state the tool read, leaving out scan-owned progress.
 ///
-/// The foreground rescans progress every few seconds while a turn runs. A control proposed
+/// The request rescans progress every few seconds while a turn runs. A tool request proposed
 /// before such a scan still describes the same execution, so the scan must not invalidate it:
 /// with progress in the fingerprint, a phase request that waited for its turn to end was refused
 /// as changed and failed the turn.
-fn control_fence_digest(execution: &PlanExecutionRecord) -> Result<String> {
+fn execution_revision_digest(execution: &PlanExecutionRecord) -> Result<String> {
     // Settled turns refresh these observations independently of the execution contract.
-    let mut fenced = execution.clone();
-    fenced.progress = SemanticProgress::default();
-    fenced.scanned_sources.clear();
-    fenced.scanned_draft_version = 0;
-    Ok(forge_plan::digest_serialized(&fenced)?)
+    let mut revision = execution.clone();
+    revision.progress = SemanticProgress::default();
+    revision.scanned_sources.clear();
+    revision.scanned_draft_version = 0;
+    Ok(forge_plan::digest_serialized(&revision)?)
 }
 
 impl Session {
@@ -450,7 +410,7 @@ impl Session {
     pub(super) fn prepare_workspace_capture(&self) -> WorkspaceCaptureJob {
         WorkspaceCaptureJob {
             workspace: PathBuf::from(&self.info.workspace),
-            data_root: self.observer.data_root.clone(),
+            data_root: self.view.data_root.clone(),
             objects: self.store.objects.clone(),
             repositories: self.runtime.repositories.clone(),
             session_id: self.info.id.clone(),
@@ -461,9 +421,9 @@ impl Session {
     /// Borrow the execution record from this session's task.
     pub(super) fn execution_record<'task>(
         &self,
-        task: &'task crate::session::tasks::Task,
+        task: &'task crate::task::Task,
     ) -> Result<Option<&'task PlanExecutionRecord>> {
-        let crate::session::tasks::WorkflowSnapshot::Implement { execution } = &task.workflow
+        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
         else {
             return Ok(None);
         };
@@ -478,15 +438,15 @@ impl Session {
     pub(super) fn prepare_execution_conformance(
         &self,
         execution: &PlanExecutionRecord,
-        design: crate::session::planning::DeclarationDesign,
+        design: crate::plan::DeclarationDesign,
     ) -> Result<ExecutionConformanceJob> {
         let initial = self.execution_baseline(execution)?.cloned();
         Ok(ExecutionConformanceJob {
-            analysis: self.observer.plan_file.analysis.clone(),
+            analysis: self.view.plan_file.analysis.clone(),
             design,
             initial,
             workspace: PathBuf::from(&self.info.workspace),
-            data_root: self.observer.data_root.clone(),
+            data_root: self.view.data_root.clone(),
             objects: self.store.objects.clone(),
         })
     }
@@ -501,7 +461,7 @@ impl Session {
             .execution_record(&task)?
             .filter(|record| record.id == execution_id)
             .context("execution is missing")?;
-        let document = self.observer.plan_file.read_submitted_document(
+        let document = self.view.plan_file.read_submitted_document(
             &self.info.id,
             &execution.plan_id,
             execution.revision,
@@ -565,7 +525,7 @@ impl Session {
         if let Err(error) = self.tasks.apply(
             &mut self.store,
             &permit,
-            crate::session::tasks::TaskEvent::ExecutionUpdated(Box::new(execution)),
+            crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
             self.clock.now_ms(),
         ) {
             if !matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) {
@@ -576,17 +536,17 @@ impl Session {
         Ok(Some(update))
     }
 
-    /// Capture the control authority and all inputs needed by its unlocked evidence job.
-    pub(super) fn prepare_execution_control(
+    /// Capture the inputs for a plan tool before releasing the session lock.
+    pub(super) fn plan_tool_job(
         &self,
         execution_id: &str,
         generation: u64,
-        task_permit: &crate::session::tasks::TaskPermit,
-        operation: ExecutionOperation,
+        task_permit: &crate::task::TaskPermit,
+        operation: PlanToolOperation,
         interaction: &Exchange,
         scope: &crate::session::provider::InvocationScope,
-    ) -> Result<ExecutionControlJob> {
-        let runtime = self.observer.session_cache.runtime()?;
+    ) -> Result<PlanToolJob> {
+        let runtime = self.view.session_cache.runtime()?;
         let (execution, plan) =
             self.validate_execution_plan(&runtime, execution_id, task_permit)?;
         crate::error::ensure!(
@@ -598,13 +558,13 @@ impl Session {
             !self.turn_cancellation.is_requested(),
             "execution interrupted"
         );
-        let evidence = if matches!(&operation, ExecutionOperation::Complete { .. }) {
+        let evidence = if matches!(&operation, PlanToolOperation::Complete { .. }) {
             crate::error::ensure!(
                 execution.pending_revision_reason.is_none()
                     && plan.state != PlanState::AwaitingReview,
                 "review_pending: decide the submitted amendment before requesting completion"
             );
-            let document = self.observer.plan_file.read_submitted_document(
+            let document = self.view.plan_file.read_submitted_document(
                 &self.info.id,
                 &plan.id,
                 execution.revision,
@@ -622,29 +582,29 @@ impl Session {
         } else {
             None
         };
-        Ok(ExecutionControlJob {
+        Ok(PlanToolJob {
             execution_id: execution_id.to_owned(),
             generation,
             permit: task_permit.clone(),
             operation: Box::new(operation),
-            exchange: ExecutionControlExchange::capture(interaction, scope),
-            execution_digest: control_fence_digest(execution)?,
+            exchange: PlanToolScope::capture(interaction, scope),
+            execution_digest: execution_revision_digest(execution)?,
             plan_digest: forge_plan::digest_serialized(plan)?,
             evidence,
         })
     }
 
-    pub(crate) fn apply_execution_control(
+    pub(crate) fn apply_plan_tool(
         &mut self,
-        evidence: ExecutionControlEvidence,
+        evidence: PlanToolEvidence,
         current_interaction: &mut Exchange,
-    ) -> Result<ExecutionControlStage> {
-        let ExecutionControlEvidence {
+    ) -> Result<PlanToolStage> {
+        let PlanToolEvidence {
             job,
             comparison,
             baseline,
         } = evidence;
-        let ExecutionControlJob {
+        let PlanToolJob {
             execution_id,
             generation,
             permit,
@@ -658,15 +618,15 @@ impl Session {
         let execution_id = execution_id.as_str();
         crate::error::ensure!(
             exchange.still_current(current_interaction),
-            "exchange changed during execution control"
+            "exchange changed while the plan tool was running"
         );
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let (current, current_plan) =
             self.validate_execution_plan(&runtime, execution_id, task_permit)?;
         crate::error::ensure!(
-            control_fence_digest(current)? == execution_digest
+            execution_revision_digest(current)? == execution_digest
                 && forge_plan::digest_serialized(current_plan)? == plan_digest,
-            "execution or accepted plan changed during control validation"
+            "execution or accepted plan changed while validating the plan tool request"
         );
         crate::error::ensure!(
             current.generation == generation && current.state == PlanExecutionState::Active,
@@ -678,7 +638,7 @@ impl Session {
             "execution interrupted"
         );
         let now_ms = self.clock.now_ms();
-        let mut proposal = ExecutionControlProposal {
+        let mut proposal = PlanToolProposal {
             request_id: uuid::Uuid::new_v4().to_string(),
             execution_id: execution_id.to_owned(),
             permit,
@@ -690,8 +650,8 @@ impl Session {
             plan: current_plan.clone(),
             nodes: Vec::new(),
             title: match &*operation {
-                ExecutionOperation::Submit { .. } => "Plan revision awaiting review",
-                ExecutionOperation::Complete { .. } => "Plan complete",
+                PlanToolOperation::Submit { .. } => "Plan revision awaiting review",
+                PlanToolOperation::Complete { .. } => "Plan complete",
             }.into(),
             files: FileVersions::default(),
             baseline,
@@ -702,7 +662,7 @@ impl Session {
         let plan = &mut proposal.plan;
         plan.updated_at_ms = now_ms;
         match *operation {
-            ExecutionOperation::Submit {
+            PlanToolOperation::Submit {
                 baseline,
                 document,
                 reason,
@@ -717,7 +677,7 @@ impl Session {
                         && execution.pending_revision_reason.is_none(),
                     "revision submission is stale"
                 );
-                let previous = self.observer.plan_file.read_submitted_document(
+                let previous = self.view.plan_file.read_submitted_document(
                     &self.info.id,
                     &plan.id,
                     execution.revision,
@@ -727,15 +687,15 @@ impl Session {
                     "amendment base differs from the accepted revision. Preserve the draft and reconcile it before submitting"
                 );
                 let current = self
-                    .observer.plan_file
+                    .view.plan_file
                     .read_working_document(&self.info.id, &plan.id)?;
                 plan.model_revision += 1;
                 let deadline =
-                    crate::session::planning::resolution_deadline::ResolutionDeadline::new(
+                    crate::plan::resolution_deadline::ResolutionDeadline::new(
                         resolution_remaining,
                     );
                 let (document, _, digest) = deadline.scope(|| {
-                    self.observer.plan_file.submit_execution_revision_if_unchanged(
+                    self.view.plan_file.submit_execution_revision_if_unchanged(
                         &self.info.id,
                         &plan.id,
                         plan.model_revision,
@@ -746,7 +706,7 @@ impl Session {
                 plan.review_digest = Some(digest);
                 plan.document_version = document.version;
                 plan.submitted_version = Some(document.version);
-                let delta = crate::session::planning::revision::DeclarationDelta::between(
+                let delta = crate::plan::revision::DeclarationDelta::between(
                     Some(&previous),
                     document
                         .design
@@ -778,9 +738,9 @@ impl Session {
                 let amendment = self.commit_execution_amendment(
                     proposal, current_interaction, artifact, document,
                 )?;
-                Ok(ExecutionControlStage::Amendment(Box::new(amendment)))
+                Ok(PlanToolStage::Amendment(Box::new(amendment)))
             }
-            ExecutionOperation::Complete { markdown } => {
+            PlanToolOperation::Complete { markdown } => {
                 crate::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
                 let evidence = comparison.context("missing completion evidence")?;
                 proposal.files = evidence.files;
@@ -793,7 +753,7 @@ impl Session {
                     self.tasks.apply(
                         &mut self.store,
                         &proposal.permit,
-                        crate::session::tasks::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
+                        crate::task::TaskEvent::ExecutionUpdated(Box::new(proposal.execution)),
                         now_ms,
                     )?;
                     crate::error::bail!("Comparison unavailable. {detail}");
@@ -812,7 +772,7 @@ impl Session {
                 execution.completed_at_ms = Some(now_ms);
                 execution.state = PlanExecutionState::Complete;
                 execution.generation += 1;
-                Ok(ExecutionControlStage::FinishRequested(Box::new(
+                Ok(PlanToolStage::FinishRequested(Box::new(
                     PendingExecutionPhase { proposal: Box::new(proposal), report },
                 )))
             }
@@ -831,22 +791,22 @@ impl Session {
         let proposal = &pending.proposal;
         let workspace = Path::new(&self.info.workspace);
         let reservation = crate::session::checks::CheckReservation::acquire(
-            &self.observer.data_root,
+            &self.view.data_root,
             workspace,
             crate::session::checks::CheckPurpose::Verify,
         )?;
         let current =
-            FileVersions::read(proposal.baseline.as_deref(), workspace, &self.observer.data_root)?;
+            FileVersions::read(proposal.baseline.as_deref(), workspace, &self.view.data_root)?;
         if proposal.files != current {
             return Err(PlanVerificationError(proposal.files.changed_since(&current)).into());
         }
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let (current, plan) =
             self.validate_execution_plan(&runtime, &proposal.execution_id, &proposal.permit)?;
         let invalid =
             || PlanVerificationError("The implementation changed before exchange close.".into());
         if plan.accepted_revision != Some(current.revision)
-            || control_fence_digest(current)? != proposal.execution_digest
+            || execution_revision_digest(current)? != proposal.execution_digest
             || forge_plan::digest_serialized(plan)? != proposal.plan_digest
             || self.turn_cancellation.is_requested()
             || !interaction.turn.iter().any(|turn| {
@@ -857,7 +817,7 @@ impl Session {
             return Err(invalid().into());
         }
         let document =
-            self.observer.plan_file
+            self.view.plan_file
                 .read_submitted_document(&self.info.id, &plan.id, current.revision)?;
         if plan.accepted_digest.as_deref()
             != Some(forge_plan::digest_serialized(&document)?.as_str())
@@ -888,12 +848,12 @@ impl Session {
     /// Commit the amendment and its review row under the captured execution permit.
     fn commit_execution_amendment(
         &mut self,
-        proposal: ExecutionControlProposal,
+        proposal: PlanToolProposal,
         current_interaction: &mut Exchange,
         artifact: crate::session::ArtifactChange,
-        document: crate::session::planning::PlanDocument,
-    ) -> Result<ExecutionControlReply> {
-        let ExecutionControlProposal {
+        document: crate::plan::PlanDocument,
+    ) -> Result<PlanToolReply> {
+        let PlanToolProposal {
             execution_id,
             permit,
             exchange,
@@ -905,14 +865,14 @@ impl Session {
             now_ms,
             ..
         } = proposal;
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let (current, current_plan) =
             self.validate_execution_plan(&runtime, &execution_id, &permit)?;
         crate::error::ensure!(
             exchange.still_current(current_interaction)
-                && control_fence_digest(current)? == execution_digest
+                && execution_revision_digest(current)? == execution_digest
                 && forge_plan::digest_serialized(current_plan)? == plan_digest,
-            "execution control changed before commit"
+            "plan tool inputs changed before commit"
         );
         // A scan that committed after this amendment was proposed owns the newer progress.
         if execution.progress == loaded_progress {
@@ -924,7 +884,7 @@ impl Session {
         );
         crate::error::ensure!(
             current.state == PlanExecutionState::Active,
-            "execution authority changed during control validation"
+            "execution authority changed while validating the plan tool request"
         );
         drop(runtime);
         let submitted_revision = plan.model_revision;
@@ -948,7 +908,7 @@ impl Session {
         let (_, event) = crate::session::timeline::execution_event(&execution_id, review.clone())
             .expect("the amendment was anchored to the active exchange");
         current_interaction.append_plan_event(Arc::new(event));
-        Ok(ExecutionControlReply::Reviewed {
+        Ok(PlanToolReply::Reviewed {
             status: execution.status_response(),
             submitted_revision,
             plan_state,
@@ -964,10 +924,10 @@ impl Session {
         &self,
         runtime: &'snapshot crate::history::session_cache::RuntimeSnapshot,
         execution_id: &str,
-        permit: &crate::session::tasks::TaskPermit,
+        permit: &crate::task::TaskPermit,
     ) -> Result<(
         &'snapshot PlanExecutionRecord,
-        &'snapshot crate::session::planning::PlanRecord,
+        &'snapshot crate::plan::PlanRecord,
     )> {
         permit.validate(runtime.active_task.as_ref())?;
         let task = runtime
@@ -979,7 +939,7 @@ impl Session {
             .context("the active task does not own an execution")?;
         crate::error::ensure!(
             execution.id == execution_id,
-            "control belongs to another execution"
+            "plan tool request belongs to another execution"
         );
         let plan = runtime
             .active_plan()
@@ -1030,16 +990,16 @@ impl Session {
         })
     }
 
-    /// Build the active execution's phase instructions and accepted design for the task section.
+    /// Restrict plan edits to the amendment directory for the accepted revision.
     pub(super) fn amendment_scope(
         &self,
         execution: &PlanExecutionRecord,
-    ) -> Result<crate::session::planning::PlanAuthoringScope> {
+    ) -> Result<crate::plan::PlanAuthoringScope> {
         let baseline = self
             .execution_baseline(execution)?
             .map(|checkpoint| (checkpoint.as_ref().clone(), self.store.objects.clone()));
-        crate::session::planning::PlanAuthoringScope::amendment(
-            self.observer.plan_file.clone(),
+        crate::plan::PlanAuthoringScope::amendment(
+            self.view.plan_file.clone(),
             &self.info.id,
             &execution.plan_id,
             execution.revision,
@@ -1066,11 +1026,11 @@ impl Session {
     }
 
     /// Build the standing task from the accepted revision.
-    pub(super) fn execution_task_instructions(
+    pub(super) fn execution_task(
         &self,
         runtime: &crate::history::session_cache::RuntimeSnapshot,
-    ) -> Result<Option<crate::session::provider::TaskInstructions>> {
-        let Some(crate::session::tasks::WorkflowSnapshot::Implement { execution }) =
+    ) -> Result<Option<forge_provider_api::forge::ExecuteTask>> {
+        let Some(crate::task::WorkflowSnapshot::Implement { execution }) =
             runtime.active_task.as_ref().map(|task| &task.workflow)
         else {
             return Ok(None);
@@ -1083,43 +1043,41 @@ impl Session {
         let accepted_revision = plan
             .accepted_revision
             .context("accepted plan revision is missing")?;
-        let accepted = self.observer.plan_file.read_submitted_document(
+        let accepted = self.view.plan_file.read_submitted_document(
             &self.info.id,
             &plan.id,
             accepted_revision,
         )?;
         if self.previous_workspace.is_some() {
             accepted
-                .design
-                .as_ref()
-                .context("execution requires a semantic design")?
-                .check_workspace(std::path::Path::new(&self.info.workspace))?;
+            .design
+            .as_ref()
+            .context("execution requires a semantic design")?
+            .check_workspace(std::path::Path::new(&self.info.workspace))?;
         }
-        Ok(Some(crate::session::provider::TaskInstructions::Execute(
-            forge_provider_api::forge::ExecuteTask {
-                execution_id: execution.id.clone(),
-                plan_id: execution.plan_id.clone(),
-                directory: self
-                    .observer.plan_file
-                    .authoring_directory(
-                        &format!("{}/amendments/{}", self.info.id, accepted_revision),
-                        &plan.id,
-                    )
+        Ok(Some(forge_provider_api::forge::ExecuteTask {
+            execution_id: execution.id.clone(),
+            plan_id: execution.plan_id.clone(),
+            directory: self
+                .view.plan_file
+                .authoring_directory(
+                    &format!("{}/amendments/{}", self.info.id, accepted_revision),
+                    &plan.id,
+                )
+                .display()
+                .to_string(),
+            revision: execution.revision.into(),
+            instructions: format!(
+                "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
+                execution.instructions(),
+                self.view.plan_file
+                    .report_directory(&self.info.id, &execution.id)
+                    .join("implementation.md")
                     .display()
-                    .to_string(),
-                revision: execution.revision.into(),
-                instructions: format!(
-                    "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
-                    execution.instructions(),
-                    self.observer.plan_file
-                        .report_directory(&self.info.id, &execution.id)
-                        .join("implementation.md")
-                        .display()
-                ),
-                findings: execution.findings.clone(),
-                approval_comments: execution.approval_comments.clone(),
-                design: accepted.execution_json()?,
-            },
-        )))
+            ),
+            findings: execution.findings.clone(),
+            approval_comments: execution.approval_comments.clone(),
+            design: accepted.execution_json()?,
+        }))
     }
 }

@@ -2,9 +2,9 @@
 use crate::session::provider::ThreadScope;
 
 use super::{
-    SessionObserver,
-    question_event::{QuestionChange, QuestionCreation, QuestionEventError, QuestionToolCall},
-    question_wait::QuestionWaits,
+    SessionView,
+    question_event::{QuestionCreation, QuestionEventError, QuestionTool, QuestionToolCall},
+    questions::QuestionWaits,
     services::SessionServices,
 };
 use tokio::sync::oneshot;
@@ -20,30 +20,6 @@ pub(super) enum QuestionToolAdmission<'scope> {
     },
 }
 
-/// Retain one tool callback without granting mutation authority during event intake.
-pub(super) enum QuestionTool {
-    /// Apply a model-owned revision, reply, or withdrawal after validating its original call.
-    Change {
-        change: QuestionChange,
-        reply: oneshot::Sender<
-            Result<crate::session::questions::QuestionSnapshot, QuestionEventError>,
-        >,
-    },
-    /// Publish asynchronous questions under the original call's receipt.
-    Create {
-        creation: QuestionCreation,
-        reply:
-            oneshot::Sender<Result<Vec<crate::session::questions::QuestionId>, QuestionEventError>>,
-    },
-    /// Publish and observe required questions without tying their lifetime to the caller future.
-    Wait {
-        creation: QuestionCreation,
-        reply: oneshot::Sender<
-            Result<crate::session::questions::QuestionWait, QuestionEventError>,
-        >,
-    },
-}
-
 impl QuestionTool {
     /// Defer a waiting destination while letting replies and other callbacks make progress.
     /// A closed admission gate must still consume and reject the original callback promptly.
@@ -51,7 +27,7 @@ impl QuestionTool {
         matches!(self, Self::Wait { .. }) && !waits.has_capacity()
     }
 
-    /// Tell the tool when the callback queue is full.
+    /// Reject a callback before executing it.
     pub(super) fn reject(self) {
         match self {
             Self::Change { reply, .. } => {
@@ -73,31 +49,32 @@ impl QuestionTool {
         services: &SessionServices,
         waits: &mut QuestionWaits,
     ) -> bool {
-        let observer = &services.observer;
+        let view = &services.view;
         match self {
             Self::Change { change, reply } => {
-                let result = match change.replay(&observer.questions) {
+                let result = match change.replay(&view.questions) {
                     Ok(Some(snapshot)) => Ok(snapshot),
-                    Ok(None) => validate_live_call(change.tool_call(), admission, observer)
-                        .and_then(|()| change.apply_new(&observer.questions, &services.tasks)),
+                    Ok(None) => validate_live_call(change.tool_call(), admission, view)
+                        .and_then(|()| change.apply_new(&view.questions, &services.tasks)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
-            Self::Create { creation, reply } => {
-                let result = match creation.replay(&observer.questions) {
+            Self::Create { mut creation, reply } => {
+                let result = match creation.replay(&view.questions) {
                     Ok(Some(ids)) => Ok(ids),
-                    Ok(None) => validate_live_call(creation.call(), admission, observer)
-                        .and_then(|()| creation.publish(services)),
+                    Ok(None) => validate_live_call(creation.call(), admission, view)
+                        .and_then(|()| validate_creation(&mut creation, services))
+                        .and_then(|()| creation.publish(&view.questions)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
             }
             Self::Wait { creation, reply } => {
-                let result = match creation.replay_wait(&observer.questions) {
-                    Ok(Some(ids)) => waits.begin(creation, Some(ids), services),
-                    Ok(None) => validate_live_call(creation.call(), admission, observer)
-                        .and_then(|()| waits.begin(creation, None, services)),
+                let result = match creation.replay_wait(&view.questions) {
+                    Ok(Some(ids)) => register_wait(waits, creation, Some(ids), services),
+                    Ok(None) => validate_live_call(creation.call(), admission, view)
+                        .and_then(|()| register_wait(waits, creation, None, services)),
                     Err(error) => Err(error),
                 };
                 respond(reply, result)
@@ -106,11 +83,46 @@ impl QuestionTool {
     }
 }
 
+fn register_wait(
+    waits: &mut QuestionWaits,
+    mut creation: QuestionCreation,
+    existing: Option<Vec<super::questions::QuestionId>>,
+    services: &SessionServices,
+) -> Result<super::questions::QuestionWait, QuestionEventError> {
+    waits.check_registration()?;
+    let questions = &services.view.questions;
+    let local = match existing {
+        Some(ids) => questions.register_tool_wait(ids).map_err(QuestionEventError::State)?,
+        None => {
+            validate_creation(&mut creation, services)?;
+            creation.prepare_wait(questions)?
+        }
+    };
+    Ok(waits.register(local))
+}
+
+fn validate_creation(
+    creation: &mut QuestionCreation,
+    services: &SessionServices,
+) -> Result<(), QuestionEventError> {
+    creation.validate_task(&services.tasks)?;
+    let view = &services.view;
+    let timeline = view.timeline.lock().map_err(|_| {
+        QuestionEventError::State(crate::error::HarnessError::Rejected(
+            "session timeline lock poisoned".to_owned(),
+        ))
+    })?;
+    let source = timeline
+        .exchange(creation.exchange_id().as_str())
+        .ok_or(QuestionEventError::TargetMissing)?;
+    creation.validate_source(source, view.session_id())
+}
+
 /// Authenticate the exact live source after cancellation/configuration has had its admission opportunity.
 fn validate_live_call(
     call: Option<&QuestionToolCall>,
     admission: QuestionToolAdmission<'_>,
-    observer: &SessionObserver,
+    view: &SessionView,
 ) -> Result<(), QuestionEventError> {
     let QuestionToolAdmission::Open { scope: live_scope } = admission else {
         return Err(QuestionEventError::AdmissionClosed);
@@ -122,7 +134,7 @@ fn validate_live_call(
             Err(QuestionEventError::ForeignScope)
         };
     };
-    let timeline = observer.timeline.lock().map_err(|_| {
+    let timeline = view.timeline.lock().map_err(|_| {
         QuestionEventError::State(crate::error::HarnessError::Rejected(
             "session timeline lock poisoned".to_owned(),
         ))
@@ -133,7 +145,7 @@ fn validate_live_call(
     validate_live_source(
         call.scope(),
         live_scope,
-        observer.session_id(),
+        view.session_id(),
         source,
     )
 }

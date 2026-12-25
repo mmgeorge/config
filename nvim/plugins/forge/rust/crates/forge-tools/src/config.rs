@@ -1,11 +1,11 @@
 use crate::{
-    ControlToolDefinition,
+    ToolDefinition,
     schema::{strict_object_input_schema, string_schema},
 };
 pub const NAME: &str = "harness_config";
 /// Describe the harness_config tool and its input.
-pub(crate) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
+pub(crate) fn definition() -> ToolDefinition {
+    ToolDefinition {
         name: NAME,
         description: "Read current Harness configuration, approval and access settings, saved permission rules, feature \
                 toggles and source/settings locations. Always available in interactive Harness even when session \

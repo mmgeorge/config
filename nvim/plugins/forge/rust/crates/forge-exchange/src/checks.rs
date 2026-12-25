@@ -1,21 +1,18 @@
-//! Retained check runs, evidence, and validated planned test selections.
+//! Retained check runs and command evidence.
 
 pub mod result;
 pub mod evidence;
 pub mod facts;
 pub mod model;
-pub mod planned;
-mod verification;
 
 use forge_checks::{
-    CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckOverrides, CheckPurpose,
-    CheckSelection, CheckState, ConfigSnapshot, LiveCheckOutput, explicit, invocation,
+    CheckCategory, CheckOperation, CheckOverrides, CheckPurpose, CheckSelection, CheckState,
+    ConfigSnapshot, LiveCheckOutput, explicit, invocation,
 };
 pub use model::{
     CheckEvent, CheckEventKind, CheckRun, CheckSetupState, CommandCheck, LiveCheckRun,
     LiveCheckRuns,
 };
-pub use planned::PlannedTestExecution;
 
 /// Report why a check request was rejected or failed.
 #[derive(Debug)]

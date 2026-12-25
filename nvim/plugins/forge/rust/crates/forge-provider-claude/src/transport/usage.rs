@@ -236,7 +236,7 @@ fn unix_reset(value: Option<i64>) -> Option<i64> {
     value.filter(|reset| *reset > 0)
 }
 
-/// Get the wall-clock time used to label an observation.
+/// Get the wall-clock time used to timestamp a usage report.
 pub(super) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -296,7 +296,7 @@ mod quota_tests {
     }
 
     #[test]
-    fn usage_merges_claude_partial_observations_by_window() {
+    fn usage_merges_claude_partial_reports_by_window() {
         let mut usage = rolling_windows();
         usage.record_limits(
             &RateLimit {

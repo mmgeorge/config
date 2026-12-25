@@ -1102,7 +1102,7 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
         attempt: forge_provider_api::SendAttemptId::new("steer-attempt").unwrap(),
         accepted: AtomicU64::new(0),
     });
-    let (send, observer) = SendReporter::channel(
+    let (send, confirmation) = SendReporter::channel(
         binding.clone(),
         scope.clone(),
         receipt.id.clone(),
@@ -1130,7 +1130,7 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
         }
     );
     assert_eq!(receipt.accepted.load(Ordering::Acquire), 1);
-    let confirmation = observer.current().unwrap().expect("steering send confirmation");
+    let confirmation = confirmation.current().unwrap().expect("steering send confirmation");
     assert_eq!(confirmation.attempt_id(), &receipt.attempt);
     assert_eq!(confirmation.scope(), &scope);
     let requests = peer.requests();

@@ -499,8 +499,8 @@ pub fn notice_heading<'width>(
     Ok(block)
 }
 
-/// Present the action before the reason without changing the recorded continuation.
-pub fn continuation_heading(reason: &str) -> &str {
+/// Lead the heading with the action and preserve the saved task reason.
+pub fn task_follow_up_heading(reason: &str) -> &str {
     match reason {
         "The planning exchange ended without submitting a plan" => {
             "Continuing plan: The previous exchange ended without submitting a plan"

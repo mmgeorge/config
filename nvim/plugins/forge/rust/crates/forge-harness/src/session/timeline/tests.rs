@@ -1,5 +1,4 @@
 use super::*;
-use crate::session::ExchangeObservation as _;
 use forge_buffer::identity::InputSequence;
 
 #[test]
@@ -453,13 +452,13 @@ fn interaction_entry(identity: &str) -> TimelineEntry {
     interaction.clock = crate::session::ExchangeClock::Paused { elapsed_ms: 1 };
     let address = crate::session::turn_fixtures::address(&interaction, identity);
     interaction.start_turn(address.clone(), 0).unwrap();
-    let event = crate::session::turn_fixtures::reasoning(
+    let event = forge_exchange::turn::test_support::reasoning(
         &address,
         "thought",
         forge_provider_api::ReasoningKind::Full,
         "Completed thought\nwith details",
     );
-    interaction.observe_event(&event, 0).unwrap();
+    interaction.apply_event(&event, 0).unwrap();
     crate::session::turn_fixtures::tool(
         &mut interaction,
         &address,
@@ -493,7 +492,10 @@ fn interaction_entry(identity: &str) -> TimelineEntry {
         },
         1,
     );
-    interaction.observe_event(&event, 1).unwrap();
+    let crate::session::provider::HarnessEvent::Native { scope, event, .. } = event else {
+        unreachable!("expected a native turn result");
+    };
+    interaction.update(&scope, &event, 1, Vec::new()).unwrap();
     interaction
         .finish(crate::session::ExchangeOutcome::Complete, 1)
         .unwrap();
@@ -576,7 +578,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     timeline.agent_records_mut().insert(history_key.clone(), Arc::new(child));
 
     let mut sequence = 0;
-    let mut observe = |timeline: &mut SessionTimeline,
+    let mut apply_child_event = |timeline: &mut SessionTimeline,
                        scope: &InvocationScope,
                        event: &ProviderEvent,
                        now_ms| -> Result<EntryEdits> {
@@ -591,15 +593,15 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
             event,
             now_ms,
         )?;
-        timeline.update_child(&history_key, change.as_ref())
+        timeline.child_edits(&history_key, change.as_ref())
     };
-    let patch = observe(
+    let patch = apply_child_event(
         &mut timeline,
         &parent_scope,
         &ProviderEvent::Agent { agent_id: agent_id.clone(), event: started_event },
         100,
     )?;
-    // The transcript alone cannot distinguish a targeted publication from a parent rebuild.
+    // The transcript alone cannot distinguish a summary update from a parent rebuild.
     assert!(
         patch
             .operation
@@ -629,7 +631,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     assert!(!pending_text.contains("Scout"), "{pending_text}");
 
     description.definition = AgentProfile::Known("explorer".into());
-    observe(
+    apply_child_event(
         &mut timeline,
         &parent_scope,
         &ProviderEvent::Agent {
@@ -689,7 +691,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         scope: child_scope,
         thread_id: thread_id.clone(),
     };
-    let patch = observe(&mut timeline, &live.scope, &start(&live, 150), 150)?;
+    let patch = apply_child_event(&mut timeline, &live.scope, &start(&live, 150), 150)?;
     assert!(!patch.operation.iter().any(
         |op| matches!(op, TimelineOperation::Replace { entry, .. } if entry.id.as_str() == "exchange-parent")
     ));
@@ -708,7 +710,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
             classification: MessageClassification::Known(AgentMessageRole::Response),
         })),
     );
-    let delta_patch = observe(&mut timeline, &live.scope, &msg_start, 200)?;
+    let delta_patch = apply_child_event(&mut timeline, &live.scope, &msg_start, 200)?;
     assert!(
         delta_patch.change.is_empty(),
         "child prose delta while viewing Main must emit no patch: {delta_patch:?}"
@@ -744,7 +746,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     assert_eq!(session_id, history_key.0);
     assert_eq!(exchange_id, "exchange-parent");
 
-    // Open the observed child without a saved history store.
+    // Open the live child without a saved history store.
     let owner = std::sync::Mutex::new(timeline);
     SessionTimeline::apply_request(&owner, ViewRequest::SelectAgent {
         document: document.clone(),
@@ -767,7 +769,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         &live,
         ItemEvent::Message { event: MessageItemEvent::Delta(" and second clue".into()) },
     );
-    let scoped_patch = observe(&mut timeline, &live.scope, &msg_delta, 250)?;
+    let scoped_patch = apply_child_event(&mut timeline, &live.scope, &msg_delta, 250)?;
     assert!(
         !scoped_patch.change.is_empty(),
         "active SelectAgent view must advance revision on live child deltas"
@@ -798,7 +800,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         };
         event
     };
-    observe(&mut timeline, &live.scope, &complete(&live, 300), 300)?;
+    apply_child_event(&mut timeline, &live.scope, &complete(&live, 300), 300)?;
 
     // Start a follow-up that reuses the native item identity for a command.
     let command_scope = InvocationScope::new(child_owner, "exchange-parent");
@@ -807,7 +809,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         scope: command_scope,
         thread_id,
     };
-    observe(&mut timeline, &command.scope, &start(&command, 350), 350)?;
+    apply_child_event(&mut timeline, &command.scope, &start(&command, 350), 350)?;
     for (event, at) in [
         (ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
             name: "inventory".into(),
@@ -817,13 +819,13 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         })), 355),
         (ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }, 360),
     ] {
-        observe(&mut timeline, &command.scope, &item_action(&command, event), at)?;
+        apply_child_event(&mut timeline, &command.scope, &item_action(&command, event), at)?;
     }
     let append_output = |chunk: &str| item_action(
         &command,
         ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(chunk.into())) },
     );
-    observe(&mut timeline, &command.scope, &append_output("spruce\n"), 370)?;
+    apply_child_event(&mut timeline, &command.scope, &append_output("spruce\n"), 370)?;
     let owner = std::sync::Mutex::new(timeline);
     for (sequence, kind) in [(4, NodeKind::Exchange), (5, NodeKind::ToolGroup), (6, NodeKind::Tool)] {
         let frame = owner.lock().unwrap().snapshot(&document)?;
@@ -849,7 +851,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     let earlier_turn = before_output.block.iter()
         .find(|block| block.text.rows().any(|row| row.contains("First clue and second clue")))
         .context("earlier child response")?;
-    observe(&mut timeline, &command.scope, &append_output("cedar\n"), 380)?;
+    apply_child_event(&mut timeline, &command.scope, &append_output("cedar\n"), 380)?;
     let sync = timeline.sync(&document, before_output.revision)?;
     assert!(sync.snapshot.is_none(), "child output should stream as buffer edits");
     assert!(sync.patch.iter().flat_map(|patch| &patch.text_edit)
@@ -878,8 +880,8 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
             changes: Default::default(),
         })),
     );
-    observe(&mut timeline, &command.scope, &command_completed, 480)?;
-    observe(&mut timeline, &command.scope, &complete(&command, 490), 490)?;
+    apply_child_event(&mut timeline, &command.scope, &command_completed, 480)?;
+    apply_child_event(&mut timeline, &command.scope, &complete(&command, 490), 490)?;
     let finished_event = ProviderEvent::Agent {
         agent_id,
         event: AgentEvent::Lifecycle {
@@ -889,7 +891,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
             },
         },
     };
-    let finish_patch = observe(&mut timeline, &parent_scope, &finished_event, 500)?;
+    let finish_patch = apply_child_event(&mut timeline, &parent_scope, &finished_event, 500)?;
     assert!(finish_patch.operation.iter().any(
         |op| matches!(op, TimelineOperation::AgentSummaries { exchange_id, .. } if exchange_id.as_str() == "exchange-parent")
     ));
@@ -930,10 +932,10 @@ fn committed_notice_retirement_invalidates_each_saved_read_once() -> Result<()> 
 
     session_cache.retire_task_notices(vec![(4, "harvest-cancelled".into())])?;
     for (timeline, before_retirement) in [(&mut first, first_page), (&mut second, second_page)] {
-        timeline.publish_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
+        timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
         let fresh = timeline.history_to_load(&width, None, Some(&before_retirement))
             .context("rollback must invalidate the captured page")?.read(&store)?;
-        timeline.publish_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
+        timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
         assert!(timeline.history_to_load(&width, None, Some(&fresh)).is_none());
     }
     Ok(())

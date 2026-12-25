@@ -20,7 +20,8 @@ fn indexed_compaction_turn(
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let address = crate::history::test::next_indexed_turn_address(store, &exchange)?;
     super::super::test::seed_turn_request(store, &address.scope, at - 1)?;
-    let started = crate::session::fixture::start(
+    crate::session::fixture::start(
+        store,
         &mut exchange,
         &address.scope.clone().into(),
         &ProviderEvent::Turn {
@@ -28,13 +29,7 @@ fn indexed_compaction_turn(
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(at)),
         },
-    )?
-    .context("missing native start")?;
-    assert!(
-        store
-            .stage_root_native_turn_start(&mut exchange, &started, &[], None, None)?
-            .0
-    );
+    )?;
     Ok((exchange, address))
 }
 

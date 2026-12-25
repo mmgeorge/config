@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct DirectoryPolicy {
     pub(crate) access: AccessPolicy,
     /// Active implementation's private authoring scope, independent of saved directory grants.
-    pub(crate) amendment: Option<crate::session::planning::PlanAuthoringScope>,
+    pub(crate) amendment: Option<crate::plan::PlanAuthoringScope>,
     /// Latest committed root scope limits retained invocation and child policies.
     pub(crate) root_write_scope: Option<std::sync::Arc<std::sync::RwLock<WriteScope>>>,
     pub(crate) workspace: PathBuf,

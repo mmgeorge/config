@@ -2,7 +2,7 @@
 
 use super::session::{CodexBinding, resolve_native_model};
 use super::turn::{NativeTurnAddress, NoticeParameters};
-use crate::events::normalization::{observation_warning, protocol_error};
+use crate::events::normalization::{invalid_event_warning, protocol_error};
 use crate::events::decode::{NativeAddress, NativeAgentLifecycle};
 use crate::events::normalization::CodexNormalization;
 use crate::transport::protocol::NativeMessage;
@@ -339,7 +339,7 @@ impl Children {
             crate::transport::requests::ReadThread { thread_id: thread, include_turns: true },
         ).await else {
             drop(rpc);
-            child.agent.writer().send_wait(observation_warning(
+            child.agent.writer().send_wait(invalid_event_warning(
                 address, "Codex could not request the child's saved reply via thread/read.",
             )).await?;
             return Ok(false);
@@ -376,12 +376,12 @@ impl Children {
             Ok(Err(_)) => "Codex thread/read returned malformed child history.",
             Err(_) => "Codex thread/read failed while recovering the child's saved reply.",
         };
-        child.agent.writer().send_wait(observation_warning(address, missing)).await?;
+        child.agent.writer().send_wait(invalid_event_warning(address, missing)).await?;
         Ok(false)
     }
 
     /// Route a child notification through a fresh normalizer for each execution.
-    pub(super) async fn observe(
+    pub(super) async fn route_event(
         &mut self,
         session: &CodexBinding,
         thread: &str,
@@ -430,7 +430,7 @@ impl Children {
         let Some(child) = self.running.get(thread) else {
             return Ok(());
         };
-        let result = child.observe(session, message).await?;
+        let result = child.decode_event(session, message).await?;
         if let Some(result) = result {
             let child = self.running.remove(thread).ok_or_else(|| {
                 protocol_error("Codex completed child has no active turn to collect")
@@ -447,7 +447,7 @@ impl Children {
                     && started.parent_thread_id == link.sender
                     && let Some(role) = &started.agent_role
                 {
-                    session.resources.lock().await.observe_role(role, model.as_deref(), effort.as_deref());
+                    session.resources.lock().await.record_role(role, model.as_deref(), effort.as_deref());
                 }
             }
         }
@@ -661,7 +661,7 @@ impl Child {
     }
 
     /// Forward only this run's items, usage and terminal evidence to its own writer.
-    async fn observe(
+    async fn decode_event(
         &self,
         session: &CodexBinding,
         message: &NativeMessage,

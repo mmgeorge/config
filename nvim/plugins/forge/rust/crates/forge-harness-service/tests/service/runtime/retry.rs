@@ -24,6 +24,65 @@ async fn native_interruption_stops_the_retry_sequence() -> Result<()> {
     retry_until(ExchangeState::Interrupted).await
 }
 
+/// Stop during the provider's retry delay and let the next input start immediately.
+#[tokio::test(start_paused = true)]
+async fn stop_during_retry_delay_releases_the_exchange() -> Result<()> {
+    use forge_harness::session::phase::SessionPhase;
+    use std::time::Duration;
+
+    #[derive(serde::Deserialize)]
+    struct StatusUpdate {
+        status: SessionPhase,
+    }
+
+    let providers = crate::MockProvider::default();
+    let (sent, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let attempts = Arc::new(AtomicUsize::default());
+    let native = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
+        let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+        let _ = sent.send(request.scope.exchange_id.clone());
+        async move {
+            start.publish_started(1).await?;
+            let outcome = if first {
+                TurnOutcome::Failed {
+                    error: ProviderOperationError::new(
+                        ProviderOperation::TurnStart,
+                        ProviderErrorKind::Runtime,
+                    ),
+                    retry: RetryDecision::Allowed {
+                        retry_after: Some(Duration::from_secs(300)),
+                    },
+                }
+            } else {
+                TurnOutcome::Completed { stop_reason: TurnEndReason::Normal }
+            };
+            Ok(native_result(&request, outcome).with_failure_message(Some("try again later".to_owned())))
+        }
+    });
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder().provider(providers).open().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    client.submit(session, "inventory", "Count the pear trees").await?;
+    let first = started.recv().await.expect("first prompt reached the provider");
+    client.wait_for_event::<StatusUpdate>(|name, update| {
+        name == "document_changed" && matches!(update.status, SessionPhase::RetryingProvider { .. })
+    }).await?;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        assert!(client.stop(session, "stop-inventory").await?.input_suspended);
+        client.submit(session, "map", "Draw the orchard paths").await?;
+        let next = started.recv().await.expect("next prompt reached the provider");
+        assert_ne!(next, first);
+        Ok::<_, forge_harness::error::HarnessError>(())
+    }).await.expect("next prompt must start before the retry delay ends")?;
+    let exchanges = crate::settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    tokio::time::resume();
+    test.shutdown().await
+}
+
 /// Settle an unknown result and accept the next prompt on the same open binding.
 #[tokio::test]
 async fn unknown_outcome_settles_without_retry_or_reopening() -> Result<()> {

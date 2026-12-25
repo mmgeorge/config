@@ -60,7 +60,7 @@ pub(super) fn open(
         _ => (None, None),
     };
     let inherited = source.filter(|source| request.provider.kind.as_str() == source.provider);
-    let (discussion, continuation) = match &opening {
+    let (discussion, previous_session) = match &opening {
         SessionOpening::New {
             opening: NewSessionOpening::Continue(source),
             ..
@@ -220,7 +220,7 @@ pub(super) fn open(
                 background: request.background,
             };
             session.acquire_lease(&request.client_id)?;
-            SessionMetadata::new(session, None, continuation.is_none())
+            SessionMetadata::new(session, None, previous_session.is_none())
         }
     };
     startup_timing.session_selected_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
@@ -313,10 +313,10 @@ pub(super) fn open(
         )?;
     } else if let Some((_, reservation)) = discussion {
         store.create_standalone_discussion(&session, reservation)?;
-    } else if let Some(source) = continuation {
+    } else if let Some(source) = previous_session {
         // One transaction refuses a busy source and records the source as the fork parent;
         // the owned save that follows publishes the new session like any other.
-        store.create_continuation(&source.id, &session)?;
+        store.create_cross_provider_fork(&source.id, &session)?;
         store.save_session(&session)?;
     } else if created_session && !provisional {
         store.save_session(&session)?;
@@ -352,13 +352,13 @@ pub(super) fn open(
     capability.native_fork = session.native_fork || capability.native_fork;
     capability.native_compact = session.native_compact || capability.native_compact;
     let task_checkpoint = match session.active_task.as_ref().map(|task| &task.workflow) {
-        Some(crate::session::tasks::WorkflowSnapshot::Goal { goal }) => {
+        Some(crate::task::WorkflowSnapshot::Goal { goal }) => {
             goal.workspace_checkpoint.as_ref()
         }
-        Some(crate::session::tasks::WorkflowSnapshot::Implement { execution }) => {
+        Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
             execution.record.baseline_checkpoint.as_ref()
         }
-        Some(crate::session::tasks::WorkflowSnapshot::Plan { .. }) | None => None,
+        Some(crate::task::WorkflowSnapshot::Plan { .. }) | None => None,
     };
     let task_checkpoint = task_checkpoint
         .map(|id| -> Result<_> {
@@ -422,7 +422,7 @@ pub(super) fn open(
         Some(Arc::clone(&input.pending)),
     )?;
     let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
-    plan_file.analysis = Arc::new(crate::session::planning::analysis::PlanAnalysisCache::new(
+    plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(
         Some(runtime.syntax.clone()),
     ));
     let plan_file = Arc::new(plan_file);
@@ -438,8 +438,13 @@ pub(super) fn open(
         Arc::clone(&input.pending),
     )?);
     history_writer.attach_pending(&session.id, &input.pending)?;
-    let observer = Arc::new(observation::SessionObserver {
-        providers: runtime.providers,
+    let name = Arc::new(name::SessionName::new(
+        store.session_metadata_writer(&session.id, &request.client_id)?,
+    ));
+    let provider_events = Arc::new(provider::SessionEvents::new(
+        provider_runtime.event_queue(&provider::SessionId::from(session.id.as_str()))?,
+    ));
+    let view = Arc::new(SessionView {
         timeline,
         input,
         activity: RwLock::new(Default::default()),
@@ -449,7 +454,6 @@ pub(super) fn open(
         } else {
             store.session_cache(&session.id)?
         },
-        input_schedule: tokio::sync::watch::channel(Default::default()).0,
         lsp: runtime.lsp.clone(),
         status_thoughts: AtomicBool::new(shared.desired.status_thoughts.unwrap_or(true)),
         subagent_tools: AtomicBool::new(shared.desired.subagent_tools.unwrap_or(true)),
@@ -457,17 +461,11 @@ pub(super) fn open(
         check_editing: Arc::new(AtomicBool::new(
             shared.desired.check_editing.unwrap_or(false),
         )),
-        session_events: RwLock::new(
-            provider_runtime.event_queue(&provider::SessionId::from(session.id.as_str()))?,
-        ),
         data_root,
-        session_id: session.id.clone(),
         runtime_epoch: Uuid::new_v4().to_string(),
-        session_metadata: store.session_metadata_writer(&session.id, &request.client_id)?,
-        name_target: std::sync::Mutex::new(None),
         snapshot_revision: AtomicU64::new(0),
         opening_state: RwLock::new(if created_session && (root_history || provisional) {
-            Some(Arc::new(observation::OpeningState::fresh(
+            Some(Arc::new(view::OpeningState::fresh(
                 shared.desired.clone(),
                 shared.ask_model()?,
             )))
@@ -475,7 +473,7 @@ pub(super) fn open(
             None
         }),
         reserved_session: RwLock::new(provisional.then(|| session.clone())),
-        metadata: RwLock::new(observation::ObservationMetadata {
+        metadata: RwLock::new(view::SessionMetadata {
             revision: 0,
             capability: capability.clone(),
             manifest: None,
@@ -494,9 +492,9 @@ pub(super) fn open(
     let provider_fork = if root_history {
         false
     } else if created_session {
-        continuation.is_some()
+        previous_session.is_some()
     } else {
-        store.is_continuation(&session.id)?
+        store.is_cross_provider_fork(&session.id)?
     };
     let mut live = Session {
         source_locations: request.source_locations,
@@ -519,13 +517,15 @@ pub(super) fn open(
         question_discussion: false,
         question_events: None,
         tasks: Arc::new(crate::session::tasks::SessionTasks::new(
-            observer.session_cache.clone(),
+            view.session_cache.clone(),
             commands,
         )?),
         submission_store,
         context_growth: Default::default(),
         compactions: Default::default(),
-        observer,
+        view,
+        name,
+        provider_events,
         checkpoint: match &workspace_kind {
             WorkspaceKind::Git(workspace) if session.git_checkpoints_enabled() => {
                 Some(GitCheckpoint::new(workspace))
@@ -543,21 +543,19 @@ pub(super) fn open(
         last_settings_change: None,
         goal_max_turns: request.goal_max_turns,
         plan_review: Arc::new(
-            crate::session::planning::review_document::PlanReviewStore::default(),
+            crate::plan::review_document::PlanReviewStore::default(),
         ),
         event_sink: None,
         clock,
-        exchange_runtime: None,
+        exchange: None,
         workspace_baseline: None,
-        reported_edits: None,
+        edits: None,
         child_routes: Default::default(),
         task_checkpoint,
-        stopped_exchange: None,
         recorded_plan_approval: None,
         following_usage,
         fork_checkpoint: None,
         cold_check_setup,
-        turn_settlement: Default::default(),
         mcp_notice: HashMap::new(),
         reported_skill_overrides: HashSet::new(),
         resource_selection: provider_settings::ResourceSelection::from(&shared.desired),
@@ -572,23 +570,25 @@ pub(super) fn open(
     };
     live.refresh_input_schedule()?;
     let (initial_timeline, initial_status) = if created_session && (root_history || live.is_provisional()) {
-        live.observer.publish_live(&live)?;
+        live.live_snapshot()?;
         (Vec::new(), None)
     } else {
-        let (entries, status) = live.observer.reconcile(&live, &[])?.into_timeline();
-        (entries, Some(status))
+        let snapshot = live.view.reconcile(
+            &live.store, &live.info, live.snapshot_metadata(), &[],
+        )?;
+        (snapshot.entries, Some(snapshot.status))
     };
     live.startup_timing.timeline_loaded_ms =
         startup_started.elapsed().as_secs_f64() * 1000.0;
     {
         let mut timeline = SessionTimeline::lock_for_display(
-            &live.observer.timeline, heading_display, None,
+            &live.view.timeline, heading_display, None,
         )?;
         if root_history {
             timeline.mark_root_history();
         }
         if created_session && root_history {
-            timeline.stage_empty_history(live.observer.data_root.clone());
+            timeline.stage_empty_history(live.view.data_root.clone());
         }
         if timeline.revision() == 0 {
             timeline.initialize_with_status(initial_timeline, initial_status)?;
@@ -614,7 +614,7 @@ pub(super) fn open(
     ] {
         tracing::info!(
             event_name = "startup.broker",
-            session_id = live.observer.session_id(),
+            session_id = live.view.session_id(),
             phase,
             elapsed_ms,
             duration_ms = elapsed_ms - previous

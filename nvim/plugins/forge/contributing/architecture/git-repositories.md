@@ -10,9 +10,9 @@ A linked checkout has its own worktree, private Git directory and index, but sha
 
 The host shares repository handles and admits native reads through a bounded worker pool. Active readers hold leases. Invalidation advances the repository generation, so a result from an older read cannot become the new snapshot. Shutdown closes admission and requests cancellation of outstanding reads.
 
-## Observation
+## Status scans
 
-Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes observations and adopts only the latest requested result for its generation. Metadata stamps avoid reading unchanged files, but an edit that preserves the sampled metadata can escape observation.
+Status combines HEAD-to-index and index-to-worktree changes with untracked paths and submodule state. Each repository serializes scans and checks its generation before returning a snapshot. The caller owns the snapshot and can refresh it as changes arrive. Metadata stamps avoid reading unchanged files. Edits that preserve the sampled metadata can escape detection.
 
 BranchDiff resolves the merge base of the requested revision and `HEAD` on
 open and refresh. The repository service compares that commit with saved

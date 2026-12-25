@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::{
     attachment::InputAttachment,
     session::{
-        ForegroundResult, ForegroundTurn,
+        ExchangeResult, InputRequest,
         command::InputRevision,
         compaction::CompactionEvent,
         failure::OperationError,
@@ -29,9 +29,9 @@ pub(in crate::session) type AttachmentResult =
 /// Result of preparing a native submission receipt.
 pub(in crate::session) type SubmissionResult =
     Result<Result<Arc<Submission>, ProviderError>, tokio::task::JoinError>;
-/// Foreground reply or the loss of its response channel.
+/// Prompt reply or the loss of its response channel.
 pub(in crate::session) type TurnResult =
-    Result<crate::error::Result<ForegroundResult>, oneshot::error::RecvError>;
+    Result<crate::error::Result<ExchangeResult>, oneshot::error::RecvError>;
 /// Native steering reply or the loss of its worker.
 pub(in crate::session) type SteeringResult =
     Result<Result<(), ProviderError>, tokio::task::JoinError>;
@@ -41,58 +41,36 @@ pub(in crate::session) struct InputCleanup {
     pub(in crate::session) input: InputRevision,
     pub(in crate::session) failure: OperationError,
     pub(in crate::session) submission_error: Option<InputSubmissionError>,
-    pub(in crate::session) collects_foreground: bool,
+    pub(in crate::session) stops_request: bool,
     pub(in crate::session) retained: StoppedWork,
     pub(in crate::session) provider_permit: Option<ProviderPermit>,
-    pub(in crate::session) reply: Option<PendingTurnReply>,
     pub(in crate::session) terminal_events: Vec<SessionEvent>,
 }
 
-/// Wait for the reply after sending a replacement turn.
-pub(in crate::session) struct PendingTurnReply {
-    pub(in crate::session) work: uuid::Uuid,
-    pub(in crate::session) response: oneshot::Receiver<crate::error::Result<ForegroundResult>>,
-}
-
-impl PendingTurnReply {
-    /// Keep terminal updates if the editor stops waiting for the send.
-    pub(in crate::session) async fn forward(
-        self,
-        publications: Arc<crate::session::publication::SessionPublications>,
-    ) -> (uuid::Uuid, Result<(), crate::session::publication::PublicationError>) {
-        let outcome = match self.response.await {
-            Ok(Ok(result)) => publications.publish_batch(result.event),
-            _ => Ok(()),
-        };
-        (self.work, outcome)
-    }
-}
-
-/// Transfer a prepared foreground with its output and exclusive execution lifetime.
-pub(in crate::session) struct InputForegroundStart {
+/// Transfer a prepared request with its output and exclusive execution lifetime.
+pub(in crate::session) struct PromptStart {
     pub(in crate::session) id: uuid::Uuid,
-    /// Native receipt for a new input. A compaction continuation has no new input.
+    /// Native receipt for a new input. A prompt resumed after compaction has no new input.
     pub(in crate::session) receipt: Option<forge_provider_api::SubmissionId>,
-    pub(in crate::session) transaction: ForegroundTurn,
+    pub(in crate::session) request: InputRequest,
     pub(in crate::session) updates: SessionUpdateStream,
     pub(in crate::session) provider_permit: ProviderPermit,
-    pub(in crate::session) reply: oneshot::Sender<crate::error::Result<ForegroundResult>>,
+    pub(in crate::session) reply: oneshot::Sender<crate::error::Result<ExchangeResult>>,
     pub(in crate::session) committed: Vec<SessionUpdate>,
     pub(in crate::session) input: Option<InputUpdate>,
 }
 
-/// Describe the committed publications, foreground handoff, or terminal input effect of one update.
+/// Describe the committed editor updates, request handoff, or terminal result of one update.
 pub(in crate::session) enum InputSendProgress {
     Waiting {
         events: Vec<SessionEvent>,
         updates: Vec<SessionUpdate>,
         input: Option<InputUpdate>,
     },
-    Foreground(InputForegroundStart),
+    Prompt(PromptStart),
     Finished {
         events: Vec<SessionEvent>,
         input: Option<InputUpdate>,
-        reply: Option<PendingTurnReply>,
     },
 }
 
@@ -121,7 +99,7 @@ pub(in crate::session) enum InputSendEvent {
     Stop(StopEvent),
     Attachments(AttachmentResult),
     Submission(SubmissionResult),
-    Foreground(TurnResult),
+    Prompt(TurnResult),
     /// Collect the steering result separately from the earlier handoff.
     Steered(SteeringResult),
     /// Release serial admission once the captured queue owns this steering input.

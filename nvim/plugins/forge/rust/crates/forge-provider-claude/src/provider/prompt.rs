@@ -165,7 +165,7 @@ pub(super) async fn run_prompt(
         let send_permission = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(ProviderError::Cancelled),
-            result = request.turn_control.before_send(&request.scope) => result,
+            result = request.turn_guard.before_send(&request.scope) => result,
         };
         if let Err(error) = send_permission {
             return Err(bound.settlements.reject_unsent(&request, error).await);
@@ -259,7 +259,7 @@ pub(super) async fn run_prompt(
             UserInput::composed(prompt_uuid.clone(), content)
         };
         let follows = history_tip(&bound).await;
-        let mut observer = bound.events.track_command(&prompt_uuid, true).await?;
+        let mut command_state = bound.events.track_command(&prompt_uuid, true).await?;
         let receipt = request.receipt.clone();
         if let Err(error) = send_input(
             &bound,
@@ -270,7 +270,7 @@ pub(super) async fn run_prompt(
                 send: Some(&request.send),
                 cancellation: &cancellation,
             },
-            &mut observer,
+            &mut command_state,
         )
         .await
         {

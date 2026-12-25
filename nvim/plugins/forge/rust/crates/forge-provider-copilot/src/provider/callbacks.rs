@@ -2,10 +2,10 @@
 
 use crate::thread::CopilotThread;
 use async_trait::async_trait;
-use forge_provider_api::control::{ProviderTools, ToolCall};
+use forge_provider_api::host_tools::{ProviderTools, ToolCall};
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::session::{BindingId, ResourceLease};
-use forge_provider_api::turn_control::TurnControl;
+use forge_provider_api::turn_guard::TurnGuard;
 use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,7 @@ pub(super) struct InvocationCallbacks {
     pub(super) generation: u64,
     pub(super) permissions: Arc<dyn ProviderPermissions>,
     pub(super) tools: Arc<dyn ProviderTools>,
-    pub(super) control: Arc<dyn TurnControl>,
+    pub(super) guard: Arc<dyn TurnGuard>,
     pub(super) allowed_tools: HashSet<String>,
     pub(super) _resource_lease: Option<Arc<dyn ResourceLease>>,
     pub(super) session_directory: Option<crate::session_directory::SessionDirectory>,
@@ -38,7 +38,7 @@ impl InvocationCallbacks {
 }
 
 enum CallbackPhase {
-    Foreground,
+    Running,
     Settled,
 }
 
@@ -274,7 +274,7 @@ impl CallbackRouter {
             callbacks.scope.clone(),
             CallbackRegistration {
                 callbacks: Arc::new(callbacks),
-                phase: CallbackPhase::Foreground,
+                phase: CallbackPhase::Running,
             },
         );
         Ok(())
@@ -374,8 +374,8 @@ impl CallbackRouter {
         }
     }
 
-    /// Release foreground authority only after the prompt or its host settlement finishes.
-    pub(super) async fn finish_foreground_scope(
+    /// Release turn callbacks after the prompt or its host settlement finishes.
+    pub(super) async fn release_turn_callbacks(
         &self,
         scope: &forge_provider_api::InvocationScope,
         generation: u64,
@@ -423,7 +423,7 @@ impl CallbackRouter {
                     .read()
                     .await
                     .values()
-                    .any(|registration| matches!(registration.phase, CallbackPhase::Foreground))
+                    .any(|registration| matches!(registration.phase, CallbackPhase::Running))
             {
                 return Err(failure(
                     ProviderOperation::TurnStart,
@@ -542,7 +542,7 @@ impl NativeCallbackRouter for CallbackRouter {
         &self,
         actor: &str,
         call: ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         let _guard = self.begin_callback()?;
         let child = self
             .children
@@ -595,13 +595,13 @@ impl NativeCallbackRouter for CallbackRouter {
             callbacks
         } else {
             let active = self.active.read().await;
-            let mut foreground = active
+            let mut running = active
                 .values()
-                .filter(|registration| matches!(registration.phase, CallbackPhase::Foreground));
-            let original = foreground
+                .filter(|registration| matches!(registration.phase, CallbackPhase::Running));
+            let original = running
                 .next()
                 .map(|registration| Arc::clone(&registration.callbacks));
-            if foreground.next().is_some() {
+            if running.next().is_some() {
                 return Err(failure(
                     ProviderOperation::TurnStart,
                     ProviderErrorKind::ResourceConflict,
@@ -621,7 +621,7 @@ impl NativeCallbackRouter for CallbackRouter {
                     ProviderErrorKind::BindingClosed,
                 ));
             }
-            if original.control.is_cancelled(&original.scope)? {
+            if original.guard.is_cancelled(&original.scope)? {
                 return Err(ProviderError::Cancelled);
             }
             if let Some(callbacks) = self.native_calls.read().await.get(call_id).cloned() {
@@ -642,7 +642,7 @@ impl NativeCallbackRouter for CallbackRouter {
                 .get(&original.scope)
                 .is_some_and(|registration| {
                     registration.callbacks.generation == original.generation
-                        && matches!(registration.phase, CallbackPhase::Foreground)
+                        && matches!(registration.phase, CallbackPhase::Running)
                 })
             {
                 return Err(failure(
@@ -661,7 +661,7 @@ impl NativeCallbackRouter for CallbackRouter {
             }
         }
         original.permissions.before_tool(&original.scope).await?;
-        if original.control.is_cancelled(&original.scope)? {
+        if original.guard.is_cancelled(&original.scope)? {
             return Err(ProviderError::Cancelled);
         }
         if !self.accepts_callbacks() {
@@ -677,9 +677,9 @@ impl NativeCallbackRouter for CallbackRouter {
         &self,
         call_id: &str,
         mut call: ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         let _callback = self.begin_callback()?;
-        call.id = forge_provider_api::control::ToolCallId::new(call_id)
+        call.id = forge_provider_api::host_tools::ToolCallId::new(call_id)
             .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?;
         let native = self.callbacks_for_native_call(call_id).await?;
         if let Some(actor) = native.actor {
@@ -779,7 +779,7 @@ impl NativeCallbackRouter for CallbackRouter {
         }
         for callbacks in callbacks {
             callbacks.permissions.before_tool(&callbacks.scope).await?;
-            if callbacks.control.is_cancelled(&callbacks.scope)? {
+            if callbacks.guard.is_cancelled(&callbacks.scope)? {
                 return Err(ProviderError::Cancelled);
             }
         }
@@ -877,7 +877,7 @@ pub(crate) trait NativeCallbackRouter: Send + Sync {
         &self,
         _actor: &str,
         _call: ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         Err(rejected_child())
     }
     /// Ask for a decision under the original child scope.
@@ -906,7 +906,7 @@ pub(crate) trait NativeCallbackRouter: Send + Sync {
         &self,
         call_id: &str,
         call: ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError>;
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError>;
     async fn authorize_native(
         &self,
         call_id: &str,
@@ -955,7 +955,7 @@ impl NativeCallbackRouter for NoopNativeCallbacks {
         &self,
         _: &str,
         _: ToolCall,
-    ) -> Result<forge_provider_api::control::ToolReply, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
             ProviderErrorKind::Rejected,
@@ -1083,7 +1083,7 @@ mod callback_tests {
         ));
     }
 
-    /// Install the given permission authority with the default tools and turn control.
+    /// Install the given permission authority with the default tools and turn guard.
     async fn install_with(
         router: &CallbackRouter,
         scope: &forge_provider_api::InvocationScope,
@@ -1097,7 +1097,7 @@ mod callback_tests {
                 generation: 0,
                 permissions,
                 tools: authority.clone(),
-                control: authority.clone(),
+                guard: authority.clone(),
                 allowed_tools: HashSet::from(["fixture_tool".into()]),
                 _resource_lease: None,
                 session_directory: None,
@@ -1118,7 +1118,7 @@ mod callback_tests {
         );
         install_with(&router, &scope, Arc::new(RootHookAuthority)).await;
         let call = ToolCall {
-            id: forge_provider_api::control::ToolCallId::new("rack").unwrap(),
+            id: forge_provider_api::host_tools::ToolCallId::new("rack").unwrap(),
             item_id: None,
             name: "fixture_tool".into(),
             arguments: Default::default(),

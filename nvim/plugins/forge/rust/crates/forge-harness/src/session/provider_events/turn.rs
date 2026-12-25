@@ -12,12 +12,13 @@ pub(super) fn apply(
     match event {
         TurnEvent::Started(start) => {
             target.apply_start(address, start, context.access_label, |record, edit| {
-                store.stage_root_native_turn_start(
+                super::turn_inputs::start_turn_inputs(
+                    store,
                     record,
                     edit,
                     pending,
                     context.submission.as_deref(),
-                    Some(context.pending),
+                    context.pending,
                 )
             })
         }
@@ -45,14 +46,13 @@ pub(super) fn apply(
                     );
                     return Ok(None);
                 }
-                store
-                    .stage_terminal_turn_in_memory(
-                        exchange,
-                        terminal,
-                        pending,
-                        Some(context.pending),
-                    )
-                    .map(Some)
+                super::turn_inputs::complete_turn_inputs(
+                    store,
+                    exchange,
+                    terminal,
+                    pending,
+                    context.pending,
+                ).map(Some)
             },
         ),
         TurnEvent::TodosChanged | TurnEvent::Status(_) => Ok(ExchangeChange::Unchanged),

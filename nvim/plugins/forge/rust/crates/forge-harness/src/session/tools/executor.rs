@@ -1,76 +1,67 @@
-use super::{ControlToolInvocation, ControlToolResult, ControlToolRuntime, ControlTurnContext};
-use crate::session::planning::PlanDocument;
+use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolContext};
+use crate::plan::PlanDocument;
 use crate::session::tools::ToolResult as Result;
 use std::sync::Mutex;
 use tokio::sync::{Notify, watch};
 
-/// Owns tool execution and cancellation for one provider turn.
-pub(crate) struct ControlToolExecutor {
+/// Execute tools and cancel outstanding calls for one provider turn.
+pub(crate) struct ToolExecutor {
     lsp_mutations: std::sync::Arc<super::lsp::MutationWork>,
     turn_updates: std::sync::Arc<crate::session::provider::TurnUpdates>,
-    tasks: Option<std::sync::Arc<crate::session::tasks::SessionTasks>>,
-    task_permit: Option<crate::session::tasks::TaskPermit>,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
     mode: crate::session::provider::PromptMode,
-    runtime: tokio::sync::Mutex<ControlToolRuntime>,
-    admission: Mutex<Admission>,
+    runtime: tokio::sync::Mutex<ToolRuntime>,
+    calls: Mutex<ActiveCalls>,
     cancelled: watch::Sender<bool>,
     settled: Notify,
 }
 
-impl ControlToolExecutor {
+impl ToolExecutor {
     /// Get whether original mutation collection retained a failure despite a lost tool waiter.
     pub(crate) fn mutation_failed(&self) -> bool {
         self.lsp_mutations.failed()
     }
 
     /// Create the tool executor for a provider turn.
-    pub(crate) fn new(context: ControlTurnContext) -> Self {
-        let runtime = ControlToolRuntime::new(context);
+    pub(crate) fn new(context: ToolContext) -> Self {
+        let runtime = ToolRuntime::new(context);
         Self {
             lsp_mutations: runtime.lsp_mutations.clone(),
             turn_updates: runtime.context.turn_updates.clone(),
-            tasks: runtime.context.tasks.clone(),
-            task_permit: runtime.context.task_permit.clone(),
             callback_permit: runtime.context.callback_permit(),
             mode: runtime.context.mode,
             runtime: tokio::sync::Mutex::new(runtime),
-            admission: Mutex::new(Admission::default()),
+            calls: Mutex::new(ActiveCalls::default()),
             cancelled: watch::channel(false).0,
             settled: Notify::new(),
         }
     }
 
-    /// Serializes canonical mutations while allowing cancellation to release any tool wait.
+    /// Serialize tool mutations and allow cancellation to release a question wait.
     pub(crate) async fn execute(
         &self,
-        mut invocation: ControlToolInvocation,
-    ) -> crate::error::Result<ControlToolOutcome<'_>> {
+        mut invocation: ToolInvocation,
+    ) -> crate::error::Result<ToolExecution<'_>> {
         if let Some(callback_permit) = &self.callback_permit {
             callback_permit
                 .validate_scope()
                 .map_err(|error| self.name_replacement(error))?;
         }
         let call_guard = {
-            let mut admission = self
-                .admission
+            let mut calls = self
+                .calls
                 .lock()
-                .expect("control admission lock poisoned");
-            if admission.closed {
+                .expect("tool calls lock poisoned");
+            if calls.closed {
                 return Err(crate::session::TurnCancelledError.into());
             }
-            admission.active += 1;
+            calls.count += 1;
             ToolCallGuard { executor: self }
         };
-        let permit = self
-            .callback_permit
-            .as_ref()
-            .map(|callback_permit| callback_permit.current_permit())
-            .transpose()?
-            .flatten()
-            .or_else(|| self.task_permit.clone());
-        invocation.admit_turn_control(
-            self.tasks.as_deref(),
+        let callback_permit = self.callback_permit.as_ref();
+        let permit = callback_permit.map(|permit| permit.current_permit()).transpose()?.flatten();
+        invocation.validate_task_access(
+            callback_permit.map(|permit| permit.tasks()),
             permit.as_ref(),
             self.mode,
         )?;
@@ -87,50 +78,11 @@ impl ControlToolExecutor {
             callback_permit
                 .validate_scope()
                 .map_err(|error| self.name_replacement(error))?;
+            runtime.context.task_permit = callback_permit.current_permit()?;
         }
-        runtime.context.task_permit = runtime.context.current_task_permit()?;
-        if super::waits_for_answer(
-            invocation.request.name(),
-            invocation.request.deserializer(),
-            self.mode,
-        ) && runtime.context.questions.is_some()
-        {
-            if let Some(callback_permit) = &self.callback_permit {
-                callback_permit.admit_mutation()?;
-            }
-            let prepared = super::questions::prepare_wait(&runtime.context, &invocation);
-            drop(runtime);
-            // Question creation and wait retirement are owned by the session queue.
-            // Publish cancellation as a settled tool result so callback collection
-            // does not mistake this read wait for an abandoned mutation.
-            let prepared = match prepared {
-                Ok(prepared) => tokio::select! {
-                    biased;
-                    _ = cancelled.wait_for(|closed| *closed) => Err(crate::session::tools::ToolError::from(crate::session::TurnCancelledError)),
-                    wait = prepared.publish() => wait,
-                },
-                Err(error) => Err(error),
-            };
-            let result = match prepared {
-                Ok(wait) => {
-                    let answers = tokio::select! {
-                        biased;
-                        _ = cancelled.wait_for(|closed| *closed) => Err(crate::session::tools::ToolError::from(crate::session::TurnCancelledError)),
-                        answers = wait.answers() => answers.map_err(crate::session::tools::ToolError::from),
-                    };
-                    match answers {
-                        Ok(answers) => {
-                            if let Some(callback_permit) = &self.callback_permit {
-                                callback_permit.validate_scope()?;
-                            }
-                            ControlToolResult::structured(super::questions::Answers { answers })
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            return Ok(ControlToolOutcome {
+        if invocation.request.name() == forge_tools::questions::ASK {
+            let result = self.ask_question(runtime, invocation, &mut cancelled).await?;
+            return Ok(ToolExecution {
                 _call_guard: call_guard,
                 result,
                 rejected_plan: None,
@@ -142,7 +94,7 @@ impl ControlToolExecutor {
             result = runtime.invoke(invocation) => result,
             _ = cancelled.wait_for(|closed| *closed) => return Err(crate::session::TurnCancelledError.into()),
         };
-        Ok(ControlToolOutcome {
+        Ok(ToolExecution {
             _call_guard: call_guard,
             rejected_plan: if submitting_plan && result.is_err() {
                 runtime.context.plan_document.clone()
@@ -153,54 +105,114 @@ impl ControlToolExecutor {
         })
     }
 
+    /// Register a question and release the executor lock before waiting for answers.
+    async fn ask_question(
+        &self,
+        runtime: tokio::sync::MutexGuard<'_, ToolRuntime>,
+        invocation: ToolInvocation,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> crate::error::Result<Result<ToolOutput>> {
+        use super::questions::{self, Answers};
+        use crate::session::{TurnCancelledError, questions::QuestionRequirement};
+
+        let (drafts, requirement) = match questions::decode_ask(&runtime.context, &invocation) {
+            Ok(request) => request,
+            Err(error) => return Ok(Err(error)),
+        };
+        let capture = || {
+            questions::capture_request(&runtime.context, &invocation, drafts, requirement)
+        };
+        if requirement == QuestionRequirement::Optional {
+            let result = tokio::select! {
+                biased;
+                result = async {
+                    runtime.validate_tool_available(invocation.request.name())?;
+                    if let Some(callback_permit) = runtime.context.callback_permit() {
+                        callback_permit.admit_mutation()?;
+                    }
+                    capture()?.ask().await
+                } => result,
+                _ = cancelled.wait_for(|closed| *closed) => return Err(TurnCancelledError.into()),
+            };
+            return Ok(result);
+        }
+        if runtime.context.questions.is_none() {
+            return Ok(Err(super::error::rejected!("waiting questions require a session")));
+        }
+        if let Some(callback_permit) = &self.callback_permit {
+            callback_permit.admit_mutation()?;
+        }
+        let request = match capture() {
+            Ok(request) => request,
+            Err(error) => return Ok(Err(error)),
+        };
+        drop(runtime);
+
+        // Settle a cancelled wait so callback collection can release it.
+        let answers = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|closed| *closed) => Err(TurnCancelledError.into()),
+            answers = request.wait_for_answers() => answers,
+        };
+        let answers = match answers {
+            Ok(answers) => answers,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Some(callback_permit) = &self.callback_permit {
+            callback_permit.validate_scope()?;
+        }
+        Ok(ToolOutput::structured(Answers { answers }))
+    }
+
     /// Name the replacement task when a call loses its task authority because the user replaced
     /// the task while this turn was running.
     ///
     /// A task change commits beside the running turn instead of stopping it, so the turn's later
-    /// control calls fail their scope check. A bare stale-task error tells the model nothing; the
+    /// tool calls fail their scope check. A bare stale-task error tells the model nothing; the
     /// refusal says what changed and to end the turn. Other authority failures, such as a
     /// cleared task, keep their own error.
     fn name_replacement(&self, error: crate::error::HarnessError) -> crate::error::HarnessError {
         if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_))
-            && let (Some(tasks), Some(permit)) = (&self.tasks, &self.task_permit)
-            && let Err(replaced) = super::invocation::TaskReplacedError::check(tasks, permit)
+            && let Some(callback) = &self.callback_permit
+            && let Some(permit) = callback.captured_permit()
+            && let Err(replaced) = super::invocation::TaskReplacedError::check(callback.tasks(), permit)
         {
             return replaced;
         }
         error
     }
 
-    /// Revokes this generation without waiting for the runtime's execution lock.
+    /// Cancel outstanding calls and reject further tool requests.
     pub(crate) fn cancel(&self) {
-        self.admission
+        self.calls
             .lock()
-            .expect("control admission lock poisoned")
+            .expect("tool calls lock poisoned")
             .closed = true;
         self.cancelled.send_replace(true);
     }
 
-    /// Close admission and collect tool results while admitted calls finish.
+    /// Reject new calls and wait for existing calls to finish.
     pub(crate) async fn finish(&self) {
-        self.admission
+        self.calls
             .lock()
-            .expect("control admission lock poisoned")
+            .expect("tool calls lock poisoned")
             .closed = true;
         loop {
             let settled = self.settled.notified();
             tokio::pin!(settled);
             settled.as_mut().enable();
             if self
-                .admission
+                .calls
                 .lock()
-                .expect("control admission lock poisoned")
-                .active
+                .expect("tool calls lock poisoned")
+                .count
                 == 0
             {
                 if let Some(failure) = self.lsp_mutations.finish().await {
                     let _ = self
                         .turn_updates
                         .record(crate::session::provider::TurnReport {
-                            control_error: Some(failure.to_string()),
+                            lsp_edit_error: Some(failure.to_string()),
                             ..Default::default()
                         });
                 }
@@ -211,23 +223,23 @@ impl ControlToolExecutor {
     }
 }
 
-/// Preserves the outcome and holds admission until its consumer publishes or discards it.
-pub(crate) struct ControlToolOutcome<'executor> {
+/// Keep the tool call open until its consumer handles the result.
+pub(crate) struct ToolExecution<'executor> {
     _call_guard: ToolCallGuard<'executor>,
     /// Contains the accepted tool result or its semantic error.
-    pub(crate) result: Result<ControlToolResult>,
+    pub(crate) result: Result<ToolOutput>,
     /// Preserve the rejected plan's version and source paths for submission diagnostics.
     pub(crate) rejected_plan: Option<PlanDocument>,
 }
 
 #[derive(Default)]
-struct Admission {
-    active: usize,
+struct ActiveCalls {
+    count: usize,
     closed: bool,
 }
 
 struct ToolCallGuard<'executor> {
-    executor: &'executor ControlToolExecutor,
+    executor: &'executor ToolExecutor,
 }
 
 impl std::fmt::Debug for ToolCallGuard<'_> {
@@ -238,13 +250,13 @@ impl std::fmt::Debug for ToolCallGuard<'_> {
 
 impl Drop for ToolCallGuard<'_> {
     fn drop(&mut self) {
-        let mut admission = self
+        let mut calls = self
             .executor
-            .admission
+            .calls
             .lock()
-            .expect("control admission lock poisoned");
-        admission.active -= 1;
-        if admission.active == 0 {
+            .expect("tool calls lock poisoned");
+        calls.count -= 1;
+        if calls.count == 0 {
             self.executor.settled.notify_waiters();
         }
     }
@@ -257,17 +269,17 @@ mod test {
     use crate::session::provider::PromptMode;
 
     #[tokio::test]
-    async fn task_replacement_invalidates_running_and_queued_goal_controls() -> Result<()> {
+    async fn task_replacement_invalidates_running_and_queued_goal_requests() -> Result<()> {
         let (_root, mut store, tasks) =
             crate::session::tasks::SessionTasks::test_goal();
-        let mut context = ControlTurnContext::inactive(PromptMode::Chat);
+        let mut context = ToolContext::inactive(PromptMode::Chat);
         context.bind_test_tasks(tasks.clone());
         let checkpoint = crate::session::checkpoints::ToolGate::new();
         context.checkpoint = Some(checkpoint.clone());
-        let executor = ControlToolExecutor::new(context);
+        let executor = ToolExecutor::new(context);
         #[derive(serde::Serialize)]
         struct ForgedPermit {
-            revision: crate::session::tasks::TaskRevision,
+            revision: crate::task::TaskRevision,
         }
         #[derive(serde::Serialize)]
         struct ForgedInvocation {
@@ -276,7 +288,7 @@ mod test {
             task_permit: ForgedPermit,
             call_id: &'static str,
         }
-        let decoded: ControlToolInvocation =
+        let decoded: ToolInvocation =
             crate::codec::from_slice(&crate::codec::to_vec(&ForgedInvocation {
                 name: "goal_complete",
                 arguments: forge_tools::goals::GoalSummary {
@@ -294,7 +306,7 @@ mod test {
         assert!(futures_util::poll!(queued.as_mut()).is_pending());
         let replacement = tasks.start_test_task(
             &mut store,
-            crate::session::tasks::Task::goal("Replacement".into(), Default::default(), 2),
+            crate::task::Task::goal("Replacement".into(), Default::default(), 2),
             2,
         )?;
         checkpoint.complete(Ok(()));
@@ -306,7 +318,7 @@ mod test {
         // The running call loses its task authority when it commits. The queued call reaches its
         // scope check after the replacement, so it is refused by the replacement's name.
         assert!(
-            running.is::<crate::session::tasks::StaleTaskError>(),
+            running.is::<crate::task::StaleTaskError>(),
             "{running}"
         );
         assert!(
@@ -341,14 +353,14 @@ mod test {
             failed.wait().await,
             Err(crate::session::checkpoints::CheckpointGateError::Persistence)
         );
-        let mut fresh = ControlTurnContext::inactive(PromptMode::Chat);
+        let mut fresh = ToolContext::inactive(PromptMode::Chat);
         fresh.bind_test_tasks(tasks.clone());
-        let fresh_executor = ControlToolExecutor::new(fresh);
+        let fresh_executor = ToolExecutor::new(fresh);
         let accepted = fresh_executor.execute(decoded).await?.result?;
         let mut report = crate::session::provider::TurnReport::default();
         accepted.into_message(&mut report);
         report
-            .goal_control
+            .goal_request
             .unwrap()
             .permit
             .validate(Some(&replacement))?;

@@ -1,23 +1,21 @@
 //! Run provider turns, apply session commands and keep the active exchange available between turns.
-mod session_info;
-pub use session_info::{
+pub use crate::session_info::{
     AsideOrigin, ContextUsage, HarnessPreference, SessionInfo, ModelSetting, PlanExecutor,
     SessionPurpose, catalog_model_label,
 };
-pub(crate) use session_info::ForkCreation;
-mod request_error;
-pub use request_error::{
-    PromptRejectedError, RequestAdmissionError, SessionLeaseConflictError, SessionUnavailableError,
-    TurnWithdrawnError, request_failure_code,
+pub(crate) use crate::session_info::ForkCreation;
+pub use crate::error::{
+    PromptRejectedError, RequestAdmissionError, SessionUnavailableError,
+    TurnWithdrawnError,
 };
 mod snapshot;
 pub use snapshot::{AgentSnapshot, InterruptedRestore, LiveSessionSnapshot};
-pub use planning::question_answer::{ActiveElicitation, PlanQuestionSource};
+pub use crate::plan_answer::{ActiveElicitation, PlanQuestionSource};
 mod turn_cancellation;
 pub use turn_cancellation::TurnCancellation;
 pub(crate) use turn_cancellation::TurnCancellationSignal;
 mod prompt_rollback;
-pub(crate) use prompt_rollback::PromptControlSnapshot;
+pub(crate) use prompt_rollback::PromptRollback;
 use prompt_rollback::PromptArtifactChange;
 mod shell;
 mod timeout;
@@ -26,11 +24,9 @@ pub use shell::CheckShell;
 pub(crate) use shell::ShellCommand;
 pub(crate) use timeout::InputSchedule;
 pub use timeout::{InputDeadline, InputTimeout, InputTimeoutError, ResolutionSource, TimeoutUnit};
-pub mod continuation;
 pub mod phase;
 pub use forge_provider_api::approval::ApprovalMode;
 
-pub(crate) use forge_history::exchange::read::ContextRead;
 /// Operations and data owned for the lifetime of one session.
 pub mod agents;
 
@@ -55,8 +51,7 @@ pub(crate) mod input;
 /// Release the next request when this session accepts a command.
 pub mod ordering;
 
-/// Coordinate plan capture and execution.
-pub mod planning;
+mod review_feedback;
 
 /// Own the current provider binding and replacement.
 pub mod provider;
@@ -68,9 +63,10 @@ pub(crate) mod questions;
 pub mod receipts;
 pub(crate) mod provider_slot;
 
-mod runtime;
-pub use runtime::{InitializeRequest, SourceLocations};
-pub(crate) use runtime::WorkspaceRuntime;
+mod initialize_request;
+pub use initialize_request::{InitializeRequest, SourceLocations};
+mod workspace_runtime;
+pub(crate) use workspace_runtime::WorkspaceRuntime;
 
 /// Apply session task changes.
 pub mod tasks;
@@ -78,7 +74,7 @@ pub mod tasks;
 /// Run tools for this session.
 pub mod tools;
 
-/// Order live changes before publication.
+/// Keep live timeline changes in session order.
 pub mod timeline;
 
 /// Construct recorded turns for session tests.
@@ -102,10 +98,7 @@ mod failure;
 #[cfg(test)]
 pub(crate) mod fixture;
 
-mod notification;
-
-pub(crate) use failure::storage_failure;
-
+pub(crate) mod event;
 
 mod input_command;
 
@@ -113,11 +106,9 @@ pub(crate) use input_command::prepare_provisional_input;
 
 pub(crate) mod input_target;
 
-mod observation_recovery;
-
 pub(crate) mod recovery;
 
-pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, MessageChange, ToolEdit};
+pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, ToolEdit};
 
 pub(crate) mod provider_lifecycle;
 
@@ -144,9 +135,9 @@ use forge_exchange::node;
 mod session_queue;
 
 
-pub(crate) mod publication;
+pub(crate) mod editor;
 
-pub(crate) use publication::SessionPublications;
+pub(crate) use editor::SessionEditor;
 
 mod question_input;
 
@@ -157,15 +148,13 @@ mod question_event;
 
 mod question_tool;
 
-mod question_wait;
 
-pub(crate) use session_queue::{QuestionEvents, QuestionUpdatePermit};
+pub(crate) use question_event::QuestionEvents;
 #[cfg(test)]
 pub(crate) use question_event::QuestionOperationId;
 pub(crate) use question_event::{
     QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionEventError, QuestionToolCall,
 };
-pub(crate) use question_wait::QuestionWaitRetirement;
 
 mod command_queue;
 
@@ -183,8 +172,6 @@ mod shutdown;
 
 pub(crate) use session_queue::{SessionQueue, SessionSender};
 
-mod record;
-
 #[cfg(test)]
 pub(crate) use forge_exchange::CompactionPredecessor;
 pub use forge_exchange::change::ProviderChangeIndex;
@@ -196,25 +183,22 @@ pub use forge_exchange::{ExchangeOpening, TaskStart};
 pub(crate) use forge_exchange::tool_event;
 pub use forge_exchange::turn::ToolCall;
 pub(crate) use forge_exchange::{
-    NativeTurnStart, PreparedInput, TerminalCompactionPolicy, TerminalTurn,
+    PreparedInput, TerminalCompactionPolicy, TerminalTurn,
 };
 pub(crate) use forge_exchange::ExchangeChangeResult;
 pub use forge_exchange::{
     Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter,
 };
-pub(crate) use forge_exchange::ThoughtCall;
 pub use forge_exchange::{
     Exchange, ExchangeCollection, ExchangeComment, ExchangeOutcome, ExchangeState,
     HistoryDisposition,
 };
 pub(crate) use forge_exchange::ExchangeActivity;
-pub(crate) use forge_exchange::HostFileChangeEdit;
 pub(crate) use node::PlanSubmissionNodes;
 pub use node::{
     ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
     InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
-pub(crate) use record::ExchangeObservation;
 pub use source_sequence::SourceSequence;
 
 use crate::session::provider::ThreadScope;
@@ -222,7 +206,6 @@ mod agent_events;
 use crate::session::provider::events::QueueItem;
 use crate::session::provider::{HostEvent, PermissionApprovalEvent};
 use forge_provider_api::ProviderEvent;
-mod clarification;
 mod rollback_job;
 mod plan_review;
 pub(crate) use plan_review::{PlanExecutionDecision, ValidatedPlanExecution};
@@ -230,64 +213,57 @@ pub(crate) use plan_review::{PlanExecutionDecision, ValidatedPlanExecution};
 mod checkpoint_settlement;
 pub(crate) mod compaction_history;
 mod provider_settings;
-mod reported_edits;
+mod edits;
 pub(crate) use compaction_history::{CompactionEvidenceError, CompactionResult};
 pub(crate) use provider_settings::InheritedModelCatalog;
 pub(crate) use provider_settings::{
     ConfigurationCatalogResult, SettingsActivation, ProviderSettingsUpdate,
     ProviderSettingsWrite, PolicyBaseline, SettingsDraft, ValidatedSettings,
 };
-mod active_exchange;
-mod turn;
+mod exchange;
 mod execution_progress;
 mod plan_execution;
-pub(crate) use active_exchange::ActiveExchange;
-use active_exchange::ExchangeRuntime;
-pub(crate) use turn::{
-    SendStage, ForegroundAction, TurnStart, ForegroundCollection,
-    ForegroundJob, ForegroundResult, ForegroundSignal, TurnPublication,
-    RunningTurn, TurnContext, TurnExecutionError, ForegroundTurn, TurnPhase,
+use exchange::ExchangeAction;
+pub(crate) use exchange::{
+    ActiveExchange, ExchangeEvent, ExchangeResult, InputRequest, ProviderStream,
+    SendStage, StopReason,
 };
 mod fork;
-mod turn_result;
-mod turn_input;
 mod tool_callback;
-mod prior_finalization;
-pub(crate) use prior_finalization::PriorFinalizationAction;
 mod provider_events;
 mod provider_request;
 pub mod updates;
 mod todos;
-use updates::{PendingUpdates, SessionUpdate};
+mod pending_updates;
+use pending_updates::PendingUpdates;
+use updates::SessionUpdate;
 mod new_session;
-pub(crate) mod observation;
+mod view;
+mod name;
 mod open;
 mod stop;
 pub(crate) use checkpoint_settlement::FinalCheckpointResult;
-pub(crate) use prior_finalization::PriorFinalization;
-mod turn_settlement;
 pub(crate) mod plan_entry;
 mod project_checks;
-pub(crate) use observation::SessionObserver;
+pub(crate) use view::SessionView;
 
 pub(crate) use fork::ForkTarget;
 pub(crate) use new_session::NewSessionModel;
 pub(crate) use open::NewSessionOpening;
 use open::SessionOpening;
 
-pub use self::plan_execution::ExecutionControlReply;
+pub use self::plan_execution::PlanToolReply;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result};
 use crate::history::HistoryStore;
-use crate::protocol::RuntimeMethod;
 use crate::session::provider::ProviderRuntime;
 use crate::session::checkpoints::{GitCheckpoint, checkpoint_diff};
 use crate::session::goals::{GoalRecord, GoalState};
-use crate::session::planning::state_machine::{PlanEvent, PlanStateMachine};
-use crate::session::planning::{
+use crate::plan::state_machine::{PlanEvent, PlanStateMachine};
+use crate::plan::{
     ArtifactSummary, PlanExecutionLifecycleEvent, PlanExecutionPromptKind,
     PlanExecutionRecord, PlanExecutionState, PlanFileStore, PlanLifecycleKind, PlanLifecycleRecord,
-    PlanPrompt, PlanQuestionAnswer, PlanQuestionResponse, PlanQuestionSet, PlanRecord, PlanReview,
+    PlanPrompt, PlanQuestionResponse, PlanRecord, PlanReview,
     PlanState,
 };
 use crate::session::timeline::SessionTimeline;
@@ -303,7 +279,7 @@ use crate::session::timeline::{
 };
 use crate::workspace::WorkspaceKind;
 use forge_protocol::message::{ProtocolError, Response, SessionEvent};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -370,7 +346,7 @@ struct ProvisionalFork {
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
 pub struct Session {
     source_locations: SourceLocations,
-    runtime: Arc<WorkspaceRuntime>,
+    pub(crate) runtime: Arc<WorkspaceRuntime>,
     question_model: Option<crate::settings::AskModel>,
     question_discussion: bool,
     pub(crate) question_events: Option<crate::session::QuestionEvents>,
@@ -381,19 +357,19 @@ pub struct Session {
     checkpoint: Option<GitCheckpoint>,
     /// Keep the active exchange's committed baseline for its closing comparison.
     workspace_baseline: Option<Arc<crate::session::checkpoints::CheckpointRecord>>,
-    reported_edits: Option<reported_edits::RootEdits>,
+    edits: Option<edits::ExchangeEdits>,
     /// Retain native children under their original provider generation across root turns.
     child_routes: agent_events::ChildRoutes,
-    /// Keep the current Goal observation or Implement baseline across its exchanges.
+    /// Workspace checkpoint for a goal or implementation across exchanges.
     task_checkpoint: Option<Arc<crate::session::checkpoints::CheckpointRecord>>,
-    /// Keep the acknowledged Stop until its child work and workspace boundary settle.
-    stopped_exchange: Option<Box<Exchange>>,
-    recorded_plan_approval: Option<Box<plan_review::RecordedPlanApproval>>,
+    recorded_plan_approval: Option<Box<plan_review::approval::RecordedPlanApproval>>,
     /// Cumulative usage inherited by the next root exchange, keyed by its predecessor.
     following_usage: Option<(String, Vec<crate::session::ThreadUsageBaseline>)>,
     fork_checkpoint: Option<forge_history::fork::ForkCheckpoint>,
     cold_check_setup: Option<(crate::session::checks::CheckSetupState, i64)>,
-    observer: Arc<observation::SessionObserver>,
+    view: Arc<SessionView>,
+    pub(crate) name: Arc<name::SessionName>,
+    pub(crate) provider_events: Arc<provider::SessionEvents>,
     store: HistoryStore,
     pub(crate) submission_store: Arc<crate::session::provider::submission::SubmissionStore>,
     check_setup: bool,
@@ -402,12 +378,12 @@ pub struct Session {
     provider_fork: bool,
     /// An uncommitted editor destination, including whether to seed a workspace default.
     provisional: Option<ProvisionalSession>,
-    /// Source checkout to mention on the first foreground turn after a move.
+    /// Source checkout to mention on the first provider turn after a move.
     previous_workspace: Option<String>,
     /// ID of the empty exchange hidden by Stop. A missing history row alone cannot confirm cancellation.
     removed_exchange_id: Option<forge_provider_api::ExchangeId>,
     /// Shares admitted review documents between view requests and serialized question turns.
-    pub(crate) plan_review: Arc<crate::session::planning::review_document::PlanReviewStore>,
+    pub(crate) plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
     client_id: String,
     provider_runtime: Arc<ProviderRuntime>,
     info: SessionInfo,
@@ -418,8 +394,7 @@ pub struct Session {
     event_sink: Option<updates::SessionUpdateSink>,
     /// Shared with the session timeline, which renders running elapsed labels from it.
     clock: Arc<dyn Clock>,
-    exchange_runtime: Option<ExchangeRuntime>,
-    pub(in crate::session) turn_settlement: turn_settlement::TurnSettlement,
+    exchange: Option<ActiveExchange>,
     mcp_notice: HashMap<String, String>,
     reported_skill_overrides: HashSet<String>,
     resource_selection: provider_settings::ResourceSelection,
@@ -493,7 +468,7 @@ impl Session {
                 &self.info,
                 &self.client_id,
             )?;
-            SessionTimeline::lock(&self.observer.timeline)?
+            SessionTimeline::lock(&self.view.timeline)?
                 .commit_fork_lineage();
         } else {
             self.store
@@ -501,7 +476,7 @@ impl Session {
         }
         let seed_preference = creation.seed_preference;
         self.provisional = None;
-        self.observer.creation_committed()?;
+        self.view.creation_committed()?;
         if seed_preference {
             self.provider_runtime.provider.seed_startup_preference(
                 &self.info,
@@ -517,7 +492,7 @@ impl Session {
         let runtime = ProviderRuntime::new(provider, self.runtime.trace.clone());
         runtime.install_test_event_queue(
             &provider::SessionId::from(self.info.id.as_str()),
-            self.observer.session_events(),
+            self.provider_events.current(),
         );
         self.provider_runtime = Arc::new(runtime);
     }
@@ -752,7 +727,32 @@ impl Session {
 
     /// Build the initial snapshot returned by the initialize response.
     pub fn snapshot(&self) -> Result<LiveSessionSnapshot> {
-        self.observer.publish(self)
+        self.snapshot_and_cache_metadata(view::SnapshotSource::Timeline)
+    }
+
+    /// Read current state and cache its metadata without loading the saved transcript.
+    pub(crate) fn live_snapshot(&self) -> Result<LiveSessionSnapshot> {
+        self.snapshot_and_cache_metadata(view::SnapshotSource::Live)
+    }
+
+    fn snapshot_and_cache_metadata(
+        &self,
+        source: view::SnapshotSource<'_>,
+    ) -> Result<LiveSessionSnapshot> {
+        let metadata = self.snapshot_metadata();
+        let mut session = self.info.clone();
+        if let Some(name) = self.name.cached_name() {
+            session.name = name;
+        }
+        let mut snapshot = self.view.build_snapshot(
+            &self.store, session, &metadata, metadata.revision, source,
+        )?;
+        // Opening and live snapshots omit transcript bodies but retain child destinations.
+        if snapshot.agent.children.is_empty() {
+            snapshot.agent.children = self.child_destinations()?;
+        }
+        self.view.cache_metadata(metadata)?;
+        Ok(snapshot)
     }
 
     fn session_view(&self) -> Result<SessionInfo> {
@@ -771,8 +771,8 @@ impl Session {
 
     fn live_session_view(&self) -> Result<SessionInfo> {
         let mut session = self.info.clone();
-        if session.id == self.observer.session_id() {
-            if let Some(name) = self.observer.session_metadata.published_name() {
+        if session.id == self.view.session_id() {
+            if let Some(name) = self.name.cached_name() {
                 session.name = name;
             }
             session.active_task = self.tasks.current()?;
@@ -780,61 +780,9 @@ impl Session {
         Ok(session)
     }
 
-    /// Generate one tool-free Background exchange on its provider thread.
-    pub(crate) async fn generate_background(
-        &mut self,
-        input: String,
-        selection: crate::settings::ValidatedModelSelection,
-        sink: updates::SessionUpdateSink,
-    ) -> Result<String> {
-        crate::error::ensure!(
-            self.info.background,
-            "Background request requires a Background session"
-        );
-        selection.apply(&mut self.info);
-        self.observer
-            .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
-        self.info.access.write_access = crate::session::WriteScope::Off;
-        self.checkpoint = None;
-        self.save_session()?;
-        self.event_sink = Some(sink);
-        // Background generation is outside the `<forge>` protocol: its input is plain text.
-        let result = self
-            .run_local_turn(
-                input.clone(),
-                PromptMode::Background,
-                Some(ExchangeAdmission::chat(input.clone())),
-                ProviderInput::kind(forge_provider_api::forge::TurnKind::Background {
-                    input: forge_provider_api::PromptInput::Text(input),
-                }),
-            )
-            .await;
-        self.event_sink = None;
-        let (CommandReply::Prompt(receipt), _) = result? else {
-            crate::error::bail!("Background turn did not return a prompt result");
-        };
-        self.save_session()?;
-        let timeline = SessionTimeline::lock(&self.observer.timeline)?;
-        let exchange = timeline
-            .exchange(&receipt.exchange.id)
-            .context("Background exchange is missing")?;
-        let text = exchange
-            .turn
-            .iter()
-            .flat_map(|turn| turn.messages())
-            .filter(|message| {
-                message.kind() == forge_exchange::turn::MessageKind::Assistant
-                    && message.display() == forge_exchange::turn::MessageDisplay::Response
-            })
-            .map(|message| message.text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(text)
-    }
-
-    /// Shares the read-only session boundary with out-of-band controls.
-    pub(crate) fn observer(&self) -> Arc<observation::SessionObserver> {
-        Arc::clone(&self.observer)
+    /// Share session data that callers can read while the session is busy.
+    pub(crate) fn view(&self) -> Arc<SessionView> {
+        Arc::clone(&self.view)
     }
 
     /// Merge timeline changes and refresh deadlines after a settled-session operation.
@@ -850,15 +798,8 @@ impl Session {
             .reconcile_timeline()
             .map_err(|error| Response::failure(id, "timeline_projection_failed", error.to_string()))
             .and_then(|patch| {
-                if patch.is_empty() {
-                    return Ok(None);
-                }
-                self.event(
-                    forge_protocol::contract::SessionEventName::DocumentChanged,
-                    patch.notification(),
-                )
-                .map(Some)
-                .map_err(|error| Response::failure(id, "timeline_patch_failed", error.to_string()))
+                patch.document_event()
+                    .map_err(|error| Response::failure(id, "timeline_patch_failed", error.to_string()))
             });
         match outcome {
             Ok(mut result) => match timeline_event {
@@ -874,7 +815,7 @@ impl Session {
             Err(error) => SessionReply {
                 response: Response::failure(
                     id,
-                    request_failure_code(&error),
+                    error.request_failure_code(),
                     error.display_message(),
                 ),
                 event: timeline_event.ok().flatten().into_iter().collect(),
@@ -885,7 +826,7 @@ impl Session {
     /// List the session's live and saved native agents without repeating active entries.
     pub(crate) fn agent_history(&mut self) -> Result<AgentSnapshot> {
         self.save_session()?;
-        let mut snapshot = self.observer.agent_snapshot(self)?;
+        let mut snapshot = self.agent_snapshot()?;
         let mut saved = self.store.child_destinations(&self.info.id)?;
         let live = snapshot
             .children
@@ -898,16 +839,25 @@ impl Session {
         Ok(snapshot)
     }
 
-    fn publish_plan(&mut self, plan: &PlanRecord) -> Result<()> {
+    fn agent_snapshot(&self) -> Result<AgentSnapshot> {
+        let revision = self.view.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(AgentSnapshot {
+            children: self.child_destinations()?,
+            revision,
+            runtime_epoch: self.view.runtime_epoch().to_owned(),
+        })
+    }
+
+    fn save_plan(&mut self, plan: &PlanRecord) -> Result<()> {
         let current = self.tasks.current()?;
         if let Some(task) = current.filter(|task| {
             matches!(&task.workflow,
-            crate::session::tasks::WorkflowSnapshot::Plan { plan: active } if active.artifact.id == plan.id)
+            crate::task::WorkflowSnapshot::Plan { plan: active } if active.artifact.id == plan.id)
         }) {
             self.tasks.apply(
                 &mut self.store,
                 &task.permit(),
-                crate::session::tasks::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
+                crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan.clone())),
                 self.clock.now_ms(),
             )
         } else {
@@ -919,13 +869,13 @@ impl Session {
         let Some(task) = self.tasks.current()? else {
             return Ok(PromptMode::Chat);
         };
-        if task.status() == crate::session::tasks::TaskStatus::Paused || !task.entry_accepted() {
+        if task.status() == crate::task::TaskStatus::Paused || !task.entry_accepted() {
             return Ok(PromptMode::Chat);
         }
         Ok(match task.workflow.clone() {
-            crate::session::tasks::WorkflowSnapshot::Goal { .. } => PromptMode::GoalContinuation,
-            crate::session::tasks::WorkflowSnapshot::Implement { .. } => PromptMode::ExecutePlan,
-            crate::session::tasks::WorkflowSnapshot::Plan { plan } => {
+            crate::task::WorkflowSnapshot::Goal { .. } => PromptMode::Goal,
+            crate::task::WorkflowSnapshot::Implement { .. } => PromptMode::ExecutePlan,
+            crate::task::WorkflowSnapshot::Plan { plan } => {
                 if plan.artifact.state == PlanState::AwaitingReview {
                     PromptMode::PlanDiscussion
                 } else {
@@ -957,7 +907,7 @@ impl Session {
             .context("active plan has no elicitation state")?
             .answer(&question_id, response)?;
         plan.updated_at_ms = self.clock.now_ms();
-        self.publish_plan(&plan)?;
+        self.save_plan(&plan)?;
         let event = self.event(
             forge_protocol::contract::SessionEventName::PlanQuestionUpdated,
             PlanQuestionUpdated { plan: &plan },
@@ -980,7 +930,7 @@ impl Session {
             .elicitation
             .answer(&question_id, response)?;
         plan.updated_at_ms = self.clock.now_ms();
-        self.publish_plan(&plan)?;
+        self.save_plan(&plan)?;
         let snapshot = self.snapshot()?;
         let event = self.event(
             forge_protocol::contract::SessionEventName::PlanAcceptanceUpdated,
@@ -1028,7 +978,7 @@ impl Session {
 
     fn active_plan_awaits_input(&self) -> Result<bool> {
         Ok(self
-            .observer
+            .view
             .session_cache
             .runtime()?
             .active_plan()
@@ -1039,7 +989,7 @@ impl Session {
 
     fn active_plan_has_review_questions(&self) -> Result<bool> {
         Ok(self
-            .observer
+            .view
             .session_cache
             .runtime()?
             .active_plan()
@@ -1047,7 +997,7 @@ impl Session {
     }
 
     fn active_plan_review(&self) -> Result<PlanRecord> {
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let plan = runtime.active_plan().context("no active plan")?;
         crate::error::ensure!(
             plan.review_questions().is_some(),
@@ -1067,7 +1017,7 @@ impl Session {
 
     /// Publish the active input's identity and deadline after its state is committed.
     pub(crate) fn refresh_input_schedule(&self) -> Result<()> {
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let plan = runtime.active_plan();
         let plan_input = plan
             .filter(|plan| plan.state == PlanState::AwaitingInput)
@@ -1078,7 +1028,7 @@ impl Session {
             });
         let interaction = plan_input
             .is_none()
-            .then(|| self.observer.questions.latest_interaction())
+            .then(|| self.view.questions.latest_interaction())
             .flatten();
         let input = plan_input.or_else(|| {
             interaction
@@ -1095,8 +1045,8 @@ impl Session {
                 && plan.is_none_or(|plan| plan.review_questions().is_none()),
             ..Default::default()
         };
-        self.observer
-            .input_schedule
+        self.view
+            .input.schedule
             .send_if_modified(|current| current.update(next, self.clock.now_ms()));
         Ok(())
     }
@@ -1104,7 +1054,7 @@ impl Session {
     /// Check whether the session can send approval timeout feedback for this schedule revision.
     pub(crate) fn approval_timeout_ready(&mut self, revision: u64) -> Result<bool> {
         self.refresh_input_schedule()?;
-        let current = self.observer.input_schedule.borrow();
+        let current = self.view.input.schedule.borrow();
         if current.revision != revision
             || !current.approval_allowed
             || self.turn_cancellation.is_requested()
@@ -1113,11 +1063,11 @@ impl Session {
         }
         let root_thread = crate::session::provider::ThreadIdentity::root(&self.info.id);
         Ok(!self.active_plan_has_review_questions()?
-            && self.observer.approvals.has_timeout_feedback(&root_thread)?)
+            && self.view.approvals.has_timeout_feedback(&root_thread)?)
     }
 
     fn active_elicitation_plan(&self) -> Result<PlanRecord> {
-        let runtime = self.observer.session_cache.runtime()?;
+        let runtime = self.view.session_cache.runtime()?;
         let plan = runtime.active_plan().context("no active plan")?;
         crate::error::ensure!(
             plan.state == PlanState::AwaitingInput && plan.elicitation.is_some(),
@@ -1126,68 +1076,21 @@ impl Session {
         Ok(plan.clone())
     }
 
-    #[cfg(test)]
-    async fn run_interaction(
-        &mut self,
-        input: ProviderInput,
-        mode: PromptMode,
-        admission: Option<ExchangeAdmission>,
-    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
-        let text = input.text();
-        let result = self
-            .run_local_turn(text, mode, admission, input)
-            .await?;
-        if mode == PromptMode::Chat && !self.question_discussion {
-            self.advance_configured_plan_now(None)?;
-        }
-        Ok(result)
-    }
-
-    /// Revoke question delivery before native cancellation can release its waiting tools.
-    pub(crate) fn cancel_and_report_questions(&mut self) -> Result<Vec<String>> {
-        let lost = self.cancel_open_questions()?;
-        self.report_lost_questions(&lost)
-    }
-
     fn interaction_provider_change_index(&self, interaction: &Exchange) -> ProviderChangeIndex {
         let mut index = ProviderChangeIndex::default();
         index.record(interaction);
         index
     }
 
-    /// Name the session's task as paused while it is paused, for every turn's `<task>` section.
-    fn paused_task_instructions(
-        task: &crate::session::tasks::Task,
-    ) -> Option<crate::session::provider::TaskInstructions> {
-        use forge_provider_api::forge::{PausedTask, PausedTaskKind};
-        if task.status() != crate::session::tasks::TaskStatus::Paused {
-            return None;
-        }
-        let (kind, objective) = match &task.workflow {
-            crate::session::tasks::WorkflowSnapshot::Goal { goal } => {
-                (PausedTaskKind::Goal, goal.objective.clone())
-            }
-            crate::session::tasks::WorkflowSnapshot::Plan { plan } => {
-                (PausedTaskKind::Plan, plan.artifact.request.clone())
-            }
-            crate::session::tasks::WorkflowSnapshot::Implement { execution } => {
-                (PausedTaskKind::Execute, execution.title.clone())
-            }
-        };
-        Some(crate::session::provider::TaskInstructions::Paused(
-            PausedTask { kind, objective },
-        ))
-    }
-
     fn current_goal(&self) -> Result<Option<GoalRecord>> {
         if let Some(task) = self.tasks.current()? {
-            let (objective, state, continuation) = match &task.workflow {
-                crate::session::tasks::WorkflowSnapshot::Goal { goal } => (
+            let (objective, state, budget) = match &task.workflow {
+                crate::task::WorkflowSnapshot::Goal { goal } => (
                     goal.objective.clone(),
                     goal.state,
-                    goal.continuation.clone(),
+                    goal.budget.clone(),
                 ),
-                crate::session::tasks::WorkflowSnapshot::Implement { execution } => (
+                crate::task::WorkflowSnapshot::Implement { execution } => (
                     execution.title.clone(),
                     match execution.record.state {
                         PlanExecutionState::Active => GoalState::Active,
@@ -1197,16 +1100,16 @@ impl Session {
                         PlanExecutionState::Stalled => GoalState::Stalled,
                         PlanExecutionState::Blocked => GoalState::Blocked,
                     },
-                    execution.continuation.clone(),
+                    execution.budget.clone(),
                 ),
-                crate::session::tasks::WorkflowSnapshot::Plan { .. } => return Ok(None),
+                crate::task::WorkflowSnapshot::Plan { .. } => return Ok(None),
             };
             return Ok(Some(GoalRecord {
                 id: task.id.as_str().into(),
                 session_id: self.info.id.clone(),
                 objective,
                 state,
-                continuation,
+                budget,
                 created_at_ms: task.created_at_ms,
                 updated_at_ms: task.updated_at_ms,
             }));
@@ -1226,7 +1129,7 @@ impl Session {
     fn clear_name_for_removed_prompt(&mut self, removed: &Exchange) -> Result<()> {
         if self.following_usage.is_some()
             || self
-                .observer
+                .view
                 .session_cache
                 .has_open_exchange(Some(&removed.id))?
         {
@@ -1245,7 +1148,7 @@ impl Session {
         )? {
             self.info.name.clear();
             self.info.updated_at_ms = updated_at_ms;
-            self.observer.publish_thread_name(None);
+            self.name.update_provider_thread(&self.info.id, None);
         }
         Ok(())
     }
@@ -1253,7 +1156,7 @@ impl Session {
     fn record_context_usage(&mut self, usage: Option<crate::session::ContextUsage>) -> Result<()> {
         // Clearing the meter means the context changed without a measurement, such as a model
         // change or a rewind, so the next turn cannot start from the last one.
-        self.observer
+        self.view
             .record_context_usage(&self.info.id, usage.as_ref())?;
         if usage.is_none() {
             self.context_growth.invalidate();
@@ -1284,7 +1187,7 @@ impl Session {
 
     fn save_turn_metadata(&mut self) -> Result<()> {
         let approval_timeout = self
-            .observer.approvals
+            .view.approvals
             .approval_timeout(&self.info.id)?;
         let (name, updated_at_ms) = self.store.save_completed_session_metadata(
             &self.info.id,
@@ -1301,7 +1204,7 @@ impl Session {
 
     fn save_session(&mut self) -> Result<()> {
         self.info.approval_timeout = self
-            .observer.approvals
+            .view.approvals
             .approval_timeout(&self.info.id)?;
         let now_ms = self.clock.now_ms();
         self.info.acquire_lease(&self.client_id)?;
@@ -1363,32 +1266,15 @@ fn preference_for_session(
     }
 }
 
-/// Decode advisory fields independently from the in-memory RPC parameters.
-fn parameter_hint<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
-    input: D,
-) -> Result<T, D::Error> {
-    Ok(T::deserialize(input).unwrap_or_default())
-}
-
 struct QuestionChoice {
     question_id: String,
     response: PlanQuestionResponse,
 }
 
 #[derive(Serialize)]
-struct SessionChanged<'a> {
-    snapshot: &'a LiveSessionSnapshot,
-}
-
-#[derive(Serialize)]
 struct ExchangeStatus<'a> {
     id: &'a str,
     state: ExchangeState,
-}
-#[derive(Serialize)]
-struct PlanLifecycle<'a> {
-    plan: Option<&'a PlanRecord>,
-    lifecycle: Option<&'a PlanLifecycleRecord>,
 }
 #[derive(Serialize)]
 struct PlanQuestionUpdated<'a> {
@@ -1427,12 +1313,6 @@ struct SettledExchange {
     state: ExchangeState,
 }
 
-#[derive(Serialize)]
-struct QuestionAnswered<'a> {
-    exchange_id: &'a str,
-    question: &'a PlanQuestionSet,
-    answer: &'a [PlanQuestionAnswer],
-}
 #[derive(Serialize)]
 struct ProviderErrorEvent {
     kind: &'static str,

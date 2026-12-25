@@ -136,25 +136,6 @@ impl TaskStart {
         };
         format!("{label} started: {}", self.title)
     }
-
-    /// Announce the task start as a notice on the task's first input.
-    ///
-    /// Providers receive no task record, so every adapter delivers the same announcement inside
-    /// the turn's `<instructions>`. An untitled task adds nothing.
-    pub fn announce(start: Option<&Self>, input: &mut forge_provider_api::forge::TurnInput) {
-        let Some(start) = start.filter(|start| !start.title.is_empty()) else {
-            return;
-        };
-        let label = match start.kind {
-            TaskKind::Goal => "Goal",
-            TaskKind::Plan => "Plan",
-            TaskKind::Implement => "Execution",
-        };
-        input.push_notice(forge_provider_api::forge::Notice::TaskStarted {
-            label: label.into(),
-            title: start.title.clone(),
-        });
-    }
 }
 impl TaskOutcome {
     /// Use the same result heading and summary in the timeline and the saved task notice.

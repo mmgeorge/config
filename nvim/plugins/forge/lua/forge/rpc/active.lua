@@ -273,7 +273,7 @@ local M = {}
 ---| {configuration:"check_editing"|"tui_test", enabled:boolean}
 ---| {configuration:"check_preferences", check_timing:ForgeActiveTiming, automatic_checks:boolean, checks_deferred:boolean}
 ---| {configuration:"check_overrides", overrides:ForgeActiveCheckOverrides, check_configuration:ForgeActiveCheckSnapshot, scope:{scope:"conversation"|"task", task?:{id:string, revision:string}}}
----@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"continuation_reserved"|"workflow_awaiting_input"|"continued"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
+---@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"workflow_awaiting_input"|"continued"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
 ---@alias ForgeActiveTaskOutcome {disposition:ForgeActiveTaskDisposition, task?:string|{id:string, revision:string}, input?:string, plan?:string|ForgeSessionRpcPlan, source?:{id:string, session_id:string, document_version:integer, model_revision:integer, user_revision:integer, state:ForgeSessionRpcPlanState}}
 ---@alias ForgeActiveOutcome
 ---| {outcome:"cancelled", result:ForgeActiveCancellation}

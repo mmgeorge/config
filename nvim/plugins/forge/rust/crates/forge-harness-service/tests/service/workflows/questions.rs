@@ -2,7 +2,7 @@ use super::*;
 use forge_harness::attachment::PromptDraft;
 use forge_harness::protocol::{SessionCommand, TaskCommandStatus};
 use forge_harness::protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget, SessionStatus};
-use forge_harness::session::planning::{PlanElicitation, PlanQuestion, PlanQuestionSet, PlanState};
+use forge_harness::plan::{PlanElicitation, PlanQuestion, PlanQuestionSet, PlanState};
 use forge_test::provider::step;
 
 use forge_provider_api::testing::TestPromptStep;
@@ -12,7 +12,7 @@ use forge_harness::protocol::question::{
     QuestionAnswer, QuestionDecision, QuestionRecord, QuestionResolution, QuestionSnapshot,
 };
 use forge_harness::session::Exchange;
-use forge_harness::session::tasks::TaskStatus;
+use forge_harness::task::TaskStatus;
 use serde::Serialize;
 
 #[derive(Serialize)]

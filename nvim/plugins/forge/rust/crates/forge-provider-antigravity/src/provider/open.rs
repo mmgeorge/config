@@ -150,7 +150,7 @@ impl AcpProvider {
             ThreadOptions {
                 kind: self.kind,
                 resume_session: request.history.resume_id().cloned(),
-                control_endpoint: request.tool_endpoint.clone(),
+                tool_endpoint: request.tool_endpoint.clone(),
                 mcp_servers,
                 native_servers,
                 system_instructions: request.system_instructions.clone(),
@@ -216,7 +216,7 @@ impl AcpProvider {
             provider_session_id: Some(session_id),
         };
         if selection.native_agents && native.reports_children() {
-            state.enable_child_observation(profile.path());
+            state.enable_child_events(profile.path());
         }
         let requested_model = request.configuration.model.clone();
         let retained = Arc::new(AcpBinding {
@@ -267,7 +267,7 @@ impl AcpProvider {
             let error = operation_failure(
                 ProviderOperation::ThreadOpen,
                 &error,
-                ProviderPhase::Observation,
+                ProviderPhase::ReadingResult,
                 FailureDisposition::Invalidated,
             );
             retained.native.callbacks().retain_failure(error.clone()).await;

@@ -1,14 +1,14 @@
 use crate::error::Result;
+use forge_checkpoint::CheckpointRecord;
+use forge_exchange::Exchange;
+use forge_history::exchange::agent::AgentRecord;
 use rusqlite::Connection;
-
-use crate::session::Exchange;
-use crate::session::checkpoints::CheckpointRecord;
 
 use super::{
     SettlementPayload,
     checkpoint::{ClosingCapture, capture_final},
 };
-use super::{ForegroundCloseCheckpoint, SettledChild, HistoryStore};
+use super::{ClosingCheckpoint, HistoryStore};
 
 impl HistoryStore {
     /// Write the closing checkpoint and exchange through the caller's transaction.
@@ -17,7 +17,7 @@ impl HistoryStore {
         session_caches: &crate::history::session_cache::SessionCacheRegistry,
         objects: &super::objects::ObjectStore,
         exchange: &Exchange,
-        checkpoint: Option<&ForegroundCloseCheckpoint<'_>>,
+        checkpoint: Option<&ClosingCheckpoint<'_>>,
         payload: &SettlementPayload<'_>,
     ) -> Result<()> {
         if let Some(closing) = checkpoint
@@ -47,7 +47,7 @@ impl HistoryStore {
         exchange: &Exchange,
         previous_before: Option<&str>,
         previous_after: Option<&str>,
-        children: &[SettledChild],
+        children: &[AgentRecord<'_>],
     ) -> Result<()> {
         if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
@@ -66,7 +66,7 @@ impl HistoryStore {
                         &self.session_caches,
                         &self.objects,
                         exchange,
-                        Some(&ForegroundCloseCheckpoint {
+                        Some(&ClosingCheckpoint {
                             checkpoint,
                             previous_before,
                             previous_after,

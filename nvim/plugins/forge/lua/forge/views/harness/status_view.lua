@@ -60,7 +60,7 @@ function StatusView.new(options)
   vim.bo[self.buffer].filetype = "ForgeHarnessStatus"
   self.group = vim.api.nvim_create_augroup("ForgeHarnessStatus" .. self.buffer, { clear = true })
   if options.composer_window then
-    self.release_geometry = require("forge.views.harness.layout").observe_composer(options.composer_window, function() self:resize() end)
+    self.release_geometry = require("forge.views.harness.layout").watch_composer_geometry(options.composer_window, function() self:resize() end)
   end
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = self.group, callback = options.on_resize or function() self:resize() end,

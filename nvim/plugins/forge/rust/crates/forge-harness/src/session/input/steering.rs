@@ -12,7 +12,7 @@ use crate::session::{
 };
 
 /// Capture each candidate once in exchange, queue and admission order.
-/// An open receiver can precede publication of its exchange.
+/// A steering receiver can open before the exchange is visible.
 pub(crate) fn interrupt_candidates(
     target: Option<&ExchangeId>,
     exchange: Option<&Exchange>,

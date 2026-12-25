@@ -5,13 +5,13 @@ use crate::failure::Result;
 use forge_provider_api::{ExecutionError, ProviderError};
 use forge_provider_runtime::error::LockUnpoisoned;
 
-/// Retain exclusive native execution until the foreground reader exits.
-pub struct ActiveTurn<'a> {
+/// Retain exclusive native execution until the turn reader exits.
+pub struct TurnReaderGuard<'a> {
     pub(super) turn: &'a TurnLedger,
 }
 
-impl ActiveTurn<'_> {
-    /// Get the ledger for this active turn.
+impl TurnReaderGuard<'_> {
+    /// Get the ledger used by the turn reader.
     pub(crate) fn ledger(&self) -> &TurnLedger {
         self.turn
     }
@@ -39,8 +39,8 @@ impl ActiveTurn<'_> {
     }
 }
 
-/// Preserve invocation accounting after its foreground reader has been collected.
-impl Drop for ActiveTurn<'_> {
+/// Preserve invocation accounting after its turn reader has been collected.
+impl Drop for TurnReaderGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.turn.state.lock()
             && let TurnSlot::Active(active) = std::mem::take(&mut state.slot)

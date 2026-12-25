@@ -14,7 +14,7 @@ pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<Session
 /// Admit an unfinished root exchange to the session timeline used by question intake.
 pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, String)> {
     let (root, handle) = question_session().await?;
-    let session = handle.services.observer.session_id();
+    let session = handle.services.view.session_id();
     let exchange = crate::session::Exchange {
         finalization_error: None,
         collection: None,
@@ -53,11 +53,11 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
         question: crate::session::ExchangeQuestion::None,
         clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
     };
-    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
+    let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     store.save_exchange_opening(&exchange)?;
     let id = exchange.id.clone();
     handle
-        .services.observer.timeline
+        .services.view.timeline
         .lock()
         .map_err(|_| {
             crate::error::HarnessError::Rejected(
@@ -73,7 +73,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
 }
 
 fn settle_fixture(handle: &SessionHandle, exchange_id: &str) -> Result<()> {
-    let mut store = HistoryStore::open(&handle.services.observer.data_root)?;
+    let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     let exchange = store
         .load_exchange(exchange_id)?
         .context("missing question fixture exchange")?;
@@ -91,13 +91,13 @@ fn close_fixture_exchange(
     mut exchange: crate::session::Exchange,
     outcome: crate::session::ExchangeOutcome,
 ) -> Result<()> {
-    let now = crate::session::provider::retry::now_ms();
+    let now = crate::clock::now_ms();
     exchange.begin_finalization(outcome, now)?;
     store.begin_exchange_close(&exchange, now)?;
     exchange.finish(outcome, now)?;
     store.save_exchange_close(&exchange, &[])?;
     handle
-        .services.observer.timeline
+        .services.view.timeline
         .lock()
         .map_err(|_| {
             crate::error::HarnessError::Rejected(
@@ -117,8 +117,8 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
     use crate::session::provider::mock_response::MockResponseCommand;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let (_root, handle, exchange_id) = fixture().await?;
-    let session = handle.services.observer.session_id();
-    let ids = handle.services.observer.questions.ask(
+    let session = handle.services.view.session_id();
+    let ids = handle.services.view.questions.ask(
         "automatic-continuation",
         &exchange_id,
         crate::session::questions::QuestionOrigin::Chat,
@@ -130,7 +130,7 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
         }],
     )?;
     handle
-        .services.observer.questions
+        .services.view.questions
         .apply(crate::session::questions::QuestionCommand {
             operation_id: "automatic-answer".into(),
             attachments: Vec::new(),
@@ -142,7 +142,7 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
                 },
             },
         })?;
-    handle.services.observer.questions.admitted("automatic-answer")?;
+    handle.services.view.questions.admitted("automatic-answer")?;
     settle_fixture(&handle, &exchange_id)?;
     let script = handle
         .provider_handle()
@@ -158,7 +158,7 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
         )
         .await?;
     let crate::session::provider::mock_response::MockReply::Held { id } = held else {
-        crate::error::bail!("missing continuation hold")
+        crate::error::bail!("missing provider hold for the follow-up")
     };
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
@@ -166,7 +166,7 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
         Ok::<(), crate::error::HarnessError>(())
     });
     {
-        let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
+        let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
         let connection = crate::history::test::fixture_connection(&history);
         connection.flush_prepared_statement_cache();
         connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -178,22 +178,22 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
         }))?;
     }
     handle.attach_input(&sink).await?;
-    let continued = script
+    let follow_up = script
         .apply_command(session, MockResponseCommand::Wait { id: id.clone() })
         .await?;
     assert!(
-        matches!(continued, crate::session::provider::mock_response::MockReply::Pending { prompt, .. }
+        matches!(follow_up, crate::session::provider::mock_response::MockReply::Pending { prompt, .. }
             if prompt.contains("Clarify the workspace"))
     );
     {
-        let history = crate::history::ReadStore::current(&handle.services.observer.data_root)?;
+        let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
         crate::history::test::fixture_connection(&history)
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
-    let continuation_id = format!("question-continuation:{exchange_id}");
+    let follow_up_id = format!("question-continuation:{exchange_id}");
     let admitted_before_release = crate::session::input::has_admitted_input(
-        &handle.services.observer.input,
-        &continuation_id,
+        &handle.services.view.input,
+        &follow_up_id,
     )?;
     script
         .apply_command(session, MockResponseCommand::Release { id })
@@ -202,14 +202,14 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
     reader.abort();
     assert!(
         !admitted_before_release,
-        "continuation entered the shared input queue before provider release"
+        "follow-up entered the shared input queue before provider release"
     );
     assert!(
         !crate::session::input::has_admitted_input(
-            &handle.services.observer.input,
-            &continuation_id,
+            &handle.services.view.input,
+            &follow_up_id,
         )?,
-        "continuation entered the shared input queue while the session finished"
+        "follow-up entered the shared input queue while the session finished"
     );
     Ok(())
 }
@@ -218,12 +218,12 @@ async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Resu
 pub(super) fn context(
     handle: &Arc<SessionHandle>,
     exchange: &str,
-) -> crate::session::tools::ControlTurnContext {
-    let mut context = crate::session::tools::ControlTurnContext::inactive(
+) -> crate::session::tools::ToolContext {
+    let mut context = crate::session::tools::ToolContext::inactive(
         crate::session::provider::PromptMode::Chat,
     );
     context.bind_test_tasks(handle.services.tasks.clone());
-    context.questions = Some(handle.services.observer.questions.clone());
+    context.questions = Some(handle.services.view.questions.clone());
     context.question_events = Some(handle.sender.question_events());
     context.question_exchange_id = Some(exchange.into());
     context
@@ -231,7 +231,7 @@ pub(super) fn context(
 
 /// Capture immutable creation input before async intake so a replacement task cannot retarget it.
 pub(super) fn creation(
-    context: &crate::session::tools::ControlTurnContext,
+    context: &crate::session::tools::ToolContext,
     exchange: &str,
     operation: &str,
 ) -> Result<crate::session::QuestionCreation> {

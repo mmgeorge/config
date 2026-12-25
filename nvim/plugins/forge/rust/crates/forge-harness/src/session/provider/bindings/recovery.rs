@@ -1,6 +1,5 @@
 //! Close provider threads, escalating to instance shutdown when native collection fails.
 
-use super::event_reader::wait_for_consumption;
 use super::*;
 use crate::session::provider::threads::ThreadHandle;
 use std::time::Duration;
@@ -16,14 +15,14 @@ impl Provider {
     ) -> Result<Option<BindingId>, ProviderError> {
         self.fork_routes.cancel(Some(identity));
         if let Some(thread) = self.threads.lock().await.get(identity).cloned() {
-            thread.observation
+            thread.event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_configuration();
             thread.closing
                 .store(true, std::sync::atomic::Ordering::Release);
             if let Some(registry) = thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ownership()
@@ -33,7 +32,7 @@ impl Provider {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retire();
             }
-            thread.changed.notify_waiters();
+            thread.event_progress.changed.notify_waiters();
             thread.open_operation.cancel();
             if let Some(bound) = thread.open_binding.get() {
                 bound.mark_retiring();
@@ -67,7 +66,7 @@ impl Provider {
             .collect::<Vec<_>>();
         for thread in pending {
             thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_configuration();
@@ -75,7 +74,7 @@ impl Provider {
                 .closing
                 .store(true, std::sync::atomic::Ordering::Release);
             thread.open_operation.cancel();
-            thread.changed.notify_waiters();
+            thread.event_progress.changed.notify_waiters();
             for invocation in thread.invocations.lock().await.values() {
                 invocation.cancel();
             }
@@ -179,11 +178,11 @@ impl Provider {
             .closing
             .store(true, std::sync::atomic::Ordering::Release);
         thread
-            .observation
+            .event_progress.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_configuration();
-        thread.changed.notify_waiters();
+        thread.event_progress.changed.notify_waiters();
         let mut errors = Vec::new();
         for invocation in thread.invocations.lock().await.values() {
             invocation.cancel();
@@ -236,11 +235,11 @@ impl Provider {
         // Keep the binding routable until the session consumes that prefix, refuses an event,
         // or releases the receiver.
         let watermark = thread
-            .observation
+            .event_progress.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .published();
-        wait_for_consumption(&thread, watermark).await?;
+        thread.event_progress.wait_for_consumption(watermark).await?;
         thread.invocations.lock().await.clear();
         if let Some(scope) = &thread.process_scope {
             scope.finish().map_err(process_scope_failure)?;
@@ -342,17 +341,17 @@ impl Provider {
         if let Some(bound) = thread.open_binding.get() {
             bound.mark_retiring();
             let forwarded = thread
-                .observation
+                .event_progress.state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forwarded();
             bound.relay_stop.send_replace(Some(forwarded));
         }
-        thread.changed.notify_waiters();
+        thread.event_progress.changed.notify_waiters();
         let session_id = identity.session_id();
         tracing::warn!(target: "forge::record", event_name = "provider.shutdown.requested",
             %session_id, error = %primary);
-        let result = shutdown_instance(self.binding_collection.lease()).await;
+        let result = super::super::operation::shutdown_instance(self.binding_collection.lease()).await;
         tracing::info!(target: "forge::record", event_name = "provider.shutdown.finished",
             %session_id, succeeded = result.is_ok());
         result?;
@@ -399,17 +398,3 @@ impl Provider {
     }
 }
 
-/// Use a fresh shutdown context because the operation that failed may have expired.
-pub(in crate::session::provider) async fn shutdown_instance(
-    instance: &forge_provider_api::registry::ProviderLease,
-) -> Result<(), ProviderError> {
-    if instance.invalidated() {
-        return instance.confirm_recovery().await;
-    }
-    let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
-    trace(
-        ProviderOperation::Shutdown,
-        instance.shutdown_instance(context),
-    )
-    .await
-}

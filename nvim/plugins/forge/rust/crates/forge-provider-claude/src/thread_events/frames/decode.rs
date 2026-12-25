@@ -424,7 +424,7 @@ pub(super) fn result_outcome(result: &ResultFrame) -> turn::TurnOutcome {
     use turn::{RetryDecision, TurnEndReason, TurnOutcome};
     let failed = |kind: ProviderErrorKind, retry: RetryDecision| TurnOutcome::Failed {
         error: ProviderOperationError::new(ProviderOperation::TurnStart, kind)
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Unchanged),
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged),
         retry,
     };
     match result.subtype.as_str() {

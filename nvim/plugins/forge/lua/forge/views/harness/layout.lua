@@ -1,13 +1,13 @@
 local M = {}
-local composer_observer = {}
+local composer_resize_callbacks = {}
 
 ---@param window integer
 ---@param callback fun()
 ---@return fun()
-function M.observe_composer(window, callback)
-  assert(not composer_observer[window], "composer geometry already has an owner")
-  composer_observer[window] = callback
-  return function() if composer_observer[window] == callback then composer_observer[window] = nil end end
+function M.watch_composer_geometry(window, callback)
+  assert(not composer_resize_callbacks[window], "composer geometry already has an owner")
+  composer_resize_callbacks[window] = callback
+  return function() if composer_resize_callbacks[window] == callback then composer_resize_callbacks[window] = nil end end
 end
 
 local composer_mode_group = vim.api.nvim_create_augroup("ForgeHarnessComposerMode", { clear = false })
@@ -315,7 +315,7 @@ end
 
 ---@param composer_buf integer
 ---@param composer_win integer
----@param height_only? boolean Text edits and global resizes need the observer only when height
+---@param height_only? boolean Text edits and global resizes need the resize callback only when height
 ---changes. Status already observes global resizes and captures transcript views in its own pass.
 function M.resize_composer(composer_buf, composer_win, height_only)
   if not (vim.api.nvim_buf_is_valid(composer_buf) and vim.api.nvim_win_is_valid(composer_win)) then return end
@@ -340,7 +340,7 @@ function M.resize_composer(composer_buf, composer_win, height_only)
   if restore then
     vim.api.nvim_win_call(composer_win, function() vim.fn.winrestview(view) end)
   end
-  if composer_observer[composer_win] and (height_changed or not height_only) then composer_observer[composer_win]() end
+  if composer_resize_callbacks[composer_win] and (height_changed or not height_only) then composer_resize_callbacks[composer_win]() end
 end
 
 ---Align the final display row without changing the focused window.

@@ -107,31 +107,6 @@ impl PlanElicitation {
         }
     }
 
-    /// Replace provider questions while preserving responses that remain structurally valid.
-    pub fn replace_question_set(&mut self, question_set: PlanQuestionSet) {
-        self.answer.retain(|answer| {
-            question_set
-                .questions
-                .iter()
-                .find(|question| question.id == answer.question_id)
-                .is_some_and(|question| validate_response(question, &answer.response).is_ok())
-        });
-        self.question_set = question_set;
-        self.revision = self.revision.saturating_add(1);
-        self.current_index = self
-            .question_set
-            .questions
-            .iter()
-            .position(|question| {
-                !self
-                    .answer
-                    .iter()
-                    .any(|answer| answer.question_id == question.id)
-            })
-            .unwrap_or(self.question_set.questions.len());
-        self.clarification_active = false;
-    }
-
     /// Resolve the question currently presented by the review UI.
     pub fn current_question(&self) -> Option<&PlanQuestion> {
         self.question_set.questions.get(self.current_index)
@@ -212,17 +187,6 @@ impl PlanElicitation {
             })
             .unwrap_or(self.question_set.questions.len());
         self.clarification_active = false;
-        Ok(())
-    }
-
-    /// Commit an explicit conversational answer and reopen presentation at the next decision.
-    pub fn answer_from_model(
-        &mut self,
-        question_id: &str,
-        response: PlanQuestionResponse,
-    ) -> Result<()> {
-        self.answer(question_id, response)?;
-        self.revision = self.revision.saturating_add(1);
         Ok(())
     }
 
@@ -385,17 +349,6 @@ impl PlanQuestionLedger {
             resolved_at_ms,
         });
     }
-
-    /// Remove questions whose logical identifier or canonical content already resolved.
-    pub fn unresolved(&self, mut question_set: PlanQuestionSet) -> Option<PlanQuestionSet> {
-        question_set.questions.retain(|question| {
-            let content_digest = question.content_digest();
-            !self.resolution.iter().any(|item| {
-                item.question_id == question.id || item.content_digest == content_digest
-            })
-        });
-        (!question_set.questions.is_empty()).then_some(question_set)
-    }
 }
 
 /// Associates one durable response with its planning question.
@@ -406,12 +359,6 @@ pub struct PlanQuestionAnswer {
     pub source: forge_protocol::ResolutionSource,
     pub question_id: String,
     pub response: PlanQuestionResponse,
-}
-
-/// Represents one model-reported reason that no pending user decision remains.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionWithdrawal {
-    pub reason: String,
 }
 
 /// Distinguish time-bounded workflow questions from review decisions requiring explicit confirmation.

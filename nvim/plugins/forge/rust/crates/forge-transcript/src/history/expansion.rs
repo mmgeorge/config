@@ -163,7 +163,7 @@ impl SavedExpansion {
         }
 
         // Keep the heading and its descendant IDs stable when another page arrives.
-        let mut continuation = None;
+        let mut next_prefix = None;
         if let (Some(text), Some((offset, prefix))) = (text, page) {
             if offset >= text.byte_end() {
                 return Ok(SavedDetailRead::Missing(block_id));
@@ -182,7 +182,7 @@ impl SavedExpansion {
                 intent.insert(node.id.0.clone(), true);
             }
             if text.has_more() {
-                continuation = Some(text.text()?.to_owned());
+                next_prefix = Some(text.text()?.to_owned());
             }
         } else if selected
             .metadata
@@ -215,7 +215,7 @@ impl SavedExpansion {
             )?;
             intent.insert(block_id.0.clone(), true);
             if next.is_some() {
-                continuation = Some(text.to_owned());
+                next_prefix = Some(text.to_owned());
             }
         } else if let Some(fold) = fold
             // The enclosing Thought already supplied the grouped rows.
@@ -237,7 +237,7 @@ impl SavedExpansion {
             &entry,
             Some((&block_id, &version)),
         )?;
-        let continuation = continuation.map(|prefix| {
+        let next_page = next_prefix.map(|prefix| {
             Self::body(block_id.clone(), source, version, prefix, thought_child)
         });
         Ok(SavedDetailRead::Loaded {
@@ -245,12 +245,12 @@ impl SavedExpansion {
             block_id,
             intent,
             expansions,
-            continuation,
+            next_page,
         })
     }
 
     /// Get the byte offset and text prefix for the next body page.
-    pub fn continuation(&self) -> Option<(usize, &str)> {
+    pub fn next_page(&self) -> Option<(usize, &str)> {
         match &self.kind {
             ExpansionKind::Body { next_offset, prefix } => Some((*next_offset, prefix)),
             ExpansionKind::Section { .. } => None,

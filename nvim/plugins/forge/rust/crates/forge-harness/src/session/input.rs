@@ -21,9 +21,8 @@ pub(crate) use readiness::{
     task_successor_pending,
 };
 pub(super) mod submissions;
-mod rejection;
 mod steering;
-pub(crate) use rejection::InputRejectedError;
+pub(crate) use crate::error::InputRejectedError;
 pub(crate) use steering::{interrupt_available, interrupt_candidates, pending_for_restart};
 
 /// Match the claimed revision or bound receipt before updating an input.
@@ -98,7 +97,7 @@ impl StopDisposition {
     }
 }
 
-/// Apply live admission and task receipt policies to a recorded input.
+/// Decide when a queued input can run and which task it belongs to.
 pub(crate) trait InputKindExt {
     fn runs_while_queue_paused(&self) -> bool;
 
@@ -107,12 +106,12 @@ pub(crate) trait InputKindExt {
         id: InputId,
     ) -> crate::session::provider::submission::SubmissionPolicy;
 
-    fn task_receipt(
+    fn task_input(
         &self,
     ) -> Option<(
-        crate::session::tasks::TaskReceiptInput,
-        &crate::session::tasks::TaskRevision,
-        &crate::session::tasks::TaskInputId,
+        crate::task::TaskInputKind,
+        &crate::task::TaskRevision,
+        &crate::task::TaskInputId,
     )>;
 }
 
@@ -127,11 +126,11 @@ impl InputKindExt for InputKind {
             Self::Question { .. }
                 | Self::Clarification { .. }
                 | Self::TaskEntry { .. }
-                | Self::TaskContinuation { .. }
+                | Self::TaskFollowUp { .. }
         )
     }
 
-    /// Bind a native send to its owner before any attempt can cross the provider boundary.
+    /// Choose how the queue tracks an input sent to the provider.
     fn submission_policy(
         &self,
         id: InputId,
@@ -139,42 +138,42 @@ impl InputKindExt for InputKind {
         use crate::session::provider::submission::SubmissionPolicy;
         match self {
             Self::User => SubmissionPolicy::Editable(id),
-            Self::TaskNotice { .. } => SubmissionPolicy::Notice(id),
+            Self::GoalChanged { .. } => SubmissionPolicy::Transient(id),
             Self::TaskEntry { .. }
-            | Self::TaskContinuation { .. }
+            | Self::TaskFollowUp { .. }
             | Self::CheckResult { .. }
             | Self::ChildResults { .. }
             | Self::Question { .. }
             | Self::Clarification { .. }
-            | Self::QuestionContinuation { .. }
-            | Self::ExplicitQuestionContinuation { .. } => SubmissionPolicy::Immutable(id),
+            | Self::QuestionFollowUp { .. }
+            | Self::ResumeQuestions { .. } => SubmissionPolicy::Immutable(id),
             Self::Compact => unreachable!("compaction has no provider input"),
         }
     }
 
     /// Get the task input that provider acceptance acknowledges, independently of its route.
-    fn task_receipt(
+    fn task_input(
         &self,
     ) -> Option<(
-        crate::session::tasks::TaskReceiptInput,
-        &crate::session::tasks::TaskRevision,
-        &crate::session::tasks::TaskInputId,
+        crate::task::TaskInputKind,
+        &crate::task::TaskRevision,
+        &crate::task::TaskInputId,
     )> {
-        use crate::session::tasks::TaskReceiptInput;
+        use crate::task::TaskInputKind;
         match self {
-            Self::TaskEntry { revision, id, .. } => Some((TaskReceiptInput::Entry, revision, id)),
-            Self::TaskContinuation { revision, id, .. } => {
-                Some((TaskReceiptInput::Continuation, revision, id))
+            Self::TaskEntry { revision, id, .. } => Some((TaskInputKind::Entry, revision, id)),
+            Self::TaskFollowUp { revision, id, .. } => {
+                Some((TaskInputKind::FollowUp, revision, id))
             }
-            Self::TaskNotice { .. }
+            Self::GoalChanged { .. }
             | Self::User
             | Self::Compact
             | Self::CheckResult { .. }
             | Self::ChildResults { .. }
             | Self::Question { .. }
             | Self::Clarification { .. }
-            | Self::QuestionContinuation { .. }
-            | Self::ExplicitQuestionContinuation { .. } => None,
+            | Self::QuestionFollowUp { .. }
+            | Self::ResumeQuestions { .. } => None,
         }
     }
 }
@@ -247,9 +246,10 @@ impl InputAction {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InputOperation {
     pub id: String,
-    #[serde(default)]
-    pub control_revision: u64,
-    pub after_control: Option<String>,
+    #[serde(default, rename = "control_revision")]
+    pub pause_revision: u64,
+    #[serde(rename = "after_control")]
+    pub after_pause: Option<String>,
     pub action: InputAction,
 }
 
@@ -261,7 +261,8 @@ pub struct InputUpdate {
     pub upsert: Vec<InputMessage>,
     pub removed: Vec<String>,
     pub suspended: bool,
-    pub control_revision: u64,
+    #[serde(rename = "control_revision")]
+    pub pause_revision: u64,
     pub error: Option<String>,
     /// Normalized rejection when the owner can classify the failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,7 +280,7 @@ impl InputUpdate {
             operation_id: Some(operation_id),
             revision: snapshot.revision,
             suspended: snapshot.suspended,
-            control_revision: snapshot.control_revision,
+            pause_revision: snapshot.pause_revision,
             snapshot: Some(snapshot),
             ..Self::default()
         }
@@ -289,7 +290,7 @@ impl InputUpdate {
         let mut update = self.clone();
         update.revision = snapshot.revision;
         update.suspended = snapshot.suspended;
-        update.control_revision = snapshot.control_revision;
+        update.pause_revision = snapshot.pause_revision;
         update.snapshot = Some(snapshot.clone());
         update
     }
@@ -300,8 +301,10 @@ pub struct InputSnapshot {
     pub revision: u64,
     pub messages: Vec<InputMessage>,
     pub suspended: bool,
-    pub control_revision: u64,
-    pub control_operation_id: Option<String>,
+    #[serde(rename = "control_revision")]
+    pub pause_revision: u64,
+    #[serde(rename = "control_operation_id")]
+    pub pause_operation_id: Option<String>,
 }
 
 impl InputSnapshot {

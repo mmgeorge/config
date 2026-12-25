@@ -73,7 +73,7 @@ pub(super) async fn start_session_fork(
         .zip(pending.record.rendered_boundary())
         .and_then(|(source, (exchange_id, keep_inherited_prefix))| {
             let lock_started = Instant::now();
-            let timeline = source.services.observer.timeline.lock().ok()?;
+            let timeline = source.services.view.timeline.lock().ok()?;
             record_fork_timing(
                 &mut timing,
                 source_session_id,
@@ -114,7 +114,7 @@ pub(super) async fn start_session_fork(
         .await
         .context("fork reservation worker failed")??;
         let handle = SessionHandle::start(live)?;
-        let child_id = handle.services.observer.session_id().to_owned();
+        let child_id = handle.services.view.session_id().to_owned();
         registry
             .sessions
             .write()
@@ -162,11 +162,11 @@ pub(super) async fn start_session_fork(
         );
         handle
     };
-    let child_id = handle.services.observer.session_id().to_owned();
+    let child_id = handle.services.view.session_id().to_owned();
     if let Some(prefix) = fork_prefix {
         let lock_started = Instant::now();
         let mut timeline = handle
-            .services.observer.timeline
+            .services.view.timeline
             .lock()
             .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
         record_fork_timing(
@@ -218,7 +218,7 @@ pub(super) async fn start_session_fork(
         );
     }
     let snapshot_started = Instant::now();
-    let publication = handle.services.publications.live_boundary();
+    let event_cursor = handle.services.editor.event_cursor();
     let snapshot = handle.attachment_snapshot()?;
     let child = snapshot.session.clone();
     if let Some(response_id) = response_id {
@@ -232,7 +232,7 @@ pub(super) async fn start_session_fork(
             },
         };
         handle
-            .send_attached(response_id, publication, result, attachment, message_sink)
+            .send_attached(response_id, event_cursor, result, attachment, message_sink)
             .await?;
     }
     message_sink

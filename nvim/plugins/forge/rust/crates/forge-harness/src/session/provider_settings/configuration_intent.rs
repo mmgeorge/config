@@ -43,7 +43,7 @@ impl Session {
             .as_ref()
             .filter(|_| validated.resources_changed())
             .map(ResourceSelection::from);
-        let mut settings = SettingsStore::open(&self.observer.data_root)?;
+        let mut settings = SettingsStore::open(&self.view.data_root)?;
         let intent = settings_intent(&validated, &settings)?;
         let result = self.save_session_and_settings(*validated, &intent, &mut settings);
         let value = match result {
@@ -62,7 +62,7 @@ impl Session {
         if let Some(selection) = resource_selection {
             self.resource_selection = selection;
         }
-        self.observer.approvals
+        self.view.approvals
             .apply_write_scope(&intent.session, self.info.access.write_access);
         Ok(value)
     }
@@ -77,7 +77,7 @@ impl Session {
         let deadline = validated.commit_deadline;
         tasks.with_task_snapshot(|current| {
             crate::error::ensure!(
-                crate::session::tasks::Task::matches_snapshot(
+                crate::task::Task::matches_snapshot(
                     current.as_ref(),
                     validated.baseline.task.as_ref(),
                 ),
@@ -108,7 +108,7 @@ impl Session {
             validated.commit_deadline,
             remember_model,
         ) {
-            self.observer.approvals
+            self.view.approvals
                 .configure_timeout(&self.info.id, self.info.approval_timeout)?;
             return Err(error);
         }
@@ -128,10 +128,10 @@ impl Session {
         deadline: Option<std::time::Instant>,
         remember_model: bool,
     ) -> Result<()> {
-        self.observer
+        self.view
             .approvals
             .configure_timeout(&session.id, session.approval_timeout)?;
-        session.approval_timeout = self.observer.approvals.approval_timeout(&session.id)?;
+        session.approval_timeout = self.view.approvals.approval_timeout(&session.id)?;
         session.acquire_lease(&self.client_id)?;
         session.updated_at_ms = self.clock.now_ms();
         let preference = if remember_model && !session.background {
@@ -158,7 +158,7 @@ impl Session {
         defaults: Option<&crate::settings::PortableSettings>,
         fields: &SettingsFields,
     ) -> Result<()> {
-        self.observer
+        self.view
             .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
         self.info.name = self
             .store
@@ -166,18 +166,18 @@ impl Session {
             .context("owned session is missing")?
             .name;
         if self.info.approval_mode != previous_approval {
-            self.observer.approvals.apply_approval_mode(
+            self.view.approvals.apply_approval_mode(
                 &ThreadIdentity::root(&self.info.id),
                 self.info.approval_mode,
             )?;
         }
         if let Some(settings) = defaults {
-            self.observer.subagent_tools
+            self.view.subagent_tools
                 .store(settings.subagent_tools.unwrap_or(true), Ordering::Relaxed);
             self.runtime.lsp.set_enabled(&self.info.id, settings.lsp_tools.unwrap_or(true));
         }
         if let Some(enabled) = fields.status_thoughts {
-            self.observer.status_thoughts.store(enabled, Ordering::Relaxed);
+            self.view.status_thoughts.store(enabled, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -194,18 +194,18 @@ impl Session {
                 .load_session(&self.info.id)?
                 .context("recovered configuration session is missing")?;
             self.info.active_task = None;
-            self.observer.record_context_usage(&self.info.id, None)?;
+            self.view.record_context_usage(&self.info.id, None)?;
             self.context_growth.invalidate();
-            self.observer.approvals
+            self.view.approvals
                 .configure_timeout(&self.info.id, self.info.approval_timeout)?;
-            let snapshot = crate::settings::SettingsStore::read_only(&self.observer.data_root)?.get(
+            let snapshot = crate::settings::SettingsStore::read_only(&self.view.data_root)?.get(
                 &self.info.workspace,
                 &self.info.id,
                 &self.info.provider,
             )?;
             self.runtime.lsp
                 .set_enabled(&self.info.id, snapshot.desired.lsp_tools.unwrap_or(true));
-            self.observer.status_thoughts.store(
+            self.view.status_thoughts.store(
                 snapshot.desired.status_thoughts.unwrap_or(true),
                 Ordering::Relaxed,
             );

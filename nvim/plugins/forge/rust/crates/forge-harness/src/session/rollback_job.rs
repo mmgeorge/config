@@ -6,7 +6,7 @@ use forge_git::store::RepositoryStore;
 use forge_history::exchange_summary::record::CompletedExchangeSummary;
 use forge_protocol::message::SessionEvent;
 
-use super::{Exchange, HistoryDisposition, Session, turn::undo::ThreadRewind};
+use super::{Exchange, HistoryDisposition, Session, exchange::undo::ThreadRewind};
 use crate::error::{Context, Result};
 use crate::history::{ExchangeCheckpointRole, HistoryStore};
 use crate::history::objects::ObjectStore;
@@ -600,7 +600,7 @@ impl Session {
             forge_protocol::contract::SessionEventName::InteractionRolledBack,
             exchange,
         )?];
-        let patch = SessionTimeline::lock(&self.observer.timeline)?
+        let patch = SessionTimeline::lock(&self.view.timeline)?
             .refresh_rolled_back_exchanges(&self.store, exchange_ids)?;
         events.extend(patch.document_event()?);
         events.extend(self.reconcile_timeline()?.document_event()?);

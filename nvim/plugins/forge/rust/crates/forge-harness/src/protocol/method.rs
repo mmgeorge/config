@@ -180,7 +180,7 @@ pub enum RuntimeMethod {
     /// Render the cached status of a discussion exchange.
     #[serde(rename = "thread.status.get")]
     ThreadStatusGet,
-    /// Archive an inline card's session after stopping its matching foreground.
+    /// Archive an inline card's session after stopping its matching request.
     #[serde(rename = "thread.archive")]
     ThreadArchive,
     /// Restore admitted change requests in one Status comparison.

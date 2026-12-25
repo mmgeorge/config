@@ -7,12 +7,12 @@ impl ThreadLoop {
         &mut self,
         scope: InvocationScope,
         abandoned: Arc<AtomicBool>,
-        reply: oneshot::Sender<Result<NativeReady, ProviderError>>,
+        reply: TurnReply,
     ) {
         let Some(invocation) = self.invocation.as_mut().filter(|turn| turn.scope == scope)
         else {
             let _ =
-                reply.send(Err(protocol("settlement invocation is no longer retained")));
+                reply.send(Err(turn_protocol_error()));
             return;
         };
         if invocation.abandoned.load(Ordering::Acquire) {
@@ -20,7 +20,7 @@ impl ThreadLoop {
             invocation.ticket_nonce = None;
         }
         if invocation.reply.is_some() || invocation.ticket_nonce.is_some() {
-            let _ = reply.send(Err(protocol("a readiness waiter is already registered")));
+            let _ = reply.send(Err(turn_protocol_error()));
             return;
         }
         invocation.reply = Some(reply);
@@ -30,41 +30,30 @@ impl ThreadLoop {
 
     pub(super) fn acknowledge_settlement(
         &mut self,
-        scope: InvocationScope,
-        revision: u64,
-        updates_revision: u64,
-        nonce: u64,
+        revision: SettlementRevision,
         reply: oneshot::Sender<Result<(), SettlementError>>,
     ) {
-        if self.settled_turns.get(&scope) == Some(&Some(nonce)) {
+        if self.settled_turns.get(&revision.scope) == Some(&Some(revision.nonce)) {
             let _ = reply.send(Ok(()));
             return;
         }
-        let Some(invocation) = self.invocation.as_mut().filter(|turn| turn.scope == scope)
+        let Some(invocation) = self.invocation.as_mut().filter(|turn| {
+            turn.scope == revision.scope && turn.ticket_nonce == Some(revision.nonce)
+        })
         else {
             let _ = reply.send(Err(SettlementError::Stale));
             return;
         };
-        if invocation.ticket_nonce != Some(nonce) {
-            let _ = reply.send(Err(SettlementError::Stale));
-            return;
-        }
-        if invocation.revision != revision
-            || invocation.pending_controls != 0
-            || invocation.terminal.is_none()
-            || !matches!(
-                self.ledger.settlement_status(&scope),
-                Ok(SettlementStatus::Ready)
-            )
+        if invocation.terminal.is_none() || !invocation.settlement_ready(&revision, &self.ledger)
         {
             invocation.ticket_nonce = None;
             let _ = reply.send(Err(SettlementError::Stale));
             return;
         }
-        match invocation.updates.take_revision(updates_revision) {
+        match invocation.updates.take_revision(revision.updates_revision) {
             Ok(true) => {
                 self.invocation = None;
-                self.settled_turns.insert(scope, Some(nonce));
+                self.settled_turns.insert(revision.scope, Some(revision.nonce));
                 let _ = reply.send(Ok(()));
             }
             Ok(false) => {
@@ -103,7 +92,7 @@ impl ThreadLoop {
             Err(error) => {
                 tracing::warn!(turn_id = %scope.turn_id.as_str(), %error, "tool callback collection failed");
                 let error = if self.provider.session_lost() {
-                    error.with_source(crate::session::provider::threads::UnconfirmedToolError)
+                    error.with_source(crate::session::provider::lifecycle_error::UnconfirmedToolError)
                 } else {
                     error
                 };
@@ -147,7 +136,7 @@ impl ThreadLoop {
         });
     }
 
-    /// Answer the thread once a stopped exchange owns no invocation.
+    /// Release the stopped exchange after its provider events reach the session.
     pub(super) fn answer_abandoned(&mut self, exchange: &crate::session::provider::ExchangeId) {
         if self.invocation.as_ref().is_some_and(|turn| &turn.scope.exchange_id == exchange) {
             return;
@@ -156,8 +145,9 @@ impl ThreadLoop {
             .abandoned_exchanges
             .get_mut(exchange)
             .and_then(Option::take)
+            && !self.output.push(ThreadOutput::ReleaseExchange(reply))
         {
-            let _ = reply.send(Ok(()));
+            self.fail_execution(ExecutionError::EventStreamClosed);
         }
     }
 
@@ -165,7 +155,7 @@ impl ThreadLoop {
         let Some(invocation) = self.invocation.as_mut().filter(|turn| &turn.scope.turn_id == id) else {
             return;
         };
-        if invocation.terminal.is_none() || invocation.pending_controls > 0 {
+        if invocation.terminal.is_none() || invocation.pending_steers > 0 {
             return;
         }
         let ready = self.ledger.settlement_status(&invocation.scope);
@@ -192,7 +182,7 @@ impl ThreadLoop {
                 .abandoned_exchanges
                 .get_mut(&invocation.scope.exchange_id)
             {
-                // Stop joins the foreground waiter before replacing the binding. Answer both
+                // Stop joins the request waiter before replacing the binding. Answer both
                 // waiters while retaining the invocation for the old generation's cleanup.
                 let error = origin.unwrap_or(ProviderError::Execution(failure));
                 if let Some(reply) = reply.take() {
@@ -261,29 +251,21 @@ impl ThreadLoop {
                 return;
             }
         };
-        let TurnDisposition {
-            outcome,
-            unanswered_denial,
-            terminal_failure,
-        } = invocation.evidence.resolve(&invocation.scope, result, &batches);
+        let report = invocation.evidence.resolve(&invocation.scope, result, &batches);
         let Some(nonce) = self.next_ticket_nonce.checked_add(1) else {
-            let _ = reply.send(Err(protocol("settlement ticket identity exhausted")));
+            let _ = reply.send(Err(turn_protocol_error()));
             self.fail_invariant("settlement ticket identity exhausted");
             return;
         };
         self.next_ticket_nonce = nonce;
-        let result = Ok(NativeReady {
-            unanswered_denial,
-            outcome,
+        let result = Ok(PromptReply::Ready {
+            report,
             batches,
-            ticket: SettlementTicket {
-                terminal_failure,
+            revision: SettlementRevision {
                 scope: invocation.scope.clone(),
-                revision: invocation.revision,
+                invocation_revision: invocation.revision,
                 updates_revision,
                 nonce,
-                commands: self.commands.clone(),
-                abandoned: invocation.abandoned.clone(),
             },
         });
         invocation.ticket_nonce = Some(nonce);

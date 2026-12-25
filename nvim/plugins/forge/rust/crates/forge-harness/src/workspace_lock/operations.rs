@@ -1,3 +1,4 @@
+use super::error::JournalError;
 use crate::history::state::StateLease;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,31 +21,6 @@ pub(crate) enum RepositoryAccess {
     Write,
 }
 
-/// Preserve the cause that prevents safe repository admission or journal publication.
-#[derive(Debug, thiserror::Error)]
-pub enum JournalError {
-    #[error("repository_recovery_required: journal I/O failed for {}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("repository_recovery_required: invalid journal {}: {source}", path.display())]
-    Json {
-        path: PathBuf,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("repository_recovery_required: invalid journal {}: {reason}", path.display())]
-    Invalid { path: PathBuf, reason: &'static str },
-    #[error("repository_recovery_required: unsupported journal version {version} at {} (expected {VERSION})", path.display())]
-    Version { path: PathBuf, version: u32 },
-    #[error("repository_busy: active repository access prevents recovery for {}", .0.display())]
-    Busy(PathBuf),
-    #[error("repository_ownership_unavailable: {0}")]
-    Unavailable(&'static str),
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum OperationPhase {
@@ -56,9 +32,11 @@ enum OperationPhase {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum PublicationState {
-    Unpublished,
-    Published,
+enum OperationResultState {
+    #[serde(rename = "unpublished")]
+    Pending,
+    #[serde(rename = "published")]
+    Recorded,
     Unresolved { reason: String },
 }
 
@@ -123,7 +101,7 @@ impl RepositoryOperation {
             if record
                 .outcomes
                 .values()
-                .any(|outcome| matches!(outcome, PublicationState::Unresolved { .. }))
+                .any(|outcome| matches!(outcome, OperationResultState::Unresolved { .. }))
             {
                 continue;
             }
@@ -206,9 +184,9 @@ impl RepositoryOperation {
         &self.containment
     }
 
-    /// Publish only the named owner's result; a child cannot discharge its parent's obligation.
-    pub(super) fn published_for(&self, operation: uuid::Uuid) -> Result<(), JournalError> {
-        self.publication(operation, PublicationState::Published)
+    /// Confirm the named operation's result and leave its parent's result unchanged.
+    pub(super) fn confirm_result_for(&self, operation: uuid::Uuid) -> Result<(), JournalError> {
+        self.record_result(operation, OperationResultState::Recorded)
     }
 
     /// Retain the actual storage failure before allowing collected work to release access.
@@ -217,7 +195,7 @@ impl RepositoryOperation {
         operation: uuid::Uuid,
         reason: String,
     ) -> Result<(), JournalError> {
-        self.publication(operation, PublicationState::Unresolved { reason })
+        self.record_result(operation, OperationResultState::Unresolved { reason })
     }
 
     /// Record a new descendant before publishing its runtime capability.
@@ -238,7 +216,7 @@ impl RepositoryOperation {
             next.phase = OperationPhase::Running;
             next.borrowers = borrowers;
             next.outcomes
-                .insert(operation, PublicationState::Unpublished);
+                .insert(operation, OperationResultState::Pending);
             next.validate(&self.path, &next.repository)
         })
     }
@@ -260,11 +238,11 @@ impl RepositoryOperation {
         })
     }
 
-    /// Persist a complete publication transition before changing the accepted record.
-    fn publication(
+    /// Save the operation result before changing the cached record.
+    fn record_result(
         &self,
         operation: uuid::Uuid,
-        outcome: PublicationState,
+        outcome: OperationResultState,
     ) -> Result<(), JournalError> {
         self.update(|next| {
             next.outcomes.insert(operation, outcome);
@@ -309,12 +287,12 @@ impl RepositoryOperation {
         if record
             .outcomes
             .values()
-            .any(|outcome| matches!(outcome, PublicationState::Unpublished))
+            .any(|outcome| matches!(outcome, OperationResultState::Pending))
         {
             self.replace_record(&mut record, |next| {
                 for outcome in next.outcomes.values_mut() {
-                    if matches!(outcome, PublicationState::Unpublished) {
-                        *outcome = PublicationState::Unresolved {
+                    if matches!(outcome, OperationResultState::Pending) {
+                        *outcome = OperationResultState::Unresolved {
                             reason: "operation ended without durable result publication".into(),
                         };
                     }
@@ -412,7 +390,7 @@ struct OperationRecord {
     phase: OperationPhase,
     borrowers: Vec<BorrowedOperation>,
     containment: uuid::Uuid,
-    outcomes: BTreeMap<uuid::Uuid, PublicationState>,
+    outcomes: BTreeMap<uuid::Uuid, OperationResultState>,
 }
 
 impl OperationRecord {
@@ -685,7 +663,7 @@ mod tests {
 
     /// A completed borrowed operation cannot erase its enclosing writer's missing result.
     #[test]
-    fn child_publication_preserves_unresolved_parent()
+    fn child_result_preserves_unresolved_parent()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
@@ -697,7 +675,7 @@ mod tests {
             child,
             vec![BorrowedOperation::new(child, parent, RepositoryAccess::Read)],
         )?;
-        journal.published_for(child)?;
+        journal.confirm_result_for(child)?;
         journal.unresolved(parent, "write result: access denied".into())?;
         journal.finish()?;
         let path = journal.path.clone();
@@ -706,11 +684,11 @@ mod tests {
         let record = read_record(&path, workspace.path())?;
         assert!(matches!(
             record.outcomes.get(&parent),
-            Some(PublicationState::Unresolved { reason }) if reason == "write result: access denied"
+            Some(OperationResultState::Unresolved { reason }) if reason == "write result: access denied"
         ));
         assert!(matches!(
             record.outcomes.get(&child),
-            Some(PublicationState::Published)
+            Some(OperationResultState::Recorded)
         ));
         Ok(())
     }
@@ -733,7 +711,7 @@ mod tests {
                 journal.started(operation, Vec::new())?;
             }
             if published {
-                journal.published_for(operation)?;
+                journal.confirm_result_for(operation)?;
                 journal.finish()?;
             }
             let before = std::fs::read(&path)?;
@@ -799,7 +777,7 @@ mod tests {
             borrowers: &'a [BorrowedOperation],
             #[serde(skip_serializing_if = "Option::is_none")]
             containment: Option<uuid::Uuid>,
-            outcomes: &'a BTreeMap<uuid::Uuid, PublicationState>,
+            outcomes: &'a BTreeMap<uuid::Uuid, OperationResultState>,
         }
         for (owner, containment) in [(None, Some(value.containment)), (Some(&value.owner), None)] {
             let bytes = serde_json::to_vec(&IncompleteRecord {

@@ -5,12 +5,12 @@ mod check;
 mod checkpoint;
 mod compaction;
 pub(crate) mod configuration;
-mod continuation;
 mod current;
 mod exchange;
 mod exchange_close;
 #[cfg(test)]
 mod file_changes_test;
+mod fork_handoff;
 pub(crate) mod inspection;
 mod interrupted_turn;
 mod messages;
@@ -34,7 +34,6 @@ pub(crate) mod thread;
 mod tool;
 mod transcript;
 mod turn;
-mod turn_inputs;
 mod turn_start;
 mod usage;
 pub(crate) mod writer;
@@ -52,29 +51,29 @@ pub(crate) use forge_history::{layout, model_jumplist, model_pin, pending_messag
 pub(crate) use forge_history::prompt::{PromptId, insert as insert_prompt};
 #[cfg(test)]
 use forge_history::state_code;
-pub(crate) use forge_history::usage::{ReportedTokenAmount, TokenAmount};
 pub use pruning::prune_history;
-pub(crate) use session::SessionMetadata;
-pub(crate) use settlement::{DeferredSteerRow, SettledChild, SettlementPayload};
+pub(crate) use session::{ForkCheckpoints, SessionMetadata};
+pub(crate) use settlement::{DeferredSteerRow, SettlementPayload};
 pub(crate) use state::exclusive_file_lock;
 pub(crate) use task::{
-    ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
+    ClosingCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
     PlanArtifactGuard, PlanSubmissionHistory, TaskFence, TaskRecords,
 };
 pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
 
 /// Child row and source checkpoint selected before a native fork.
 pub(crate) type ForkRecord = forge_history::fork::SelectedFork<
-    crate::session::tasks::Task,
+    crate::task::Task,
     session::SessionSettings,
 >;
 pub(crate) type ReadStore = forge_history::backend::ReadStore<writer::HarnessHistoryBackend>;
 
 use self::session_lease::SessionLease;
 use crate::error::{Context, Result};
-use crate::session::Exchange;
-use crate::session::checkpoints::CheckpointRecord;
-use crate::session::{HarnessPreference, SessionInfo};
+use forge_checkpoint::CheckpointRecord;
+use forge_exchange::Exchange;
+use forge_history::exchange::agent::AgentRecord;
+use crate::session_info::{HarnessPreference, SessionInfo};
 use forge_exchange::timeline::SessionEventRecord;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
@@ -125,7 +124,7 @@ impl PendingSettlement {
     /// Borrow the staged facts independently of the store's connection.
     fn payload<'a>(
         pending: Option<&'a Self>,
-        children: &'a [SettledChild],
+        children: &'a [AgentRecord<'a>],
     ) -> SettlementPayload<'a> {
         SettlementPayload {
             children,
@@ -139,7 +138,7 @@ impl PendingSettlement {
 }
 
 impl HistoryStore {
-    /// Keeps related observations on one committed SQLite snapshot while writers continue.
+    /// Read related records from one SQLite snapshot while writers continue.
     pub(crate) fn read_snapshot<Value>(
         &self,
         read: impl FnOnce() -> Result<Value>,
@@ -270,7 +269,7 @@ impl HistoryStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             Self::write_task_notice(&transaction, event)?;
             transaction.commit()?;
-            return self.publish_task_notice(event.clone());
+            return self.cache_task_notice(event.clone());
         }
         crate::error::bail!("timeline event kind has no indexed write path")
     }
@@ -440,7 +439,7 @@ pub(crate) mod test {
         SessionInfo {
             aside: None,
             git_checkpoints_disabled: false,
-            purpose: crate::session::SessionPurpose::Chat,
+            purpose: crate::session_info::SessionPurpose::Chat,
             id: id.into(),
             primary_agent_id: forge_thread_identity::primary_agent_id(id),
             name: id.into(),

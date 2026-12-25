@@ -1,43 +1,43 @@
-//! Track native prompt publication, reply handoffs, and interruption.
+//! Track native prompt sends, reply handoffs, and interruption.
 
 use super::{AcpConnection, AcpConnectionError, response};
 use forge_provider_runtime::error::LockUnpoisoned;
 use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 
-/// Order native prompt publication, replies, and cancellation for one invocation.
+/// Order native prompt sends, replies, and cancellation for one invocation.
 #[derive(Clone, Default)]
 pub(crate) struct PromptCancellation {
     pub(crate) token: tokio_util::sync::CancellationToken,
     replies_drained: tokio_util::sync::CancellationToken,
-    state: Arc<std::sync::Mutex<PromptPublication>>,
+    state: Arc<std::sync::Mutex<PendingPrompts>>,
 }
 
-/// Set once one published prompt request's reply has arrived.
+/// Set once one sent prompt request's reply has arrived.
 pub(super) type ReplyFlag = Arc<watch::Sender<bool>>;
 
 #[derive(Default)]
-struct PromptPublication {
+struct PendingPrompts {
     pending_count: usize,
     sealed: bool,
     notified: bool,
-    /// The newest published request, whose reply is the handoff signal for a steer behind it.
+    /// The newest sent request, whose reply is the handoff signal for a steer behind it.
     newest: Option<ReplyFlag>,
 }
 
 /// A prompt request handed to the native driver whose reply is still outstanding.
 ///
 /// Antigravity hands a running turn to a steer by replying to the request the steer interrupts.
-/// The handoff signal reports that reply, and the published request's own reply still reports the
+/// The handoff signal reports that reply, and the request's own reply still reports the
 /// turn's end.
-pub(crate) struct PublishedPrompt {
+pub(crate) struct SentPrompt {
     pub(super) receiver: oneshot::Receiver<Result<response::NativePromptEnd, AcpConnectionError>>,
     pub(super) method: String,
     pub(super) replied: ReplyFlag,
     pub(super) handoff: Option<watch::Receiver<bool>>,
 }
 
-impl PublishedPrompt {
+impl SentPrompt {
     /// Take the signal that the request this one interrupted has replied.
     ///
     /// It is absent when no earlier request of the invocation was still open, which means the
@@ -57,7 +57,7 @@ impl PromptCancellation {
         }
     }
 
-    /// Prevent any further native prompt publication for this invocation.
+    /// Prevent any further native prompt sends for this invocation.
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock_unpoisoned();
         state.sealed = true;
@@ -67,7 +67,7 @@ impl PromptCancellation {
         }
     }
 
-    /// Wait for the last native reply to close prompt publication.
+    /// Wait for the last native reply to close the prompt queue.
     pub(crate) async fn wait_for_replies(&self) {
         self.replies_drained.cancelled().await;
     }
@@ -98,7 +98,7 @@ impl PromptCancellation {
     /// Also reports the reply signal of the newest request still awaiting its reply, which is
     /// the one the agent answers when it hands its turn to this request.
     #[allow(clippy::type_complexity)]
-    pub(super) fn publish<Sent>(
+    pub(super) fn enqueue<Sent>(
         &self,
         replied: &ReplyFlag,
         send: impl FnOnce() -> Result<Sent, agent_client_protocol::Error>,
@@ -112,7 +112,7 @@ impl PromptCancellation {
             .as_ref()
             .filter(|newest| !*newest.borrow())
             .map(|newest| newest.subscribe());
-        // Hold the gate through SDK publication so the ordered callback and cancel
+        // Hold the lock through SDK enqueue so the ordered callback and cancel
         // cannot observe a request that was enqueued but has yet to be counted.
         let sent = send()?;
         state.pending_count += 1;
@@ -120,7 +120,7 @@ impl PromptCancellation {
         Ok(Some((sent, handoff)))
     }
 
-    /// Enqueue a native setter only while the invocation remains open to publication.
+    /// Enqueue a native setter only while the invocation remains open to input.
     pub(super) fn publish_configuration<Sent>(&self, send: impl FnOnce() -> Sent) -> Option<Sent> {
         let state = self.state.lock_unpoisoned();
         (!state.sealed).then(send)
@@ -128,7 +128,7 @@ impl PromptCancellation {
 
     /// Retire one published request as its ordered reply arrives or its response channel closes.
     ///
-    /// The request's reply flag is set under the publication gate, so a steer either sees the
+    /// The request's reply flag is set under the send lock, so a steer either sees the
     /// request as open when it publishes or sees that it already replied.
     pub(super) fn reply_finished(&self, replied: Option<&ReplyFlag>) {
         let mut state = self.state.lock_unpoisoned();

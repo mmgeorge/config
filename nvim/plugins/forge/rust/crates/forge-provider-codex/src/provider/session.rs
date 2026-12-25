@@ -79,7 +79,7 @@ pub(super) struct TurnReplyIdentity {
     pub(super) model: TurnReplyModel,
 }
 
-/// Distinguish an explicit null from a missing or invalid model observation.
+/// Distinguish an explicit null from a missing or invalid model field.
 #[derive(Default, Deserialize)]
 #[serde(untagged)]
 pub(super) enum TurnReplyModel {
@@ -157,7 +157,7 @@ pub(super) struct CodexBinding {
     pub(super) child_threads: Mutex<super::children::ChildThreads>,
     pub(super) binding: SessionBinding,
     pub(super) history: std::sync::Mutex<NativeHistory>,
-    pub(super) native_tools: Vec<forge_provider_api::control::ControlToolDefinition>,
+    pub(super) native_tools: Vec<forge_provider_api::host_tools::ToolDefinition>,
     pub(super) opened_by: forge_provider_api::OperationId,
     pub(super) owner: forge_provider_api::ThreadId,
     pub(super) workspace: String,
@@ -178,13 +178,13 @@ pub(super) struct CodexBinding {
     pub(super) active: Mutex<Option<ActiveInvocation>>,
     pub(super) admitting: Mutex<Option<Arc<AdmittingInput>>>,
     pub(super) background_reader: Mutex<Option<BackgroundReader>>,
-    pub(super) terminal_observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(super) terminal_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// A fresh thread holds its latest title until the first turn ends.
     pub(super) pending_name: std::sync::Mutex<Option<String>>,
     pub(super) rollback: Mutex<Option<RollbackAuthorization>>,
-    pub(super) turn_context: Mutex<crate::turn_context::ContextInjection>,
+    pub(super) developer_messages: Mutex<crate::developer_messages::DeveloperMessages>,
     pub(super) admission: Mutex<()>,
-    pub(super) observations: Arc<tokio::sync::RwLock<bool>>,
+    pub(super) queries_closed: Arc<tokio::sync::RwLock<bool>>,
     pub(super) fenced: AtomicBool,
     pub(super) invalidated: AtomicBool,
     pub(super) closing: AtomicBool,

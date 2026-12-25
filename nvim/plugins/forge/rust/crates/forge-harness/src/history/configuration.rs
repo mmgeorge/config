@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     history::{HistoryStore, preferences},
-    session::{HarnessPreference, SessionInfo},
+    session_info::{HarnessPreference, SessionInfo},
     settings::{PortableSettings, SettingsApplication, SettingsStore},
 };
 

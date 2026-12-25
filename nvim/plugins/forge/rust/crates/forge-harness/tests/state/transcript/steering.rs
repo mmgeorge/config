@@ -1,7 +1,6 @@
 use forge_buffer::width::WidthProfile;
 use forge_exchange::{
     ExchangeClock, ExchangeOutcome, InputIntent, change::ProviderChangeIndex,
-    turn::test_support::ObserveEvent,
 };
 use forge_transcript::action::TranscriptAction;
 use forge_transcript::render::{EntrySource, render};
@@ -139,7 +138,7 @@ fn completed_turn_rejects_late_tools_and_cannot_be_reused() {
         forge_provider_runtime::test_fixtures::completed_turn(address.scope.clone(), result)
             .unwrap();
     let event = turn_event(&address, TurnEvent::Completed(completed));
-    assert!(exchange.observe_event(&event, 20).unwrap());
+    assert!(exchange.apply_event(&event, 20).unwrap());
     let event = item_event(
         &address,
         "late",
@@ -147,7 +146,7 @@ fn completed_turn_rejects_late_tools_and_cannot_be_reused() {
             event: ToolItemEvent::ExecutionStarted,
         },
     );
-    assert!(!exchange.observe_event(&event, 30).unwrap());
+    assert!(!exchange.apply_event(&event, 30).unwrap());
     assert_eq!(
         exchange.turn[0].state(),
         TurnState::Finished {
@@ -186,7 +185,7 @@ fn started_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
         &address,
         TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10)),
     );
-    assert!(exchange.observe_event(&event, 10).unwrap());
+    assert!(exchange.apply_event(&event, 10).unwrap());
     (exchange, address)
 }
 
@@ -199,7 +198,7 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
         Some(AgentMessageRole::Commentary),
         "Before steering",
     );
-    assert!(exchange.observe_event(&event, 10).unwrap());
+    assert!(exchange.apply_event(&event, 10).unwrap());
     exchange
         .append_input(
             InputIntent::user_text("include enterprise URLs".into()),
@@ -213,7 +212,7 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
         Some(AgentMessageRole::Response),
         "After steering",
     );
-    assert!(exchange.observe_event(&event, 11).unwrap());
+    assert!(exchange.apply_event(&event, 11).unwrap());
     (exchange, address)
 }
 

@@ -38,10 +38,10 @@ fn consumed_revocation_supersedes_report_without_losing_discovery_limits() {
     let mut provider_manifest = manifest(selectable());
     provider_manifest.effective_revision = 2;
     provider_manifest.set_support(CapabilityId::EffortSelection, Support::Unsupported);
-    report.apply_observation(&provider_manifest).unwrap();
+    report.apply_binding_capabilities(&provider_manifest).unwrap();
     assert!(!report.supports(CapabilityId::EffortSelection));
     assert!(report.supports(CapabilityId::AgentCatalog));
-    assert!(report.apply_observation(&manifest(selectable())).is_err());
+    assert!(report.apply_binding_capabilities(&manifest(selectable())).is_err());
     assert_eq!(report.effective_revision, 2);
     assert!(!report.supports(CapabilityId::EffortSelection));
 }

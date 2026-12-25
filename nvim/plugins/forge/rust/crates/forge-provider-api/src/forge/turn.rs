@@ -501,7 +501,7 @@ impl TurnInput {
     pub fn new(kind: TurnKind) -> Self {
         debug_assert!(
             !matches!(kind, TurnKind::ChildResults),
-            "child continuations are built with child_continuation"
+            "build child results with TurnInput::from_child_results"
         );
         Self {
             kind: Box::new(kind),
@@ -520,8 +520,8 @@ impl TurnInput {
         Self::new(TurnKind::UserMessage { input })
     }
 
-    /// Build a parent continuation for at least one settled child result.
-    pub fn child_continuation(results: Vec<AgentResult>) -> Option<Self> {
+    /// Build input for the parent from at least one completed child result.
+    pub fn from_child_results(results: Vec<AgentResult>) -> Option<Self> {
         (!results.is_empty()).then_some(Self {
             kind: Box::new(TurnKind::ChildResults),
             notices: Vec::new(),
@@ -625,11 +625,6 @@ impl TurnInput {
         if !self.notices.contains(&notice) {
             self.notices.push(notice);
         }
-    }
-
-    /// Report child results with this turn.
-    pub fn push_child_results(&mut self, results: impl IntoIterator<Item = AgentResult>) {
-        self.child_results.extend(results);
     }
 
     /// Get the user's own input, which adapters send unwrapped after the turn's blocks.

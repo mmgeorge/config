@@ -15,8 +15,7 @@ use forge_provider_api::{
 use tokio::sync::OnceCell;
 
 use super::super::operation::{self, OperationControl};
-use super::event_reader::wait_for_watermark;
-use super::{Provider, ProviderRequest, ProviderThread, failure, failure_with_source};
+use super::{BindingProgress, Provider, ProviderRequest, failure, failure_with_source};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HistoryKind {
@@ -37,7 +36,7 @@ impl HistoryKind {
 #[derive(Clone)]
 enum HistoryOperation {
     Fork(Arc<RetainedRequest<SessionForkRequest>>),
-    Compact(Arc<RetainedRequest<PreparedCompaction>>),
+    Compact(Arc<RetainedRequest<CompactionTarget>>),
 }
 
 impl HistoryOperation {
@@ -62,13 +61,8 @@ struct RetainedRequest<T> {
 
 /// Bind compaction to the exact reader whose watermark must settle, including after replacement.
 struct CompactionTarget {
-    thread: Arc<ProviderThread>,
-    identity: ThreadIdentity,
+    progress: Arc<BindingProgress>,
     binding: BindingId,
-}
-
-struct PreparedCompaction {
-    target: CompactionTarget,
     request: CompactionRequest,
 }
 
@@ -102,7 +96,7 @@ impl HistoryOperations {
         let fork = async {
             let request = retained.request.get_or_try_init(|| prepare).await?;
             let context = retained.control.context();
-            operation::observe(
+            operation::run(
                 core,
                 ProviderOperation::ThreadFork,
                 &context,
@@ -142,39 +136,25 @@ impl HistoryOperations {
             unreachable!("operation kind was checked before returning the retained record")
         };
         let context = retained.control.context();
-        let prepared = retained
-            .request
-            .get_or_try_init(|| async {
-                let target = prepare.await?;
-                Ok::<_, ProviderError>(PreparedCompaction {
-                    request: CompactionRequest {
-                        scope: EventScope::SessionOperation {
-                            thread_id: forge_provider_api::ThreadId::from(target.identity.clone()),
-                            operation_id: context.id().clone(),
-                        },
-                    },
-                    target,
-                })
-            })
-            .await?;
-        let result = operation::observe(
+        let target = retained.request.get_or_try_init(|| prepare).await?;
+        let result = operation::run(
             core,
             ProviderOperation::ThreadCompact,
             &context,
-            prepared.request.scope.clone(),
-            Some(prepared.target.binding.clone()),
+            target.request.scope.clone(),
+            Some(target.binding.clone()),
             collection
-                .session(&prepared.target.binding)
-                .thread_compact(context.clone(), prepared.request.clone()),
+                .session(&target.binding)
+                .thread_compact(context.clone(), target.request.clone()),
         )
         .await?;
         tokio::select! {
             // Preserve already-consumed completion evidence when cancellation arrives afterward.
             biased;
-            result = wait_for_watermark(&prepared.target.thread, result.watermark) => result?,
+            result = target.progress.wait_for_watermark(result.watermark) => result?,
             interruption = context.interrupted() => return Err(interruption.failure(
                 ProviderOperation::ThreadCompact,
-                forge_provider_api::ProviderPhase::Observation,
+                forge_provider_api::ProviderPhase::ReadingResult,
                 forge_provider_api::FailureDisposition::Uncertain,
             )),
         }
@@ -269,7 +249,7 @@ impl Provider {
         let _thread_lock = self.lock_thread_shared(&identity).await;
         self.admit_binding_open(&identity)?;
         let thread = self.thread(identity.clone()).await;
-        let bound = self.open_binding(&identity, &thread, &request).await?;
+        let bound = self.open_binding(&identity, &thread, &request, &request.access).await?;
         self.rewind_at_binding(identity, bound.binding.id.clone(), after)
             .await
     }
@@ -291,17 +271,22 @@ impl Provider {
         self.ensure_admission(ProviderOperation::ThreadCompact)?;
         let id = forge_provider_api::OperationId::new(request.id)?;
         self.history_operations
-            .compact(&self.binding_collection, &self.operations, id, async {
+            .compact(&self.binding_collection, &self.operations, id.clone(), async {
                 self.admit_binding_open(&identity)?;
                 let thread = self.thread(identity.clone()).await;
-                let bound = self.open_binding(&identity, &thread, &request.request).await?;
+                let bound = self.open_binding(&identity, &thread, &request.request, &request.request.access).await?;
                 let binding = bound.binding.id.clone();
                 // Compaction summarizes delivered context, so the next turn sends it again.
                 thread.clear_context();
                 Ok(CompactionTarget {
-                    thread,
-                    identity,
+                    progress: Arc::clone(&thread.event_progress),
                     binding,
+                    request: CompactionRequest {
+                        scope: EventScope::SessionOperation {
+                            thread_id: forge_provider_api::ThreadId::from(identity),
+                            operation_id: id,
+                        },
+                    },
                 })
             })
             .await
@@ -319,7 +304,7 @@ impl Provider {
         }
         let control = OperationControl::fresh(ProviderOperation::ThreadRewind)?;
         let context = control.context();
-        operation::observe(
+        operation::run(
             &self.operations,
             ProviderOperation::ThreadRewind,
             &context,

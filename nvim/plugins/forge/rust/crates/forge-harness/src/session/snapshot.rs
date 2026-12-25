@@ -1,11 +1,10 @@
 //! Data captured for one editor update.
 use super::{Exchange, SessionInfo, ProviderCapability, PlanRecord, ArtifactSummary, ActiveElicitation, TimelineEntry};
 use super::agents::AgentDestination;
-use crate::protocol::input::AgentSummary;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Owns the complete client-visible state until it is published.
+/// Session and transcript details returned to the editor.
 #[derive(Debug, Serialize)]
 pub struct LiveSessionSnapshot {
     /// Latest activity recorded by the session, independent of request callbacks.
@@ -56,8 +55,6 @@ pub struct LiveSessionSnapshot {
     pub timeline: Vec<TimelineEntry>,
     #[serde(skip)]
     pub(crate) check_status: Option<crate::session::checks::CheckStatus>,
-    #[serde(skip)]
-    pub(crate) retired_task_notices: Option<Arc<std::collections::BTreeSet<i64>>>,
     pub timeline_revision: u64,
     pub status: crate::session::phase::SessionPhase,
     /// Advertise on-demand composer recall for this history backend.
@@ -71,21 +68,6 @@ pub struct LiveSessionSnapshot {
 }
 
 impl LiveSessionSnapshot {
-    /// Build the transcript status from the same revision as the session and its checks.
-    pub(super) fn into_timeline(self) -> (Vec<TimelineEntry>, super::timeline::StatusState) {
-        let status = super::timeline::StatusState {
-            id: format!("{}:status", self.session.id),
-            status: self.status,
-            status_thoughts: self.status_thoughts,
-            agents: super::timeline::running_agents(
-                self.children.iter().map(Arc::as_ref),
-                self.status_thoughts,
-            ),
-            checks: self.check_status,
-        };
-        (self.timeline, status)
-    }
-
     /// Borrow the root exchanges in transcript order.
     pub fn root_exchanges(&self) -> impl DoubleEndedIterator<Item = &Exchange> {
         self.timeline.iter().filter_map(|entry| match entry {
@@ -121,7 +103,7 @@ impl Serialize for AgentSnapshot {
         snapshot.serialize_field("run", &[(); 0])?;
         snapshot.serialize_field(
             "summary",
-            &std::collections::BTreeMap::<String, AgentSummary>::new(),
+            &std::collections::BTreeMap::<String, ()>::new(),
         )?;
         snapshot.end()
     }

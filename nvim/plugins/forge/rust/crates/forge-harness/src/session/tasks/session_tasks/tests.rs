@@ -42,10 +42,10 @@ impl SessionTasks {
 #[test]
 fn changed_document_prevents_task_commit() -> Result<()> {
     let (root, mut store, tasks) = SessionTasks::test_goal();
-    let artifact = crate::session::planning::fixture_plan("document-plan", "Design the change");
+    let artifact = crate::plan::fixture_plan("document-plan", "Design the change");
     let task = tasks.start_test_task(&mut store, Task::plan(artifact.clone(), 2)?, 2)?;
-    let files = crate::session::planning::PlanFileStore::new(root.path(), root.path()).unwrap();
-    let original = crate::session::planning::test_fixture("document-plan", "original");
+    let files = crate::plan::PlanFileStore::new(root.path(), root.path()).unwrap();
+    let original = crate::plan::test_fixture("document-plan", "original");
     files.create_working_document("session", "document-plan", &original)?;
     let mut intervening = original.clone();
     intervening.overview = "new content at the same version".into();
@@ -75,7 +75,7 @@ fn changed_document_prevents_task_commit() -> Result<()> {
             &mut store,
             &task.permit(),
             files.guard_working_document(&original),
-            super::super::TaskEvent::PlanArtifactUpdated(Box::new(updated.clone())),
+            crate::task::TaskEvent::PlanArtifactUpdated(Box::new(updated.clone())),
             crate::history::TaskRecords {
                 borrowed_exchange: Some(&exchange),
                 ..Default::default()
@@ -98,7 +98,7 @@ fn changed_document_prevents_task_commit() -> Result<()> {
         &mut store,
         &task.permit(),
         files.guard_working_document(&intervening),
-        super::super::TaskEvent::PlanArtifactUpdated(Box::new(updated)),
+        crate::task::TaskEvent::PlanArtifactUpdated(Box::new(updated)),
         crate::history::TaskRecords {
             borrowed_exchange: Some(&exchange),
             ..Default::default()
@@ -134,7 +134,7 @@ fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
             Ok(active.take())
         }).is_err()
     );
-    let instruction = crate::session::planning::task_step(
+    let instruction = crate::plan::task_step(
         forge_provider_api::forge::TaskStep::GoalResume,
     );
     store.commit_task_change(session_id, Some(&paused.revision), 3, |active| {
@@ -155,7 +155,7 @@ fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
     tasks.pause(&mut store, &resumed.revision, 6)?;
     assert!(!tasks.acknowledge_input(
         &mut store,
-        TaskReceiptInput::Entry,
+        TaskInputKind::Entry,
         &resumed.revision,
         &entry,
         None,
@@ -163,7 +163,7 @@ fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
     )?);
     assert!(tasks.acknowledge_input(
         &mut store,
-        TaskReceiptInput::Entry,
+        TaskInputKind::Entry,
         &resumed.revision,
         &entry,
         Some(&receipt),
@@ -173,12 +173,12 @@ fn entry_acceptance_after_pause_is_recorded() -> Result<()> {
     assert_eq!(stopped.status(), TaskStatus::Paused);
     assert_eq!(
         stopped.entry.as_ref().map(|entry| entry.status),
-        Some(crate::session::tasks::TaskInputStatus::Accepted)
+        Some(crate::task::TaskInputStatus::Accepted)
     );
     // A receipt for another input identity still changes nothing.
     assert!(!tasks.acknowledge_input(
         &mut store,
-        TaskReceiptInput::Entry,
+        TaskInputKind::Entry,
         &resumed.revision,
         &TaskInputId::fresh(),
         Some(&receipt),

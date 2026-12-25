@@ -81,8 +81,7 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field snapshot_version_by_session table<string, {runtime_epoch?: string, snapshot_revision: integer}>
 ---@field initial_session_id? string
 ---@field initial_session_stopped? boolean
----@field publication_by_session table<string, {generation: integer, cursor: integer, seen: table<integer, boolean>}>
----@field live_publication_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
+---@field event_cursor_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
 ---@field live_notice_cursor_by_session table<string, {epoch: string, sequence: integer, timeline_revision: integer}>
 
 ---@type ForgeClient?
@@ -115,8 +114,7 @@ local function host_state()
     stop_callback = {},
     initialize_callback = {},
     snapshot_version_by_session = {},
-    publication_by_session = {},
-    live_publication_by_session = {},
+    event_cursor_by_session = {},
     live_notice_cursor_by_session = {},
     harness_ready = false,
     harness_starting = false,
@@ -580,31 +578,6 @@ local function host_cancel_shutdown_timer(client, launch_token)
   end
 end
 
----Consume each retained publication once, including live events received ahead of a reconnect gap.
----@param client ForgeClient
----@param message table
----@return boolean
-local function accept_publication(client, message)
-  local publication = type(message.payload) == "table" and message.payload._publication
-  if not publication then return true end
-  local sequence = publication.sequence
-  assert(type(message.session_id) == "string" and type(sequence) == "number"
-    and sequence >= 1 and sequence <= 9007199254740991 and sequence == math.floor(sequence),
-    "Invalid Forge publication identity")
-  local retained = client.publication_by_session[message.session_id]
-  if not retained or retained.generation ~= client.generation then
-    retained = { generation = client.generation, cursor = sequence - 1, seen = {} }
-    client.publication_by_session[message.session_id] = retained
-  end
-  if sequence <= retained.cursor or retained.seen[sequence] then return false end
-  retained.seen[sequence] = true
-  while retained.seen[retained.cursor + 1] do
-    retained.cursor = retained.cursor + 1
-    retained.seen[retained.cursor] = nil
-  end
-  return true
-end
-
 ---@param client ForgeClient
 ---@param session_id? string
 ---@return string?
@@ -616,8 +589,7 @@ local function session_epoch(client, session_id)
 end
 
 ---@param message table
----@param replayed? boolean
-local function handle_message(message, timing, replayed)
+local function handle_message(message, timing)
   local client = host_state()
   if message.event == "event.part" or message.event == "event.complete" then
     local assembled, failure = host_receive_transfer(client, message)
@@ -714,7 +686,7 @@ local function handle_message(message, timing, replayed)
   end
   local payload = message.event and type(message.payload) == "table" and message.payload
   local live = payload and payload._live_publication
-  local boundary = payload and client.live_publication_by_session[message.session_id]
+  local boundary = payload and client.event_cursor_by_session[message.session_id]
   local epoch = type(live) == "table" and live.epoch or payload and payload._live_owner_epoch
   if type(message.session_id) == "string" and type(epoch) == "string"
     and (not boundary or epoch ~= boundary.epoch and not boundary.retired[epoch]) then
@@ -737,7 +709,7 @@ local function handle_message(message, timing, replayed)
     if boundary.retired[live.epoch] then return end
     local sequence = live.sequence
     assert(type(live.epoch) == "string" and type(sequence) == "number" and sequence >= 1
-      and sequence == math.floor(sequence), "Invalid Forge live publication identity")
+      and sequence == math.floor(sequence), "Invalid Forge live event identity")
     if live.epoch ~= boundary.epoch or boundary.waiting or sequence > boundary.sequence + 1 then
       if live.epoch == boundary.epoch and sequence > boundary.sequence then boundary.pending[sequence] = message end
       if not boundary.waiting then
@@ -749,14 +721,13 @@ local function handle_message(message, timing, replayed)
     if sequence <= boundary.sequence then return end
     boundary.sequence = sequence
   end
-  if message.event and not accept_publication(client, message) then return end
   if message.event == "lsp.request" or message.event == "lsp.cancel" or message.event == "lsp.mutation" then
     if lsp_event then lsp_event(message.event, message.payload, message.session_id, client.generation) end
     return
   end
   if message.event == "background_error" then
     local selected = session.selected_harness()
-    if not replayed and selected.session and selected.session.id == message.session_id
+    if selected.session and selected.session.id == message.session_id
       and selected.timeline_tab == vim.api.nvim_get_current_tabpage()
     then
       notifications.error(message.payload and message.payload.error or "Background operation failed", "Forge Background")
@@ -808,8 +779,6 @@ local function handle_message(message, timing, replayed)
       local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
         and pending.runtime_epoch ~= current_epoch and result_epoch ~= current_epoch
       if not owner_replaced then
-        -- The current owner may have admitted this page even when the consumer rejects its state revision.
-        M.replay_publication(message.result)
         if not cached or cached.runtime_epoch ~= result_epoch
           or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
           client.snapshot_version_by_session[result_session_id] = {
@@ -825,36 +794,14 @@ local function handle_message(message, timing, replayed)
   end
 end
 
----Recover missing retained events through the incoming message handler before adopting the final snapshot.
+---Resume live events after the view has installed its reconnect snapshot.
 ---@param snapshot table
-function M.replay_publication(snapshot)
-  local page = snapshot.owner_publication
-  if not page then return end
-  local client = host_state()
-  local session_id = snapshot.session.id
-  local retained = client.publication_by_session[session_id]
-  if not retained or retained.generation ~= client.generation then
-    -- A newly attached view adopts current state without replaying historical editor actions.
-    client.publication_by_session[session_id] = {
-      generation = client.generation, cursor = page.high_water or page.through or page.after or 0, seen = {},
-    }
-    return
-  end
-  for _, entry in ipairs(page.events or {}) do
-    assert(entry.event.session_id == session_id and entry.event.payload._publication.sequence == entry.sequence,
-      "Forge publication page belongs to a different event")
-    handle_message(entry.event, nil, true)
-  end
-end
-
----Resume live notifications after the view has installed its reconnect snapshot.
----@param snapshot table
-function M.adopt_live_publication(snapshot)
+function M.adopt_event_cursor(snapshot)
   local incoming = snapshot.live_publication
   if type(incoming) ~= "table" then return end
   local client = host_state()
   local session_id = snapshot.session.id
-  local previous = client.live_publication_by_session[session_id]
+  local previous = client.event_cursor_by_session[session_id]
   local same_owner = previous and previous.epoch == incoming.epoch
   local retired = previous and previous.retired or {}
   if retired[incoming.epoch] then return end
@@ -866,7 +813,7 @@ function M.adopt_live_publication(snapshot)
     pending = {},
     retired = retired,
   }
-  client.live_publication_by_session[session_id] = boundary
+  client.event_cursor_by_session[session_id] = boundary
   local notice_cursor = client.live_notice_cursor_by_session[session_id]
   if notice_cursor and notice_cursor.epoch == incoming.epoch then
     if notice_cursor.sequence > incoming.sequence or notice_cursor.timeline_revision > (snapshot.timeline_revision or 0) then
@@ -880,7 +827,7 @@ function M.adopt_live_publication(snapshot)
   local pending = vim.tbl_keys(previous.pending)
   table.sort(pending)
   for _, sequence in ipairs(pending) do
-    if sequence > boundary.sequence then handle_message(previous.pending[sequence], nil, true) end
+    if sequence > boundary.sequence then handle_message(previous.pending[sequence]) end
   end
 end
 
@@ -1561,8 +1508,8 @@ function M.history_clear(callback, clear_views)
     if current_cleared then
       local client = host_state()
       client.initial_session_id, client.initial_session_stopped = nil, nil
-      client.snapshot_version_by_session, client.publication_by_session = {}, {}
-      client.live_publication_by_session = {}
+      client.snapshot_version_by_session = {}
+      client.event_cursor_by_session = {}
       client.live_notice_cursor_by_session = {}
       if clear_views then
         local cleaned, cleanup_error = pcall(clear_views)

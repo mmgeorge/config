@@ -5,12 +5,11 @@ use forge_buffer::{
     text::BufferText,
     width::WidthProfile,
 };
-use forge_exchange::{agent::AgentTotals, checks::CheckRun};
+use forge_exchange::agent::AgentTotals;
 use forge_transcript::error::{Context, Result};
 use forge_transcript::blocks;
 use forge_transcript::{
     agent::{AgentResultRow, aligned_agent_results, totals_label},
-    checks::summary::check_summary,
     question::answer_thought,
     duration::{duration_label, tool_duration},
     heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, ToolTally, compose_heading},
@@ -680,76 +679,6 @@ fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary()
         );
     }
     Ok(())
-}
-
-/// A planned test that is missing is the only cause the heading names: a present planned
-/// test without a result is not reported as "not run", whether or not any check executed.
-#[test]
-fn a_missing_planned_test_is_the_only_named_gate_failure() {
-    use forge_checks::{CheckCategory, CheckPurpose, CheckSelection, CheckState};
-    use forge_exchange::{
-        checks::model::CheckCommand,
-        test_support::{check_run, command_check},
-        timeline::TimelinePlacement,
-    };
-    let command = |id: &str, category, state| {
-        let mut command = command_check(id);
-        command.state = state;
-        command.command = "fixture".into();
-        if state != CheckState::Skipped {
-            command.started_at_ms = Some(1);
-            command.completed_at_ms = Some(2);
-        }
-        command.context = Some(CheckCommand {
-            purpose: CheckPurpose::Verify,
-            definition_id: id.into(),
-            name: id.into(),
-            area: ".".into(),
-            reason: "selected".into(),
-            matched_files: Vec::new(),
-            category,
-            directory: ".".into(),
-            selection: CheckSelection::All,
-            resolved: None,
-            depends_on: Vec::new(),
-            outcome: None,
-            edit_checkpoints: None,
-            operation: None,
-            invocation: None,
-        });
-        command
-    };
-    let run = |state| -> CheckRun {
-        let mut run = check_run("plan-run", "session", "exchange", 10);
-        run.placement = Box::new(TimelinePlacement::session("session"));
-        run.revision = 1;
-        run.environment_digest = "test".into();
-        run.completed_at_ms = Some(20);
-        run.state = CheckState::Failed;
-        run.commands = vec![
-            command("typecheck", CheckCategory::TypeCheck, state),
-            command("lint", CheckCategory::Lint, state),
-        ];
-        run.planned_tests = Some(
-            forge_exchange::checks::PlannedTestExecution::resolved_fixture(&[
-                "new_case",
-                "reused_case",
-            ]),
-        );
-        run
-    };
-    for state in [CheckState::Skipped, CheckState::Passed] {
-        let summary = check_summary(&run(state));
-        assert!(
-            summary.starts_with("failed · planned test modified_case"),
-            "{summary}"
-        );
-        if state == CheckState::Passed {
-            assert!(summary.ends_with("2 runs · 2/2 checks passed"), "{summary}");
-        }
-        assert!(!summary.contains("not run"), "{summary}");
-        assert!(!summary.contains("new_case"), "{summary}");
-    }
 }
 
 /// Tool rows and headings agree on either side of each second boundary.

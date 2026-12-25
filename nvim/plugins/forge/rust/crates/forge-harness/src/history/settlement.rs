@@ -3,11 +3,11 @@
 //! Provider output stays in memory during streaming. Close, Stop and restart
 //! hand the accumulated records to history in one batch.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use forge_exchange::{
-    Exchange, ExchangeNode, HostFileChangeEdit,
-    agent::ChildSummary,
+    Exchange, ExchangeNode, HostFileChangeEdit, ThoughtCall,
+    approval::{ApprovalScope, PermissionApprovalEvent, PermissionDecision},
     turn::{Message, MessageState, Turn, TurnItem, TurnState},
 };
 use forge_history::{
@@ -30,8 +30,6 @@ use rusqlite::Connection;
 use crate::{
     error::{Context, Result, ensure},
     history::{PromptId, objects::ObjectStore},
-    session::agents::Agent,
-    session::provider::{PermissionApprovalEvent, PermissionDecision},
 };
 
 /// A consumed steer waiting to be written with the exchange's turn rows.
@@ -46,7 +44,7 @@ pub(crate) struct DeferredSteerRow {
 
 impl DeferredSteerRow {
     /// Capture the authored prompt and the invocation that consumed it.
-    pub(super) fn consumed(
+    pub(crate) fn consumed(
         scope: &InvocationScope,
         prompt_id: PromptId,
         input_id: &str,
@@ -63,18 +61,10 @@ impl DeferredSteerRow {
     }
 }
 
-/// Child agent snapshot written inside its parent exchange's settlement transaction.
-pub(crate) struct SettledChild {
-    pub agent: Arc<Agent>,
-    pub summary: ChildSummary,
-    pub parent_key: Option<String>,
-    pub origin_turn_id: i64,
-}
-
 /// Additional in-memory state flushed alongside a settling root exchange.
 #[derive(Default)]
 pub(crate) struct SettlementPayload<'a> {
-    pub children: &'a [SettledChild],
+    pub children: &'a [AgentRecord<'a>],
     pub deferred_steers: &'a [DeferredSteerRow],
     pub restarted_compaction_at: Option<i64>,
     pub diff_revisions: Option<(&'a str, &'a std::collections::BTreeMap<String, String>)>,
@@ -116,7 +106,9 @@ pub(in crate::history) fn write_settled_exchange_contents(
         payload.restarted_compaction_at,
         now_ms,
     )?;
-    write_child_agents(tx, exchange, exchange_row_id, payload.children)?;
+    for child in payload.children {
+        child_history::save(tx, exchange, exchange_row_id, child)?;
+    }
     Ok(())
 }
 
@@ -124,7 +116,7 @@ fn write_agent_interactions(
     tx: &Connection,
     exchange: &Exchange,
     exchange_id: i64,
-    children: &[SettledChild],
+    children: &[AgentRecord<'_>],
 ) -> Result<()> {
     for node in &exchange.node_list {
         let ExchangeNode::AgentInteraction {
@@ -144,7 +136,7 @@ fn write_agent_interactions(
         let heading = children
             .iter()
             .find(|child| child.summary.native_id.as_ref() == Some(target_id))
-            .map(|child| forge_transcript::agent::summary::interaction_heading(&child.summary));
+            .map(|child| forge_transcript::agent::summary::interaction_heading(child.summary));
         let body = interaction.detail.as_deref().map(|detail| {
             let body = NoticeBody {
                 stream_id: id.clone(),
@@ -311,9 +303,6 @@ fn write_root_steers(
 }
 
 fn write_root_approvals(tx: &Connection, exchange: &Exchange, exchange_row_id: i64) -> Result<()> {
-    use crate::session::ThoughtCall;
-    use crate::session::provider::ApprovalScope;
-
     let find_turn = |thread_id, turn_id| {
         exchange.turn.iter().find(|turn| {
             let address = turn.provider();
@@ -467,35 +456,6 @@ fn write_root_compactions(
             compaction,
             compaction.completed_at_ms.unwrap_or(now_ms),
             exchange.turn_restarted_after(compaction),
-        )?;
-    }
-    Ok(())
-}
-
-fn write_child_agents(
-    tx: &Connection,
-    exchange: &Exchange,
-    exchange_row_id: i64,
-    children: &[SettledChild],
-) -> Result<()> {
-    for child in children {
-        let agent = &child.agent;
-        child_history::save(
-            tx,
-            exchange,
-            exchange_row_id,
-            AgentRecord {
-                summary: &child.summary,
-                parent_key: child.parent_key.as_deref(),
-                origin_turn_id: child.origin_turn_id,
-                binding_id: agent.key().binding_id(),
-                native_id: agent.key().agent_id(),
-                thread_id: agent.thread_id(),
-                identity_json: &serde_json::to_string(&agent.info)?,
-                description: agent.description(),
-                exchanges: agent.exchanges(),
-                updated_at_ms: agent.updated_at_ms(),
-            },
         )?;
     }
     Ok(())

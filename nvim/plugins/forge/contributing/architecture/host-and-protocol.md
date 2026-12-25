@@ -1,6 +1,6 @@
 # Host and protocol
 
-Neovim runs one local Rust host per editor process. The editor owns windows, input and rendering. The host schedules requests and connects each one to the service that owns its state. The [host API](../api/host.md) describes the wire contract.
+Neovim runs one local Rust host per editor process. Neovim owns windows, input and buffer updates. The host schedules requests and routes them to the services that own application state and render document content. The [host API](../api/host.md) describes the wire contract.
 
 ## Executable
 
@@ -18,7 +18,7 @@ The router validates the method and envelope and retains the request ID for the 
 
 The server classifies each incoming request before spawning it. For a mutation that requires ordered admission, it reserves a per-session request ticket in wire order. The request gives up its ticket when the session accepts it or routing ends. An answer or skip counts as accepted after its event enters the session queue. Reads and requests to other sessions can proceed while a ticket waits. [Request queue](../../rust/crates/forge-host/src/server/request_queue.rs)
 
-The router and embedded clients use the same Harness service entry point. The service handles saved transcripts through history. For live requests, Harness selects the session once and submits its typed commands or events. A transport receipt retains the response used for request retries. The session command journal tracks work admitted by the session and can retain its outcome after the request ticket has been released. [Service entry](../../rust/crates/forge-harness-service/src/lib.rs) · [Session dispatch](../../rust/crates/forge-harness/src/harness/sessions.rs)
+The router and embedded clients use the same Harness service entry point. The service handles saved transcripts through history. For live requests, Harness selects the session once and submits its typed commands or events. A transport receipt retains the response used for request retries. Session command records track work admitted by the session and can retain its outcome after the request ticket has been released. [Service entry](../../rust/crates/forge-harness-service/src/lib.rs) · [Session requests](../../rust/crates/forge-harness/src/harness/sessions.rs)
 
 Clients initiate operations and send approvals and answers. Forge sends documents, progress and state changes. Harness's [LSP service](lsp.md) is the only service that requests work from the editor over this connection. It matches replies with pending requests and releases them on cancellation.
 
@@ -28,6 +28,8 @@ Git's interactive commit uses a separate process. The editor supplies a quoted c
 
 The connection carries requests, correlated responses and asynchronous events over standard input and output. Diagnostics use a separate [log](../debugging.md#protocol-trace). Document IDs and revisions let the editor reject stale updates independently of request completion.
 
+Typed requests declare their response in the protocol module. For example, the usage breakdown request and report rows live together in the history protocol. The handler reads usage, groups it for the requested view and fills those rows. [Usage protocol](../../rust/crates/forge-harness/src/protocol/history.rs) · [Usage handler](../../rust/crates/forge-harness/src/harness/sessions/usage_breakdown.rs)
+
 The host keeps each request's session, method and arrival time with the response in the output queue. This lets the writer correlate replies even when commands finish out of order. The trace measures elapsed time through the final flush. Only an editor acknowledgement can establish that Lua processed the reply. Transport credit updates stay out of the request trace.
 
 ## Flow control
@@ -35,6 +37,12 @@ The host keeps each request's session, method and arrival time with the response
 The host limits concurrent requests and reserves capacity for control operations so cancellation and shutdown can proceed under load. The reader continues to process acknowledgements while the writer waits for receive credit. Lossless responses wait for output capacity. Advisory progress can be dropped.
 
 Large responses, events and snapshots travel in parts. Only a completed snapshot reaches the renderer. A newer snapshot supersedes an incomplete transfer for the same document. The [rendering layer](buffers-and-rendering.md) keeps the existing view visible until its replacement is ready.
+
+## Session events and reconnect
+
+Harness sends live session events through the connection writer attached to that session. The session keeps required events in order and can replace older pending copies of a complete snapshot, such as agent status. Coalesced document events tell Neovim which revision to request. If the writer may have sent part of an event before failing, it keeps the event's position and does not send it again. [Session editor](../../rust/crates/forge-harness/src/session/editor.rs) · [Document revisions](timeline.md#live-updates)
+
+A reconnect waits for a send already in progress. The session then pauses event output and captures a fresh snapshot with the input revision and event cursor. After the snapshot response reaches the connection writer, the handler attaches the requesting writer and releases the reservation. The editor restores its view from the snapshot. The cursor identifies the last ordered event the session offered to transport. If the reservation expires or the session closes, the reconnect handler loses its right to attach the writer. [Snapshot capture](../../rust/crates/forge-harness/src/session/reconnect.rs) · [Reconnect response](../../rust/crates/forge-harness/src/harness/sessions/reconnect.rs)
 
 ## Error handling
 

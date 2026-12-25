@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use forge_buffer::width::WidthProfile;
-use forge_exchange::turn::test_support::ObserveEvent;
 use forge_harness::error::Result;
 use forge_harness::session::Exchange;
 use forge_transcript::action::TranscriptAction;
@@ -115,8 +114,8 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::er
         &address,
         forge_provider_api::TurnEvent::InstructionRead(read),
     );
-    assert!(exchange.observe_event(&event, 1)?);
-    assert!(!exchange.observe_event(&event, 1)?);
+    assert!(exchange.apply_event(&event, 1)?);
+    assert!(!exchange.apply_event(&event, 1)?);
     let mut display = forge_transcript::identity::DisplayRegistry::default();
     let rendered = render(
         EntrySource::standalone(&exchange),
@@ -198,7 +197,7 @@ fn suggestion_exchange(prompt: &str, complete: bool) -> forge_harness::error::Re
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;
     let reply = "Clearer.\n\n```suggestion 2-2\nTWO\n```\n";
-    exchange.observe_event(
+    exchange.apply_event(
         &forge_exchange::turn::test_support::message(
             &address,
             "answer",
@@ -208,7 +207,7 @@ fn suggestion_exchange(prompt: &str, complete: bool) -> forge_harness::error::Re
         1,
     )?;
     if complete {
-        exchange.observe_event(
+        exchange.apply_event(
             &forge_exchange::turn::test_support::message_completed(&address, "answer", reply),
             2,
         )?;

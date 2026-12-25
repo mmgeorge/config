@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use forge_plan::SemanticProgress;
-use crate::session::planning::{PlanExecutionRecord, PlanRecord, PlanState};
+use crate::plan::{PlanExecutionRecord, PlanRecord, PlanState};
 use crate::session::PlanQuestionSource;
 use crate::session::{Exchange, ExchangeActivity, ExchangeState};
 
@@ -51,7 +51,12 @@ pub enum PausedWait {
 }
 
 impl SessionPhase {
-    /// Keep the exchange working while its background owners can still deliver results.
+    /// Keep the transition between two exchanges visible to the editor.
+    pub(crate) fn is_handoff(&self) -> bool {
+        matches!(self, Self::Working { activity: WorkflowActivity::HandingOff, .. })
+    }
+
+    /// Keep the exchange working while background jobs can still finish.
     pub(crate) fn working_between_turns(exchange: Option<&Exchange>) -> Self {
         Self::Working {
             started_at_ms: None,
@@ -97,10 +102,10 @@ impl SessionPhase {
     ///
     /// Only an idle phase yields: a turn still stopping or finalizing, or queued input handing
     /// off to its turn, describes what happens next better than the block it replaces.
-    pub(crate) fn blocked_by(self, task: Option<&crate::session::tasks::Task>) -> Self {
+    pub(crate) fn blocked_by(self, task: Option<&crate::task::Task>) -> Self {
         match (
             self,
-            task.and_then(crate::session::tasks::Task::blocked_cause),
+            task.and_then(crate::task::Task::blocked_cause),
         ) {
             (Self::Idle, Some(reason)) => Self::Blocked { reason },
             (phase, _) => phase,
@@ -301,7 +306,7 @@ impl SessionPhase {
             return;
         }
         if matches!(self, Self::Idle)
-            && record.state == crate::session::planning::PlanExecutionState::Paused
+            && record.state == crate::plan::PlanExecutionState::Paused
         {
             *self = Self::Paused { waiting: None };
         }

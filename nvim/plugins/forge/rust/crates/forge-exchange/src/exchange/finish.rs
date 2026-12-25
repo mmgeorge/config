@@ -25,7 +25,7 @@ impl FinishUndo {
         // Settle turns before freezing the clock used to finish their tools.
         let entry = exchange.message_entry_settlement();
         let mut turns = Vec::new();
-        settle_turns(exchange, outcome, now_ms, Some(&mut turns))?;
+        finish_turns(exchange, outcome, now_ms, Some(&mut turns))?;
         let tools = exchange.stage_tool_settlement(now_ms);
         let collection = exchange.collection.take();
         let mut inputs = Vec::new();
@@ -76,7 +76,7 @@ impl FinishUndo {
     }
 }
 
-struct SettledTurn {
+pub(super) struct SettledTurn {
     index: usize,
     streaming: Vec<String>,
     previous: TurnFinishUndo,
@@ -109,16 +109,8 @@ pub(super) fn commit<T, E: From<crate::ExchangeError>>(
     result
 }
 
-/// Settle running turns when their native terminal result will not arrive.
-pub(super) fn settle_running_turns(
-    exchange: &mut Exchange,
-    outcome: ExchangeOutcome,
-    now_ms: i64,
-) -> Result<()> {
-    settle_turns(exchange, outcome, now_ms, None)
-}
-
-fn settle_turns(
+/// Finish open turns and retain their previous state when the caller may roll back.
+pub(super) fn finish_turns(
     exchange: &mut Exchange,
     outcome: ExchangeOutcome,
     now_ms: i64,
@@ -164,7 +156,7 @@ fn interrupted_turn_outcome(outcome: ExchangeOutcome) -> Result<TurnOutcome> {
                 ProviderOperation::TurnStart,
                 ProviderErrorKind::Unknown,
             )
-            .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain),
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
             retry: RetryDecision::NotAllowed,
         }),
         ExchangeOutcome::Complete | ExchangeOutcome::Unknown => {

@@ -24,7 +24,7 @@ pub(crate) enum PermissionError {
     ToolContent(#[source] crate::events::InvalidEvidenceError),
 }
 
-/// Name of the MCP server through which Harness exposes its own control tools.
+/// Name of the MCP server through which Harness exposes its own Forge tools.
 pub(crate) const HOST_TOOL_SERVER: &str = "forge-harness-control";
 
 #[derive(Deserialize)]
@@ -437,7 +437,7 @@ fn path_fields<const N: usize>(
 ///
 /// Agents ask permission for their own tools, such as a tool search. Denying them as unknown
 /// operations silently blocks Harness workflows, because the agent discovers deferred Harness
-/// control tools through that search. A search limited to the mounted Forge catalog follows the
+/// Forge tools through that search. A search limited to the mounted Forge catalog follows the
 /// host endpoint route; any other native tool asks under its native name.
 fn native_tool_targets(
     name: Option<&str>,

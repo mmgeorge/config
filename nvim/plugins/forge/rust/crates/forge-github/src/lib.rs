@@ -10,7 +10,7 @@ pub mod lease;
 pub mod metadata;
 pub mod model;
 pub mod notification;
-mod publication;
+mod json_file;
 pub mod pull_request;
 pub mod queue;
 pub mod recovery;

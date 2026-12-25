@@ -307,47 +307,47 @@ fn decode_copilot_usage(
             .provider_quotas
             .iter()
             .flatten()
-            .filter(|observation| observation.provider.kind == ModelProviderKind::Copilot)
-            .map(|observation| observation.provider.id.as_str());
+            .filter(|provider_quota| provider_quota.provider.kind == ModelProviderKind::Copilot)
+            .map(|provider_quota| provider_quota.provider.id.as_str());
         if let Some(first) = provider_ids.next()
             && provider_ids.any(|id| id != first)
         {
             return None;
         }
-        for observation in quota.provider_quotas.iter().flatten() {
-            if observation.provider.kind != ModelProviderKind::Copilot
-                || observation.quantity_kind != Some(ProviderQuotaQuantityKind::AuthoritativeBudget)
+        for provider_quota in quota.provider_quotas.iter().flatten() {
+            if provider_quota.provider.kind != ModelProviderKind::Copilot
+                || provider_quota.quantity_kind != Some(ProviderQuotaQuantityKind::AuthoritativeBudget)
                 || !matches!(
-                    observation.observation_kind,
+                    provider_quota.observation_kind,
                     None | Some(ProviderQuotaObservationKind::AccountSnapshot)
                 )
-                || observation
+                || provider_quota
                     .acquisition_status
                     .as_ref()
                     .is_some_and(|status| *status != ProviderQuotaAcquisitionStatus::Succeeded)
             {
                 continue;
             }
-            let Some(budget) = &observation.budget_metadata else {
+            let Some(budget) = &provider_quota.budget_metadata else {
                 continue;
             };
-            let unit = match observation.unit {
+            let unit = match provider_quota.unit {
                 ProviderQuotaUnit::AiCredits => "AI credits",
                 ProviderQuotaUnit::Requests => "requests",
                 _ => continue,
             };
-            let id = observation
+            let id = provider_quota
                 .compatibility_key
                 .as_deref()
-                .unwrap_or(&observation.quota_id);
-            let mut window = budget_window(id, unit, budget, observation.has_quota);
+                .unwrap_or(&provider_quota.quota_id);
+            let mut window = budget_window(id, unit, budget, provider_quota.has_quota);
             if let Some(balance) = &mut window.balance
                 && balance.allowance.is_some()
-                && let Some(remaining) = observation.available_quantity.filter(|value| *value >= 0)
+                && let Some(remaining) = provider_quota.available_quantity.filter(|value| *value >= 0)
             {
                 balance.remaining = Some(remaining.to_string());
             }
-            window.status = match (&observation.access_state, &observation.capacity_state) {
+            window.status = match (&provider_quota.access_state, &provider_quota.capacity_state) {
                 (_, ProviderQuotaCapacityState::Unlimited) => Some(UsageStatus::Unlimited),
                 (_, ProviderQuotaCapacityState::Exhausted) => Some(UsageStatus::Exhausted),
                 (ProviderQuotaAccessState::Denied, _) => Some(UsageStatus::Disabled),
